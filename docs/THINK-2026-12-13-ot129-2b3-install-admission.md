@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: OT-129 rung 2b.3 — signed admission in the installer (design, revision 5)
+# THINK: OT-129 rung 2b.3 — signed admission in the installer (design, revision 6)
 
 **Date:** 2026-12-13. **Seat:** Q. **Status:** a design note. **Revision 4 changes section 3.1 only** (and the
 lines that depend on it: 3.6, the stack's tests in section 5, the standing rules in section 6). Revision 3 was
@@ -12,6 +12,10 @@ says what changed and what of the build carries over.
 inference stack is accepted and the own-stack alternative fairly rejected, but 3.1 failed as written on four
 findings. **Revision 5 answers them** (section 13 maps each), and records the PM's adoption of the reviewer's
 picks for the three open choices. Still docs only.
+**Revision 5** (`9aca03f8b`) was read by relay 997 (`Plans/RETURN-2026-12-13-ot129-2b3-r5-janus.md`): F2, F3 and the
+three choices are closed; F1 and F4 are open because `main` moved under them when OT-101 (PR #115) landed.
+**Revision 6** describes the two install syscalls separately and replaces the marker's control (section 14).
+Every `main` citation in this note was re-checked at `bc1ae803b`, which includes #115.
 **Revision 1** (`723c8358b`) was failed by relay 933 (`Plans/RETURN-2026-12-13-pq-2b-3-note-janus.md`): it passed
 fresh admission and the inventory of guard dependencies, and failed the description of today's interrupts, the
 stack and its lock, the artifact list, the ordering around the record, the split, and the completeness of tests
@@ -39,7 +43,7 @@ Not in this rung: updates, the second slot, the boot check of 2b.4, what boots w
 | Thing | Fact | Where |
 |---|---|---|
 | Who runs an install | A process holding `Handle::Installer` makes `SYS_INSTALL_RUN`; preflight and install run synchronously on the caller's own kernel stack, 32 KiB | `arch/x86_64/syscall.rs:10503`, `installer_ui.rs:170`, `:183`, `sched/thread.rs:58` |
-| Interrupts | **The syscall enters with interrupts off** (SFMASK clears IF) and nothing on the path to preflight turns them on. Individual waits inside the install open interrupt windows; the syscall as a whole is not "interrupts on". Revision 1 said otherwise | `syscall.rs:725`, `:928`, `:1516`; relay 933, item 1 |
+| Interrupts | **Both install syscalls enter with interrupts off** (SFMASK clears IF). They then differ. `SYS_INSTALL_LIST` runs `installer_ui::list`, and so every preflight of the list, with interrupts still off. `SYS_INSTALL_RUN` wraps `installer_ui::run` in `with_interrupts_enabled` before its preflight (OT-101, PR #115), because the install waits for the device and takes NeoFS's parking locks; interrupts go off again only when that window returns. Revision 1 said the whole path was "interrupts on"; revisions 2 to 5 said nothing turned them on, which was true until #115 | `syscall.rs:725`, `:928`, `:1514`, `:1516`, `:10485` (list), `:10507-10512` (run); relay 933 item 1; relay 997 F1 |
 | The bundle | Limine module `/install/bundle`, in RAM; found by `boot_modules::find` | `installer.rs:59`, `:133` |
 | Its format | `NEOINST1`: a 32-byte header and 96-byte part rows (name, kind, offset, stored length, expanded length, BLAKE3). Five parts: two ESP templates, two slot maps, the NeoFS seed. The table is 32 + 5 × 96 = 512 bytes | `install_bundle_logic.rs` |
 | Its pin | BLAKE3 of the whole module, compiled into the kernel (`LOGANSOS_INSTALL_BUNDLE_BLAKE3`): **the bundle is built before the kernel** | `installer.rs:61`, `:134`; `tools/xtask/src/install_bundle.rs:6`, `:20`, `:98` |
@@ -49,7 +53,7 @@ Not in this rung: updates, the second slot, the boot check of 2b.4, what boots w
 | After a cut | W1/W2: the table may be partial and classify as foreign or unreadable, so it is refused, not offered Finish. W3 to W5: incomplete, Finish redoes W3 to W6. W6: either table, both after W5 | `install_logic.rs:154`, `:206` |
 | Kernel thread stacks | One size, 32 KiB | `sched/thread.rs:58` |
 | A large stack that exists | The inference stack (MPL-2.0, in-tree; last changed at `c2223ebce`, 2026-12-03): 256 KiB, guard pages, entered by `run_checked`, which sets and restores IF itself. Its own header documents its limits: no stack probes, a timer-frame copy can fault at the guard, and a lifecycle wrapper that the inference syscall adds separately | `mm/inference_stack.rs:16`, `:28`, `:42`, `:263`, `:359` |
-| Killing a thread | A thread parked on a token can be taken by the kill scan unless it is kill-protected; the ordinary in-syscall protection covers Ready threads only. A guard it held is dropped without its `Drop` | `sched/scheduler.rs:1390`, `:1651`, `:1655`; relay 933, item 2 |
+| Killing a thread | A kill scan leaves a thread alone when any of these holds: it is Ready or running inside a syscall (OT-93, CP-95); it is an inference-lifecycle participant or in the accelerator's admission section (CP-65, CP-66); or, since OT-101 (CP-114), it is parked where its frames own kernel state (`park_owns_state`) or it holds a parking lock or a device's I/O gate (`park_holds > 0`: the virtio-blk submitter takes its hold before the gate and keeps it across the completion wait). Only a thread parked on a token with none of those is taken raw, its guards dropped without their `Drop` | `sched/scheduler.rs:1391`, `:1397`, `:1652-1672`, `:1680`; `drivers/block/virtio_blk.rs:802-817`; `sync/park_mutex.rs`; relay 933 item 2; relay 997 F4 |
 | Verification's stack | 94,792 B (release) and 159,464 B (dev) for the kernel target, measured on the host with no interrupts. The verifier refuses to start with less than 176 KiB remaining. In the kernel, with the crypto crates optimised in dev, the measured use was 61 to 63 KiB (`75d0d16c7`, scenario `verify_stack`) | `Plans/RETURN-2026-12-07-seat-q-pq-2b-0-qualify.md`; `signed-manifest-core/src/verify.rs` |
 | The record's store | `NeoFs::trust_read` / `trust_replace`: two kernel-private objects, one commit and sync per write, refused unless the superblock's type version is 2 | 2b.1a: `fs/neofs/inode.rs`, `mount.rs` |
 | The seed | `neofs-mkfs --variant arthur-memory`: type version 1 | `tools/xtask/src/install_bundle.rs` |
@@ -85,7 +89,7 @@ scenarios, and was cleared by the reviews named at the end of this section.
 | Property | Rule | Mechanism on `main` |
 |---|---|---|
 | What runs on the stack | One dual-signature check per entry: first the anchor's (`TrustedRoot::anchor`), then the manifest's admission (`admit_fresh_under`). Pure computation over kernel memory: no I/O, no park, no logging, no call back into the installer or into anything that could ask for the stack | `inference_stack::try_run(f)`; the closure calls `signed-manifest-core` only |
-| Interrupts | **On while on the stack**, whatever the caller had; the caller's state is restored when the call returns, which for a syscall means off again. **No verification-long masking; the allocator's short masked sections remain:** the verifier allocates (the signed message, the decoded manifest), and the kernel heap masks and locks for each allocation and free (`mm/heap.rs:125`, `:145`). Those are short, do not sleep, and depend on no waiter and not on this stack | `interruptible` = `with_interrupts_enabled` (`mm/inference_stack.rs`, B1c J1) |
+| Interrupts | **On while on the stack**, whatever the caller had; **the state at the call site is restored when the call returns. That differs by syscall:** inside `SYS_INSTALL_RUN`'s existing window it is on, and stays on; inside `SYS_INSTALL_LIST` it is off again. The tests assert each (section 5). **No verification-long masking; the allocator's short masked sections remain:** the verifier allocates (the signed message, the decoded manifest), and the kernel heap masks and locks for each allocation and free (`mm/heap.rs:125`, `:145`). Those are short, do not sleep, and depend on no waiter and not on this stack | `interruptible` = `with_interrupts_enabled` (`mm/inference_stack.rs`, B1c J1) |
 | The lock | One stack, one yielding lock. A caller that finds it held yields the CPU and opens an interrupt window every round; nobody spins masked. It is held for one check (about a millisecond on hardware, tens under emulation), then released; the two checks are two acquisitions | `Held::acquire`, `wait_round` (CP-63) |
 | Why nothing under the lock can need it | The lock is not re-entrant: a holder that asked for the stack again would yield forever. The closure is the verifier's own functions and nothing else (they take one lock, the heap's, for the length of an allocation); the installer's hashing, claim, block I/O and every lock of its own are outside. The caller holds no lock when it asks: `signed_install`'s verdict cache is read and written outside the call, and `MODEL_LEASES` is released inside `pinned_sources` before it. The other user of the stack, a generation, never calls into the installer | The call site (`signed_install::check`); a build-time rule, with a scenario that runs a verification and a generation against each other |
 | A preempted holder | The timer enters on its own stack and copies its frame to the interrupted one; a switch saves `rsp` per thread. **Vector state** (corrected, relay 984 F2): the SHA-512 inside Ed25519 is the **software** path on this kernel. `sha2`'s run-time check for AVX2 is a constant `false` when `target_os` is `none` and the feature is not compiled in (`cpufeatures` 0.2.17, `src/x86.rs:13`); the kernel target is that (`rustc --print cfg` for `kernel/x86_64-neoplutarch.json`: `target_os="none"`, SSE and SSE2, no AVX2). An AVX2 function can still be present in an unoptimised image; it is not called. Compiled scalar code may still hold live XMM state, and that is preserved in two separate ways: the interrupt entry saves and restores the extended state around its handler on the same CPU (`timer.rs:282`, `:298`; CP-38, CP-41 for MXCSR), and a context switch saves and restores it per thread, on any admitted CPU (`context.rs:122`, `:152`). `inference-stack` requires `xsave-fpu`, and that is kept: generation on the same stack does use YMM. **If the target's policy ever changes** (AVX2 compiled in, or run-time detection made real), the choice becomes a per-CPU capability and needs a rule for the set of CPUs a holder may run on and a discriminator on unlike CPUs (CP-79). No AVX2 flag is added by this rung | Timer IST and frame copy (`arch/x86_64/timer.rs`); `fpu.rs`; `inference-stack = ["xsave-fpu"]` |
@@ -95,7 +99,7 @@ scenarios, and was cleared by the reviews named at the end of this section.
 | Size, and the depth bound (relay 984 F3) | 256 KiB. The verifier's entry check (176 KiB below it) is a floor for starting, not a limit on what follows, so "80 KiB spare" is a nominal figure and not a proof. **What the build must show, per entry (the anchor's check and the manifest's admission are separate acquisitions, so the larger of the two, not their sum):** a bound on the greatest depth live at once along any call chain the entry can reach, on the final code generation of each profile that ships it (dev, product, release, after the profile changes), counting the stack switch and closure frames, alignment and return addresses, indirect callees and any assembly; plus a reserve for what arrives asynchronously: the timer's copied frame, the extended-state save area at its CPUID-reported size, and the deepest handler that can run on the interrupted stack. A call chain whose depth cannot be bounded (recursion, an unresolved indirect call, assembly without an account) **fails the check**; it does not pass silently. Beside it, measured: the high-water mark and the canary after valid and after refused inputs, with interrupts and preemption happening, in each profile. A fill scan shows which bytes were touched, not every byte a frame reserved, which is why it complements the static bound and does not replace it. Figures so far (old masked stack, not this context): 61 to 63 KiB in the kernel in dev with the crypto crates optimised; 94,776 B release and 159,128 B plain dev on the host | `inference_stack_logic::SIZE`; canary and high-water after every call; a host check in xtask over `-Z emit-stack-sizes` and the call graph |
 | Catching an overflow | A different question from capacity. The tree has no stack probes, so what must be bounded is **the largest downward gap between two stack accesses** (a frame's size, alignment, any assembly adjustment of `rsp`, any dynamic allocation in a prologue): a gap larger than the unmapped extent could step over it. Ordinary calls push a return address and usually touch the new frame, so depth that accumulates over calls is not such a gap; one large frame is. Measured: the largest single frame in the image is 43,640 B (`ml_dsa`'s `verify_with_context`; `-Z emit-stack-sizes`, dev, 13,551 functions). **Choice (c), adopted: the low unmapped extent of the existing stack becomes 1 MiB** (`GUARD_LOW`; address space only, no memory, no second stack), with the region-placement and guard-classification host tests extended, including the placement near the top of the address space. The build check then requires the largest gap to be under 1 MiB. **What an overflow looks like, in the oracle:** a fault on the guard that reaches the double-fault handler is named and stops; but an overflow first met by the timer's frame copy faults while still on the timer's own stack and is a plain fatal page fault, not the named double fault (`mm/inference_stack.rs:42`, `timer.rs:239`). Both stop the machine; the test oracle accepts either and says which it saw | `#DF` naming (`arch/x86_64/idt.rs`); `inference_stack_logic` and its tests |
 | NMI, machine check, double fault | As on `main` for every inference owner: NMI and double fault on their own stacks; machine check on the interrupted stack, fatal. Revision 3's special rule for machine check existed because interrupts were masked on a nearly full stack; with no masking it is dropped, `main`'s exception table is not changed, and the machine-check handler's depth is part of the asynchronous reserve above | `arch/x86_64/gdt.rs`, `idt.rs` |
-| Time | **There is no masked section to budget.** What must hold instead is what already holds for a generation: the holder's CPU keeps ticking, acknowledges shootdowns, and can be preempted. Those are gated by `inference_stack_shootdown` and its control; the verification scenario repeats them for a verification (section 5) | — |
+| Time | **There is no verification-long masked section to budget** (the allocator's short masked sections remain, as the interrupts row says). What must hold instead is what already holds for a generation: the holder's CPU keeps ticking, acknowledges shootdowns, and can be preempted. Those are gated by `inference_stack_shootdown` and its control; the verification scenario repeats them for a verification (section 5) | — |
 
 **What this costs, stated.**
 
@@ -108,11 +112,17 @@ scenarios, and was cleared by the reviews named at the end of this section.
   own cancellation), never an install's error.
 - **The inventory's SHA-512 runs on the caller's own 32 KiB stack, inside an explicit interrupts-on window**
   (relay 984 F1; choice (b), adopted). Revision 4 said this hashing ran with interrupts on "as the installer's
-  other work does". That was wrong, and section 2 of this note already said why: the syscall enters with
-  interrupts off and nothing on the way to preflight turns them on; the lifecycle marker is about lifetime, not
-  interrupts; and the stack's runner restores the caller's state, off, when a check returns. Left so, a list of
-  the disks would hash a whole model with interrupts off: no tick on the BSP, and another CPU's shootdown
-  waiting past its deadline (CP-64, CP-74). **So the hashing is wrapped in `with_interrupts_enabled`.** Inside
+  other work does". That is true of one syscall and false of the other (section 2's interrupts row):
+  `SYS_INSTALL_RUN` already runs its preflight inside an interrupts-on window, so there the hashing has
+  interrupts on with or without anything this rung adds; `SYS_INSTALL_LIST` does not, the lifecycle marker is
+  about lifetime and not interrupts, and the stack's runner hands back the call site's state, which in the list
+  is off. Left so, a list of the disks would hash a whole model with interrupts off: no tick on the BSP, and
+  another CPU's shootdown waiting past its deadline (CP-64, CP-74). **So the hashing is wrapped in
+  `with_interrupts_enabled` where it is called**, which covers both syscalls: in the list it is what turns
+  interrupts on; in the run it is a no-op inside the existing window, and that window is kept as it is (the
+  install's filesystem locks need it). **The control that removes the hashing window must fail through
+  `SYS_INSTALL_LIST`; through `SYS_INSTALL_RUN` it would still pass, and is not used as a control.** Both
+  syscalls keep positive coverage. Inside
   the window: only the pure inventory check over memory already resident (the boot modules). Held across it:
   no installer lock, no verdict-cache lock, no model-lease lock, no install claim, and no user-access window
   (the syscall has copied nothing from or to user memory at that point, and does not until it returns). It is
@@ -130,16 +140,16 @@ scenarios, and was cleared by the reviews named at the end of this section.
   inference stack, over resident memory only, with the longer wait for generation stated and its own
   cancellation and tick tests.
 - **The dev-profile change for the curve and Ed25519 crates is withdrawn.** It existed to shorten a masked
-  section. Nothing is masked now, so speed is not a safety property, and those crates are linked by every
+  section. No check is masked for its length now, so speed is not a safety property, and those crates are linked by every
   userland program's TLS.
 - **The feature needs the inference stack.** `signed-install` = `installer` + `inference-stack` (which brings
   `xsave-fpu`) + the verifier. Product images already have it; a test kernel for the installer gains it.
 - **Killing the installer's process takes effect after its syscall's arm returns** (choice (a), adopted: the
   marker over the whole of both install syscalls). In the second half an install in progress runs to its end or
   to its next failure before the process is gone, which is also the safest thing for the disk; and if a device
-  never completes a wait, the thread stays parked, as on `main`. The marker also covers what the installer
-  itself owns (its vectors, its claim) across its parks in device I/O, which a marker around the two checks
-  would not.
+  never completes a wait, the thread stays parked, as on `main`. Across its parks in device I/O the installer's
+  claim and vectors are also protected by OT-101's holds (section 2); the marker overlaps those, and is the only
+  protection for a park that holds neither a parking lock nor an I/O gate.
 
 **The alternative considered: a stack of its own with the same mechanisms.** That is revision 3's stack with a
 yielding lock, interrupts on and the marker: about three hundred lines that repeat `inference_stack.rs`, with
@@ -152,10 +162,10 @@ SMP-core code are two things to keep right.
 | Entry | What it warns of | Here | Discriminator |
 |---|---|---|---|
 | CP-63 | One deep stack entered by two threads; a lock held across a long call so that waiters spin masked | The existing yielding lock. A new kind of caller, so: two CPUs verifying at once, and a verification against a generation in both orders of arrival, each with right results | The verification scenario's contention legs, with a heartbeat from the residency daemon across them; `inference_stack_overflow`, `real_lm_generate_boot` unchanged |
-| CP-64 | A section masked longer than the shootdown deadline on a CPU that is still expected to answer | For the signature checks: gone, the holder has interrupts on (the allocator's short masked sections remain). For the inventory hashing: gone only because of the explicit window above; without it this class is live | Shootdowns from another CPU during a list made through the real syscall, across both the checks and the hashing: none times out. A control with the hashing window removed must fail. `inference_stack_shootdown` and its control unchanged |
-| CP-65 | A thread suspended inside the kernel (yielding for the stack, or a preempted holder) is killed and its stack freed raw | The install syscalls are marked participants; waiter and holder cancel cooperatively, including right after winning the lock | Positive legs: a kill while the thread waits for the stack and while it holds it; it exits after its arm returns, no claim held, the stack serves the next caller. **These legs are not the marker's control** (relay 984 F4): a thread Ready inside a syscall is already left alone by OT-93, so they pass with the marker removed. The marker's control is the CP-30 row. Witnesses that both `SYS_INSTALL_LIST` and `SYS_INSTALL_RUN` entered marked |
+| CP-64 | A section masked longer than the shootdown deadline on a CPU that is still expected to answer | For the signature checks: gone, the holder has interrupts on (the allocator's short masked sections remain). For the inventory hashing: in `SYS_INSTALL_RUN`, covered by that syscall's existing window; in `SYS_INSTALL_LIST`, covered only by the hashing window this rung adds | Shootdowns from another CPU during a list and during a run made through the real syscalls, across both the checks and the hashing: none times out. **The control with the hashing window removed must fail through the list** (it would not through the run). `inference_stack_shootdown` and its control unchanged |
+| CP-65 | A thread suspended inside the kernel (yielding for the stack, or a preempted holder) is killed and its stack freed raw | The install syscalls are marked participants; waiter and holder cancel cooperatively, including right after winning the lock | Positive legs: a kill while the thread waits for the stack, while it holds it, and in the race right after it wins it; it exits after its arm returns, no claim held, the stack serves the next caller. **These legs are not the marker's control:** a thread Ready inside a syscall is already left alone by OT-93, so they pass with the marker removed. The marker's control is the next row. Witnesses that both `SYS_INSTALL_LIST` and `SYS_INSTALL_RUN` entered marked |
 | CP-95 | A kill of a thread that is Ready inside a syscall | Unchanged from `main`: such a thread exits at its syscall return | `kill_ready_in_kernel` and its control, unchanged. It is not switched off to make another control fail |
-| CP-30 | A park site that owns something, freed raw by a kill | Nothing parks on the stack or under its lock. The installer does park, in device I/O, owning its claim and its vectors; a parked thread is taken raw by a kill unless it is marked, and the marker over the whole syscall is what protects it | **The marker's control:** a real install syscall parked on a device completion the test controls, while it owns its claim and locals; kill it; complete the I/O; the claim is released, the locals dropped, the thread exits after its arm. With the marker removed from the install syscalls the same run must fail on resource lifetime (the claim left held) |
+| CP-30, CP-114 | A park site that owns something, freed raw by a kill | Nothing parks on the stack or under its lock. The installer does park, in device I/O, owning its claim and its vectors. **Since OT-101 that park is already protected twice over without the marker:** the virtio-blk submitter holds its I/O gate across the completion wait (`park_holds > 0`), and NeoFS's parking locks carry holds too. The marker over the whole syscall is a third, overlapping protection there; where it is the **only** one is a park inside the install syscalls that holds no parking lock and no I/O gate while the installer's claim and locals are live. No such park exists on `main` today; the marker is what keeps one from being unsafe if a later change adds it | **Positive, overlapping protections:** a real install syscall parked on a device completion the test controls, owning its claim and locals; kill it; complete the I/O; the claim is released, the locals dropped, the thread exits after its arm. This passes with or without the marker and is not its control. **The marker's own discriminator:** a test-only hook, `installer::test_park_with_claim`, in preflight directly after `install_claim::claim` returns (the claim and the medium's vectors are live locals, no lock is held yet). It parks the thread on a plain test token and, before parking, asserts that every other kill-protection predicate is false for the current thread: `park_holds == 0`, `park_owns_state` false, `admission_section` false (read through a test accessor beside `kill_protected`). The test kills the process, checks the thread is still parked, wakes the token, and requires: claim count zero, the stack free, exit after the arm. **With the marker removed from the install syscalls the same run must fail on the claim's lifetime** (the scan takes the thread raw; the claim is never released). Nothing in production is switched off for it: not the I/O gate's hold, not CP-95, not `PARK_HOLDER_KILL_CONTROL` |
 | CP-66 | A thread killed inside the accelerator's admission queue | Not reached: the closure does not use the accelerator | — |
 | CP-74 | A long computation on a 32 KiB kernel stack, or with interrupts off | The signature checks are off that stack. The hashing is on it: interrupts are on there only because of the explicit window, and its depth is bounded and measured like the stack's entries | The caller-chain depth bound and high-water on the 32 KiB stack; ticks counted across a list made through the real syscall; the window-removed control |
 | CP-2, CP-37 | A masked spin waiting for something this CPU must service | The stack's lock yields with a window per round. The closure takes the heap's lock for each allocation, masked and short; the heap waits on nothing | The contention legs |
@@ -350,8 +360,9 @@ none of their results so far is evidence for this context (they called the list,
 kernel code, on the old stack):
 
 - **through the real syscall arms:** `SYS_INSTALL_LIST` and `SYS_INSTALL_RUN` entered as userland enters them
-  (interrupts off on entry): the verdicts, interrupts on inside each check and inside the hashing window, the
-  caller's state as it was on return, and a witness that each arm entered marked;
+  (interrupts off on entry): the verdicts; interrupts on inside each check and inside the hashing; **after each
+  check, the state of its call site: off in the list, on in the run** (inside that syscall's own window), and
+  off again when the run's window returns; and a witness that each arm entered marked;
 - each damaged signature and a damaged body byte refused; an entry bound that leaves 176 KiB minus one page
   refused;
 - **the depth bound** as a host check on each profile's final code generation: live call-chain depth per entry
@@ -363,13 +374,17 @@ kernel code, on the old stack):
   named double fault or the plain page fault met by the timer's frame copy, and reports which;
 - two CPUs verifying at once, and a verification against a generation in both orders: right verdicts, the
   waiter's CPU ticking, a heartbeat from the residency daemon throughout;
-- shootdowns from another CPU across a whole list (checks and hashing): none times out; **the control with the
-  hashing window removed fails**;
+- shootdowns from another CPU across a whole list and a whole run (checks and hashing): none times out; **the
+  control with the hashing window removed fails through the list**. It is not run as a control through the run,
+  where the syscall's own window would let it pass;
 - **kill, positive legs:** killed while waiting for the stack, while holding it, and in the race right after
   winning it: exit after the arm, no claim held, the stack free;
-- **kill, the marker's control (F4):** the install syscall parked on a controlled device completion, owning its
-  claim and locals; kill; complete the I/O; released and exited. With the marker removed it must fail on the
-  claim's lifetime;
+- **kill, overlapping protections (positive):** the install syscall parked on a controlled device completion,
+  owning its claim and locals; kill; complete the I/O; released and exited. Passes with or without the marker;
+- **kill, the marker's own discriminator:** the hook `installer::test_park_with_claim` (a plain token park with
+  the claim and locals live, every other kill-protection predicate asserted false before parking); kill; still
+  parked; wake; claim count zero and exit after the arm. With the marker removed it must fail on the claim's
+  lifetime. No production protection is disabled for it;
 - `irq_xmm_preserve`, `kill_ready_in_kernel` and the existing extended-state switch tests still pass with the
   feature on.
 
@@ -407,7 +422,7 @@ Each refusal scenario has a control build that skips the new check and must then
 
   | Source | Revision, date | Licence | What is used | Limits |
   |---|---|---|---|---|
-  | The inference stack, in this tree (`kernel/src/mm/inference_stack.rs`) | `c2223ebce`, 2026-12-03 | MPL-2.0 | Revision 4: the stack itself, its lock and its lifecycle marker, used as they are | Its header says it has no stack probes, that a timer-frame copy can fault at the guard, and that its lifecycle marker is added by the inference syscall, not by the runner. So the install syscalls add the marker, and the missing probes are met by the measured largest frame (3.1's overflow row) |
+  | The inference stack, in this tree (`kernel/src/mm/inference_stack.rs`) | `c2223ebce`, 2026-12-03 | MPL-2.0 | Revision 4: the stack itself, its lock and its lifecycle marker, used as they are | Its header says it has no stack probes, that a timer-frame copy can fault at the guard, and that its lifecycle marker is added by the inference syscall, not by the runner. So the install syscalls add the marker, and the missing probes are met by 3.1's two checks: the bound on live call-chain depth, and the bound on the largest untouched gap against the 1 MiB extent |
   | TUF (root chain, roles) and the dependency table of rung 2a | `docs/THINK-2026-12-05-ot129-2a-signed-manifest.md` section 2; relay 909 read TUF 1.0.37 (2026-10-08) section 5.3 at source | — | Nothing new in this rung | Inherited |
   | Android Verified Boot: stored rollback state advances only from a slot that booted | Relay 909 read the AVB README at `db0f2e554a6a` at source. **I could not fetch it:** its host is not reachable from this seat, so I have no licence or date of my own to give | Not verified by me | The principle that state moves at "good", which in this rung is the end of a successful install | A precedent for a policy, not a rule of AVB as a whole; it says nothing about a fresh install |
 
@@ -504,7 +519,7 @@ chose the interrupts-on form.
 | Interrupts off for one check; a spin lock with windows; a 10 ms budget | Interrupts on; the stack's yielding lock; nothing to budget |
 | A masked holder cannot be preempted, migrated or killed | It can be all three, and each is handled by a mechanism already reviewed (3.1) |
 | Machine check moved to the double-fault stack | `main`'s exception table is not changed |
-| The curve and Ed25519 crates optimised in dev | Withdrawn. `sha2` optimised in dev is proposed instead, for the hashing on the caller's stack, pending the PM's list |
+| The curve and Ed25519 crates optimised in dev | Withdrawn. `sha2` is optimised in dev instead, for the hashing on the caller's stack (choice (b), adopted; on the build branch at `c1e2ddd86`, with the list of other consumers and the size and frame comparison in that commit) |
 
 **Built on `claude/ot129-pq-2b-3a` and unchanged by this revision:**
 
@@ -541,3 +556,17 @@ rejection of a stack of its own, and the first half's logic and fixtures.
 | F4. The kill control passes with the marker removed | The marker's control is now an install syscall parked on a controlled device completion while it owns its claim and locals (CP-30 row); the waiter and holder legs stay as positive legs; marker-entry witnesses for both arms; the post-win cancellation race kept |
 | Rows CP-30, CP-65, CP-74 | Rewritten as the RETURN's table says; CP-95 names `kill_ready_in_kernel`; CP-63 includes both orders |
 | The three choices | Settled by the PM on the reviewer's picks: (a) the marker over the whole install syscalls; (b) `sha2` optimised in dev, hashing on the caller's stack inside the window; (c) a 1 MiB low unmapped extent on the existing stack, with its placement and guard tests extended |
+
+## 14. What changed from revision 5 (relay 997)
+
+Closed by relay 997: F2 (the SHA-512 path and the extended state), F3 (depth, measurement and the untouched gap
+as three things), and the three choices as settled. F1 and F4 were answered as relay 984 asked, and `main` then
+moved: OT-101 (PR #115) gave `SYS_INSTALL_RUN` an interrupts-on window of its own and gave parked device waits
+their own kill protection.
+
+| Finding | Change |
+|---|---|
+| F1. `SYS_INSTALL_RUN` already has interrupts on around its preflight; only `SYS_INSTALL_LIST` does not | Section 2's interrupts row and 3.1 describe the two syscalls separately. The run's window is kept. The stack's runner restores the call site's state, and the tests assert it per syscall: off in the list, on in the run. The hashing window is added where the hashing is called; the window-removed control must fail through the list and is not used through the run. Positive coverage stays through both |
+| F1, wording | "No verification-long masked section", consistently with the allocator row |
+| F4. A thread parked on virtio I/O is protected by its I/O gate's hold, so the device-park control passes without the marker | The device-park leg is kept as positive coverage of overlapping protections, with the two marker-entry witnesses. The marker's own discriminator is a named test hook, `installer::test_park_with_claim`: a plain token park after the claim is taken, with every other kill-protection predicate asserted false; marker removed, it must fail on the claim's lifetime. No production protection is disabled. Section 2's kill row and the CP-30 row acknowledge CP-114 and say where the marker is the only protection (a park that exists only in that test today) |
+| Editorial | Section 12's row for the dev profile no longer says "pending"; the prior-art row refers to both corrected checks; every `main` citation re-checked at `bc1ae803b` (the scheduler's kill predicates moved to `:1391`, `:1397`, `:1652-1672`) |
