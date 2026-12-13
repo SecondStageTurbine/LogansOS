@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: MPL-2.0
+//! OT-127 I3b-0: Arthur's presence as the room's light, from what the WM
+//! measures itself (`docs/THINK-2026-12-13-interface-i3b-presence-live.md`
+//! §3, §5). The light's math and geometry are `neo_atrium::presence`; this
+//! module feeds it the WM's own state once a frame and keeps the lit room.
+//!
+//! - **Input:** Arthur is working while the WM shows his busy emblem (his
+//!   `OP_BUSY` starts it; the WM ends it itself at his next commit). Home in
+//!   front, or Reduce Motion, puts the light out at once. No token rate yet:
+//!   that is I3b-1's kernel counter.
+//! - **Where:** a pool on Arthur's window, under every window (it lights the
+//!   room, never a window's pixels), outside the craft bar, the Spine and the
+//!   Workfield's text; with `desktop-workfield`, a thread to the Lens while
+//!   the turn's Workfield shows it.
+//! - **How:** `lit` is the base plane with the light added, inside `bounds`
+//!   only; [`Scene::compose`] lays it over the base as one opaque layer, so
+//!   nothing else in the compose changes. Every compose refreshes the lit
+//!   pixels it covers from the base first, so a repainted base can't show
+//!   through stale light.
+//! - **Frames:** once every [`FRAME_NS`] while the level moves (rising or
+//!   decaying), none while it holds; the park's deadline includes the next
+//!   frame (CP-14: the light never stalls mid-decay).
+
+use super::{Line, Rect, Scene, atrium_rect, monotonic_ns, wm_rect};
+use alloc::vec::Vec;
+use neo_atrium::presence::{self as light, Presence, WmInputs};
+
+/// The light's frame period: 30 a second.
+pub const FRAME_NS: u64 = 33_333_333;
+/// A frame line is logged at most once in this many frames (and at every
+/// change of the working state, and at rest).
+const LOG_EVERY: u64 = 8;
+
+#[derive(Default)]
+pub struct State {
+    light: Presence,
+    /// The base plane with the light added, inside `bounds` (stride: the
+    /// screen's width); allocated at the first lit frame.
+    pub(super) lit: Vec<u32>,
+    /// What the light covers now (empty at rest).
+    bounds: Rect,
+    /// The next frame's instant while the level moves (`u64::MAX` while
+    /// it holds; 0 before the first frame).
+    next_ns: u64,
+    frames: u64,
+    was_working: bool,
+}
+
+impl Scene {
+    /// This frame's inputs, from the WM's own state.
+    fn presence_inputs(&self) -> WmInputs {
+        WmInputs {
+            working: self.busy.is_some(),
+            home: self.home.is_some(),
+            reduce_motion: self.presence_reduced(),
+        }
+    }
+
+    fn presence_reduced(&self) -> bool {
+        #[cfg(feature = "desktop-motion")]
+        {
+            self.motion_profile != neo_atrium::motion::Profile::Full
+        }
+        #[cfg(not(feature = "desktop-motion"))]
+        {
+            false
+        }
+    }
+
+    /// The turn the light belongs to, for the log (0 without I0's turns).
+    fn presence_turn(&self) -> u64 {
+        #[cfg(feature = "desktop-workfield")]
+        {
+            u64::from(self.turn.number)
+        }
+        #[cfg(not(feature = "desktop-workfield"))]
+        {
+            0
+        }
+    }
+
+    /// The turn's newest Workfield member other than Arthur, while its
+    /// Workfield shows: the Lens (I0's only other member).
+    fn presence_touched(&self) -> Option<neo_atrium::Rect> {
+        #[cfg(feature = "desktop-workfield")]
+        {
+            self.chrome.workfield_geometry()?;
+            if !self.chrome.lens_shown() {
+                return None;
+            }
+            Some(self.chrome.layout.lens?.frame)
+        }
+        #[cfg(not(feature = "desktop-workfield"))]
+        {
+            None
+        }
+    }
+
+    /// Where the light may not fall: the craft bar, the Spine, Arthur's
+    /// frame (title band included), the Lens's frame, and the Workfield's
+    /// heading and trail (its text).
+    fn presence_glass(&self) -> Vec<neo_atrium::Rect> {
+        let l = &self.chrome.layout;
+        #[cfg_attr(
+            not(any(feature = "desktop-lens", feature = "desktop-workfield")),
+            allow(unused_mut)
+        )]
+        let mut glass = alloc::vec![l.bar, l.spine, l.frame];
+        #[cfg(feature = "desktop-lens")]
+        if let Some(lens) = l.lens {
+            glass.push(lens.frame);
+        }
+        #[cfg(feature = "desktop-workfield")]
+        if let Some(g) = self.chrome.workfield_geometry() {
+            glass.push(g.heading);
+            glass.push(g.trail);
+        }
+        glass
+    }
+
+    /// The light's next frame, if one is due: while the level is moving, one
+    /// every [`FRAME_NS`]; at once when Arthur starts or stops working, or
+    /// when the window under a lit pool moves. A steady light (risen to its
+    /// waiting level, or at rest) takes no frames, so the WM doesn't wake
+    /// for it while Arthur generates. Presents only what changed.
+    pub(super) fn presence_tick(&mut self) -> Result<(), i32> {
+        let inputs = self.presence_inputs();
+        let lit = !self.presence.light.at_rest();
+        if !lit && !inputs.working && !self.presence.was_working {
+            return Ok(());
+        }
+        let screen = atrium_rect(self.geo.screen);
+        let (_, laid) = light::layout(self.chrome.layout.frame, self.presence_touched(), screen);
+        let laid = wm_rect(laid);
+        let now = monotonic_ns();
+        let due = now >= self.presence.next_ns
+            || inputs.working != self.presence.was_working
+            || (lit && laid != self.presence.bounds);
+        if !due {
+            return Ok(());
+        }
+        let turn = self.presence_turn();
+        let before = self.presence.light.level;
+        let level = light::advance(&mut self.presence.light, inputs);
+        let bounds = if level == 0 { Rect::default() } else { laid };
+        let damage = if level == before && bounds == self.presence.bounds {
+            Rect::default()
+        } else {
+            self.presence.bounds.union(&bounds)
+        };
+        self.presence.bounds = bounds;
+        self.presence.frames += 1;
+        let changed = inputs.working != self.presence.was_working;
+        self.presence.was_working = inputs.working;
+        let goal = if inputs.home || inputs.reduce_motion {
+            0
+        } else {
+            light::target(light::wm_sample(inputs))
+        };
+        self.presence.next_ns = if level != goal {
+            now.saturating_add(FRAME_NS)
+        } else {
+            u64::MAX
+        };
+        if !damage.is_empty() && self.home.is_none() {
+            self.present(true, damage).map_err(|code| 130 + code)?;
+        }
+        if level == 0 && before > 0 {
+            Line::new()
+                .s(b"PRESENCE rest turn=")
+                .n(turn)
+                .s(b"\n")
+                .emit();
+        } else if level > 0
+            && (changed || level == goal || self.presence.frames.is_multiple_of(LOG_EVERY))
+        {
+            Line::new()
+                .s(b"PRESENCE frame turn=")
+                .n(turn)
+                .s(b" working=")
+                .n(u64::from(inputs.working))
+                .s(b" level=")
+                .n(u64::from(level))
+                .s(b" lit_px=")
+                .n(self.presence_lit_px())
+                .s(b"\n")
+                .emit();
+        }
+        Ok(())
+    }
+
+    /// The instant of the light's next frame (`u64::MAX`: none due; a
+    /// change of input wakes the loop by itself: the emblem starts and ends
+    /// on Arthur's messages).
+    #[cfg_attr(not(feature = "desktop-park"), allow(dead_code))]
+    pub(super) fn presence_deadline(&self) -> u64 {
+        self.presence.next_ns
+    }
+
+    /// Refresh the lit room inside `damage` from the base plane, so the
+    /// compose that follows lays fresh light over it. At rest, nothing.
+    pub(super) fn presence_refresh(&mut self, damage: Rect) {
+        let clip = self.presence.bounds.intersect(&damage);
+        if self.presence.light.at_rest() || clip.is_empty() {
+            return;
+        }
+        let screen = self.geo.screen;
+        let need = screen.w * screen.h;
+        if self.presence.lit.len() != need {
+            self.presence.lit = alloc::vec![0; need];
+        }
+        let (shape, _) = light::layout(
+            self.chrome.layout.frame,
+            self.presence_touched(),
+            atrium_rect(screen),
+        );
+        let glass = self.presence_glass();
+        light::paint(
+            &mut self.presence.lit,
+            screen.w,
+            self.base.slice(),
+            screen.w,
+            &shape,
+            self.presence.light.level,
+            &glass,
+            atrium_rect(clip),
+        );
+    }
+
+    /// The lit room's layer: its rect and where its pixels start in `lit`
+    /// (stride: the screen's width). At rest, or with Home in front, none.
+    /// The compose slices `self.presence.lit` itself, so it borrows only
+    /// that field.
+    pub(super) fn presence_layer(&self) -> Option<(Rect, usize)> {
+        let s = &self.presence;
+        if s.light.at_rest() || s.bounds.is_empty() || self.home.is_some() {
+            return None;
+        }
+        let b = s.bounds;
+        Some((b, b.y * self.geo.screen.w + b.x))
+    }
+
+    /// The boot test's witness that the light is drawn: how many pixels of
+    /// the lit room differ from the base plane now.
+    fn presence_lit_px(&self) -> u64 {
+        let s = &self.presence;
+        let w = self.geo.screen.w;
+        if s.lit.is_empty() {
+            return 0;
+        }
+        let base = self.base.slice();
+        let mut n = 0;
+        for y in s.bounds.y..s.bounds.y + s.bounds.h {
+            for x in s.bounds.x..s.bounds.x + s.bounds.w {
+                n += u64::from(s.lit[y * w + x] != base[y * w + x]);
+            }
+        }
+        n
+    }
+}

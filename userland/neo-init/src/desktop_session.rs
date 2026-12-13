@@ -342,6 +342,9 @@ struct Scene {
     /// commit.
     #[cfg(feature = "desktop-busy")]
     busy: Option<busy::State>,
+    /// OT-127 I3b-0: Arthur's presence light and the lit room.
+    #[cfg(feature = "desktop-presence")]
+    presence: presence::State,
     /// OT-66 L2: the lock screen (its plane, field and backoff).
     #[cfg(feature = "login")]
     lock: lock::Screen,
@@ -427,6 +430,8 @@ impl Scene {
             clock: clock::State::default(),
             #[cfg(feature = "desktop-busy")]
             busy: None,
+            #[cfg(feature = "desktop-presence")]
+            presence: presence::State::default(),
             #[cfg(feature = "login")]
             lock: lock::Screen::default(),
             #[cfg(feature = "atrium-apps")]
@@ -1193,6 +1198,9 @@ impl Scene {
             let written = self.compose_windows(damage)?;
             return Ok(self.overlay(written));
         }
+        // OT-127 I3b-0: the lit room is fresh where this compose reads it.
+        #[cfg(feature = "desktop-presence")]
+        self.presence_refresh(damage);
         let mut layers = [Layer {
             pixels: self.base.slice(),
             width: l.screen.w,
@@ -1201,8 +1209,23 @@ impl Scene {
             x: 0,
             y: 0,
             blend: Blend::Opaque,
-        }; 5];
+        }; 6];
         let mut count = 1;
+        // OT-127 I3b-0: the room's light, over the base and under every
+        // window.
+        #[cfg(feature = "desktop-presence")]
+        if let Some((r, start)) = self.presence_layer() {
+            layers[count] = Layer {
+                pixels: &self.presence.lit[start..],
+                width: r.w,
+                height: r.h,
+                stride: l.screen.w,
+                x: r.x,
+                y: r.y,
+                blend: Blend::Opaque,
+            };
+            count += 1;
+        }
         if let Some(glow) = self.glow.as_ref() {
             layers[count] = Layer {
                 pixels: glow.slice(),
@@ -2903,6 +2926,12 @@ fn arthur_session_turns(
             if let Err(code) = scene.busy_tick() {
                 return code;
             }
+            // OT-127 I3b-0: the light's next frame, after the emblem's (it
+            // reads whether the emblem is up).
+            #[cfg(feature = "desktop-presence")]
+            if let Err(code) = scene.presence_tick() {
+                return code;
+            }
             // OT-22: park on Arthur's surface channel, the route, the SAK
             // latch, and (escaped) the WM's own focus.
             // A3p (OT-88 THINK §2.3 item 9): and on every other live
@@ -2953,6 +2982,10 @@ fn arthur_session_turns(
                 let deadline = scene.busy_deadline();
                 #[cfg(not(feature = "desktop-busy"))]
                 let deadline = u64::MAX;
+                // OT-127 I3b-0 (CP-14): the light's next frame, so a decay
+                // never stalls in a park.
+                #[cfg(feature = "desktop-presence")]
+                let deadline = deadline.min(scene.presence_deadline());
                 #[cfg(feature = "atrium-apps")]
                 let deadline = if apps::needs_tick(&apps) {
                     deadline.min(monotonic_ns().saturating_add(apps::PARK_TICK_NS))
@@ -8329,6 +8362,14 @@ fn setup_menu_due() -> bool {
 /// OT-66 L2: lock and unlock, in a signed-in session.
 #[cfg(feature = "login")]
 mod lock;
+// OT-127 I3b-0: Arthur's presence as the room's light, from the WM's own
+// state (`desktop_session/presence.rs`).
+#[cfg(feature = "desktop-presence")]
+mod presence;
+#[cfg(all(feature = "desktop-presence", feature = "atrium-windows"))]
+compile_error!(
+    "desktop-presence lights the single-window view only; the window set (atrium-windows) composes its own layers"
+);
 
 /// L1.3a: Arthur's actions behind the WM's permission prompt.
 #[cfg(feature = "arthur-actions")]

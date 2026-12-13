@@ -238,6 +238,11 @@ desktop-clock-boot-test = ["desktop-clock", "desktop-intro-boot-test"]
 # blocks in RECV until Arthur's next request, and the emblem never turns.
 desktop-busy = ["desktop-pointer", "libneo/atrium-busy"]
 desktop-busy-boot-test = ["desktop-busy", "desktop-session-boot-test"]
+# OT-127 I3b-0: Arthur's presence as the room's light, from the WM's own
+# state (the busy emblem, Home, Reduce Motion): `desktop_session/presence.rs`.
+# Off: no light, the session as before (the busy emblem stays).
+desktop-presence = ["desktop-busy", "neo-atrium/presence"]
+desktop-presence-boot-test = ["desktop-busy-boot-test", "desktop-presence"]
 # The Spine chips draw their app icons (assets/icons, J.c.'s set of
 # 2026-10-29) instead of letters; each keeps its name below the icon. Off =
 # today's lettered chips, bit for bit (the kill-switch). Not yet in the

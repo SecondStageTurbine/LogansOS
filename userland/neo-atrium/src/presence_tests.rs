@@ -398,3 +398,135 @@ fn rect_edges_saturate() {
     assert_eq!(Rect::new(2, 3, 4, 5).right(), 6);
     assert_eq!(Rect::new(2, 3, 4, 5).bottom(), 8);
 }
+
+// OT-127 I3b-0: the WM's own inputs, and where the light can fall.
+
+use crate::presence::{MARGIN, THREAD_RISE, WmInputs, advance, layout, wm_sample};
+
+#[test]
+fn the_wm_lights_only_while_arthur_works_in_the_window_view() {
+    let working = WmInputs {
+        working: true,
+        ..WmInputs::default()
+    };
+    assert_eq!(wm_sample(working), Some(Sample::Waiting));
+    assert_eq!(wm_sample(WmInputs::default()), None);
+    assert_eq!(
+        wm_sample(WmInputs {
+            home: true,
+            ..working
+        }),
+        None
+    );
+    assert_eq!(
+        wm_sample(WmInputs {
+            reduce_motion: true,
+            ..working
+        }),
+        None
+    );
+}
+
+#[test]
+fn without_work_no_sequence_of_frames_raises_the_light() {
+    // Every run of up to 8 frames over the inputs other than `working`.
+    for bits in 0u32..(1 << 16) {
+        let mut p = Presence::default();
+        for f in 0..8 {
+            let inputs = WmInputs {
+                working: false,
+                home: bits >> (2 * f) & 1 == 1,
+                reduce_motion: bits >> (2 * f + 1) & 1 == 1,
+            };
+            assert_eq!(advance(&mut p, inputs), 0, "bits={bits:#x} frame={f}");
+        }
+    }
+}
+
+#[test]
+fn working_rises_to_the_waiting_level_and_rests_after() {
+    let mut p = Presence::default();
+    let working = WmInputs {
+        working: true,
+        ..WmInputs::default()
+    };
+    let mut levels = Vec::new();
+    for _ in 0..4 {
+        levels.push(advance(&mut p, working));
+    }
+    assert_eq!(levels, vec![32, 63, 63, 63]);
+    let mut frames = 0;
+    while advance(&mut p, WmInputs::default()) > 0 {
+        frames += 1;
+    }
+    // 63 down by DECAY a frame: 8 frames to rest, the last one reaching 0.
+    assert_eq!(frames, 63 / DECAY as usize);
+}
+
+#[test]
+fn home_or_reduce_motion_puts_the_light_out_at_once() {
+    for put_out in [
+        WmInputs {
+            working: true,
+            home: true,
+            ..WmInputs::default()
+        },
+        WmInputs {
+            working: true,
+            reduce_motion: true,
+            ..WmInputs::default()
+        },
+    ] {
+        let mut p = Presence { level: FULL };
+        assert_eq!(advance(&mut p, put_out), 0);
+        assert!(p.at_rest());
+    }
+}
+
+#[test]
+fn the_layout_pools_on_the_window_and_threads_to_the_newest_member() {
+    let screen = Rect::new(0, 0, 1920, 1080);
+    let frame = Rect::new(400, 300, 600, 400);
+    let lens = Rect::new(1040, 340, 360, 300);
+    let (shape, bounds) = layout(frame, Some(lens), screen);
+    assert_eq!(shape.centre, (700, 500));
+    // Half-diagonal of 300 x 200 is ⌊√130000⌋ = 360.
+    assert_eq!(shape.radius, 360 + MARGIN);
+    let t = shape.thread.expect("a thread to the Lens");
+    assert_eq!(t.from, (700, 300));
+    assert_eq!(t.to, (1220, 340));
+    assert_eq!(t.over_y, 300 - THREAD_RISE);
+    assert!(bounds.right() <= screen.right() && bounds.bottom() <= screen.bottom());
+    let (alone, _) = layout(frame, None, screen);
+    assert_eq!(alone.thread, None);
+}
+
+#[test]
+fn the_bounds_hold_every_pixel_the_light_changes() {
+    let screen = Rect::new(0, 0, 640, 480);
+    let room: Vec<u32> = (0..640 * 480)
+        .map(|i| (i as u32).wrapping_mul(2_654_435_761) & 0x003F_3F3F)
+        .collect();
+    for (frame, touched) in [
+        (
+            Rect::new(100, 120, 200, 150),
+            Some(Rect::new(360, 140, 160, 120)),
+        ),
+        (Rect::new(0, 0, 640, 480), None),
+        (
+            Rect::new(500, 400, 300, 300),
+            Some(Rect::new(20, 30, 50, 40)),
+        ),
+    ] {
+        let (shape, bounds) = layout(frame, touched, screen);
+        let mut lit = room.clone();
+        paint(&mut lit, 640, &room, 640, &shape, FULL, &[], screen);
+        for y in 0..480 {
+            for x in 0..640 {
+                if lit[y * 640 + x] != room[y * 640 + x] {
+                    assert!(bounds.contains(x, y), "({x},{y}) outside {bounds:?}");
+                }
+            }
+        }
+    }
+}

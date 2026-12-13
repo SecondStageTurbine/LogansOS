@@ -278,3 +278,97 @@ pub fn paint(
         }
     }
 }
+
+/// OT-127 I3b-0 (`docs/THINK-2026-12-13-interface-i3b-presence-live.md` §3,
+/// §5): what the WM measures of its own state this frame. Nothing here is
+/// Arthur's word about himself except where the WM bounds it: `working` is
+/// the WM's busy emblem, which Arthur's `OP_BUSY` starts and the WM ends
+/// itself at his next commit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WmInputs {
+    /// Arthur is inside a generation: the WM shows his busy emblem.
+    pub working: bool,
+    /// Home is in front: the window view isn't shown, and nor is the light.
+    pub home: bool,
+    /// Reduce Motion: the busy emblem stays; there is no light.
+    pub reduce_motion: bool,
+}
+
+/// I3b-0's sample: the waiting level while Arthur works in the window view,
+/// nothing otherwise. Never a token rate (that is I3b-1's kernel counter).
+pub fn wm_sample(inputs: WmInputs) -> Option<Sample> {
+    (inputs.working && !inputs.home && !inputs.reduce_motion).then_some(Sample::Waiting)
+}
+
+/// One WM frame of the light. Home in front, or Reduce Motion, puts it out
+/// at once (nothing animates); otherwise it steps toward [`wm_sample`].
+pub fn advance(light: &mut Presence, inputs: WmInputs) -> u32 {
+    if inputs.home || inputs.reduce_motion {
+        light.level = 0;
+        return 0;
+    }
+    light.step(wm_sample(inputs))
+}
+
+/// How far the pool reaches past the half-diagonal of Arthur's window.
+pub const MARGIN: usize = 160;
+/// How far above the higher of the two tops the thread crosses.
+pub const THREAD_RISE: usize = 16;
+
+/// Where the light falls: pooled on Arthur's window `frame`, with a thread
+/// to `touched` (the turn's newest Workfield member, a stand-in for the
+/// surface Arthur touches) when there is one. Returns the shape and every
+/// pixel it can change, cut to `screen`: the pool's square and the thread's
+/// box, each widened by the thread's two-pixel falloff.
+pub fn layout(frame: Rect, touched: Option<Rect>, screen: Rect) -> (Shape, Rect) {
+    let centre = (frame.x + frame.w / 2, frame.y + frame.h / 2);
+    let (hw, hh) = ((frame.w / 2).min(MAX_COORD), (frame.h / 2).min(MAX_COORD));
+    let radius = (isqrt(hw * hw + hh * hh) + MARGIN).min(MAX_COORD);
+    let pool = Rect::new(
+        centre.0.saturating_sub(radius),
+        centre.1.saturating_sub(radius),
+        2 * radius + 1,
+        2 * radius + 1,
+    );
+    let thread = touched.map(|t| {
+        let from = (frame.x + frame.w / 2, frame.y);
+        let to = (t.x + t.w / 2, t.y);
+        Thread {
+            from,
+            to,
+            over_y: frame.y.min(t.y).saturating_sub(THREAD_RISE),
+        }
+    });
+    let bounds = match thread {
+        Some(t) => {
+            let x0 = t.from.0.min(t.to.0).saturating_sub(2);
+            let x1 = t.from.0.max(t.to.0) + 3;
+            let y0 = t.over_y.saturating_sub(2);
+            let y1 = t.from.1.max(t.to.1) + 3;
+            pool.union(&Rect::new(x0, y0, x1 - x0, y1 - y0))
+        }
+        None => pool,
+    };
+    (
+        Shape {
+            centre,
+            radius,
+            thread,
+        },
+        bounds.intersect(&screen),
+    )
+}
+
+/// ⌊√n⌋.
+fn isqrt(n: usize) -> usize {
+    if n < 2 {
+        return n;
+    }
+    let mut x = n;
+    let mut y = x.div_ceil(2);
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
