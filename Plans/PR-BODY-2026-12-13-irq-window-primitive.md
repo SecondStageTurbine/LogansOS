@@ -1,8 +1,23 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PR body draft: the interrupt-window primitive (held-spin count, counted locks, `irq_window`)
 
-*(Branch `claude/irq-window-primitive`, at `331f51a3a`, rebased on main `9b2528ac6`. Not opened. SMP core:
-`full-alone`, a batch of one. Out for the cross-family SMP read as relay 973.)*
+*(Branch `claude/irq-window-primitive`, at `e9d99bd25`, rebased on main `ecedee29b`. Not opened. SMP core:
+`full-alone`, a batch of one. Relay 973 (Janus) requested changes; its fixes are on top, out for the re-check.)*
+
+## Round 2 (relay 973)
+
+- **Fail-closed count (F1):** an overflow or underflow poisons the counter for good, so that thread gets no window
+  again.
+- **Quarantine (F2):** a thread that exits with locks still charged is quarantined; its storage is never reused.
+- **Lint (F3):** whole-file, plus audits of `sync/`'s exports, the dependency list and foreign lock types.
+- **Lock-free skip (F4):** skips are counted; the totals print at syscall return.
+- **IF restore (F5):** the caller's IF is restored on every feature-on path.
+- **NMI-safe locks (F6):** NMI, #MC, #DF and fatal traps mark GS unknown before any lock.
+- **New guest legs (F7)**, at 1 and 4 CPUs, and a new scenario `irq_window_nmi_unknown_gs`. Its control is ignored in
+  the gate; run by hand, it times out.
+- **Feature off vs on:** compared by normalized whole disassembly, 1,203 identical function bodies.
+
+The per-finding table and what is still not covered are at the top of the report.
 
 ## What this does
 
@@ -25,7 +40,8 @@ and the pitfall table are in `Plans/REPORT-2026-12-13-irq-window-primitive.md` o
 
 ## Evidence
 
-- **Host KATs:** `tools/irq-window-logic-tests`, 10 tests:
+- **Host KATs:** `tools/irq-window-logic-tests`, 15 tests (round 2 adds the poison, drain and limit KATs and the lint's
+  export, dependency and foreign-lock audits). Round 1's were:
   - nesting, a failed `try_lock`, and handler attribution;
   - a release after a switch, charged to the acquirer;
   - exactly-once discharge, underflow, overflow, and a reused counter;
@@ -38,10 +54,11 @@ and the pitfall table are in `Plans/REPORT-2026-12-13-irq-window-primitive.md` o
   - the IF-on stretch;
   - per-thread attribution across 100 yields.
 - **Control `irq_window_count_off_control`:** nothing is counted, and the window under a lock opens.
-- **Sweep:** `NEO_SMP=4`, debug builds, 57 scenarios, 56 pass. `lapic_timer_tick_x2apic` fails with `mode=xAPIC`,
+- **Sweep (round 2):** `NEO_SMP=4`, debug builds, 58 scenarios, 57 pass. `lapic_timer_tick_x2apic` fails with `mode=xAPIC`,
   the same way on main's base in the same container (its QEMU gives no x2APIC).
-- **Feature on vs off, release `product` kernel:** same section sizes, the same 1,381 symbols at the same sizes, no
-  `irq_window` symbol. **Not byte-identical:** the function order follows the feature-dependent crate hash. An
+- **Feature on vs off, release `product` kernel:** the same 1,203 functions with identical bodies after normalizing
+  addresses, branch targets and the crate hash (278,747 instructions; `tools/irq-window-logic-tests/disasm-compare.py`),
+  and the same `sti` count. **Not byte-identical:** the function order follows the feature-dependent crate hash. An
   earlier claim of byte identity was wrong and is withdrawn.
 - **Close-gate:** satisfied. Its steps ran natively, without Docker. It caught two host-build breaks, both fixed: a
   `sync::spin` shim for `slab-magazine-tests`, and `held.rs` split so the kernel crate still builds for the host.
