@@ -71,4 +71,4 @@ The Windows documentation describes reactivation after “significant” changes
 - The semantic search service at `127.0.0.1:8404` was unavailable; direct source reads were used.
 - No build, QEMU run, or tests were run; this is the requested design-only read.
 - This RETURN contains repository-relative paths only.
-- Cleanup: pending removal of this relay's temporary worktree after the RETURN is pushed.
+- Cleanup: removed this relay's temporary worktree and ran `git worktree prune`.
