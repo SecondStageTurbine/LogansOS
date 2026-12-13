@@ -164,25 +164,14 @@ fn le_u64(b: &[u8], at: usize) -> u64 {
 /// BLAKE3 checksum, format version, 4 KiB blocks, type version, a non-zero
 /// block count.
 pub fn neofs_volume_bytes(sb: &[u8; NEOFS_SUPERBLOCK_SIZE]) -> Option<u64> {
-    // With `trust-store`: a type-version-2 superblock is judged by the same
-    // checks, on a copy that says 1. Without the feature nothing here is
-    // compiled, and the function below is, token for token, what it was.
+    let type_version_known = sb[12] == NEOFS_TYPE_VERSION;
     #[cfg(feature = "trust-store")]
-    if sb[12] == NEOFS_TYPE_VERSION_KERNEL_OBJECTS {
-        if seal(&sb[..NEOFS_CHECKSUM_AT]) != sb[NEOFS_CHECKSUM_AT..] {
-            return None;
-        }
-        let mut as_type_1 = *sb;
-        as_type_1[12] = NEOFS_TYPE_VERSION;
-        let resealed = seal(&as_type_1[..NEOFS_CHECKSUM_AT]);
-        as_type_1[NEOFS_CHECKSUM_AT..].copy_from_slice(&resealed);
-        return neofs_volume_bytes(&as_type_1);
-    }
+    let type_version_known = type_version_known || sb[12] == NEOFS_TYPE_VERSION_KERNEL_OBJECTS;
     if &sb[..8] != NEOFS_MAGIC
         || seal(&sb[..NEOFS_CHECKSUM_AT]) != sb[NEOFS_CHECKSUM_AT..]
         || le_u16(sb, 8) != NEOFS_FORMAT_VERSION
         || le_u16(sb, 10) != NEOFS_BLOCK_SIZE_LOG2
-        || sb[12] != NEOFS_TYPE_VERSION
+        || !type_version_known
     {
         return None;
     }
