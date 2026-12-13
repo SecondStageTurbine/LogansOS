@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # PR body draft: B-22, the ELF loader refuses a segment in the heap window or above
 
-*(Branch `claude/b22-elf-heap-window`. Not opened. Kernel-touching, contained: the loader only.)*
+*(Branch `claude/b22-elf-heap-window`, one commit `22db7b677`, rebased on main `8cefdfde8`. Not opened. Kernel-touching,
+contained: the loader only.)*
 
 ## Design (half a page)
 
@@ -59,8 +60,8 @@ unchanged.
   - loaded: a segment ending exactly at the base;
   - still `SegmentInKernelHalf`: a segment in the kernel half.
 - **Control `elf_reserved_range_control`:** the heap-window image loads.
-- **Sweep:** the smoke list plus `mem_quota` and `login_arthur_permission` on this branch. Every program those
-  scenarios spawn still loads.
+- **Sweep** (`NEO_SMP=4`, on the rebased tree): the smoke list plus `mem_quota`, `login_arthur_permission` and the two
+  B-22 scenarios, 35 of 35 pass. Every program those scenarios spawn still loads.
 - **Close-gate:** satisfied (host side).
 
 ## Weakened anything?
