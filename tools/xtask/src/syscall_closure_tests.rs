@@ -328,6 +328,66 @@ fn an_arm_that_only_refuses_does_not_compile_the_syscall() {
     assert_clean(&run("handles", main, &[("s", "scen-c", &[])], ""));
 }
 
+/// Relay 942 item 1: the refusal in any wrapping is still a refusal, and a
+/// body that does anything else is a handler.
+#[test]
+fn a_refusal_is_recognised_however_it_is_written() {
+    let main = "fn main() { lib::sys_a(); }";
+    let with_a_as =
+        |body: &str| KERNEL_SYSCALLS.replace("SYS_A => a(a0),", &format!("SYS_A => {body}"));
+    let findings = |tag: &str, body: &str, kernel_feature: &str| {
+        let kernel = with_a_as(body);
+        assert_ne!(kernel, KERNEL_SYSCALLS);
+        let root = tree(tag, main);
+        let scenarios = [scenario(&root, "s", kernel_feature, &[])];
+        let report =
+            check(&root, KERNEL_MANIFEST, &kernel, &scenarios, &[]).expect("the check runs");
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            report.problems.is_empty() && report.traps.is_empty(),
+            "{body}: {report:#?}"
+        );
+        report.findings.len()
+    };
+    for (n, refusal) in [
+        "ENOSYS,",
+        "{ ENOSYS },",
+        "{ ENOSYS }",
+        "(ENOSYS),",
+        "{ return ENOSYS; }",
+        "return ENOSYS,",
+        "{ { (ENOSYS) } },",
+        "crate::arch::ENOSYS,",
+        "{\n            #[cfg(feature = \"b\")]\n            return a(a0);\n            ENOSYS\n        }",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(findings(&format!("refusal-{n}"), refusal, "scen-plain"), 1, "`{refusal}` only refuses");
+    }
+    for (n, handler) in [
+        "{ a(a0) },",
+        "{ log(); ENOSYS },",
+        "if a0 == 0 { ENOSYS } else { a(a0) },",
+        "-ENOSYS,",
+        "NOT_ENOSYS,",
+        "ENOSYS + 1,",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert_eq!(
+            findings(&format!("handler-{n}"), handler, "scen-plain"),
+            0,
+            "`{handler}` is a handler"
+        );
+    }
+    // The refusal is configured: with `b` the same arm handles the call.
+    let configured = "{\n            #[cfg(feature = \"b\")]\n            return a(a0);\n            #[cfg(not(feature = \"b\"))]\n            return ENOSYS;\n        }";
+    assert_eq!(findings("configured-off", configured, "scen-plain"), 1);
+    assert_eq!(findings("configured-on", configured, "scen-b"), 0);
+}
+
 #[test]
 fn a_raw_call_by_number_is_that_syscall() {
     let main = "fn main() { unsafe { lib::raw3(2, 0) }; }";
@@ -474,7 +534,8 @@ fn the_kernel_parser_refuses_arms_it_cannot_read() {
     assert_eq!(parsed.consts.len(), 4);
     assert_eq!(parsed.consts["SYS_D"].number, 4);
     assert_eq!(parsed.arms.len(), 5);
-    assert_eq!(parsed.arms.iter().filter(|a| a.refuses).count(), 1);
+    let none = BTreeSet::new();
+    assert_eq!(parsed.arms.iter().filter(|a| a.refuses(&none)).count(), 1);
     for (from, to, why) in [
         (
             "SYS_A => a(a0),",
