@@ -210,6 +210,38 @@ drops the 32nd.
 - B's 32nd record waits for `UART` (bounded) and drains; it isn't dropped.
 - The matcher's PASS/INFO line can't be lost this way.
 
+**Back-pressure: how long it holds `UART`, and whether it can deadlock.** These are the PM's questions for relay
+949, answered here.
+
+**Length.**
+- Back-pressure holds `UART` until the ring has room for its record: at most its own record's wire length (≤ 4,096)
+  beyond the class limit, sent at the line rate under the per-byte cap.
+- On a healthy UART that is up to about 1.07 s for a 4 KiB user record, about 0.4 s for a 1,536-byte kernel
+  record.
+- It is a long lock-held stretch, by design. **It is today's synchronous cost, paid only under overload**, and only
+  by the producer that overflowed. Any locks that producer holds are held as today.
+- **What r3 doesn't do:** make an overloaded print path cheap. It only removes the cost when the ring has room.
+- Phase A's timing counters measure it: back-pressure writes are counted in the UART half.
+
+**An interrupt handler.**
+- `UART` is IRQ-safe, so an ISR can never interrupt a `UART` holder on its own CPU.
+- An ISR that overflows takes `UART` with a bounded wait (`BP_WAIT`, 5 ms) against another CPU's holder. That
+  holder releases within one bounded hold, so the ISR doesn't deadlock.
+- It can be delayed up to `BP_WAIT` plus its own drain, and that is ISR latency. To cap it, **an ISR never
+  back-pressures:**
+  - in interrupt context, a record that doesn't fit is dropped and counted (`isr_full`), and the marker reports it;
+  - interrupt context is detected by the existing per-CPU IRQ-nesting depth, or, before GS exists, by IF=0 at entry
+    of a print with no lock held.
+
+**Under a lock the drainer needs.** The drainer needs only `UART`, and `RING` for the marker claim (in the order
+`UART` → `RING`). A producer:
+- releases `RING` before back-pressure;
+- never holds `UART` while formatting.
+
+The only other locks a drainer could need are none: it touches only the UART registers and the ring. So
+back-pressure can't deadlock on a lock the drainer needs. A producer holding an unrelated lock (for example
+`QUEUES`) delays that lock's other users by the back-pressure time, as today.
+
 ## 6. The THRE interrupt (step 2), and the receive side
 
 r2's section 6 stands, with `UART` in place of `DRAIN`, and with the budget clarification relay 912 asked for:
@@ -383,6 +415,38 @@ The call sites are r2's, which relay 912 checked:
 **Evidence printed before the claim** (the PASS frames printed before `debug_exit`, `test_harness.rs:45433-45437`)
 is an ordinary record. Back-pressure means it isn't dropped while the UART progresses. The drain to `H` sends it
 before the closing line.
+
+### 8.8 Every panic context, and where its message could be lost
+
+**A precondition: `UART` and `RING` record their owner.** Each lock records its holder's identity when acquired, so
+the panic path can tell "I hold it" from "someone else holds it" without GS.
+- **The identity:** the local APIC ID from the x2APIC ID MSR, or the xAPIC ID register once the APIC is mapped.
+- **Before the APIC is up,** only the BSP runs, and the owner is recorded as `BSP`.
+- **The cost:** one MSR or MMIO read per acquisition, much smaller than the UART access the lock guards.
+
+**Seat O's case** (named by the PM). It happens without `fb-progress-console`, where `main` has no panic print mode
+at all (`panic.rs:34-49` gates `enter_panic` on that feature):
+1. A CPU is inside its own print, holding `SERIAL`.
+2. It faults, and the panic handler's first `serial_println!` spins on `SERIAL` forever (`serial.rs:191`).
+
+Under r3 the panic path never takes `UART` with an unbounded wait. Its first action is `finish(Panic)`, in every
+`serial-ring` build, with or without the mirror.
+
+| # | Context | What r3 does | Lost? | Discriminator |
+|---|---|---|---|---|
+| P1 | **This CPU holds `UART`** mid ordinary write: the push, a drainer load, back-pressure, the user synchronous path, a `Sync`-mode write. That is Seat O's case | claim; the takeover sees the owner is itself and treats `UART` as acquired, never waiting; the partly sent record is abandoned with `[serial] record abandoned at byte N (panic)`; the panic lines are written directly | the rest of the interrupted record only, marked | `panic_holding_uart` (new): a kernel fault injected while this CPU holds `UART`, built **without** `fb-progress-console`. The control is today's `main` behaviour, which must hang (timeout) |
+| P2 | This CPU holds `UART` as terminal owner, in phase `Draining` | §8.5: abandon the backlog with a marker, emit, seal | the undrained backlog, counted | `panic_holding_drain` |
+| P3 | This CPU is terminal owner in `Emitting` (a panic while printing the K4 lines, say) | the same owner holds `UART`, so the kinds join (`Power+Panic`) and it writes directly | nothing beyond the interrupted line | a `power_panic_emitting` leg |
+| P4 | **Another live CPU** holds `UART` for a bounded hold | the takeover waits for it (≤ `TAKEOVER_WAIT`), then owns `UART` | nothing; the holder's record completes first | `claim_revokes` |
+| P5 | Another CPU holds `UART` and is **wedged** (it faulted or was parked without releasing) | the takeover is forced after `TAKEOVER_WAIT`: the panic lines go out lock-free, and the closing line says `forced=1 unreliable=1` | the backlog is abandoned and marked; a live wedged writer could interleave, and that is stated as unreliable | `forced_takeover` |
+| P6 | This CPU holds `RING` (a fault inside the commit copy) | the freeze sees itself as the `RING` owner, doesn't wait, sets `inflight=1`, and captures `H` | the record being copied | a `panic_holding_ring` leg |
+| P7 | Another CPU holds `RING` | the freeze waits ≤1 ms; on timeout, `inflight=1` | that CPU's in-flight record | `fb_gp_holding_serial`'s ring variant |
+| P8 | A **second** panic on another CPU after the first claimed | it loses the CAS and halts without writing (as today: the first panic owns the screen too) | the second panic's message, by design; only the first panic is reported | the existing `fb_panic_other_cpu` legs |
+| P9 | A panic before serial init, or with **no UART** (phase A: absent) | no UART path; the panic reaches the mirror (`fb-progress-console`) and the sink as today | the UART copy, which has no UART to go to | phase A's `serial_probe_absent` plus a panic leg |
+| P10 | A panic in `Sync` mode, before activation | the same `UART` and the same rules as P1 and P4 | as P1/P4 | P1's scenario is run both before and after activation |
+| P11 | **NMI** on a CPU holding `UART` or `RING` | `dump` calls `finish(Nmi)`: the same as P1 or P6 | as P1/P6 | an `nmi_holding_uart` leg |
+| P12 | Double fault, triple fault, a host kill or an external reset | no fence runs (§8.7) | possibly everything not yet on the wire; the host reports incomplete evidence | the completeness check and fault injection (§11) |
+| P13 | A panic while the UART is stuck (THRE never sets) | every panic byte goes through the per-byte cap | nothing is lost in software, but the bytes may never leave the UART; `stuck=N` | a `pace` knob mode that never sets THRE |
 
 ### 8.7 Limits, stated
 
@@ -636,5 +700,6 @@ the ISR.
 | 5: the marker reserve is exhausted by repeated markers | OPEN | §9 (at most one marker in the ring; deltas kept in atomics until a marker can be committed, carried whole; the reserve is one maximum marker including its header; a consumer-side marker after flood-then-silence; the closing line has the totals) and §11 `marker_reserve` |
 | 7: the timing witness is not a handshake; an IF-off print can have no tick inside | OPEN | §11 (per-round `HELD`/`ATTEMPTING` handshake with unwitnessed rounds discarded and `witness_missing` failing; bracketing ticks from a per-CPU tick-TSC ring with `tick_witness_missing` failing; the control must fail on `tick_gap_periods` only) |
 | 8: SMP contention can drop the PASS record; PASS printed before the fence; no completeness check | OPEN | §5 (back-pressure: a full ring makes the producer drain, so nothing is dropped while the UART progresses), §8.6 (pre-claim PASS frames drained to `H`), §11 (`contention_evidence`; the closing line required with zero loss for completeness; fault injection of truncated and missing ends must fail; expected-reset and multi-boot matchers audited one by one) |
+| (PM, relay 949) back-pressure length and deadlock; every panic context, including Seat O's no-mirror panic holding the serial lock | — | §5 "Back-pressure: how long it holds `UART`, and whether it can deadlock" (an ISR never back-pressures). §8.8 (lock owner recorded without GS; contexts P1 to P13, Seat O's being P1 with `panic_holding_uart` built without the mirror) |
 | 9: CP-2/3, CP-105, emergency ownership and real-UART rows overclaim | OPEN | §12 (rows restated against the r3 protocols; emergency ownership is guaranteed for every writer that acquires `UART`, and a wedged holder is explicitly a forced, unreliable transcript, not claimed as prevented) |
 | 6, 10, 11 | CLOSED | unchanged: §10 (sync mode), §13 (prior art), §15 (open questions) |
