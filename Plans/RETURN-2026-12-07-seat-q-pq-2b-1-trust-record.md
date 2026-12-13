@@ -161,8 +161,12 @@ is the layout note's section 3a; the plan's section 19 and its section 4 tables 
 
 **A changed expectation in two rung 2a tests, not a weakening.** `release_keys_follow_the_root` and
 `the_kernels_root_is_not_newer_than_the_trusted_root` verified a key-version-2 release that applies over sequence
-3 on a device at key version 1. Under required change 3 that release is refused, so the tests now assert the
-refusal and then use `min_installed_sequence` 0. `a_record_that_breaks_a_rule_is_not_read` had "a placed slot not
+3 on a device at key version 1. Under required change 3 that release is refused.
+`release_keys_follow_the_root` now asserts that refusal and then uses `min_installed_sequence` 0;
+`the_kernels_root_is_not_newer_than_the_trusted_root` only has its fixture changed to 0 and asserts no refusal
+(corrected after relay 847, which found I had said both assert it; the refusal is also asserted in
+`a_release_under_a_new_key_version_is_admitted_trialled_and_marked_good`).
+`a_record_that_breaks_a_rule_is_not_read` had "a placed slot not
 above the floor" on the hand-laid record, whose placed slot is under a new key version; that negative is now made
 on a one-pair chain, with a control that the hand-laid bytes are a record. No assert was loosened, no test
 removed, no timeout or budget changed.
@@ -179,3 +183,21 @@ compares across key versions (1).
 tip; it is re-stacked when #212 and #219 land.
 
 **Still open, and not mine to decide:** the policy epoch floor has no recovery (plan section 19, last paragraph).
+
+### After relay 847 (Jarvis): the rule-6 negative is isolated again
+
+Relay 847 passed the implementation and failed item 6 on test coverage. The "no good slot" negative was still
+made on the hand-laid record, whose placed slot is under key version 2. Making slot A placed there also broke the
+new rule 5 (every candidate is under the key version the pending rotations reach), so the negative no longer
+showed that rule 6 was what refused it.
+
+**Fix (tests only).** The negative and its positive control are now made on a record whose roots all name key
+version 1: A good at sequence 5 under root 1, B placed at sequence 7 under root 2, floor 5. With A changed to
+placed at sequence 6, both slots satisfy rule 5 and no slot is good.
+
+**Control, run and reverted:** with only `!self.slots.iter().any(Slot::is_good)` deleted from `Record::check`,
+`a_record_that_breaks_a_rule_is_not_read` fails at "no good slot" (58 pass, 1 fails). Before this fix all 59 passed
+with that predicate deleted, as the reviewer found.
+
+**Run:** `cargo test -p signed-manifest-tests`: 59 passed. Clippy and fmt clean. No production code changed in this
+round.
