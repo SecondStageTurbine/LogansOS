@@ -130,6 +130,18 @@ static EMPTY_LAPS_LOST: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "neo-test")]
 static DEBUG_EMPTY_OVERRUN: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// neo-test only, the capture cell's relay-856 controls: force the next
+/// `n` service passes to see a lost lap; leave the canary in the next
+/// staged period (as if the device never wrote it); record one RUN twice.
+#[cfg(feature = "neo-test")]
+static DEBUG_CAPTURE_LOSE_LAPS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test")]
+static DEBUG_CANARY_PERIOD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "neo-test")]
+static DEBUG_DOUBLE_RUN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 static DEBUG_LOSE_PERIOD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "neo-test")]
@@ -450,11 +462,18 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
     let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
     let elapsed = now.wrapping_sub(slot.last_tick);
     slot.last_tick = now;
-    if elapsed >= LAP_TICKS {
+    #[cfg(feature = "neo-test")]
+    let forced = DEBUG_CAPTURE_LOSE_LAPS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+        .is_ok();
+    #[cfg(not(feature = "neo-test"))]
+    let forced = false;
+    if elapsed >= LAP_TICKS || forced {
         // A period may have been overwritten unread: stop, never guess.
         serial_println!(
-            "audio-hda: capture lap lost (service {} ticks late); stopped as an overrun",
-            elapsed
+            "audio-hda: capture lap lost (service {} ticks late{}); stopped as an overrun",
+            elapsed,
+            if forced { ", injected" } else { "" }
         );
         if slot.staging.is_empty() {
             EMPTY_LAPS_LOST.fetch_add(1, Ordering::Relaxed);
@@ -548,6 +567,10 @@ fn stage_period(ctrl: &Controller, slot: &mut CaptureSlot, p: usize) {
             period.len(),
         );
         core::ptr::write_bytes(pcm.as_mut_ptr().add(off), 0, period.len());
+    }
+    #[cfg(feature = "neo-test")]
+    if DEBUG_CANARY_PERIOD.swap(false, Ordering::AcqRel) {
+        period.fill(CANARY);
     }
     #[cfg(feature = "neo-test")]
     if period.contains(&CANARY) {
@@ -756,6 +779,10 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
                 return Err(CallError::NoDevice);
             }
             indicator::note(event::RUN);
+            #[cfg(feature = "neo-test")]
+            if DEBUG_DOUBLE_RUN.swap(false, Ordering::AcqRel) {
+                indicator::note(event::RUN);
+            }
             mark_live();
             regs.w8(cap.sd + reg::SD_CTL0, bit::SD_CTL_RUN | bit::SD_CTL_DEIE);
             // The lap clock starts at RUN: the ring can't lap before it, and
@@ -864,6 +891,23 @@ pub fn report() -> CaptureReport {
         });
     }
     r
+}
+
+/// Relay 856 controls (see the statics above).
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_capture_lose_laps(n: u32) {
+    DEBUG_CAPTURE_LOSE_LAPS.store(n, Ordering::Release);
+}
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_canary_period() {
+    DEBUG_CANARY_PERIOD.store(true, Ordering::Release);
+}
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_double_run() {
+    DEBUG_DOUBLE_RUN.store(true, Ordering::Release);
 }
 
 /// R3's raw-overrun control: the next staging-full overrun also discards

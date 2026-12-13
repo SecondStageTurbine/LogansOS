@@ -12682,7 +12682,16 @@ mod audio_bringup {
                 } else if sys_audio_query(s, abi::QUERY_STATE) == abi::State::Xrun as i64 {
                     restarts += 1;
                     cap_restarts += 1;
-                    if restarts > RESTARTS_MAX || sys_audio_control(s, abi::ACTION_START) != 0 {
+                    // Over the printed bound (relay 856 control), apart
+                    // from a refused START.
+                    if restarts > RESTARTS_MAX {
+                        return Err(43);
+                    }
+                    let r = sys_audio_control(s, abi::ACTION_START);
+                    if r != 0 {
+                        say(&alloc::format!(
+                            "audio-bringup: capture restart {restarts} refused ({r})\n"
+                        ));
                         return Err(40);
                     }
                 }
@@ -12699,18 +12708,17 @@ mod audio_bringup {
             // The buffers held microphone samples.
             buf.fill(0);
             // PM ruling on the capture cell: the recovery is checked, not
-            // the absence of overruns. Every capture restart followed exactly
-            // one overrun (one more is allowed if the stream overran after
-            // the last read and before this check), and each overrun is one
-            // discontinuity.
+            // the absence of overruns. Every overrun was followed by exactly
+            // one restart (relay 856: an overrun with no restart, even a
+            // final one after the last read, fails), each overrun is one
+            // discontinuity, and the stream did not end in XRUN.
             let overruns = sys_audio_query(s, abi::QUERY_OVERRUNS);
             let disc = sys_audio_query(s, abi::QUERY_DISCONTINUITY);
             let xrun_now = sys_audio_query(s, abi::QUERY_STATE) == abi::State::Xrun as i64;
-            let want = cap_restarts as i64 + i64::from(xrun_now);
             say(&alloc::format!(
-                "audio-bringup: capture leg restarts={cap_restarts} overruns={overruns} discontinuity={disc} bound={RESTARTS_MAX}\n"
+                "audio-bringup: capture leg restarts={cap_restarts} overruns={overruns} discontinuity={disc} xrun_at_end={xrun_now} bound={RESTARTS_MAX}\n"
             ));
-            if overruns != want || disc != overruns {
+            if overruns != cap_restarts as i64 || disc != overruns || xrun_now {
                 return Err(42);
             }
             Ok((m.summary(), restarts))

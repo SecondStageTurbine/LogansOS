@@ -7032,6 +7032,35 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 856: the retry's and the capture cell's further controls.
+    TestScenario {
+        name: "audio_hda_bringup_unmarked",
+        feature: "neo-test-audio-hda-bringup-unmarked",
+        user_feature: Some("audio-bringup-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_capture_overbound",
+        feature: "neo-test-audio-hda-bringup-capture-overbound",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_capture_canary",
+        feature: "neo-test-audio-hda-bringup-capture-canary",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_capture_order",
+        feature: "neo-test-audio-hda-bringup-capture-order",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "audio_hda_bringup_capture_lose",
         feature: "neo-test-audio-hda-bringup-capture-lose",
@@ -18668,7 +18697,8 @@ fn scenario_qemu_icount(scenario_name: &str) -> Option<&'static str> {
         | "audio_hda_recovery"
         | "audio_hda_bringup"
         | "audio_hda_bringup_laps1"
-        | "audio_hda_bringup_laps2" => Some("shift=0,align=off,sleep=off"),
+        | "audio_hda_bringup_laps2"
+        | "audio_hda_bringup_unmarked" => Some("shift=0,align=off,sleep=off"),
         _ => None,
     }
 }
@@ -18930,6 +18960,7 @@ fn run_qemu_test_invocation(
         || scenario.name == "audio_hda_bringup"
         || scenario.name == "audio_hda_bringup_laps1"
         || scenario.name == "audio_hda_bringup_laps2"
+        || scenario.name == "audio_hda_bringup_unmarked"
     {
         // OT-126 rung 1B: the same controller and codec, recorded to a WAV
         // in this cell's own output file (design §4.1). Fixed 48 kHz stereo
@@ -21372,6 +21403,10 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_bringup_laps1"
             | "audio_hda_bringup_laps2"
             | "audio_hda_bringup_capture_lose"
+            | "audio_hda_bringup_unmarked"
+            | "audio_hda_bringup_capture_overbound"
+            | "audio_hda_bringup_capture_canary"
+            | "audio_hda_bringup_capture_order"
             | "audio_hda_bringup_capture_phantom"
             | "audio_hda_capture_stopfail"
             | "audio_hda_capture_scrub_revoke"

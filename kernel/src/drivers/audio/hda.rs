@@ -146,9 +146,10 @@ mod capture;
 #[cfg(all(feature = "audio-capture", feature = "neo-test"))]
 #[allow(unused_imports)]
 pub use capture::{
-    CANARY, debug_canary, debug_canary_left, debug_empty_overrun, debug_engines_stuck, debug_fill,
-    debug_filled_periods, debug_hide_indicator, debug_lose_period, debug_phantom_overrun,
-    debug_scrub_counts, debug_staging_is_zero, debug_stop_fails, mic_quiet,
+    CANARY, debug_canary, debug_canary_left, debug_canary_period, debug_capture_lose_laps,
+    debug_double_run, debug_empty_overrun, debug_engines_stuck, debug_fill, debug_filled_periods,
+    debug_hide_indicator, debug_lose_period, debug_phantom_overrun, debug_scrub_counts,
+    debug_staging_is_zero, debug_stop_fails, mic_quiet,
 };
 #[cfg(feature = "audio-capture")]
 #[allow(unused_imports)] // gate-consumed
@@ -1445,8 +1446,13 @@ struct Slot {
     queue: abi::Queue,
     staging: alloc::boxed::Box<abi::ByteRing<{ abi::STAGING_BYTES }>>,
     last_tick: u64,
+    /// The lap-lost branch fired on this stream (relay 856: the bring-up
+    /// retries a repeat only when this is behind its refused START).
+    lap_lost: bool,
 }
 
+/// STARTs refused on a stream whose lap-lost branch had fired.
+static LAP_LOST_REFUSED: AtomicU64 = AtomicU64::new(0);
 static STREAM_STARTS: AtomicU64 = AtomicU64::new(0);
 static STREAM_STOPS: AtomicU64 = AtomicU64::new(0);
 static TEARDOWNS: AtomicU64 = AtomicU64::new(0);
@@ -1461,6 +1467,10 @@ static PLAY_XRUNS: AtomicU64 = AtomicU64::new(0);
 static DEBUG_LOSE_LAPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 #[cfg(feature = "neo-test")]
 static DEBUG_LAST_LOST_GEN: AtomicU64 = AtomicU64::new(0);
+/// Test-only, the retry's second control: the injected loss drops the ring
+/// without the lap-lost branch (a different XRUN that also loses frames).
+#[cfg(feature = "neo-test")]
+static DEBUG_UNMARKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static READBACK_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static EAPD_UNCONFIRMED: AtomicU64 = AtomicU64::new(0);
 
@@ -2110,6 +2120,14 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
     }
     #[cfg(not(feature = "neo-test"))]
     let forced = false;
+    #[cfg(feature = "neo-test")]
+    if forced && DEBUG_UNMARKED.load(Ordering::Acquire) {
+        serial_println!("audio-hda: playback ring dropped (injected; not the lap-lost branch)");
+        slot.queue.lap_lost();
+        PLAY_XRUNS.fetch_add(1, Ordering::Relaxed);
+        stop_or_quarantine(ctrl, play);
+        return true;
+    }
     if elapsed >= LAP_TICKS || forced {
         // PM ruling on the capture cell: the case names itself.
         serial_println!(
@@ -2118,6 +2136,7 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
             if forced { ", injected" } else { "" }
         );
         slot.queue.lap_lost();
+        slot.lap_lost = true;
         LAPS_LOST.fetch_add(1, Ordering::Relaxed);
         PLAY_XRUNS.fetch_add(1, Ordering::Relaxed);
         stop_or_quarantine(ctrl, play);
@@ -2156,6 +2175,14 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
 #[allow(dead_code)]
 pub fn debug_lose_laps(n: u32) {
     DEBUG_LOSE_LAPS.store(n, Ordering::Release);
+}
+
+/// neo-test only: the losses `debug_lose_laps` injects drop the ring
+/// without the lap-lost branch.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_unmarked_losses() {
+    DEBUG_UNMARKED.store(true, Ordering::Release);
 }
 
 /// Why a stream call failed, before it becomes an errno.
@@ -2220,6 +2247,7 @@ pub fn open(cfg: abi::Config) -> Result<Arc<AudioStream>, CallError> {
             queue: abi::Queue::new(cfg),
             staging: alloc::boxed::Box::new(abi::ByteRing::new()),
             last_tick: 0,
+            lap_lost: false,
         });
         serial_println!("audio-hda: stream gen={} opened", obj.generation());
         Ok(obj)
@@ -2292,7 +2320,15 @@ pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
     with_slot(obj, |ctrl, play| {
         let slot = play.slot.as_mut().ok_or(CallError::Gone)?;
         if action == abi::ACTION_START {
-            let plan = slot.queue.start().map_err(CallError::Abi)?;
+            let plan = match slot.queue.start() {
+                Ok(plan) => plan,
+                Err(e) => {
+                    if slot.lap_lost {
+                        LAP_LOST_REFUSED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Err(CallError::Abi(e));
+                }
+            };
             let Some(plan) = plan else {
                 return Ok(());
             };
@@ -2366,6 +2402,8 @@ pub struct PlaybackReport {
     pub teardowns: u64,
     pub periods: u64,
     pub laps_lost: u64,
+    /// STARTs refused on a stream whose lap-lost branch had fired.
+    pub lap_lost_refused: u64,
     pub xruns: u64,
     pub converter_running: bool,
 }
@@ -2379,6 +2417,7 @@ pub fn playback_report() -> PlaybackReport {
         teardowns: TEARDOWNS.load(Ordering::Relaxed),
         periods: PERIODS_PLAYED.load(Ordering::Relaxed),
         laps_lost: LAPS_LOST.load(Ordering::Relaxed),
+        lap_lost_refused: LAP_LOST_REFUSED.load(Ordering::Relaxed),
         xruns: PLAY_XRUNS.load(Ordering::Relaxed),
         readback_mismatches: READBACK_MISMATCHES.load(Ordering::Relaxed),
         route_switches: ROUTE_SWITCHES.load(Ordering::Relaxed),

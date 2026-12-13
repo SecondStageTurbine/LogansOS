@@ -1121,6 +1121,13 @@ neo-test-audio-hda-bringup-laps1 = ["neo-test", "audio-bringup", "vtd"]
 neo-test-audio-hda-bringup-laps2 = ["neo-test", "audio-bringup", "vtd"]
 neo-test-audio-hda-bringup-capture-lose = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-phantom = ["neo-test", "audio-bringup-capture", "vtd"]
+# Relay 856: a ring dropped without the lap-lost branch (the retry must not
+# be accepted); capture restarts over the bound; a canary left in a staged
+# period; an indicator/DMA ordering violation.
+neo-test-audio-hda-bringup-unmarked = ["neo-test", "audio-bringup", "vtd"]
+neo-test-audio-hda-bringup-capture-overbound = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-canary = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-order = ["neo-test", "audio-bringup-capture", "vtd"]
 # OT-126 rung 3: the capture cells. The fixture (`audio-capture-test`) reads
 # the microphone through the public calls; QEMU's input is digital silence
 # (its `none` backend), so the cells prove the path, the indicator and the
