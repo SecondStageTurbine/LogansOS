@@ -1,11 +1,14 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: the block write guard — looking like our format is not permission to write (r3)
+# THINK: the block write guard — looking like our format is not permission to write (r4)
 
-**Date:** 2026-12-13. **Seat:** Q. **Status:** design only, **revision 3**. No guard code is changed on this branch.
+**Date:** 2026-12-13. **Seat:** Q. **Status:** design only, **revision 4**. No guard code is changed on this branch.
 **r1** (`ab8c9db84`) was failed by relay 900 (`Plans/RETURN-2026-12-13-write-guard-think-jarvis.md`) and **r2**
 (`352aca03d`) by relay 923 (`Plans/RETURN-2026-12-13-write-guard-r2-jarvis.md`); section 2 says what was wrong
 with each. r2's shape stands (relay 923 passed the filter's containment, the two-step arming, rules S, P and M,
-and the residue). r3 changes the witness and narrows every claim to what the model demonstrates.
+and the residue). r3 changed the witness and narrowed every claim to what the model demonstrates. **r3** (`20f445e3e`) was failed by
+relay 947 (`Plans/RETURN-2026-12-13-write-guard-r3-jarvis.md`) on one real hole and two boundaries; r4 closes
+them and gives every row of the witness's table an explicit answer to "which bytes here are neither hashed nor
+checked zero".
 **Why:** relay 892 (`Plans/RETURN-2026-12-13-write-guard-type2-jarvis.md`) failed the type-2 guard change and found
 that the guard on `main` can be armed by less evidence than it should need.
 **Rule this is under:** the guard keeps the kernel off a disk that is not ours (I-17). No guard change of any kind
@@ -59,10 +62,21 @@ primary. Relay 900's point is that none of that is evidence that a volume of our
 |---|---|---|
 | The mask hid whole "live" blocks | A file's hash covers only its length. A recognised signature just past the end of a one-byte file sat in a hidden block, under no hash | The witness vouches for a block only if **every byte of it is hashed or read as zero** (4.1). A signature past a file's end makes the volume unverified |
 | "What is left must look like an empty disk" read as "holds no one else's data" | The checks establish less than that | The claim is stated as exactly what is checked (4.3, and the box in section 3) |
-| Some tests refused for another reason than the one they named | The host verifier reads all three copy slots before any tree, so stale-tree tests with a missing copy never reached the tree; the copy count had no test of its own | Every test has a control that differs in one rule (section 5). 23 mutation controls, all caught |
+| Some tests refused for another reason than the one they named | The host verifier reads all three copy slots before any tree, so stale-tree tests with a missing copy never reached the tree; the copy count had no test of its own | Every test has a control that differs in one rule (section 5), with mutation controls (now 37, with their runner) |
 | The witness came from `neofs-mkfs verify` | It is not what a mount does: it accepts a reachable block marked free, and wants all three copies | The model has its own walk, from the format spec, that does what mount does and what 4.1 adds |
 | The list of what the model does not validate | Incomplete | Section 5, completed with the review's items |
 | Three survey details | The ZFS commit's date, libblkid's licence evidence, repart's scope | Section 9 |
+
+**And what r3 got wrong** (relay 947):
+
+| r3 | Why it fails | r4 |
+|---|---|---|
+| Every secondary copy slot was in the witnessed set, with only bytes 512 to 4,095 checked | An unsealed slot's first sector is under no hash and was still masked. On a volume of 64 MiB + 8,192 bytes the md 1.0 superblock's place is exactly the 64 MiB slot: foreign md metadata there was hidden | A slot is witnessed only as a sealed copy with zeros after it, or as a block that is zero throughout. Otherwise it is ours by position only, and the probes see it (4.1). His layout is a test |
+| "A wrong pointer in use fails the content hash" | The hash is of the data the pointer leads to, not of the pointer; two blocks with the same data are interchangeable | 4.1 says what a pointer slot in use is: not hashed, not zero, structurally checked. It is the one such kind of byte, and it is named |
+| "Inside the set a match is a stored file's own bytes" | The set also holds metadata: the free map, inodes, pointers | 4.3 says "our own verified bytes": a file's hashed content, or metadata under its own hash or check |
+| The walk was looser than mount's parser | It accepted a superblock generation of zero and required a free map | The walk applies the kernel parser's field rules and accepts the legacy format with no map; each rule has a test (section 5) |
+| No independently authored fixture for the walk | (Added after he began: the hand-laid volume, checked by a third reader) | Section 5, first row |
+| The mutation runner was not in the range | He could not reproduce the count | `tools/block-guard-logic-tests/model-mutations.py`, 37 controls |
 
 ## 3. Two questions, three kinds of evidence
 
@@ -80,12 +94,12 @@ that held our volume and was then given to something that overwrote none of what
 from the disk alone, from our volume. That residue is stated in section 6 and handled where the owner is: at
 install and at first boot.
 
-> **What a NeoFS claim under r3 establishes, and nothing more.** (a) A sealed superblock of a known version is at
+> **What a NeoFS claim under these rules establishes, and nothing more.** (a) A sealed superblock of a known version is at
 > the region's start, with the rest of its block zero, and every other sealed copy names the same volume. (b)
 > One of those copies names a tree that verifies from the root: every inode's checksum, every directory's content
 > hash, the content hash of every file whose blocks the witness names (all files, in the model), the free map's
 > hash, and the free map agreeing with what the tree reaches; and every byte in the witnessed blocks that is not
-> under one of those hashes is zero. (c) Outside the tree's blocks, none of
+> under one of those hashes is zero, except pointer slots in use, which are checked block numbers (4.1). (c) Outside the tree's blocks, none of
 > the offsets the guard probes holds a partition table or a signature it recognises. It does **not** establish
 > that nobody else has data on the disk (section 6).
 
@@ -109,16 +123,20 @@ What a read-only mount hands the guard for a volume it has verified:
 
 - the 512 bytes of the superblock copy it selected (the newest sealed copy whose tree verifies);
 - the set of blocks its tree accounts for, **with this meaning: every byte of every block in the set is under a
-  hash the tree carries, or was read and is zero.**
+  hash the tree carries, or was read and is zero, or is a pointer slot in use.** The table answers, row by row,
+  which bytes are neither hashed nor checked zero.
 
-| Block | Under a hash | Must be zero |
-|---|---|---|
-| An inode's block | Bytes 0 to 255 (the inode's checksum; the root's also by the superblock's hash) | Bytes 256 to 4,095 |
-| A file's or directory's data block | The bytes within the file's length (the content hash) | The rest of the last block |
-| A pointer block | The pointers in use lead to hashed data, so a wrong one fails that hash | The unused slots (the format already says so) |
-| A free-map block | All of it (the free map's hash) | — |
-| A secondary copy's block | Its 512 bytes are the copy (rule V judges it) | Bytes 512 to 4,095 |
-| Block 0 | Its 512 bytes are the primary | Bytes 512 to 4,095, checked by rule V itself |
+| Block | Under a hash | Checked to be zero | Neither hashed nor checked zero |
+|---|---|---|---|
+| Block 0 | Bytes 0 to 511: the primary, under its own seal (the seal covers bytes 0 to 479; bytes 480 to 511 are the seal) | Bytes 512 to 4,095, by rule V itself | **None** |
+| A secondary copy slot holding a sealed copy | Bytes 0 to 511, under that copy's own seal. (Whether it agrees with the primary is rule V's question, not the witness's) | Bytes 512 to 4,095 | **None** |
+| A secondary copy slot that reads zero throughout | — | All 4,096 bytes | **None** |
+| A secondary copy slot holding anything else (an unsealed or damaged copy, or a sealed copy with bytes after it) | — | — | **The block is not in the set.** It is ours by position (no tree block may be there), and that is all: the probes read it as they read any unaccounted block |
+| An inode's block | Bytes 0 to 223 under the inode's checksum, bytes 224 to 255 being the checksum; the root's 256 bytes also under the superblock's root hash | Bytes 256 to 4,095. (The inode's own reserved field, bytes 160 to 223, is under the checksum and must also be zero, as the kernel's parser requires) | **None** |
+| A file's data block | The bytes within the file's length, under the inode's content hash | The rest of the last block | **None** |
+| A directory's data block | All of its entries (64 bytes each; the length is exactly entries × 64), under the directory inode's content hash | The rest of the block | **None** |
+| A pointer block | — | The slots not in use | **The slots in use.** Each is a block number: checked to be inside the volume, not a copy slot, named by no one else, and to lead to a block whose content is under a hash. It is not itself hashed: two blocks holding the same data could be swapped without any hash changing. This is the one kind of byte in the set that is neither hashed nor zero, and it is exempt from the probes as a checked pointer, not as content. Consequence stated: on a large volume a valid block number can equal a signature's bytes (ZFS's magic `0c b1 ba 00` is block 12,235,020, valid on volumes over about 46 GiB); in a pointer slot in use at a probed offset that is a pointer, and is read as one |
+| A free-map block | All of it, under the superblock's free-map hash | — | **None** |
 
 Then the free map is checked against the tree: no reachable block is marked free, and nothing past the
 high-water mark is.
@@ -149,12 +167,12 @@ partial write, truncate and the seed expansion myself; the rest is a read-only s
 | mkfs's image variants; xtask's image builders | `format.rs:2201-2479`; `tools/xtask/src/main.rs` | Rewrite superblocks over zero tails, or add blocks built the same way; no in-place patching of a tree | **Zero** |
 | The installer's seed | `installer.rs:682-702`; `install_bundle_logic.rs:297-310` `expand_into` | Fills the buffer with zeros, then copies the stored runs: every byte of the seed's span is written, holes included | **Zero** over the seed; beyond it, blocks join the tree only when allocated, and every allocation writes a whole block |
 
-**One finding against the rule as r3 states it: the three superblock copy blocks.** The kernel never makes their
+**One finding against the zero rule: the three superblock copy blocks.** The kernel never makes their
 remainders zero; it preserves them. They are zero today only because both things that create a volume (mkfs, and
 the installer's seed expansion) write zeros there. A volume created some other way, for example an image copied
 onto a used disk with a tool that skips the image's zero runs, would keep the disk's old bytes in those three
-remainders, and the kernel would carry them forever. Under r3 that volume is read-only (rule V checks block 0's
-remainder; the walk checks the other two). Two ways to make the rule hold by the kernel's own hand rather than
+remainders, and the kernel would carry them forever. Under r4 block 0's remainder still makes that volume read-only (rule V), and the two secondary slots are
+simply not witnessed: the volume arms unless a probe finds something recognised there. Two ways to make the rule hold by the kernel's own hand rather than
 by its producers', for decision 7: (a) the superblock writer writes the whole 4,096-byte block, zeros after the
 512 bytes; or (b) the rule excepts those remainders and the guard's probes simply never excuse a hit there.
 (a) is the smaller rule and is recommended.
@@ -211,9 +229,10 @@ md places of rule 4.6. The answer must be "no table, nothing recognised". Otherw
 - A GPT header that does not validate, in a block outside the set → removed.
 - md 1.2 at 4096, ISO 9660 at 32,769, btrfs at 0x10040, ZFS at 0x20000, md at the end: outside the set →
   removed (T-F, I-F).
-- **Inside the set, a match is a stored file's own bytes**, and only that: the set holds a block only when all of
-  its bytes are hashed or zero (4.1), so a signature there lies within some file's hashed length. A signature
-  past a file's end is not zero, so the walk never puts that block in the set and never produces a witness.
+- **Inside the set, a match is our own verified bytes**: a file's content within its hashed length; or metadata
+  under its own hash (an inode, a directory, the free map, a sealed copy); or a pointer slot in use (4.1's one
+  named exception). It is never an unchecked byte: a signature past a file's end is not zero, so the walk
+  produces no witness; and a copy slot that is not a sealed copy or all zero is not in the set at all.
 - The sector-0 mimic (a checksum ending `55 aa`) is not read as an MBR, because sector 0 is blanked only when
   rule V has found a valid primary there.
 
@@ -296,7 +315,7 @@ test crate** (`tools/block-guard-logic-tests/src/guard_model.rs`):
   of a byte layout;
 - volumes are real `neofs-mkfs` images; files that are moved or resized are re-sealed as the format says.
 
-Nineteen tests, all passing. Each test of the model's rules asserts `main`'s result on the refused disk as well
+Twenty-one tests, all passing. Each test of the model's rules asserts `main`'s result on the refused disk as well
 as the model's, and checks that every claim the model keeps is one of `main`'s. Each rule has a control that
 differs from its refused case in that rule alone; the two rows without one say why. The walk's own tests assert
 the walk.
@@ -304,8 +323,10 @@ the walk.
 | Rule or case | Refused disk | Control (arms) | Test |
 |---|---|---|---|
 | **The walk's own byte fixture** | A 64-block volume laid out by hand in the test from the format spec, by neither the walk nor mkfs (superblock, free map, root directory of one entry, one five-byte file); then eleven single bytes displaced in turn, each refused | The walk accepts it and accounts for exactly its six blocks; `tools/neofs-inspect.py --verify`, a third reader with its own pure-Python BLAKE3, accepts the same bytes | `model_the_walk_reads_a_hand_laid_volume` |
+| **The walk keeps the kernel parser's field rules** (relay 947, item 8) | Each field, with every hash above it redone so the field's rule is what refuses: superblock generation zero (his layout), a reserved flag byte, an inode size other than 256, a root block of zero or past the end, a high-water mark past the end; an inode's type version, flags, reserved field, generation zero; a directory entry's reserved bytes, bytes after its name's end, a name with no end; the zero-root forgery on an otherwise whole volume. `main` arms each superblock case | The same re-sealing with no edit; **the legacy format with no free map verifies**, with no map block in the set | `model_the_walk_keeps_the_kernel_parsers_field_rules` |
+| **Copy slots** (relay 947, items 3 and 4) | His layout: a volume of 16,386 blocks, valid copies at 0 and 1 MiB, an md 1.0 magic in the 64 MiB slot, which is also md's place at the end of that disk | The same volume with its third copy; the same with other bytes in the slot that are no signature; on the 128 MiB volume a damaged or trailed copy is not in the set and the volume still arms | `model_an_unverified_copy_slot_is_not_witnessed` |
 | The walk agrees with mkfs | — | A fresh volume: verified, exactly mkfs's blocks | `model_the_walk_reads_a_real_mkfs_volume` |
-| The walk's refusals (each a volume that otherwise verifies) | The reachable root marked free with the map's hash updated in all copies (relay 923, item 8); a free bit past the high-water mark; a changed content byte; a non-zero byte in an inode block's padding and in a secondary copy's block; an inode field changed without re-sealing; a re-sealed root the superblock's hash does not name; a free-map bit changed without the hash | The last case with the hash updated; the newest copy's tree gone and an older copy's whole: the older is taken | `model_the_walk_refuses_what_a_mount_must` |
+| The walk's refusals (each a volume that otherwise verifies) | The reachable root marked free with the map's hash updated in all copies (relay 923, item 8); a free bit past the high-water mark; a changed content byte; a non-zero byte in an inode block's padding; a file whose data pointer names a copy slot, and a file made of an unwitnessed slot's own bytes; an inode field changed without re-sealing; a re-sealed root the superblock's hash does not name; a free-map bit changed without the hash | The last case with the hash updated; the newest copy's tree gone and an older copy's whole: the older is taken | `model_the_walk_refuses_what_a_mount_must` |
 | A live volume | The same disk with no witness (a candidate only) | The volume: the same claim as `main` | `model_a_live_volume_arms_exactly_as_main_does` |
 | The sector-0 mimic | — | A live volume whose primary ends `55 aa` (found by search): read as a table it is opaque; the model arms it | `model_a_live_volume_whose_primary_ends_55aa_arms` |
 | V: block 0's remainder | `53 ef` at 1080; `LABELONE` at 512; one byte at 4095. The walk verifies each | The untouched volume | `model_block_zero_remainder_must_be_zero` |
@@ -326,10 +347,14 @@ the walk.
 The slack test also shows why the zero rule is in the walk and not in the mask: handed a witness that names the
 slack block anyway, the model arms. The model is only as good as its witness.
 
-**Mutation controls.** 23 one-line changes: 13 to the model's rules and 10 to the walk. As the tests were first
-written, 18 failed a test and 5 did not (the witness need not be a counted copy; the witness's blocks may lie outside the
-volume; the inode checksum, the root hash and the free map's hash not checked in the walk). Each of the five got
-a test, and all 23 now fail one.
+**Mutation controls, with their runner in the tree.** `tools/block-guard-logic-tests/model-mutations.py` applies
+37 one-line changes in turn (13 to the model's rules, 13 to the walk's hashes, zero rule and structure, 11 to the
+field rules), runs the model's tests after each and restores the file. All 37 are caught. History, so the count
+is not taken on trust: r3 reported 23, of which 5 survived until each got a test; r4's additions first ran as 39,
+of which 2 survived until each got a test (the root hash, whose old test had become a generation-zero case; and
+"a copy slot may be a tree block", which needed a file made of a slot's own bytes), and 2 were found to change no
+verdict and are listed in the runner as equivalent with the reason (a root block of zero, or past the end, is
+refused anyway when it is taken or read).
 
 **What the model does not validate.** It is a model of the decision, not of the kernel:
 
@@ -338,9 +363,17 @@ a test, and all 23 now fail one.
 - **No state.** `model` is one function call. The candidate state, the hand-off, the witness's binding to a
   device, region, mount and snapshot, its invalidation, stale or cross-device witnesses, and every lock and
   interleaving are not modelled.
-- **The walk is not the kernel's mount.** It reads direct and single-indirect files only; it refuses kernel-private
-  inodes (kind 4); it hashes everything, which mount does not do today; nothing shows the two agree beyond the
-  cases tested. The lazy form of 4.1 (hash a file when a probe hits it) is not modelled.
+- **The walk is not the kernel's mount.** Where they are the same by test: the superblock's and inode's field
+  rules, directory entries, the free map's hash and its agreement with the reachable set, the newest verifying
+  copy, the legacy format. **Where they differ, each on purpose or as a limit:** the walk reads direct and
+  single-indirect files only (mount reads double and triple); it refuses kernel-private inodes (kind 4) and does
+  not apply the kernel's maximum file size as such (its 520-block limit is lower); it hashes every file and
+  applies the zero rule, which mount does not do today; it requires a child's kind to equal its entry's at every
+  depth (mount checks that for the root's entries); and it does **not** require the entries mount requires at
+  the root (`hello.txt` and a model file, `mount.rs`'s `validate_children`), so a volume without them gets a
+  witness here and would not mount. The lazy form of 4.1 is not modelled.
+- **The walk's fixture** is laid out in the test and its hashes are computed with the same BLAKE3 crate the walk
+  uses; the independence is the third reader's own BLAKE3 agreeing on the same bytes.
 - **Signatures and spans:** a signature that straddles a file's end, or sits in a pointer block's unused slots,
   is covered by the zero rule in principle and by no test of its own; changed contents of a nested or model file
   are covered only by the content-hash test on one root file.
@@ -488,7 +521,8 @@ Each has a recommendation. 1 and 2 answer relay 900's item 9.
    ruled in 4.4 for now, and ask whether a product image should honour it at all; I did not establish which
    product paths rely on it.
 
-7. **"What is not hashed is zero" as a rule of the format, and every file hashed before a volume is written**
+7. **"What is not hashed is zero" as a rule of the format (with pointer slots in use as its one named
+   exception), and every file hashed before a volume is written**
    (4.1). *Recommended:* adopt the zero rule (it is what closes relay 923's slack case). The audit in 4.1a found
    every writer already obeys it except one: the superblock copies' blocks are preserved, not zeroed, and are
    zero today only because mkfs and the installer make them so. So the decision includes making the superblock
