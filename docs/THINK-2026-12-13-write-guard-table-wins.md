@@ -115,10 +115,21 @@ next commit (mount takes the newest valid copy; the commit rewrites all three). 
 read-only until another OS fixes it.
 
 What still passes N wrongly: a foreign format we do not recognise that leaves sector 0, `[512, 4096)`, one of the
-1 MiB / 64 MiB sectors and the root inode all untouched. Of the formats `whole_disk_contents` knows, going by
-their documented layouts (from memory, not re-read for this note; the reviewer should check this list): ISO 9660 written raw, XFS, btrfs and anything with a boot sector overwrite sector 0; ext,
-LVM, HFS, f2fs and swap write inside `[512, 4096)`. That leaves md 1.2 (superblock at 4096) and ZFS on a raw disk
-(labels from 16 KiB), made over a disk that held NeoFS. Section 8, question 1.
+1 MiB / 64 MiB sectors and the root inode all untouched. Read from each format's own source (section 7):
+
+| Format made over an old NeoFS disk | What it writes at the start | Result under T and N |
+|---|---|---|
+| Anything with a boot sector, XFS, APFS, LUKS, md 1.1, a raw ISO | Sector 0 | Refused: byte 0 is no longer ours |
+| btrfs | `mkfs.btrfs` zeroes the first 2 MiB, 2 MiB at each superblock mirror, and the last 2 MiB | Refused |
+| swap | `mkswap` zeroes the first 1,024 bytes, then writes its signature at the end of the first page | Refused |
+| ext2/3/4 | `mke2fs` leaves sectors 0 and 1 alone by default and writes its superblock at 1,024 | Refused by the block-0 rule |
+| LVM, HFS/HFS+, f2fs | Label or superblock inside `[512, 4096)` | Refused by the block-0 rule |
+| **md 1.2** | Superblock at 4,096; nothing in sector 0 or `[512, 4096)`; data starts 4 KiB to 64 MiB in | **Still armed** until the array's contents overwrite a copy or the root |
+| **md 0.90 and 1.0** | Nothing at the start: the superblock is at the end of the device | **Still armed**, likewise |
+| **ZFS on a raw device** | Labels at 0 and 256 KiB, but the first 8 KiB of a label is padding ZFS never writes; 512 KiB to 4 MiB is a reserved gap | **Still armed** if the root inode lies outside the labels |
+
+So the residue is md (0.90, 1.0, 1.2) and raw-device ZFS made over a disk that held NeoFS and was not wiped.
+Section 8, question 1.
 
 ### 3.3 Rule S: a sink or scratch marker stands on its own
 
@@ -204,8 +215,8 @@ From a sweep of `tools/xtask`, the kernel's writers and the runbooks.
   wording may differ.
 - Any hand-made disk with one superblock and nothing else. None is provisioned by xtask or a runbook.
 - **Real disks:** a whole-disk NeoFS volume on a disk that still carries an old GPT (primary at LBA 1 if the image
-  was copied sparse, or the backup at the end) stops arming until the table is wiped. The OptiPlex's 768 MiB
-  volume disk is the one to check before it is next used for writes. The runbooks gain a wipe step.
+  was copied sparse, or the backup at the end) stops arming until the table is wiped. The runbooks'
+  provisioning steps gain a wipe of both GPT copies before the image is written.
 - `docs/complexity-governance.md` I-17's row and audit entry, the three bare-metal runbooks' guard sections, and
   `docs/specs/neofs-format.md` (block 0's remainder is reserved zero; that is already true, now a rule).
 - Found on the way, not part of this: `docs/runbook-gpu-p1-slice4-optiplex.md` still tells the operator to zero the
@@ -217,11 +228,25 @@ device registration, none on the write path.
 
 ## 7. Standing rules
 
-- **Prior art.** No code or data is taken. Read for the principle only, from memory of their documented behaviour,
-  not fetched for this note, so no commit dates are claimed: `libblkid`/`wipefs` (LGPL/GPL: several signatures on
-  one device is "ambivalent" and refused), `systemd-repart` (LGPL: writes only an empty disk or its own table),
-  ZFS's four labels (CDDL: a pool is believed on a quorum of labels, not one), the UEFI GPT rules for the
-  protective MBR and backup header. Nothing fits to vendor: the rule is ours because the markers are.
+- **Prior art.** Fetched with `git` on 2026-12-13 (shallow clone of each repository's default branch; the files
+  below read at that commit). **No code or data is taken from any of them**; the GPL, LGPL and CDDL sources are
+  read for the principle and for layout facts only. Nothing fits to vendor: the rule is ours because the markers
+  are.
+
+  | Project (repository) | Commit, date | Licence | Read | What it tells us |
+  |---|---|---|---|---|
+  | util-linux `libblkid` (`util-linux/util-linux`) | `4eceaacc1c1d`, 2026-12-08 | LGPL-2.1-or-later (`README.licensing`) | `libblkid/src/probe.c`, `superblocks/{zfs,linux_raid,btrfs,ext,xfs,lvm,iso9660,hfs,f2fs,swap,apfs}.c`, `disk-utils/mkswap.c` | `blkid_do_safeprobe` returns "ambivalent" and no answer when more than one signature that does not tolerate company is found: two claimants means nobody's. That is rule T. Its magic offsets match the guard's probes; it also probes md at the end of the device and swap at larger page sizes, which the guard does not |
+  | systemd `systemd-repart` (`systemd/systemd`) | `ca10c5696ac1`, 2026-12-13 | LGPL-2.1-or-later | `man/systemd-repart.xml` (`--empty=`) | By default it refuses a disk with no partition table, writes a blank disk only when told to, and decides what is its own from the table's type GUIDs, never from contents. That is rule P's reliance on the entry's type |
+  | FreeBSD GEOM (`freebsd/freebsd-src`) | `fc71b89d21ee`, 2026-12-13 | BSD-2-Clause | `sys/geom/part/g_part_gpt.c` (probe) | It accepts a GPT only when LBA 0 is an MBR or protective MBR. We are stricter on purpose: a valid GPT header wins whatever is at LBA 0 |
+  | OpenZFS (`openzfs/zfs`) | `47e36ce1d587`, 2026-12-11 | CDDL-1.0 | `include/sys/vdev_impl.h`, `include/sys/uberblock_impl.h`, `module/zfs/vdev_label.c` | Label layout: 8 KiB pad (not written), 8 KiB boot block, 112 KiB config, 128 KiB uberblocks; two labels at the start, two at the end; 3.5 MiB reserved after the front labels. A pool is found from several labels, not one: the principle behind N2 |
+  | mdadm (`md-raid-utilities/mdadm`) | `d3c623aea8a6`, 2026-12-10 | GPL-2.0-or-later | `super1.c` | 1.1 superblock at 0, 1.2 at 4 KiB, 1.0 near the end; the data offset choices |
+  | btrfs-progs (`kdave/btrfs-progs`) | `9525e3973cd1`, 2026-12-13 | GPL-2.0 | `common/device-utils.c`, `kernel-shared/ctree.h` | What `mkfs.btrfs` zeroes; superblock at 64 KiB |
+  | e2fsprogs (`tytso/e2fsprogs`) | `76b5934a82da`, 2026-11-26 | GPL-2.0 (mke2fs) | `misc/mke2fs.c` | Sectors 2 to 7 are wiped; sectors 0 and 1 only under `ZAP_BOOTBLOCK`, which is not the default |
+
+  All seven are active (latest commit within three weeks of this note).
+- **Found on the way, in today's guard, not part of this design:** the whole-disk probes do not look for an md
+  0.90 or 1.0 superblock at the end of the device. A blank-start disk that is such an md member would let a sealed
+  log header arm today. It belongs in the build as one more probe for the no-table case.
 - **Concurrency pitfalls / I-14:** not touched. The logic is pure, runs once at registration under the locks it
   runs under today, and adds no lock, interrupt path or DMA.
 - **Byte oracle:** section 4's disks are the oracle; the root inode's bytes are laid by hand in the test, not by
@@ -232,9 +257,10 @@ device registration, none on the write path.
 ## 8. Decisions wanted
 
 1. **Probes at 4096 and beyond when LBA 0 is ours.** Recommended: leave them off (as today) and accept the residue
-   in 3.2 (md 1.2 or raw-disk ZFS made over an old NeoFS disk). The stronger form turns them on and has NeoFS
+   in 3.2 (md 0.90, 1.0 or 1.2, or raw-device ZFS, made over an old NeoFS disk). The stronger form turns them on and has NeoFS
    never place file data in blocks 1, 8, 16 and 32, which is a format rule, an allocator change and new image
-   hashes for every fixture. It can follow as its own rung.
+   hashes for every fixture. To catch md 0.90 and 1.0 as well it must also keep file data out of the device's
+   last 128 KiB and probe there. It can follow as its own rung.
 2. **Two copies or all.** Recommended: two (3.2's table).
 3. **The damaged-primary path.** Recommended: keep it (magic at 0, two good copies, live root). The stricter
    choice is "no valid primary, no writes", at the price of a volume that cannot heal itself.
