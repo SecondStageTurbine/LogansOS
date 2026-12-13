@@ -12269,6 +12269,7 @@ mod audio_bringup {
     static VERDICT: AtomicI32 = AtomicI32::new(-1);
     static RESTARTS: AtomicI32 = AtomicI32::new(0);
     static ROOT_GONE: AtomicBool = AtomicBool::new(false);
+    static RETRIED: AtomicBool = AtomicBool::new(false);
 
     fn say(line: &str) {
         sys_write(1, line.as_ptr(), line.len());
@@ -12297,6 +12298,11 @@ mod audio_bringup {
     /// Restarts after an underrun or a lost lap, per repeat, before the
     /// repeat counts as failed.
     const RESTARTS_MAX: u32 = 5;
+
+    /// A repeat that lost audio (a lost lap left frames that can never
+    /// play). The run retries such a repeat once, printed; a second loss
+    /// fails the run (PM ruling on the capture cell).
+    const LOST_AUDIO: i32 = 23;
 
     /// One repeat: open, feed the whole program, START once the queue is
     /// full, wait for every frame, close. A stream that stops on its own
@@ -12383,9 +12389,16 @@ mod audio_bringup {
                         break;
                     }
                     restarts += 1;
-                    if restarts > RESTARTS_MAX || sys_audio_control(s, abi::ACTION_START) != 0 {
+                    if restarts > RESTARTS_MAX {
                         let _ = sys_close(FileHandle(s));
                         return Err(19);
+                    }
+                    if sys_audio_control(s, abi::ACTION_START) != 0 {
+                        // Refused with frames still missing: a lost lap
+                        // dropped the ring and too little is staged to start
+                        // (correct; PM ruling). This repeat lost audio.
+                        let _ = sys_close(FileHandle(s));
+                        return Err(LOST_AUDIO);
                     }
                 }
                 _ => {
@@ -12415,15 +12428,24 @@ mod audio_bringup {
         let cap = find_cap().ok_or(1)?;
         let mut played = Ok(());
         let mut restarts = 0;
-        for _ in 0..REPEATS {
+        let mut retried = false;
+        let mut repeat = 0;
+        while repeat < REPEATS {
             match play_once(cap) {
                 Ok(r) => restarts += r,
+                Err(LOST_AUDIO) if !retried => {
+                    retried = true;
+                    say("audio-bringup: a repeat lost audio (a ring lap); playing it once more\n");
+                    continue;
+                }
                 Err(e) => {
                     played = Err(e);
                     break;
                 }
             }
+            repeat += 1;
         }
+        RETRIED.store(retried, Ordering::SeqCst);
         RESTARTS.store(restarts as i32, Ordering::SeqCst);
         // Rung 3 (`audio-bringup-capture`): the microphone legs, then the
         // capture root closed first (the probe below must find no audio cap
@@ -12548,6 +12570,7 @@ mod audio_bringup {
             let mut got: u64 = 0;
             let mut fed: u64 = 0;
             let mut restarts: u32 = 0;
+            let mut cap_restarts: u32 = 0;
             let mut spins: u64 = 0;
             let mut p_started = false;
             if sys_audio_control(s, abi::ACTION_START) != 0 {
@@ -12598,6 +12621,7 @@ mod audio_bringup {
                     return Err(39);
                 } else if sys_audio_query(s, abi::QUERY_STATE) == abi::State::Xrun as i64 {
                     restarts += 1;
+                    cap_restarts += 1;
                     if restarts > RESTARTS_MAX || sys_audio_control(s, abi::ACTION_START) != 0 {
                         return Err(40);
                     }
@@ -12614,6 +12638,21 @@ mod audio_bringup {
             }
             // The buffers held microphone samples.
             buf.fill(0);
+            // PM ruling on the capture cell: the recovery is checked, not
+            // the absence of overruns. Every capture restart followed exactly
+            // one overrun (one more is allowed if the stream overran after
+            // the last read and before this check), and each overrun is one
+            // discontinuity.
+            let overruns = sys_audio_query(s, abi::QUERY_OVERRUNS);
+            let disc = sys_audio_query(s, abi::QUERY_DISCONTINUITY);
+            let xrun_now = sys_audio_query(s, abi::QUERY_STATE) == abi::State::Xrun as i64;
+            let want = cap_restarts as i64 + i64::from(xrun_now);
+            say(&alloc::format!(
+                "audio-bringup: capture leg restarts={cap_restarts} overruns={overruns} discontinuity={disc} bound={RESTARTS_MAX}\n"
+            ));
+            if overruns != want || disc != overruns {
+                return Err(42);
+            }
             Ok((m.summary(), restarts))
         }
 
@@ -12648,6 +12687,9 @@ mod audio_bringup {
         };
         VERDICT.store(code, Ordering::SeqCst);
         let restarts = RESTARTS.load(Ordering::SeqCst);
+        if RETRIED.load(Ordering::SeqCst) {
+            say("audio-bringup: retried=1 (one repeat lost a ring lap)\n");
+        }
         if code == 0 && restarts == 0 {
             say("audio-bringup: played=3 root=closed\n");
         } else if code == 0 {

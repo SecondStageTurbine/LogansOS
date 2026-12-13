@@ -7016,6 +7016,36 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // PM ruling on the capture cell (2026-12-07): the controls. Each must
+    // still fail where the accounting catches a real fault.
+    TestScenario {
+        name: "audio_hda_bringup_laps1",
+        feature: "neo-test-audio-hda-bringup-laps1",
+        user_feature: Some("audio-bringup-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_laps2",
+        feature: "neo-test-audio-hda-bringup-laps2",
+        user_feature: Some("audio-bringup-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_capture_lose",
+        feature: "neo-test-audio-hda-bringup-capture-lose",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_bringup_capture_phantom",
+        feature: "neo-test-audio-hda-bringup-capture-phantom",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         // OT-126 rung 3: neo-init reads the microphone through the public
         // calls (QEMU's input is silence; the kernel's canary proves the
@@ -18626,7 +18656,9 @@ fn scenario_qemu_icount(scenario_name: &str) -> Option<&'static str> {
         "audio_hda_playback"
         | "audio_hda_playback_arena"
         | "audio_hda_recovery"
-        | "audio_hda_bringup" => Some("shift=0,align=off,sleep=off"),
+        | "audio_hda_bringup"
+        | "audio_hda_bringup_laps1"
+        | "audio_hda_bringup_laps2" => Some("shift=0,align=off,sleep=off"),
         _ => None,
     }
 }
@@ -18886,6 +18918,8 @@ fn run_qemu_test_invocation(
         || scenario.name == "audio_hda_playback_arena"
         || scenario.name == "audio_hda_recovery"
         || scenario.name == "audio_hda_bringup"
+        || scenario.name == "audio_hda_bringup_laps1"
+        || scenario.name == "audio_hda_bringup_laps2"
     {
         // OT-126 rung 1B: the same controller and codec, recorded to a WAV
         // in this cell's own output file (design §4.1). Fixed 48 kHz stereo
@@ -21324,6 +21358,10 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_capture"
             | "audio_hda_capture_privacy"
             | "audio_hda_bringup_capture"
+            | "audio_hda_bringup_laps1"
+            | "audio_hda_bringup_laps2"
+            | "audio_hda_bringup_capture_lose"
+            | "audio_hda_bringup_capture_phantom"
             | "audio_hda_capture_stopfail"
             | "audio_hda_capture_scrub_revoke"
             | "audio_hda_capture_scrub_kill"

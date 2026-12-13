@@ -55,6 +55,16 @@ impl Drop for CaptureSlot {
     /// Private microphone samples never reach the allocator: scrubbed here,
     /// on every path that destroys a slot (Janus F2).
     fn drop(&mut self) {
+        // The ledger (PM ruling on the capture cell): what the stream ends
+        // with unread is discarded, and its totals join the device's.
+        self.queue.discard_staged();
+        let (completed, read, discarded) = self.queue.ledger();
+        LEDGER_COMPLETED.fetch_add(completed, Ordering::Relaxed);
+        LEDGER_READ.fetch_add(read, Ordering::Relaxed);
+        LEDGER_DISCARDED.fetch_add(discarded, Ordering::Relaxed);
+        if let Ok(n) = self.queue.query(abi::QUERY_OVERRUNS) {
+            LEDGER_OVERRUNS.fetch_add(n, Ordering::Relaxed);
+        }
         #[cfg(feature = "neo-test")]
         let held = !self.staging.storage_is_zero();
         self.staging.scrub();
@@ -103,6 +113,20 @@ fn hide_if_quiet() {
 }
 
 static CAPTURE_STARTS: AtomicU64 = AtomicU64::new(0);
+/// Every ended stream's frame ledger and overruns, summed (the capture
+/// cell's accounting; `CaptureQueue::ledger`).
+static LEDGER_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static LEDGER_READ: AtomicU64 = AtomicU64::new(0);
+static LEDGER_DISCARDED: AtomicU64 = AtomicU64::new(0);
+static LEDGER_OVERRUNS: AtomicU64 = AtomicU64::new(0);
+/// Test-only faults, the controls of the capture cell's accounting: lose
+/// one staged period unaccounted; count one overrun that never happened.
+#[cfg(feature = "neo-test")]
+static DEBUG_LOSE_PERIOD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "neo-test")]
+static DEBUG_PHANTOM_OVERRUN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 static CAPTURE_PERIODS: AtomicU64 = AtomicU64::new(0);
 static CAPTURE_TEARDOWNS: AtomicU64 = AtomicU64::new(0);
 static INDICATOR_REFUSALS: AtomicU64 = AtomicU64::new(0);
@@ -420,6 +444,10 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
     slot.last_tick = now;
     if elapsed >= LAP_TICKS {
         // A period may have been overwritten unread: stop, never guess.
+        serial_println!(
+            "audio-hda: capture lap lost (service {} ticks late); stopped as an overrun",
+            elapsed
+        );
         slot.queue.lap_lost();
         if !hw_stop_keep_staging(ctrl, cap) {
             ctrl.quarantine("capture-stop-timeout");
@@ -517,6 +545,15 @@ fn stage_period(ctrl: &Controller, slot: &mut CaptureSlot, p: usize) {
     }
     let pushed = slot.staging.push(&period);
     debug_assert_eq!(pushed, period.len());
+    #[cfg(feature = "neo-test")]
+    {
+        if DEBUG_LOSE_PERIOD.swap(false, Ordering::AcqRel) {
+            slot.queue.debug_lose(period.len() as u32 / 4);
+        }
+        if DEBUG_PHANTOM_OVERRUN.swap(false, Ordering::AcqRel) {
+            slot.queue.debug_count_overrun();
+        }
+    }
     // The stack copy held the period's samples too (Depak, check 4).
     period.fill(0);
     core::hint::black_box(&period);
@@ -734,6 +771,10 @@ pub(super) fn query(obj: &AudioStream, selector: u64) -> Result<u64, CallError> 
 #[derive(Copy, Clone, Debug, Default)]
 #[allow(dead_code)] // gate-consumed
 pub struct CaptureReport {
+    /// The ledger, ended streams plus the open one: frames completed, read,
+    /// discarded, still staged; and overruns.
+    pub ledger: (u64, u64, u64, u64),
+    pub overruns: u64,
     pub route: Option<(u8, u8)>,
     pub open: bool,
     pub running: bool,
@@ -754,6 +795,13 @@ pub struct CaptureReport {
 pub fn report() -> CaptureReport {
     let guard = CTRL.lock();
     let mut r = CaptureReport {
+        ledger: (
+            LEDGER_COMPLETED.load(Ordering::Relaxed),
+            LEDGER_READ.load(Ordering::Relaxed),
+            LEDGER_DISCARDED.load(Ordering::Relaxed),
+            0,
+        ),
+        overruns: LEDGER_OVERRUNS.load(Ordering::Relaxed),
         starts: CAPTURE_STARTS.load(Ordering::Relaxed),
         periods: CAPTURE_PERIODS.load(Ordering::Relaxed),
         teardowns: CAPTURE_TEARDOWNS.load(Ordering::Relaxed),
@@ -775,6 +823,14 @@ pub fn report() -> CaptureReport {
                 .as_ref()
                 .and_then(|s| s.queue.query(abi::QUERY_STATE).ok())
                 .unwrap_or(u64::MAX);
+            if let Some(slot) = cap.slot.as_ref() {
+                let (c, rd, d) = slot.queue.ledger();
+                r.ledger.0 += c;
+                r.ledger.1 += rd;
+                r.ledger.2 += d;
+                r.ledger.3 += slot.queue.staged() as u64;
+                r.overruns += slot.queue.query(abi::QUERY_OVERRUNS).unwrap_or(0);
+            }
         }
         r.ring_zero = ctrl.cap_pcm.as_ref().is_none_or(|pcm| {
             // SAFETY: owned, HHDM-mapped span of PCM_BYTES; read only.
@@ -783,6 +839,20 @@ pub fn report() -> CaptureReport {
         });
     }
     r
+}
+
+/// The capture cell's controls: lose the next staged period unaccounted;
+/// count one overrun that never happened.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_lose_period() {
+    DEBUG_LOSE_PERIOD.store(true, Ordering::Release);
+}
+
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_phantom_overrun() {
+    DEBUG_PHANTOM_OVERRUN.store(true, Ordering::Release);
 }
 
 /// The test seams: fill the ring with the canary at the next START; make

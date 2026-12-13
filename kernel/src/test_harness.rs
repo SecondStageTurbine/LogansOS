@@ -963,6 +963,14 @@ const SCENARIO: &str = "audio_hda_playback_arena";
 const SCENARIO: &str = "audio_hda_revoke";
 #[cfg(feature = "neo-test-audio-hda-bringup")]
 const SCENARIO: &str = "audio_hda_bringup";
+#[cfg(feature = "neo-test-audio-hda-bringup-laps1")]
+const SCENARIO: &str = "audio_hda_bringup_laps1";
+#[cfg(feature = "neo-test-audio-hda-bringup-laps2")]
+const SCENARIO: &str = "audio_hda_bringup_laps2";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-lose")]
+const SCENARIO: &str = "audio_hda_bringup_capture_lose";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-phantom")]
+const SCENARIO: &str = "audio_hda_bringup_capture_phantom";
 #[cfg(feature = "neo-test-audio-hda-capture")]
 const SCENARIO: &str = "audio_hda_capture";
 #[cfg(feature = "neo-test-audio-hda-capture-privacy")]
@@ -1834,6 +1842,10 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-capture",
     feature = "neo-test-audio-hda-capture-privacy",
     feature = "neo-test-audio-hda-bringup-capture",
+    feature = "neo-test-audio-hda-bringup-laps1",
+    feature = "neo-test-audio-hda-bringup-laps2",
+    feature = "neo-test-audio-hda-bringup-capture-lose",
+    feature = "neo-test-audio-hda-bringup-capture-phantom",
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
@@ -4892,31 +4904,63 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     // OT-126 R2A (PM decision A): neo-init's bring-up step played the
     // program three times, one stream each, closed each, then closed the
     // root and checked it was gone (its verdict is the exit code).
-    #[cfg(feature = "neo-test-audio-hda-bringup")]
+    //
+    // PM ruling on the capture cell (2026-12-07): restarts are allowed up
+    // to a printed bound, never hidden. Every restart is a START after an
+    // XRUN of the same stream, so `starts - streams <= xruns`; a repeat
+    // that lost a lap is retried once (four streams). The two controls
+    // inject lost laps: one must be retried and pass, two must fail with
+    // the bring-up's "lost audio" verdict (23).
+    #[cfg(any(
+        feature = "neo-test-audio-hda-bringup",
+        feature = "neo-test-audio-hda-bringup-laps1",
+        feature = "neo-test-audio-hda-bringup-laps2"
+    ))]
     {
         use crate::drivers::audio::{hda, stream};
+        #[cfg(feature = "neo-test-audio-hda-bringup-laps1")]
+        hda::debug_lose_laps(1);
+        #[cfg(feature = "neo-test-audio-hda-bringup-laps2")]
+        hda::debug_lose_laps(2);
         let exit_code = _ipc_smoke();
         let report = hda::playback_report();
+        let streams = stream::kills();
+        let restarts = report.starts.saturating_sub(streams);
         serial_println!(
-            "[ kernel ] audio-bringup: code={} starts={} teardowns={} kills={} periods={} open={} readback_mismatches={}",
+            "[ kernel ] audio-bringup: code={} starts={} teardowns={} kills={} restarts={} xruns={} laps_lost={} periods={} open={} readback_mismatches={}",
             exit_code,
             report.starts,
             report.teardowns,
-            stream::kills(),
+            streams,
+            restarts,
+            report.xruns,
+            report.laps_lost,
             report.periods,
             report.open,
             report.readback_mismatches
         );
-        let ok = exit_code == 0
-            && report.starts == 3
-            && report.teardowns >= 3
-            && stream::kills() == 3
-            && report.periods >= 600
+        let accounted = report.starts >= streams
+            && restarts <= report.xruns
+            && restarts <= 5 * streams
             && !report.open
             && report.readback_mismatches == 0
             && hda::quarantined_pages() == 0;
+        #[cfg(feature = "neo-test-audio-hda-bringup")]
+        let ok = exit_code == 0
+            && accounted
+            && (streams == 3 || (streams == 4 && report.laps_lost >= 1))
+            && report.teardowns >= streams
+            && report.periods >= 600;
+        #[cfg(feature = "neo-test-audio-hda-bringup-laps1")]
+        let ok = exit_code == 0
+            && accounted
+            && streams == 4
+            && report.laps_lost == 1
+            && report.periods >= 600;
+        #[cfg(feature = "neo-test-audio-hda-bringup-laps2")]
+        let ok = exit_code == 23 && accounted && report.laps_lost == 2;
         if ok {
-            pass("audio_bringup=played3 root=closed");
+            pass("audio_bringup=played3 root=closed restarts=bounded");
         }
         serial_println!(
             "NEO_TEST/1 event=FAIL name={} reason=audio_bringup code={}",
@@ -5049,21 +5093,54 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     // On QEMU the path only (D1): three plays, then a tone leg and a quiet
     // leg of 2 s each, every read completed, both roots closed; the
     // indicator and DMA ordering obeyed, nothing left running or on.
-    #[cfg(feature = "neo-test-audio-hda-bringup-capture")]
+    //
+    // PM ruling on the capture cell (2026-12-07): the cell checks that
+    // capture recovers correctly, not that it never overran (that depends
+    // on how the runner schedules the emulator's timer):
+    // - the frame ledger balances: every frame the device completed was
+    //   read or discarded by an explicit STOP (`CaptureQueue::ledger`);
+    // - capture restarts are at most the printed bound, and the overrun
+    //   count is the restart count (plus at most one per leg that overran
+    //   after its last read); each leg checks its own stream's counters
+    //   too (the bring-up's verdict 42);
+    // - playback restarts are each preceded by an XRUN.
+    // The controls: a period lost unaccounted must break the ledger; an
+    // overrun counted without a stop must fail the leg's check (42).
+    #[cfg(any(
+        feature = "neo-test-audio-hda-bringup-capture",
+        feature = "neo-test-audio-hda-bringup-capture-lose",
+        feature = "neo-test-audio-hda-bringup-capture-phantom"
+    ))]
     {
         use crate::drivers::audio::{hda, indicator, indicator_logic, stream};
         hda::debug_canary(true);
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-lose")]
+        hda::debug_lose_period();
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-phantom")]
+        hda::debug_phantom_overrun();
         let exit_code = _ipc_smoke();
         let play = hda::playback_report();
         let cap = hda::capture_report();
         let events = indicator::events();
         let ordering = indicator_logic::ordering(&events);
+        let (completed, read, discarded, staged) = cap.ledger;
+        let ledger_ok = completed == read + discarded + staged;
+        let cap_restarts = cap.starts.saturating_sub(2);
+        let play_restarts = play.starts.saturating_sub(play.teardowns);
         serial_println!(
-            "[ kernel ] audio-bringup-capture: code={} play_starts={} kills={} capture_starts={} periods={} open={} running={} indicator_on={} ring_zero={} canary_left={} ordering={:?}",
+            "[ kernel ] audio-bringup-capture: code={} play_starts={} play_restarts={} play_xruns={} kills={} capture_starts={} capture_restarts={} overruns={} ledger=completed:{}/read:{}/discarded:{}/staged:{} periods={} open={} running={} indicator_on={} ring_zero={} canary_left={} ordering={:?}",
             exit_code,
             play.starts,
+            play_restarts,
+            play.xruns,
             stream::kills(),
             cap.starts,
+            cap_restarts,
+            cap.overruns,
+            completed,
+            read,
+            discarded,
+            staged,
             cap.periods,
             cap.open,
             cap.running,
@@ -5072,13 +5149,14 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             hda::debug_canary_left(),
             ordering
         );
-        // Three plays plus the tone leg's playback; two capture legs of
-        // 4 s in all (400 periods).
-        let ok = exit_code == 0
-            && play.starts == 4
-            && cap.starts == 2
-            && cap.periods >= 400
-            && !play.open
+        // Three plays plus the tone leg's playback (one more if a repeat
+        // was retried); two capture legs of 4 s in all (400 periods).
+        let recovered = cap_restarts <= 10
+            && cap.overruns >= cap_restarts
+            && cap.overruns <= cap_restarts + 2
+            && play_restarts <= play.xruns
+            && play_restarts <= 25;
+        let clean = !play.open
             && !cap.open
             && !cap.running
             && !cap.indicator_on
@@ -5086,9 +5164,21 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             && hda::debug_canary_left() == 0
             && ordering.is_ok()
             && hda::quarantined_pages() == 0;
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture")]
+        let ok = exit_code == 0
+            && ledger_ok
+            && recovered
+            && clean
+            && (play.teardowns == 4 || (play.teardowns == 5 && play.laps_lost >= 1))
+            && cap.periods >= 400;
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-lose")]
+        let ok =
+            exit_code == 0 && !ledger_ok && completed == read + discarded + staged + 480 && clean;
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-phantom")]
+        let ok = exit_code == 42 && ledger_ok;
         if ok {
             pass(
-                "audio_bringup_capture=played3 tone_leg=ran quiet_leg=ran roots=closed ordering=ok",
+                "audio_bringup_capture=played3 tone_leg=ran quiet_leg=ran roots=closed ordering=ok ledger=checked",
             );
         }
         serial_println!(

@@ -1115,6 +1115,12 @@ neo-test-audio-hda-bringup = ["neo-test", "audio-bringup", "vtd"]
 # OT-126 rung 3: the bring-up step with its capture legs on QEMU (the path
 # only: QEMU's input is silence, D1); then both roots closed.
 neo-test-audio-hda-bringup-capture = ["neo-test", "audio-bringup-capture", "vtd"]
+# PM ruling on the capture cell: the controls (lost laps injected into the
+# playback bring-up; a period lost unaccounted, a phantom overrun counted).
+neo-test-audio-hda-bringup-laps1 = ["neo-test", "audio-bringup", "vtd"]
+neo-test-audio-hda-bringup-laps2 = ["neo-test", "audio-bringup", "vtd"]
+neo-test-audio-hda-bringup-capture-lose = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-phantom = ["neo-test", "audio-bringup-capture", "vtd"]
 # OT-126 rung 3: the capture cells. The fixture (`audio-capture-test`) reads
 # the microphone through the public calls; QEMU's input is digital silence
 # (its `none` backend), so the cells prove the path, the indicator and the
