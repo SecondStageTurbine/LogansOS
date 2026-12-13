@@ -532,6 +532,11 @@ usb-hid-mouse = ["usb-hid"]
 # test build; off, the installers take raw frames exactly as on main, so a
 # build without it (image A) is unchanged byte for byte.
 frame-tokens = []
+# OT-131 secret pages (docs/DESIGN-2026-12-13-secret-pages.md, cleared at
+# beb205ddb): SYS_MAP_SECRET (0x60) maps user pages whose frames are zeroed by
+# the `secret-zero` thread before any reuse. Off by default: the syscall is
+# ENOSYS and nothing below is compiled.
+secret-pages = ["frame-tokens", "tick-sleep"]
 neo-test = ["frame-tokens"]
 neo-test-instrumentation = []
 neo-test-ipc-smoke = ["neo-test"]
@@ -2522,6 +2527,11 @@ neo-test-mt7601u-assoc-baremetal = ["neo-test", "mt7601u"]
 # the group-rx kill-switch (ISC-6). Device-free (no dongle, no live network): the
 # real over-the-air DORA is the bare-metal run. Runs in the QEMU shard set @ SMP=4.
 neo-test-mt7601u-wlan0-dora = ["neo-test", "mt7601u"]
+# OT-131 secret pages: the freed-frame probe, the quarantine, the window and
+# capacity legs, and the shutdown legs (docs/DESIGN-2026-12-13-secret-pages.md
+# §4). `browser-runtime` carries SYS_VM_UNMAP (run (a)); `mem-quota` the
+# charge that travels with each frame; `power-clean` the shutdown step.
+neo-test-secret-pages = ["neo-test", "secret-pages", "browser-runtime", "mem-quota", "power-clean"]
 # CB-5a ISC-5: the hermetic device-less WPA3-SAE gate. A MockAp `ConnectSeam`
 # pumps the full Commit→Confirm→assoc→SAE-PMK-4-way→GKH→BIP sequence through
 # `sae_connect` (no driver DMA, no dongle, no live AP) and asserts the connect

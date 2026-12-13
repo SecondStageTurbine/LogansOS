@@ -331,6 +331,55 @@ impl ChargeLedger {
     }
 }
 
+impl ChargeLedger {
+    /// OT-131 secret pages: move `n` frames' charge out of this ledger into a
+    /// [`MovedCharge`] that travels with the frames (CP-89), so the owner's
+    /// teardown (`release_all`) doesn't release it early. The account stays
+    /// charged until the `MovedCharge` is released. More than the ledger
+    /// holds is refused (`Underflow`) and changes nothing.
+    pub fn move_out(&self, n: u64) -> Result<MovedCharge, Underflow> {
+        if self
+            .held
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |h| h.checked_sub(n))
+            .is_err()
+        {
+            self.account.underflows.fetch_add(1, Ordering::AcqRel);
+            return Err(Underflow);
+        }
+        Ok(MovedCharge {
+            account: self.account.clone(),
+            n,
+        })
+    }
+}
+
+/// OT-131: a charge moved out of its owner's ledger with its frames. Released
+/// once, after the frames are freed; a dropped one releases on drop, so it
+/// can't leak.
+pub struct MovedCharge {
+    account: Arc<MemAccount>,
+    n: u64,
+}
+
+impl MovedCharge {
+    pub fn frames(&self) -> u64 {
+        self.n
+    }
+
+    /// Release the charge: call after the frames are back in the allocator.
+    pub fn release(mut self) -> Result<(), Underflow> {
+        let n = core::mem::take(&mut self.n);
+        self.account.release(n)
+    }
+}
+
+impl Drop for MovedCharge {
+    fn drop(&mut self) {
+        let n = core::mem::take(&mut self.n);
+        let _ = self.account.release(n);
+    }
+}
+
 /// A dropped ledger releases whatever it still holds, so an owner's early
 /// return (an allocation failing after its charge) cannot leak a charge.
 /// Owners that want the release checked call `release_all` first; this is

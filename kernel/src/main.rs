@@ -948,6 +948,9 @@ extern "C" fn _kernel_start() -> ! {
     drivers::i2c_hid::touchpad::start_service();
     // OT-96: wire receive after bring-up, once every driver's bring-up loop
     // (the RTL8125's DHCP loop ran in `rtl8125::init` above) is done.
+    // OT-131: the thread that zeroes retired secret pages.
+    #[cfg(feature = "secret-pages")]
+    mm::secret::start();
     #[cfg(feature = "wire-rx")]
     net::rx::start();
     // OT-95: the periodic net tick, after every driver's bring-up loop (the

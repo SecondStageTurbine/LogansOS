@@ -206,6 +206,16 @@ fn clean(kind: Kind, keep: Option<ProcessId>) {
     STEP.store(Step::K1 as u8, Ordering::Release);
     let survivors = k1_terminate(keep);
     let mut clean = survivors == 0;
+    // OT-131 (secret pages §3.2b): close secret-page admission and wait,
+    // bounded, for the retired secret frames to be zeroed; report the cutoff
+    // snapshot. Writes no frame, takes no allocator lock. Before K4, so
+    // `secret-zero` can still run.
+    #[cfg(feature = "secret-pages")]
+    {
+        let _ = crate::mm::secret::shutdown_drain(crate::mm::secret::DRAIN_TICKS);
+        #[cfg(feature = "neo-test-secret-pages")]
+        crate::mm::secret::test_hooks::after_drain();
+    }
     STEP.store(Step::K2 as u8, Ordering::Release);
     for (name, report) in crate::fs::shutdown_mounts(K2_STALL_TICKS) {
         let mount_clean = report.clean();

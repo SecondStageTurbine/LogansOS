@@ -93,6 +93,14 @@ impl ProcessCount {
     }
 }
 
+/// The per-process rule as a pure step, for the kernel's lock-free count
+/// (an atomic updated with this in a CAS loop): `held + n`, or refused.
+pub fn process_reserve(held: u32, n: u32) -> Result<u32, SecretError> {
+    let mut c = ProcessCount { held };
+    c.reserve(n)?;
+    Ok(c.held)
+}
+
 /// One locked read of all five classes (§3.2b step 4).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
 pub struct Snapshot {

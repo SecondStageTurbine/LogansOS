@@ -148,6 +148,10 @@ pub const SYS_VM_UNMAP: u64 = 0x41;
 /// C1.0 (P5): change permissions in place (W^X-enforced — no W+X).
 #[cfg(feature = "browser-runtime")]
 pub const SYS_VM_PROTECT: u64 = 0x42;
+/// OT-131: map secret pages, zeroed by `secret-zero` before any reuse
+/// (`docs/DESIGN-2026-12-13-secret-pages.md`). Off ⇒ `ENOSYS`.
+#[cfg(feature = "secret-pages")]
+pub const SYS_MAP_SECRET: u64 = 0x60;
 /// C1.0 (P4): monotonic/realtime clock in nanoseconds.
 #[cfg(any(
     feature = "browser-runtime",
@@ -1171,6 +1175,8 @@ extern "C" fn syscall_dispatch(
         SYS_VM_UNMAP => sys_vm_unmap_impl(a0, a1 as usize),
         #[cfg(feature = "browser-runtime")]
         SYS_VM_PROTECT => sys_vm_protect_impl(a0, a1 as usize, a2),
+        #[cfg(feature = "secret-pages")]
+        SYS_MAP_SECRET => sys_map_secret_impl(a0),
         // Also the DI-1a pointer WM's: its polled LaunchCap proof has a
         // deadline (Janus DS-1b) and yields while it waits. DM-1: and the
         // desktop session's, whose transitions are paced to 60 Hz.
@@ -8528,6 +8534,31 @@ fn sys_vm_map_impl(size: usize, prot: u64, guard: bool) -> i64 {
             va as i64
         }
         Err(crate::mm::pmap::PmapError::WriteAndExecute) => EINVAL,
+        Err(_) => ENOMEM,
+    }
+}
+
+/// OT-131 `SYS_MAP_SECRET(size)` → base VA | errno. `size` is a non-zero
+/// multiple of 4096, at most 16 pages (`EINVAL` otherwise). Any process, for
+/// its own memory, with no capability. `ENOMEM` at the per-process (64) or
+/// system (1024) cap or when frames run out; `EAGAIN` once shutdown has closed
+/// admission.
+#[cfg(feature = "secret-pages")]
+fn sys_map_secret_impl(size: u64) -> i64 {
+    use crate::mm::pmap::PmapError;
+    use crate::mm::secret_logic::SecretError;
+    let pmap = match pmap_for_caller() {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match pmap.map_secret(size) {
+        Ok(va) => va as i64,
+        Err(PmapError::Secret(SecretError::BadSize)) => EINVAL,
+        Err(PmapError::Secret(SecretError::Draining)) => EAGAIN,
+        Err(PmapError::Secret(_)) => ENOMEM,
+        Err(PmapError::OutOfFrames) => ENOMEM,
+        #[cfg(feature = "mem-quota")]
+        Err(PmapError::QuotaExceeded) => ENOMEM,
         Err(_) => ENOMEM,
     }
 }

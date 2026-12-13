@@ -179,6 +179,8 @@ pub const SYS_STAT_AT: u64 = 29;
 // OT-61 browser C1 host-runtime block (0x40..0x4F). C1.0 = VM + clock.
 pub const SYS_VM_MAP: u64 = 0x40;
 pub const SYS_VM_UNMAP: u64 = 0x41;
+/// OT-131: map secret pages (`-ENOSYS` when the kernel lacks `secret-pages`).
+pub const SYS_MAP_SECRET: u64 = 0x60;
 pub const SYS_VM_PROTECT: u64 = 0x42;
 pub const SYS_CLOCK_GETTIME: u64 = 0x43;
 /// `rtc-offset` (THINK-2026-11-02-time-zones §2.1): confirm realtime as UTC.
@@ -2482,6 +2484,18 @@ pub fn sys_map_region(size: usize) -> Result<*mut u8, i64> {
 pub fn sys_vm_map(size: usize, prot: u64, guard: bool) -> Result<*mut u8, i64> {
     // SAFETY: SYS_VM_MAP(size, prot, guard) → user VA or errno.
     let r = unsafe { raw3(SYS_VM_MAP, size as u64, prot, guard as u64) };
+    if r < 0 { Err(r) } else { Ok(r as *mut u8) }
+}
+
+/// OT-131: map `size` bytes of secret pages (a non-zero multiple of 4096, at
+/// most 16 pages): zeroed, read-write, never executable, and zeroed by the
+/// kernel before their frames are reused, however this process exits. Returns
+/// the base pointer or a negative errno (`-EINVAL` size, `-ENOMEM` a cap or no
+/// frames, `-EAGAIN` during shutdown, `-ENOSYS` without `secret-pages`).
+#[inline]
+pub fn sys_map_secret(size: usize) -> Result<*mut u8, i64> {
+    // SAFETY: SYS_MAP_SECRET(size) → user VA or errno.
+    let r = unsafe { raw3(SYS_MAP_SECRET, size as u64, 0, 0) };
     if r < 0 { Err(r) } else { Ok(r as *mut u8) }
 }
 

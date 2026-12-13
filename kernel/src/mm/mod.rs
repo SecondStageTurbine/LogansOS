@@ -51,6 +51,10 @@ pub mod mem_account_logic;
 pub(crate) mod module_reclaim_logic;
 pub mod paging;
 pub mod pmap;
+#[cfg(feature = "secret-pages")]
+pub mod secret;
+#[cfg(feature = "secret-pages")]
+pub mod secret_logic;
 pub mod slab;
 pub mod tlb_shootdown;
 
@@ -165,6 +169,9 @@ pub fn init(
         .map(|e| e.base + e.length)
         .max()
         .unwrap_or(0);
+    // OT-131: the secret-frame bitmap covers every usable frame.
+    #[cfg(feature = "secret-pages")]
+    secret::init(max_phys_end);
     let mut frame_alloc = frame::BuddyAllocator::new(memmap);
     let usable_bytes: u64 = memmap
         .iter()

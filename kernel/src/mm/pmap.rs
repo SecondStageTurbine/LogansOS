@@ -61,6 +61,12 @@ fn check_user_flags(flags: PageTableFlags) -> Result<(), PmapError> {
     if flags.contains(PageTableFlags::WRITABLE) && !flags.contains(PageTableFlags::NO_EXECUTE) {
         return Err(PmapError::WriteAndExecute);
     }
+    // OT-131: only `map_secret_locked` creates a secret leaf; no caller of an
+    // ordinary installer or `protect_user` may pass the bit.
+    #[cfg(feature = "secret-pages")]
+    if flags.contains(super::secret::SECRET_LEAF) {
+        return Err(PmapError::SecretLeaf);
+    }
     Ok(())
 }
 
@@ -199,6 +205,10 @@ pub struct Pmap {
     /// fixtures), which is not accounted.
     #[cfg(feature = "mem-quota")]
     ledger: Option<ChargeLedger>,
+    /// OT-131: this process's secret-page count (64), shared with the queue
+    /// entries of its retired frames.
+    #[cfg(feature = "secret-pages")]
+    secret_count: alloc::sync::Arc<super::secret::SecretCount>,
 }
 
 struct PmapState {
@@ -431,6 +441,21 @@ pub enum PmapError {
     /// mappings. Nothing was mapped.
     #[cfg(feature = "atrium-compositor-g1")]
     TooManyPins,
+    /// OT-131: the frame to install is a secret frame (the second guard,
+    /// §3.4). Nothing was mapped.
+    #[cfg(feature = "secret-pages")]
+    SecretFrame,
+    /// OT-131: the target leaf is secret (a replacement or a single unmap
+    /// would move its frame out of the release path), or a caller passed the
+    /// secret bit. Nothing changed.
+    #[cfg(feature = "secret-pages")]
+    SecretLeaf,
+    /// OT-131: execute on a secret page. Nothing in the range changed.
+    #[cfg(feature = "secret-pages")]
+    SecretExec,
+    /// OT-131: a `SYS_MAP_SECRET` request refused (size, a cap, or draining).
+    #[cfg(feature = "secret-pages")]
+    Secret(super::secret_logic::SecretError),
 }
 
 impl Pmap {
@@ -492,6 +517,8 @@ impl Pmap {
             borrowed_pins: Mutex::new(Vec::new()),
             #[cfg(feature = "mem-quota")]
             ledger: None,
+            #[cfg(feature = "secret-pages")]
+            secret_count: super::secret::SecretCount::new(),
         })
     }
 
@@ -698,6 +725,14 @@ impl Pmap {
         frame: PhysFrame<Size4KiB>,
         flags: PageTableFlags,
     ) -> Result<bool, PmapError> {
+        // OT-131, the second guard (§3.4): never install a secret frame at an
+        // ordinary leaf. The bit is set for the whole time the frame is not
+        // the allocator's, so this refuses a live, retiring, queued or
+        // zeroed-but-not-freed secret frame alike.
+        #[cfg(feature = "secret-pages")]
+        if super::secret::is_marked(frame) {
+            return Err(PmapError::SecretFrame);
+        }
         // Walk the four levels, allocating intermediate page-table frames
         // as needed. Intermediate flags are PRESENT|WRITABLE|USER; leaf
         // flags determine the actual permission via flag-intersection
@@ -744,6 +779,16 @@ impl Pmap {
 
         let leaf_idx = indices[3] as usize;
         let replacing_existing_leaf = !current[leaf_idx].is_unused();
+        // OT-131: a secret leaf is never replaced (its frame would leave the
+        // release path).
+        #[cfg(feature = "secret-pages")]
+        if replacing_existing_leaf
+            && current[leaf_idx]
+                .flags()
+                .contains(super::secret::SECRET_LEAF)
+        {
+            return Err(PmapError::SecretLeaf);
+        }
         let mut entry = PageTableEntry::new();
         entry.set_addr(frame.start_address(), flags);
         current[leaf_idx] = entry;
@@ -761,6 +806,12 @@ impl Pmap {
             return Err(PmapError::UserHalfOverlapsKernel);
         }
         let mut g = self.lock_inner(PmapLockSite::UnmapUser);
+        // OT-131: a single unmap hands the frame back to the caller, which
+        // would take it out of the release path: refused for a secret leaf.
+        #[cfg(feature = "secret-pages")]
+        if self.secret_leaf_locked(&g, va) {
+            return Err(PmapError::SecretLeaf);
+        }
         let (cleared, frame) = self.unmap_user_locked(&mut g, va)?;
         // Guard released BEFORE the shootdown (CP-37), but the shootdown still
         // happens BEFORE we hand `frame` back — the caller frees it, and a stale
@@ -996,12 +1047,22 @@ impl Pmap {
         // `checked_page_va` uses checked-add + try_new so a range crossing the
         // canonical boundary is `UserHalfOverlapsKernel`, never a VirtAddr panic
         // (AAG must-fix 2 — the kernel is panic=abort).
+        #[cfg(feature = "secret-pages")]
+        let mut secret_pages: u32 = 0;
         for i in 0..pages {
             let page = checked_page_va(va, i)?;
             if self.translate_locked(&g, page).is_none() {
                 return Err(PmapError::NotMapped);
             }
+            #[cfg(feature = "secret-pages")]
+            if self.secret_leaf_locked(&g, page) {
+                secret_pages += 1;
+            }
         }
+        // OT-131: the preflight passed and nothing fallible follows, so the
+        // secret slots move `mapped` → `retiring` before any leaf is cleared.
+        #[cfg(feature = "secret-pages")]
+        super::secret::begin_retire(secret_pages);
         // CP-37: clear every PTE under the guard, but do NOT shoot down or free
         // anything while holding it. Frames are collected and freed only after
         // the flush, so a stale translation can never survive into a
@@ -1030,9 +1091,23 @@ impl Pmap {
             pte_write_fence_and_shootdown(Some((page_range(first).0, page_range(last).1)));
         }
 
+        // OT-131: after the shootdown, each secret frame is queued for its
+        // zero (owned and charged); only the ordinary ones are freed here.
+        #[cfg(feature = "secret-pages")]
+        to_free.retain(|&frame| {
+            if !super::secret::is_marked(frame) {
+                return true;
+            }
+            self.queue_secret(frame);
+            false
+        });
         #[cfg(feature = "mem-quota")]
         let freed = to_free.len() as u64;
         for frame in to_free {
+            #[cfg(feature = "neo-test-secret-pages")]
+            if super::secret::test::quarantine_ordinary(frame) {
+                continue;
+            }
             with_frame_alloc(|fa| fa.free(frame));
         }
         // OT-61 C2.2: released after the frees (never before a frame is back).
@@ -1065,6 +1140,11 @@ impl Pmap {
             let page = checked_page_va(va, i)?;
             if self.translate_locked(&g, page).is_none() {
                 return Err(PmapError::NotMapped);
+            }
+            // OT-131: execute on any secret page refuses the whole call.
+            #[cfg(feature = "secret-pages")]
+            if !flags.contains(PageTableFlags::NO_EXECUTE) && self.secret_leaf_locked(&g, page) {
+                return Err(PmapError::SecretExec);
             }
         }
         for i in 0..pages {
@@ -1109,6 +1189,9 @@ impl Pmap {
             return Err(PmapError::NotMapped);
         }
         let frame_addr = leaf.addr();
+        // OT-131: a protection change keeps a secret leaf secret.
+        #[cfg(feature = "secret-pages")]
+        let flags = flags | (leaf.flags() & super::secret::SECRET_LEAF);
         let mut entry = PageTableEntry::new();
         entry.set_addr(frame_addr, flags);
         *leaf = entry;
@@ -1487,6 +1570,214 @@ impl Pmap {
     }
 }
 
+/// OT-131 secret pages (`docs/DESIGN-2026-12-13-secret-pages.md`, §3.1-§3.2).
+#[cfg(feature = "secret-pages")]
+impl Pmap {
+    /// This process's secret-page count.
+    pub fn secret_count(&self) -> &alloc::sync::Arc<super::secret::SecretCount> {
+        &self.secret_count
+    }
+
+    /// Is the leaf at `va` a secret leaf? (Caller holds `inner`.)
+    fn secret_leaf_locked(&self, _g: &IrqSafeGuard<'_, PmapState>, va: VirtAddr) -> bool {
+        let indices = page_indices(va);
+        let mut current =
+            unsafe { &*(phys_to_virt(self.pml4_frame.start_address()).as_ptr::<PageTable>()) };
+        for &idx in indices.iter().take(3) {
+            let entry = &current[idx as usize];
+            if entry.is_unused() || entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                return false;
+            }
+            current = unsafe { &*(phys_to_virt(entry.addr()).as_ptr::<PageTable>()) };
+        }
+        let leaf = &current[indices[3] as usize];
+        !leaf.is_unused() && leaf.flags().contains(super::secret::SECRET_LEAF)
+    }
+
+    /// Queue one retired secret frame (its leaf cleared and shot down): the
+    /// frame's charge moves out of this Pmap's ledger with it (CP-89), so the
+    /// account stays charged until `secret-zero` frees it.
+    fn queue_secret(&self, frame: PhysFrame<Size4KiB>) {
+        #[cfg(feature = "mem-quota")]
+        let charge = self.ledger.as_ref().map(|l| {
+            l.move_out(1)
+                .expect("secret: a secret frame's charge is not in its ledger")
+        });
+        super::secret::push(super::secret::Entry {
+            token: UserFrameToken(frame),
+            #[cfg(feature = "mem-quota")]
+            charge,
+            count: self.secret_count.clone(),
+        });
+    }
+
+    /// `SYS_MAP_SECRET(size)`: `size` bytes of fresh secret pages below an
+    /// unmapped guard page, at the mmap cursor. Each page is a zeroed,
+    /// `USER_DATA_RW` leaf with [`super::secret::SECRET_LEAF`], its frame marked
+    /// before the leaf is published. The per-process count and the system
+    /// slots are reserved for the whole request first. A failure part-way
+    /// releases the published prefix through the normal release path and
+    /// returns the unused reservation.
+    pub fn map_secret(&self, size: u64) -> Result<u64, PmapError> {
+        use super::secret_logic::pages_for_request;
+        let pages = pages_for_request(size).map_err(PmapError::Secret)? as u32;
+        self.secret_count
+            .reserve(pages)
+            .map_err(PmapError::Secret)?;
+        if let Err(e) = super::secret::reserve_slots(pages) {
+            self.secret_count.release(pages);
+            return Err(PmapError::Secret(e));
+        }
+        let mut g = self.lock_inner(PmapLockSite::AllocateUserRegionGuarded);
+        // One unmapped guard page below the region (the guarded layout).
+        let base = match g.next_mmap_va.checked_add(PAGE_SIZE).and_then(|b| {
+            b.checked_add(u64::from(pages) * PAGE_SIZE)
+                .map(|end| (b, end))
+        }) {
+            Some((b, end)) if end <= USER_HEAP_LIMIT => {
+                g.next_mmap_va = end;
+                b
+            }
+            _ => {
+                drop(g);
+                super::secret::unreserve_slots(pages);
+                self.secret_count.release(pages);
+                return Err(PmapError::UserHalfOverlapsKernel);
+            }
+        };
+        let mut published: u32 = 0;
+        let mut failure = None;
+        for i in 0..pages {
+            let va = VirtAddr::new(base + u64::from(i) * PAGE_SIZE);
+            #[cfg(feature = "neo-test-secret-pages")]
+            if super::secret::test_hooks::fail_alloc_at(i) {
+                failure = Some(PmapError::OutOfFrames);
+                break;
+            }
+            match self.map_secret_page_locked(&mut g, va) {
+                Ok(()) => published += 1,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            }
+        }
+        drop(g);
+        let Some(err) = failure else {
+            return Ok(base);
+        };
+        // Part-way failure: the unused reservation back, the published prefix
+        // through the release path (clear, shoot down, queue).
+        super::secret::unreserve_slots(pages - published);
+        self.secret_count.release(pages - published);
+        if published > 0 {
+            let _ = self.unmap_user_range(
+                VirtAddr::new(base),
+                (published as usize) * PAGE_SIZE as usize,
+            );
+        }
+        Err(err)
+    }
+
+    /// One secret page at `va`: allocate and zero a frame, allocate the
+    /// tables on the way, then mark the frame and publish the leaf.
+    fn map_secret_page_locked(
+        &self,
+        g: &mut IrqSafeGuard<'_, PmapState>,
+        va: VirtAddr,
+    ) -> Result<(), PmapError> {
+        #[cfg(feature = "mem-quota")]
+        let page = self.alloc_user_frame()?;
+        #[cfg(feature = "mem-quota")]
+        let frame = page.frame();
+        #[cfg(not(feature = "mem-quota"))]
+        let token = UserFrameToken::alloc().ok_or(PmapError::OutOfFrames)?;
+        #[cfg(not(feature = "mem-quota"))]
+        let frame = token.frame();
+        // SAFETY: HHDM-mapped, freshly allocated, owned exclusively.
+        unsafe {
+            core::ptr::write_bytes(
+                phys_to_virt(frame.start_address()).as_mut_ptr::<u8>(),
+                0,
+                0x1000,
+            );
+        }
+        match self.map_secret_locked(g, va, frame) {
+            Ok(()) => {
+                #[cfg(feature = "mem-quota")]
+                page.mapped();
+                Ok(())
+            }
+            Err(e) => {
+                // Unmarked, zeroed and never written: an ordinary free.
+                #[cfg(not(feature = "mem-quota"))]
+                with_frame_alloc(|fa| fa.free(token.frame()));
+                Err(e)
+            }
+        }
+    }
+
+    /// The secret twin of `map_user_locked`: tables first (the only fallible
+    /// part), then mark the frame, then write the leaf.
+    fn map_secret_locked(
+        &self,
+        _g: &mut IrqSafeGuard<'_, PmapState>,
+        va: VirtAddr,
+        frame: PhysFrame<Size4KiB>,
+    ) -> Result<(), PmapError> {
+        let indices = page_indices(va);
+        let mut current = unsafe {
+            &mut *(phys_to_virt(self.pml4_frame.start_address()).as_mut_ptr::<PageTable>())
+        };
+        for &idx in indices.iter().take(3) {
+            let idx = idx as usize;
+            if current[idx].is_unused() {
+                #[cfg(not(feature = "mem-quota"))]
+                let new_frame =
+                    with_frame_alloc(|fa| fa.allocate_frame()).ok_or(PmapError::OutOfFrames)?;
+                #[cfg(feature = "mem-quota")]
+                let table = self.alloc_user_frame()?;
+                #[cfg(feature = "mem-quota")]
+                let new_frame = table.frame();
+                unsafe {
+                    (&mut *phys_to_virt(new_frame.start_address()).as_mut_ptr::<PageTable>())
+                        .zero();
+                }
+                let mut entry = PageTableEntry::new();
+                entry.set_addr(
+                    new_frame.start_address(),
+                    PageTableFlags::PRESENT
+                        | PageTableFlags::WRITABLE
+                        | PageTableFlags::USER_ACCESSIBLE,
+                );
+                current[idx] = entry;
+                #[cfg(feature = "mem-quota")]
+                table.mapped();
+            }
+            if current[idx].flags().contains(PageTableFlags::HUGE_PAGE) {
+                return Err(PmapError::SecretLeaf);
+            }
+            let next_phys = current[idx].addr();
+            current = unsafe { &mut *(phys_to_virt(next_phys).as_mut_ptr::<PageTable>()) };
+        }
+        let leaf_idx = indices[3] as usize;
+        assert!(
+            current[leaf_idx].is_unused(),
+            "map_secret: the monotonic cursor reached a mapped VA"
+        );
+        super::secret::mark(frame);
+        #[cfg(feature = "neo-test-secret-pages")]
+        super::secret::test_hooks::after_mark(frame);
+        let mut entry = PageTableEntry::new();
+        entry.set_addr(
+            frame.start_address(),
+            flags::USER_DATA_RW | super::secret::SECRET_LEAF,
+        );
+        current[leaf_idx] = entry;
+        Ok(())
+    }
+}
+
 /// CP-60 test witnesses: how often `assert_pml4_not_live` ran, and how often
 /// it ran with this CPU inside `with_frame_alloc` (must stay 0).
 #[cfg(feature = "neo-test")]
@@ -1634,7 +1925,30 @@ impl Drop for Pmap {
         // that could still reference this address space on another CPU. Q8.c
         // will add the stronger "stop all threads first" process-exit rule;
         // this is the SC-3C page-table-teardown shootdown boundary.
+        // OT-131: the collected secret leaves (their frames are marked; page
+        // tables never are) move `mapped` → `retiring` before page-table
+        // storage is freed, and are queued after the shootdown below.
+        #[cfg(feature = "secret-pages")]
+        let secret: Vec<PhysFrame<Size4KiB>> = {
+            let mut secret = Vec::new();
+            to_free.retain(|&f| {
+                if super::secret::is_marked(f) {
+                    secret.push(f);
+                    false
+                } else {
+                    true
+                }
+            });
+            super::secret::begin_retire(secret.len() as u32);
+            secret
+        };
         pte_write_fence_and_shootdown(None);
+        #[cfg(feature = "secret-pages")]
+        for f in secret {
+            self.queue_secret(f);
+        }
+        #[cfg(feature = "neo-test-secret-pages")]
+        to_free.retain(|&f| !super::secret::test::quarantine_ordinary(f));
 
         // Pass 2: free everything collected.
         let n_frames = to_free.len();
