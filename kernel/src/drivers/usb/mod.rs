@@ -226,6 +226,41 @@ static DEVICES: SwitchMutex<Vec<Arc<UsbDevice>>> =
 #[cfg(feature = "xhci-silicon")]
 static CLAIMS: spin::Mutex<Vec<(u8, &'static str)>> = spin::Mutex::new(Vec::new());
 
+/// OT-123 C1: every USB device enumerated, as the eth0 evidence summary
+/// prints it: the first [`boot_eth0_logic::SEEN_SHOWN`] kept, all counted.
+/// Model ids and bus position only (no serial-number string).
+#[cfg(feature = "boot-eth0")]
+static SEEN: spin::Mutex<(Vec<boot_eth0_logic::SeenDevice>, usize)> =
+    spin::Mutex::new((Vec::new(), 0));
+
+#[cfg(feature = "boot-eth0")]
+fn note_seen(device: &UsbDevice, host: boot_eth0_logic::UsbHost, claimed_by: Option<&'static str>) {
+    let mut seen = SEEN.lock();
+    seen.1 += 1;
+    if seen.0.len() < boot_eth0_logic::SEEN_SHOWN {
+        seen.0.push(boot_eth0_logic::SeenDevice {
+            host,
+            port: device.port,
+            #[cfg(feature = "usb-hotplug")]
+            route: device.route,
+            #[cfg(not(feature = "usb-hotplug"))]
+            route: 0,
+            speed: device.speed.name(),
+            vid: device.vendor_id,
+            pid: device.product_id,
+            class: device.class,
+            claimed_by,
+        });
+    }
+}
+
+/// The devices kept for the evidence summary, and how many were seen.
+#[cfg(feature = "boot-eth0")]
+pub(crate) fn seen_devices() -> (Vec<boot_eth0_logic::SeenDevice>, usize) {
+    let seen = SEEN.lock();
+    (seen.0.clone(), seen.1)
+}
+
 /// (slot, driver name) for every claimed device.
 #[cfg(feature = "xhci-silicon")]
 pub fn claims() -> Vec<(u8, &'static str)> {
@@ -241,6 +276,12 @@ pub fn register_class_driver(driver: Arc<dyn UsbClassDriver>) {
 /// state back to the caller when NO driver kept it — the caller then runs
 /// the BUILD-A teardown. Returning `None` means a driver owns the slot now.
 pub(crate) fn offer_device(device: UsbDevice, claimed: host::Claimed) -> Option<host::Claimed> {
+    #[cfg(feature = "boot-eth0")]
+    let seen_host = match &claimed {
+        host::Claimed::Xhci(_) => boot_eth0_logic::UsbHost::Xhci,
+        #[cfg(feature = "usb-ehci")]
+        host::Claimed::Ehci(_) => boot_eth0_logic::UsbHost::Ehci,
+    };
     let mut line = String::new();
     use core::fmt::Write as _;
     let _ = write!(
@@ -284,6 +325,8 @@ pub(crate) fn offer_device(device: UsbDevice, claimed: host::Claimed) -> Option<
                 crate::log::flush();
                 #[cfg(feature = "xhci-silicon")]
                 CLAIMS.lock().push((device.slot_id, driver.name()));
+                #[cfg(feature = "boot-eth0")]
+                note_seen(&device, seen_host, Some(driver.name()));
                 #[cfg(feature = "usb-hotplug")]
                 BOUND.lock().push((device.clone(), driver.clone()));
                 DEVICES.lock().push(device);
@@ -302,6 +345,8 @@ pub(crate) fn offer_device(device: UsbDevice, claimed: host::Claimed) -> Option<
             }
         }
     }
+    #[cfg(feature = "boot-eth0")]
+    note_seen(&device, seen_host, None);
     DEVICES.lock().push(device);
     unclaimed
 }

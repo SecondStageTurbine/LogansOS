@@ -28,6 +28,9 @@ const DHCP_PUMP_PASSES_PER_ATTEMPT: u64 = 750_000;
 static STATUS: AtomicU8 = AtomicU8::new(BootEth0Status::NotStarted.code());
 static IFACE_ID: AtomicU32 = AtomicU32::new(0);
 static LEASE_IP: AtomicU32 = AtomicU32::new(0);
+/// OT-123 C1: what the flow reached and counted, for the evidence summary.
+static EVIDENCE: spin::Mutex<boot_eth0_logic::Evidence> =
+    spin::Mutex::new(boot_eth0_logic::Evidence::NOT_RUN);
 
 #[derive(Default)]
 struct PumpStats {
@@ -48,6 +51,7 @@ pub fn bring_up() {
     crate::log::flush();
 
     let Some((iface_id, device)) = find_cdc_ecm_device() else {
+        record(BootEth0Status::NoDevice, 0, &PumpStats::default());
         publish(BootEth0Status::NoDevice, 0, [0; 4]);
         crate::serial_println!(
             "[ kernel ] eth0: no device (no CDC-ECM/AX88179 bound); boot continues"
@@ -87,11 +91,13 @@ pub fn bring_up() {
         stats.frames > 0,
     ) {
         PreDhcpDecision::NoDevice => {
+            record(BootEth0Status::NoDevice, 0, &stats);
             publish(BootEth0Status::NoDevice, iface_id, [0; 4]);
             crate::serial_println!("[ kernel ] {}: no device; boot continues", name.as_str());
             return;
         }
         PreDhcpDecision::NoLink => {
+            record(BootEth0Status::NoLink, 0, &stats);
             publish(BootEth0Status::NoLink, iface_id, [0; 4]);
             crate::serial_println!(
                 "[ kernel ] {}: no link after bounded settle; boot continues",
@@ -105,7 +111,9 @@ pub fn bring_up() {
 
     crate::net::dhcpv4::set_interface_id(iface_id);
     let mut bound = false;
+    let mut attempts = 0;
     for attempt in 1..=DHCP_ATTEMPTS {
+        attempts = attempt;
         let xid = crate::net::dhcpv4::start_discover();
         crate::serial_println!(
             "[ kernel ] {}: dhcp discover attempt={}/{} xid={:#010x}",
@@ -143,6 +151,7 @@ pub fn bring_up() {
     }
 
     if bound && let Some(lease) = crate::net::dhcpv4::snapshot().lease {
+        record(BootEth0Status::Lease, attempts, &stats);
         publish(BootEth0Status::Lease, iface_id, lease.ip);
         log_cdc_io(name.as_str(), &stats);
         crate::serial_println!(
@@ -160,6 +169,7 @@ pub fn bring_up() {
         return;
     }
 
+    record(boot_eth0_logic::final_dhcp_status(false), attempts, &stats);
     publish(boot_eth0_logic::final_dhcp_status(false), iface_id, [0; 4]);
     log_cdc_io(name.as_str(), &stats);
     crate::serial_println!(
@@ -215,6 +225,36 @@ pub fn write_status_line(out: &mut String) {
 #[cfg(feature = "neo-test-product-integration")]
 pub fn debug_status() -> BootEth0Status {
     BootEth0Status::from_code(STATUS.load(Ordering::Acquire))
+}
+
+/// Keep the outcome for `evidence_summary` (counts only: no addresses).
+fn record(status: BootEth0Status, attempts: u32, stats: &PumpStats) {
+    let tx_complete = super::cdc_ecm::debug_primary_io().map_or(0, |io| io.tx_completions);
+    *EVIDENCE.lock() = boot_eth0_logic::Evidence {
+        status,
+        attempts,
+        attempts_max: DHCP_ATTEMPTS,
+        rx_frames: stats.frames,
+        offers: stats.dhcp_offer,
+        acks: stats.dhcp_ack,
+        tx_complete,
+        fence_refusals: crate::drivers::dma_arena::fence_refusals(),
+    };
+}
+
+/// OT-123 C1: print the outcome again at the evidence point, just before the
+/// desktop takes the screen, so a photo of the last boot screen says how far
+/// the adapter got: the status and counts, the adapter (the device `cdc-ecm`
+/// claimed) or, without one, every USB device seen and what claimed it
+/// (`boot_eth0_logic::summary`). No MAC, leased, router or DNS address.
+#[cfg(feature = "fb-progress-console")]
+pub fn evidence_summary() {
+    let evidence = *EVIDENCE.lock();
+    let (kept, total) = super::seen_devices();
+    boot_eth0_logic::summary(&evidence, &kept, total, |line| {
+        crate::serial_println!("{}", line);
+    });
+    crate::log::flush();
 }
 
 fn publish(status: BootEth0Status, iface_id: u32, ip: [u8; 4]) {
