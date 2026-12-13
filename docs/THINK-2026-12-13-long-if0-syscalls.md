@@ -1,180 +1,262 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: syscalls that run long with interrupts off — the fix (2026-12-13)
+# THINK: syscalls that run long with interrupts off — the fix (r2, 2026-12-13)
 
-Seat L. Design only; no code. SMP-core: it changes when the kernel can be preempted inside a syscall, so it needs a
-cross-family review before any build (CLAUDE.md, the SMP-core AAG rule). The inventory it starts from is
-`docs/SURVEY-2026-12-07-if-off-syscalls.md` (on `claude/tick-gap-witness`, `2540e3359`); its file:line references
-are re-checked here against main `4469d209c` where this note relies on them.
+Seat L. Design only; no code. SMP-core and core-memory: it changes when a syscall body can be preempted, adds
+per-thread lock accounting that the context-switch path must keep right, and reworks `pmap`'s map loop. So it needs a
+cross-family review before any build. The inventory it starts from is `docs/SURVEY-2026-12-07-if-off-syscalls.md` (on
+`claude/tick-gap-witness`, `2540e3359`). Source references are to main `5b7db29a0` unless marked.
 
-## 1. The problem, and why it matters even if the stall was the host's
+**r2** answers Janus's relay 910 (FAIL), `Plans/RETURN-2026-12-13-long-if0-syscalls-think-janus.md`. §12 maps each of
+its items to where it is answered. In short:
+- a window needs a resumable boundary, not just "no lock" (§3);
+- the held-lock count covers every spin primitive, or the type is forbidden (§5);
+- the release-build skip is containment, not success (§5.3);
+- the off control is today's body, not today's helper (§8);
+- every row has a falsifier that fails on today's code, or is moved to its own design read (§6);
+- the default flip is a separate design with its own audit (§4).
 
-A syscall enters at `IF=0`: SYSCALL's SFMASK clears IF, and `syscall_dispatch` (`arch/x86_64/syscall.rs`) never
-turns interrupts back on. A body runs at `IF=0` from start to end unless it opts in, through
-`with_interrupts_enabled` (`arch/x86_64/mod.rs:518`) or `vfs_body_if_on` (`syscall.rs:7543`), or a few direct flips
-(the survey lists them). The survey found long bodies that never opt in: page zeroing in `SYS_MAP_REGION`, the
-console write, spawn's ELF copy, the model build, tensor copies, buffer creation, the blur, channel copies, mount,
-and the installer.
+## 1. The problem
 
-Whatever caused the login-test stalls of 2026-12-07 (still not settled between guest and host; see the note of record
-on `claude/tick-gap-witness`), a long `IF=0` body is a defect on its own, in three ways:
+A syscall enters at `IF=0`: SYSCALL's SFMASK clears IF, and `syscall_dispatch` never turns interrupts back on. A body
+runs at `IF=0` from start to end unless it opts in. The opt-ins are `with_interrupts_enabled` (`arch/x86_64/mod.rs`),
+`vfs_body_if_on` (`syscall.rs`), and a few direct flips that the survey lists. The survey found long bodies that never
+opt in. A long `IF=0` body is a defect on real hardware whatever the 2026-12-07 stalls turn out to be:
+1. **It can panic the kernel** (CP-64). A shootdown-ready CPU must ACK within the sender's 50 ms
+   (`mm/tlb_shootdown.rs`, `SHOOTDOWN_FINAL_TIMEOUT_MS`). A body longer than that, on a ready CPU, panics the machine
+   the first time another CPU unmaps.
+2. **On the BSP it stops time.** The scheduler tick, PIC IRQ0 or the LAPIC timer, goes to the BSP only
+   (`arch/x86_64/timer.rs`, `lapic_timer.rs`). A long body there stops preemption, futex and sleep expiry, and the
+   input pump.
+3. **It is latency the owner sees.**
 
-1. **It can panic the kernel** (CP-64). A CPU in `shootdown_ready_cpus_mask` promises to ACK a TLB-shootdown IPI.
-   The sender re-pokes after 1 ms and panics at 50 ms (`mm/tlb_shootdown.rs:21`, `wait_for_acks_or_panic`). A body
-   that runs `IF=0` longer than that on a ready CPU panics the machine the first time another CPU unmaps, reaps
-   or protects. Today that needs SMP plus a long body plus a shootdown at the wrong moment: rare, and fatal.
-2. **On the BSP it stops time.** PIC IRQ0 goes to the BSP only (`arch/x86_64/timer.rs`), so a long body there
-   stops ticks, preemption, futex and sleep expiry, and the input pump for its whole length. That is the
-   lost-key and missed-deadline class.
-3. **It is latency the owner sees.** A 16 MiB zero-fill or a long console write freezes every other thread on
-   that CPU.
+## 2. What holds today (relay 910 item 1: PASS, with its qualifications)
 
-## 2. What holds today (verified on main `4469d209c`)
+- **The timer may switch away from kernel code** when IF=1. `on_tick` runs whatever ring was interrupted. It
+  doesn't switch under `PREEMPT_DISABLE_DEPTH` or a handoff deferral, or when nothing else is ready
+  (`sched/scheduler.rs`, `on_tick`). So an `IF=1` stretch inside a syscall *permits* a switch; it doesn't force one.
+- **A thread preempted inside a syscall isn't freed raw** (OT-93, CP-95). It stays alive, finishes or unwinds its
+  syscall, and exits at `leave_syscall`. The kill path after a resume must keep the existing rule that a killed
+  thread doesn't park again (`scheduler.rs`, the must-not-park-after-kill checks).
+- **The FPU is saved** by both timer stubs around their body.
+- **The deadlock.** A holds a `SwitchMutex` and opens interrupts, and a tick schedules B. B enters a syscall at
+  `IF=0` and spins for that lock (`sync/switch_mutex.rs`), so A can't run again. An interrupt handler that takes A's
+  lock deadlocks the same way, even before another thread runs.
+- **`IrqSafeMutex` disables interrupts while held**, but that's only the intended rule: an explicit `sti` inside
+  its guard defeats it. So a window must check for it too (§5).
+- **APs have no scheduler tick.** A window there services IPIs (shootdowns, reschedules) and nothing more.
 
-- **The timer preempts kernel code when it is allowed to.** `timer_rust_handler` ends in `sched::on_tick()`, which
-  may switch away whatever ring it interrupted (`timer.rs:345`; only the ring-3 kill checks are ring-gated). So an
-  `IF=1` stretch inside a syscall is a full preemption point.
-- **A thread preempted inside a syscall is kill-safe** (OT-93, CP-95). `enter_syscall` marks `in_syscall`
-  (`sched/scheduler.rs:1704`), and `kill_thread_by_pid` takes only Ready threads that are not in a syscall
-  (`ready_kill_safe`, `scheduler.rs:1664`). Others exit at `leave_syscall`. So a window doesn't open the CP-65
-  raw-free hole.
-- **The FPU survives a preemption in kernel code.** The timer stub saves and restores an FPU area around its body
-  (`timer.rs`, step 7). A body using SIMD across a window is safe on that path.
-- **Two lock kinds.** `IrqSafeMutex` (131 uses) disables interrupts while held and restores them after, so a
-  holder can never be inside a window. `SwitchMutex` (340 uses) and `spin::Mutex` (43) do not. A waiter spins,
-  usually at the syscall's `IF=0`. **This is the hazard:** if a thread is preempted in a window while holding a
-  `SwitchMutex`, and the next thread on that CPU spins for it at `IF=0`, that CPU deadlocks. The holder can't run
-  until the spinner yields, and a spinner at `IF=0` never takes the tick that would make it.
-- **APs have no timer** (CP-15, CP-21). A window on an AP takes shootdown and reschedule IPIs, which fixes point 1,
-  but it isn't a preemption point there. Point 2 is a BSP property.
+## 3. When a window may open: a resumable boundary (relay 910 item 2)
 
-## 3. The rule for an interrupt window
+"No lock held" is necessary, not enough. A window is legal only at a **committed, resumable operation boundary**:
+every piece of state the operation touches is either private and owned by this thread for the whole suspension, or
+published consistently, with every lifetime and ordering obligation met. This holds for the whole `IF=1` stretch,
+callees included, not only at its start.
 
-A window is a point inside a syscall body where interrupts are on, briefly or for a stretch. It may open only when
-all of these hold:
+| # | Rule | The sequence it excludes |
+|---|---|---|
+| B1 | **No spin lock of any kind held** (§5's count is zero) | §2's deadlock |
+| B2 | **Nothing half-published.** A page is initialized before it is mapped, a table before it is linked, an object's pinning reference taken before its key is published. A window comes only between complete publications | a sibling reads a page mapped before it was zeroed; a close frees an object published but not yet pinned (the creator-retain, install, release order at `syscall.rs`'s tensor create is the model) |
+| B3 | **No unfinished invalidation.** A PTE cleared and a frame not yet safe to reuse may not span a window: the shootdown completes, then the frame is freed, as `pmap.rs`'s unmap orders them today. The sender's stack payload stays alive until every ACK. A remote shootdown *arriving* in the window is wanted | a frame reused while a stale translation still reaches it |
+| B4 | **User access closed.** Each copy chunk closes its SMAP/AC interval, finishes its fault and partial-count handling, and drops any peer-frame borrow (`cross_pmap_copy`) before the window. Never a window inside a `with_user_access` closure (it refuses nesting, CP-49). After the window, mappings are re-acquired and revalidated; a fault after a good prefix reports the prefix | scheduling with AC set; a peer frame unmapped and reused under a held pointer (CP-99) |
+| B5 | **No CPU-local assumption** across the window: no cached CPU id, no CPU-local guard, no local quiesce or readiness state. After the window, CPU-local state is re-read, since the thread may have been stolen to another CPU. `LocalShootdownQuiesce` is CPU-scoped, so a quiesced section never contains a window | a quiesced thread resumed on another CPU republishes the wrong readiness bit |
+| B6 | **Kill-safe resumption.** After a window the thread may find its process killed. It finishes to its boundary, and a closure that can park keeps the must-not-park-after-kill rule | a killed thread parks for good |
 
-| # | Precondition | Why | How it's checked |
-|---|---|---|---|
-| W1 | the thread holds **no** `SwitchMutex` or `spin::Mutex` | §2's deadlock | a per-thread held-lock count; the window primitive asserts zero in debug builds, and in release builds it **skips the window** (no window, never a deadlock) |
-| W2 | no `IrqSafeMutex` is held | it would be re-enabled under it | the same count (an `IrqSafeGuard` counts) |
-| W3 | no per-CPU reference is held across it | the thread may resume on another CPU after a steal-back | code reading per site, stated in each site's comment |
-| W4 | no borrowed user-memory mapping or pmap state is assumed stable across it, beyond what a context switch restores | a switch reloads CR3 for the next thread | each site does its user copy before or after a window, never across one |
-| W5 | the thread is killable at the syscall boundary, not inside it | OT-93 holds | `in_syscall` is set for the whole body |
-
-W1 and W2 make the window a **lock-free point**, like Linux's `cond_resched()`, which is legal only with
-`preempt_count` zero. The count is the one new mechanism this design needs.
+Each window site states, in its comment, which of B2–B6 apply and why they hold there; B1 is checked mechanically
+(§5).
 
 ## 4. Options
 
-**A. Flip the default: turn interrupts on at syscall entry** (Linux, and the BSDs, do this). Every body becomes
-preemptible, and every lock a syscall shares with an interrupt handler must be IRQ-safe. It is the end state that
-lasts longest, but it is a whole-kernel audit: 383 lock sites of the non-IRQ-safe kinds, plus every
-`without_interrupts` section that assumes it is already at `IF=0`. One missed lock is a deadlock seen only under
-load. Not as the first step.
+**A. Turn interrupts on at syscall entry** (Linux and FreeBSD do this; §9). It is the end state that lasts longest.
+It needs a whole-kernel audit, and **the count in §5 is not that audit** (relay 910 item 4). A count of held locks
+identifies neither which locks an interrupt handler also takes nor where they were acquired. If A holds a plain lock
+with interrupts on and a handler takes the same lock, it deadlocks without any window check running. So A needs:
+- an IRQ-safe classification of every lock, with a context check: a lock taken in interrupt context may only be taken
+  elsewhere at `IF=0`;
+- a preemption policy for ordinary spin-lock holders (no switch while the count is non-zero, for one);
+- the mapping, user-copy and CPU-local audits that §3 does per site.
 
-**B. Windows in the long bodies** (chosen now). Each long body gets an IF-on stretch or periodic windows, at points
-that satisfy §3. Lock-free points come first: the loops in page zeroing, the copy loops, the hashing loops and the
-console's chunk loop already release their locks between chunks, or can.
+That is its own OT row, with its own falsifiers. B is a first stage toward it, not its audit.
 
-**C. Leave the shootdown-ready mask** (`LocalShootdownQuiesce`) for a body that must hold a lock throughout and
-can't be chunked. It fixes point 1 only: it doesn't bring back ticks on the BSP. It is the last resort, as CP-64
-ruled, and spawn already uses it.
+**B. Windows at resumable boundaries in the long bodies** (chosen now).
 
-**Recommendation:** B now, per syscall, in the survey's ranked order. Each fix is small, has its own falsifier, and
-can be switched off. A, the default flip, is the follow-up, and B is what makes it reachable: the held-lock count
-(W1) is A's checking tool too. In a debug build with interrupts on by default, it turns any IRQ-shared lock taken
-with interrupts on into an assertion. Taking A later is the option that holds up longest (the vision rule), and B
-is its first stage rather than a detour.
+**C. Leave the shootdown-ready mask** for a section that can't be split. It fixes point 1 of §1, not point 2. Spawn
+uses it today. Last resort.
 
-## 5. The primitive
+**Recommendation: B, starting with the primitive and two rows** (§6: MAP_REGION and the console write). Those two
+have falsifiers the review passed and boundaries that are simple to state. Every other row gets its own design read
+before its build, with the falsifier contract in §7. A follows, as its own design.
+
+## 5. The primitive and the held-lock count (relay 910 item 3)
 
 ```text
-irq_window()            // a brief window: enable, a pause for pending interrupts, disable
-irq_window_every(n, i)  // irq_window() on every n-th iteration i of a loop
-with_irqs_on(f)         // existing with_interrupts_enabled, now checking W1/W2 on entry
+irq_window()         // a brief window at a resumable boundary: enable, take pending interrupts, disable
+with_irqs_on(f)      // a new IF-on stretch: f runs with interrupts on; the caller's IF is restored after
 ```
 
-- All three check the held-lock count. Debug builds assert, and release builds skip the window. A skipped window
-  is counted (`irq_window_skipped`), so a test can require zero skips.
-- `irq_window` is a deliberate preemption point on the BSP: a pending tick is taken there, and `on_tick` may
-  switch. That is the point of it.
-- The held-lock count is per thread, not per CPU, for the reason the debug lockdep gives (`sync/switch_mutex.rs`): a
-  preempted holder's count must stay with its thread. It is maintained by `SwitchMutex` acquire and release
-  (including the token-release path a context switch uses) and by `IrqSafeGuard`. **This is the SMP-core part** that
-  needs the cross-family lens: the scheduler's own lock is released on the context-switch path, so the count must be
-  decremented against the acquiring thread, the same rule lockdep follows.
+The existing `with_interrupts_enabled` is unchanged. Its callers keep today's behaviour, and §8's control depends on
+that.
 
-## 6. Per syscall: the fix and its falsifier
+### 5.1 What the count covers
 
-In the survey's ranked order, restricted to bodies the shipped images reach. Each row is its own build, behind the
-shared kill-switch (§8).
+A per-thread count of spin locks held. Every spin primitive in the kernel counts, or may not be used:
 
-| Syscall | Fix | Window at | Falsifier (fails on today's code) |
-|---|---|---|---|
-| `SYS_MAP_REGION` / `SYS_VM_MAP` (≤ 16 MiB zero-fill, `mm/pmap.rs:806/874`) | windows in the per-page allocate-and-zero loop, with the pmap lock dropped between batches; or zero before taking the lock | every 64 pages (256 KiB) | a 16 MiB map on the BSP while CPU 1 sends shootdowns at it: all ACKed and the BSP ticked during the call. Today, under TCG, a shootdown during the zero-fill waits for the whole fill |
-| `SYS_WRITE` to the console (unbounded, 256-B chunks, `drivers/console/serial.rs:264`) | a window between chunks (the SERIAL and fb CONSOLE locks are released per chunk already); a per-call byte cap stays a separate question | every chunk | a 1 MiB console write on the BSP with a timed futex waiter: the waiter wakes on time |
-| `SYS_SPAWN` (ELF copy, `sched/process.rs:4652`) | the segment copy and zero in chunks with windows, outside the cap-graph and process locks; the quiesce stays only around the page-table install | every 64 KiB | a spawn of a large ELF on the BSP while CPU 1 shoots down |
-| `SYS_TENSOR_CREATE` / `TENSOR_WRITE` (64 MiB copies) | windows in the copy loop; the arena lock is not held across the copy | every 256 KiB | a 64 MiB tensor write with a co-runner on the BSP: the co-runner runs during it |
-| `SYS_BUFFER_CREATE` (zeroes ≤ 64 MiB), `SYS_GPU_COMPUTE_SUBMIT_BLUR` | the zeroing loop and the blur's row loop | every 256 KiB, every row | as for TENSOR_WRITE |
-| `SYS_SEND` / `RECV` / `PIPE_WRITE` (`cross_pmap_copy`, unbounded) | a per-call cap first (a design point for the channel owner: an unbounded copy is a defect whether or not interrupts are on), then windows between pages if the cap stays large | every page | a send of the cap's size with a co-runner |
-| `SYS_MODEL_LOAD`'s build (`ai/model.rs:95`, hashing every weight) | the BLAKE3 and copy loop in `with_irqs_on`, the arena and registry locks taken only around the publish | per tensor | a model load on the BSP with a timed waiter |
-| `SYS_FB_PRESENT` (per frame, `atrium/buffer.rs:408`) | the existing branch `claude/fb-present-irq-window` (`ab8004061`), redone on the primitive | per row band | already designed there |
-| `SYS_MOUNT`, `SYS_INSTALL_RUN` | `with_irqs_on` around the volume reads and the bundle hash, which hold no spin lock; INSTALL_RUN's comments, which say interrupts are on, become true | whole body after the claim | an install of a bundle with a co-runner (the installer test) |
-
-`SYS_INFER_RUN`'s glue and `SYS_GENERATE` are already IF-on where it matters (the survey). They are left as they are.
-
-## 7. Discriminators shared by every row
-
-- **The shootdown leg** (`inference_stack_shootdown`'s shape, CP-64): the body runs on the BSP while CPU 1 sends
-  shootdowns. Pass: every one ACKed, `timeouts=0`, BSP ticks advanced during the call. The kill-switch-off build
-  is the control and must time out (where the body runs longer than 50 ms under TCG; a body shorter than that gets
-  the tick-count check only, and says so).
-- **The skip counter:** every leg requires `irq_window_skipped = 0`. A skip means a window was placed under a lock,
-  which is a placement bug, not a pass.
-- **Lock discipline:** a host KAT for the held-lock count's acquire, release and token-release sequence, including
-  a release on a context switch where the current thread has already advanced (the lockdep trap).
-
-## 8. Kill-switch
-
-One feature, `syscall-irq-windows`, default on in the test images first, then in the product images when each
-row's leg is green. Off, `irq_window()` compiles to nothing and `with_irqs_on` keeps today's behaviour. The held-lock
-count is kept in both builds, since it costs a per-thread increment per lock; the control builds the same kernel
-with the feature off. Disabled ≡ today: every window site is a no-op, and `with_irqs_on` is
-`with_interrupts_enabled`. Unit-test equality on the primitive covers it, and each row's control leg shows the old
-behaviour.
-
-## 9. Prior art (principle only; nothing vendored)
-
-| Source | What it shows | License | Use |
-|---|---|---|---|
-| Linux `entry/common.c` (`syscall_enter_from_user_mode` enables interrupts) and `cond_resched()` with `preempt_count` | syscalls run interrupts-on; a long loop yields at lock-free points, and the lock count decides when that's legal | GPL-2.0 | principle only, never code |
-| FreeBSD `critical_enter` / `critical_exit`, `maybe_yield()` | the same split: a critical-section depth gates preemption, and long kernel loops call a yield point | BSD-2-Clause | principle only |
-| our own `inference_stack` (`mm/inference_stack.rs:360`) and the FB present branch | the opt-in works here; CP-63/64 record its obligations | ours | the model for §5 |
-
-Nothing is borrowed, so the license and freshness check that gates vendoring doesn't arise. The upstream sources
-were not re-fetched for this note; it relies on their documented, long-standing behaviour only.
-
-## 10. Pitfall classes (`docs/concurrency-pitfalls.md`)
-
-| CP | This change | Discriminator |
+| Primitive | Uses on main | Counted by |
 |---|---|---|
-| CP-64 (long `IF=0` while shootdown-ready) | **guards** it, per syscall | the shootdown leg (§7) |
-| CP-63 (a lock held across a long syscall) | **guards** it: W1 forbids a window under a spin lock, and each row moves the long part outside its lock | the skip counter; per-row code reading |
-| CP-16 (wake path with a foreign lock held) | **N/A**: a window takes no lock | — |
-| CP-95 / CP-65 (killing a thread Ready inside a syscall) | **relies on** OT-93's `ready_kill_safe`, unchanged | the existing `kill_ready_in_kernel` control |
-| CP-15 / CP-21 (APs have no timer) | **stated**: a window on an AP is not a preemption point, only an IPI point | — |
-| CP-56 (IF discipline fixed at one lock, missed at the one before) | **guards** it: the primitive checks the count, not a single lock | the lock-discipline KAT |
-| CP-93 (the syscall return decided with interrupts off) | **unchanged**: windows close before `leave_syscall` | code reading |
+| `SwitchMutex` (incl. `lock_ordered`, `try_lock` success) | 124 declarations | acquire and every release path, the switch token included |
+| `IrqSafeMutex` | 44 | **counted once**, through its inner `SwitchMutex`. The wrapper adds nothing, and the nesting is symmetric on every path |
+| `TicketMutex` (the capability graph's `CAP_GRAPH` among them) | 7 | its guard, the same way |
+| raw `spin::Mutex` | 32 files, e.g. `atrium/buffer.rs`'s `present_serial`, the net stack's tables (the heap's is the one exception, below) | **migrated** to a counted `sync::SpinMutex` (a newtype that counts) in the primitive's build; afterwards a CI lint forbids `spin::Mutex` and `spin::RwLock` in `kernel/src` outside `sync/` |
+| `spin::Once` / `spin::Lazy` (an initializer another thread waits on, CP-82) | 33 files | through counted wrappers in `sync/`: the count is held while an initializer runs, so an initializer can't open a window. The same lint forbids the raw types |
+
+A lock the count can't see can't be held at a window because, after the migration, no such lock exists; the lint
+keeps it that way. One audited exception: the heap's raw lock (`mm/heap.rs`, `IrqSafeHeap`) is only ever taken inside
+`without_interrupts` and never held across a call out of the allocator, so no window can run under it. It stays raw,
+named in the lint's allow-list with that reason, since counting it would put an atomic in every allocation. Lockdep's exemptions (unordered locks, a full
+table) don't carry over: the count is a safety predicate, not a diagnostic.
+
+### 5.2 Keeping the count right
+
+- **Owner.** Per thread, keyed by the acquiring thread. The scheduler advances the current thread's id before the
+  switch token releases the scheduler lock (`scheduler.rs`, the switch paths). So every release decrements the key
+  stored at acquire, never the current thread's.
+- **Exactly once.** A guard's drop decrements once. The switch token is consumed by value and releases once. A guard
+  that is `forget`-ed must call the release explicitly, and the debug build asserts there is no underflow. Lockdep's
+  idempotent bit-clear doesn't carry over: an integer must be decremented exactly once.
+- **Interrupts.** A handler borrows the interrupted thread's count. Everything it acquires is released before it
+  returns, and `on_tick` asserts that the count equals the value it had on entry before it may switch. The counter
+  is a per-thread atomic, reached without the scheduler lock (no recursion).
+- **Before the scheduler runs** (boot, no current thread), windows are refused and the count is kept in a boot slot.
+- **Cross-thread release** happens only through the switch token, with the stored key. `SwitchMutexGuard` stays
+  `!Send`.
+
+### 5.3 What a skip means (the release build)
+
+If the count isn't zero at a window, debug builds assert. Release builds **skip the window**:
+- for `irq_window()`, nothing happens;
+- for `with_irqs_on(f)`, `f` still runs exactly once, at the caller's IF;
+- the skip is counted (`irq_window_skipped`) and logged, rate-limited.
+
+A skip is **containment, not success**. It introduces no new deadlock, but it keeps today's defect: that call has no
+bounded service time, and a shootdown can still time out. Every test requires zero skips, and a skip in a gate run
+fails it. "Never a deadlock" in r1 overstated this: it means no *new* window-under-lock deadlock, nothing more.
+
+## 6. Per syscall (relay 910 items 5 and 10)
+
+**Built under this design (the review passed their falsifier shapes):**
+
+| Syscall | The boundary | Falsifier (fails on today's code) | Review class |
+|---|---|---|---|
+| `SYS_MAP_REGION` / `SYS_VM_MAP` (`pmap.rs`, `allocate_user_region[_guarded]`, ≤ 16 MiB) | The whole VA range is reserved **once**, under the pmap lock (the cursor is monotonic, so no other call returns that range). Then, per batch of 64 pages: allocate and zero the frames **privately** (owned by the call, under the quota guards, no lock held), take the pmap lock, re-walk and map the complete, zeroed batch, drop the lock, and open a window. On failure the mapped batches are unmapped and their frames, and the frames still private, are freed; the reservation isn't returned, as today. A sibling that touches the range before the call returns finds it unmapped or fully zeroed, never uninitialized. A sibling unmap of an address it was never given finds nothing; the safety of that case is stated, not left to luck | Pin to the BSP. A body-entry marker signals CPU 1, which sends shootdowns **spread across the body** (one per batch interval, counted against actual IPI targets). Pass: every one ACKed, with targets nonempty; the **largest service gap** inside the body (TSC between the body markers and each ACK or tick) under a bound; BSP ticks inside the interval; the region all zero; the cursor and quota as before; an injected OOM halfway frees exactly what it took. Today: a single IF-off loop, so the gap is the whole body | **core memory** (pmap), not contained |
+| `SYS_WRITE` to the console (`serial.rs`'s `write_bytes`, 256-byte chunks) | Between chunks: each chunk's user copy is closed, its output written under SERIAL and the fb CONSOLE lock, and both released. The position in the user buffer is private | A 1 MiB write to the real console with the durable log sink off (so no sink I/O can park). A futex waiter is armed before it, with a deadline inside the write. Its lateness is measured on the **independent clock** (TSC through `refclock`), not on ticks, which stop with the defect. Pass: woken within the bound. Today: woken only after the write | contained (one body, the primitive already reviewed) |
+
+**Each with its own design read before any build** (the review found their r1 falsifiers incomplete). The falsifier
+each must carry:
+
+| Syscall | What its design must settle | Its falsifier (must fail on today's code) |
+|---|---|---|
+| `SYS_SPAWN` | today it is quiesced (`LocalShootdownQuiesce`) through the ELF build, so remote shootdowns already succeed by excluding it; windows need the quiesce narrowed to the page-table install (B5) | BSP tick and co-runner progress **inside the ELF-copy interval** (markers); readiness evidence during the copy; the child's image and zero tail byte-identical |
+| `SYS_TENSOR_CREATE`, `SYS_TENSOR_WRITE` | two legs: CREATE allocates, zeroes and copies; WRITE copies; both copy from user first (B4 per chunk) | each leg separately: valid mutable handles, actual bytes copied, body markers, a co-runner and the largest gap inside the copy, a data oracle and the partial-fault result |
+| `SYS_BUFFER_CREATE`, `SYS_GPU_COMPUTE_SUBMIT_BLUR` | a dedicated zero-fill boundary; the blur's CPU path and its driver-present fallback are separate, and the fallback holds `COMPUTE_IO_GATE` over its row loops today (CP-18: serialization must stay) | a zero-fill leg with valid dimensions; both blur paths with pixel equality against today's output; the gate's scope proven unchanged or redesigned |
+| `SYS_SEND` / `RECV`, `SYS_PIPE_WRITE` | the channel guard is held across the whole copy, so a per-page window breaks B1 even after the peer pmap guard drops; a per-call cap is the IPC owner's decision first; PIPE_WRITE is a separate staged design. Likely SMP-core (parked-peer ownership) | per path: a copy-interval co-runner test at the decided cap, with close, kill and partial-transfer behaviour proven after the scope change |
+| `SYS_MODEL_LOAD`'s build | the preloaded-model and IF-on I/O paths run before the build, so a whole-call check passes today | a non-preloaded model, a marker bracketing **only** the hash and copy, including one large single weight (the hash itself windowed inside, not only between tensors) |
+| `SYS_FB_PRESENT` | `ab8004061` is instrumentation, not windows: `present_serial` (a raw spin lock, migrated by §5.1) and the framebuffer closure are held over every row. A row-band window needs a new serialization design first | a large-damage blit, fixed against off, with pixel and epoch checks and a co-runner inside the blit |
+| `SYS_MOUNT`, `SYS_INSTALL_RUN` | separate volume-read and hash intervals; the installer takes a `SwitchMutex` around claim I/O, so every lock acquired inside a proposed stretch is audited, not just the entry locks | mount and install as separate legs, each with its own interval markers; the bundle hash bracketed alone |
+
+`SYS_INFER_RUN` and `SYS_GENERATE` already run their long parts IF-on.
+
+## 7. The falsifier contract every row meets (relay 910 item 6)
+
+- **Markers:** a body-start and a body-end marker in test builds; all evidence is taken inside that interval.
+- **Shootdowns:** spread across the body, counted against actual targeted IPIs and their ACKs, with the largest
+  service gap reported and bounded. Zero timeouts alone isn't the pass: an early window can ACK while a later
+  unchanged stretch still runs 60 ms.
+- **Independent clock:** deadlines and co-runner progress are judged on the TSC (`refclock`), never on ticks alone.
+- **Quiesced bodies** (spawn): the control can't time out, because readiness is withdrawn, so the discriminator is
+  tick progress and readiness inside the interval. No fabricated timeout.
+- **Short bodies** (under 50 ms on TCG): a test hook leaves a tick pending and asserts it is taken at a verified
+  window. Random arrival can miss a brief call.
+- **Zero skips** in every leg.
+- **Host KAT on the production bookkeeping** (not a model of it):
+  - nested acquisitions of each primitive;
+  - `try_lock` success and failure;
+  - an interrupt-handler acquisition attributed to the interrupted thread;
+  - the switch from A to B with A's release counted to A and nothing taken from B;
+  - the token consumed exactly once;
+  - underflow and overflow;
+  - a thread key reused after the thread exits.
+- **Guest tests** for what a host test can't reach:
+  - a timer switch inside a window;
+  - a kill while a thread is preempted in a window;
+  - a thread stolen to another CPU across a window;
+  - SIMD state across the new window path.
+
+## 8. The kill-switch, and what "off" equals (relay 910 item 7)
+
+The feature is `syscall-irq-windows`.
+- **Off:** `irq_window()` compiles to nothing. `with_irqs_on(f)` runs `f` once at the caller's IF, so it does **not**
+  turn interrupts on. The existing `with_interrupts_enabled` is unchanged in both builds. The caller's IF is restored
+  in every case, nested uses included.
+- **Each row's restructuring is behind the same feature.** MAP's reserve-then-batch loop has a `cfg` twin: the
+  current single-guard loop, verbatim, is the off build. So off runs today's body, not today's helper around a new
+  body.
+- **What off does not equal:** the held-lock count, and the migration of raw spin locks to counted ones, stay in
+  both builds. They are the primitive's own change, and its tests cover them. The control therefore shows the row's
+  behaviour with the windows and the restructuring off; it isn't binary-identical to main, and the PR says so. If a
+  row's restructuring can't sensibly be twinned, that row narrows the claim in its own design read.
+
+## 9. Prior art (principle only; nothing vendored), checked 2026-12-13
+
+| Source (pinned) | Licence | What it shows |
+|---|---|---|
+| Linux `09a36f3815fa2b8b490d085bd52abe1817fe9b25` (head 2026-12-13): `include/linux/entry-common.h` enables interrupts before syscall work; `kernel/sched/core.c`'s conditional scheduling checks the resched state and the IRQ state | GPL-2.0 (headers and entry), GPL-2.0-only (scheduler core) | syscalls run interrupts-on; long loops yield at points that are legal by the preemption count, which tracks preemption and interrupt context, **not** a count of mutexes held. Non-RT spin locks disable preemption while held |
+| FreeBSD `fc71b89d21ee2ef577faf1854315ed46e490c81a` (head 2026-12-13): `sys/sys/systm.h` and `kern_switch.c` (critical-section depth defers preemption), `kern_synch.c`'s `maybe_yield`, `amd64/exception.S` (interrupts on at syscall entry) | `kern_switch.c` BSD-2-Clause; `systm.h`, `kern_synch.c` BSD-3-Clause; `exception.S` a three-clause BSD header | a per-thread depth gates preemption (it is not disabling interrupts), and `maybe_yield` is a voluntary scheduling call, not a lock validator |
+
+Pins and licences are from relay 910's own check (Janus fetched the raw sources, 2026-12-13). I relied on them, not
+on memory, and copied nothing. The analogy is only that a depth gates a yield point; our count gates a window. Neither
+upstream is the model for A's lock classification, which §4 leaves to its own design.
+
+## 10. Pitfall classes (relay 910 item 8): introduced, relied on, or guarded
+
+| CP | Exposure here | Discriminator |
+|---|---|---|
+| CP-64 (long `IF=0` while shootdown-ready) | **guarded**, per row | §7's shootdown leg with the largest-gap bound |
+| CP-2, CP-37, CP-56 (a spin wait that needs this CPU's interrupt; a lock taken both preemptibly and at `IF=0`; IF discipline at one lock only) | **introduced** by any window, **guarded** by B1 and §5's complete count | the KAT's interrupt-handler attribution, and a guest test that forces a window holding a counted lock: debug asserts, release skips and counts (control: count disabled, which must deadlock or time out) |
+| CP-49 (SMAP across a switch), CP-99 (user copy fault recovery) | **introduced** by copy-loop windows, **guarded** by B4 | a guest test that unmaps the user source during the window between chunks: the copy reports the good prefix, no frame is reused under a pointer |
+| publication and refcount (B2) | **introduced**, **guarded** per site | MAP's sibling-reads-during-populate leg: never non-zero bytes |
+| invalidation order (B3) | **relied on**, unchanged | MAP's injected-OOM unwind leg |
+| CPU-local state across migration (B5) | **introduced**, **guarded** | the guest steal-across-a-window test |
+| the count's own bookkeeping (owner, token) | **introduced** | the host KAT (§7) |
+| CP-18 (single-in-flight device) | **relied on**, if the blur's gate scope changes | the blur's own design read |
+| SIMD state across the window path | **relied on** (timer stubs save it) | a guest test with live vector registers across `irq_window()` |
+| CP-95 (kill of a thread Ready in a syscall) | **relied on** | the existing kill control, plus §7's kill-in-window test |
+| CP-93 (the return decided at `IF=0`) | **relied on**: every window closes before `leave_syscall` | code reading at each site |
+| CP-16 (wake path with a foreign lock held) | N/A **only** where a site proves no foreign lock is live through the whole stretch and its wake path | per site |
+| CP-82 (a lazy-init `Once` waited on at `IF=0`) | **guarded**: an initializer holds the count (§5.1) | the KAT |
 
 ## 11. For the PM
 
-1. **Order.** First the primitive with the held-lock count and its KAT (one build, SMP-core, cross-family review).
-   Then the rows of §6, one build each, MAP_REGION first: it is in every sign-in and unlock, and it is the cleanest
-   lock-free loop.
-2. **The default flip (option A)** is recorded as the follow-up. I'd open it as its own OT row once the count has run
-   in debug builds through the gate, since that run is the audit A needs.
-3. **The channel copy cap** (§6, SEND/RECV/PIPE_WRITE) is a design question for the IPC owner. It's listed, but it
-   isn't decided here.
-4. **The exact IF=0 measurement** stays parked (relays 726, 737). The falsifiers here are per syscall and don't
-   depend on it.
-5. **Review:** the primitive build needs a cross-family lens (SMP core); each row is a contained change (Luna-class
-   per the routing table), except SPAWN, whose quiesce interplay makes it SMP-core too.
+1. **Build order.**
+   - The primitive first (§5), SMP-core, with a cross-family lens: the count, the migration of raw spin locks with
+     the lint, and the host KAT and guest tests of §7.
+   - Then MAP_REGION, in the core-memory review class.
+   - Then the console write, contained.
+   - Every other row of §6 gets its own design read first.
+2. **Option A** (interrupts on at entry) is its own OT row, with its own design and audit.
+3. **The channel copy cap** is the IPC owner's decision, before its row.
+4. **The exact IF=0 measurement** stays parked (relays 726, 737). §7's markers and gap bound are per row and don't
+   need it.
+
+## 12. Relay 910, item by item
+
+| Item | Verdict | Where answered |
+|---|---|---|
+| 1 | PASS | §2, with its qualifications: a window permits a switch, the BSP tick may be the LAPIC's, a killed thread is left to unwind, and `IrqSafeMutex` is an intended rule, not a guarantee |
+| 2 (resumable boundary; publication, invalidation, user access, CPU-local, kill) | FAIL → | §3, rules B1–B6 with the sequence each excludes; MAP's boundary in §6 |
+| 3 (every spin primitive; owner; exactly once; interrupts; the skip's meaning) | FAIL → | §5.1 (every primitive counted or forbidden by lint), §5.2, §5.3 |
+| 4 (the count is not A's audit) | FAIL → | §4: A as its own design, with what it needs |
+| 5 (a falsifier per row) | FAIL → | §6: two rows built with passed falsifiers, sharpened; the others with the falsifier each must carry, behind their own design reads |
+| 6 (the shared test is not enough) | FAIL → | §7 |
+| 7 (off ≠ today) | FAIL → | §8 |
+| 8 (introduced classes) | FAIL → | §10 |
+| 9 (licences and pins) | FAIL → | §9, with relay 910's pins and the corrected licences |
+| 10 (routing) | FAIL → | §6's review class column: MAP is core memory, and IPC is likely SMP-core; §11 |
