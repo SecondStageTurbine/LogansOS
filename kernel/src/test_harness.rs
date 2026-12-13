@@ -2744,14 +2744,18 @@ static FRAME_AUDIT_WAITED_PASSES: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(u64::MAX);
 
 /// `frame_audit_dirty_exit`, called just before the frame audit: record how
-/// many blocks neo-init left dirty, release the writeback hold, and return
-/// as soon as a virtio-blk request is in flight. The audit's read follows
-/// with nothing in between, so it meets that request's buffers.
+/// many blocks neo-init left dirty, hold virtio-blk's completions, release
+/// the writeback hold, and return once a request is in flight. With
+/// completions held that request **stays** in flight, on one CPU or
+/// several, so the audit's first read meets its buffers every time. The
+/// audit lets it go when it has seen it
+/// ([`frame_audit_dirty_exit_seen_busy`]).
 #[cfg(feature = "neo-test-frame-audit-dirty-exit")]
 pub fn frame_audit_dirty_exit_start_writeback() {
     use core::sync::atomic::Ordering;
     let dirty = crate::fs::debug_neofs_cache_stats().map_or(0, |stats| stats.dirty_blocks);
     FRAME_AUDIT_DIRTY_AT_EXIT.store(dirty, Ordering::Release);
+    crate::drivers::block::virtio_blk::debug_set_completion_hold(true);
     if crate::fs::debug_neofs_set_writeback_hold(false).is_err() {
         return;
     }
@@ -2768,6 +2772,15 @@ pub fn frame_audit_dirty_exit_start_writeback() {
         }
         crate::sched::yield_now();
     }
+}
+
+/// `frame_audit_dirty_exit`: the audit's first read found the block layer
+/// busy. Let the held request complete (the interrupt for it has been and
+/// gone, so its completion is taken here).
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+pub fn frame_audit_dirty_exit_seen_busy() {
+    crate::drivers::block::virtio_blk::debug_set_completion_hold(false);
+    crate::drivers::block::virtio_blk::handle_interrupt();
 }
 
 /// `frame_audit_dirty_exit`: the audit found the block layer idle after
@@ -6056,7 +6069,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         if in_flight == 0 {
             fail("reason=frame_audit_dirty_exit_no_request_in_flight");
         }
-        if passes == u64::MAX {
+        // `u64::MAX`: the audit never reported. 0: its first read was
+        // already quiet, so the wait was not exercised.
+        if passes == u64::MAX || passes == 0 {
             fail("reason=frame_audit_dirty_exit_audit_did_not_wait_for_the_block_layer");
         }
         serial_println!(

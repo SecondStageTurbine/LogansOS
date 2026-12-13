@@ -23,15 +23,27 @@ const PAGE_SIZE: usize = 4096;
 #[cfg(feature = "neo-test")]
 static LIVE_DMA_BUFFERS: AtomicUsize = AtomicUsize::new(0);
 
-/// Live buffers whose frames came from the frame allocator
+/// Frame-backed buffers: those whose frames came from the frame allocator
 /// (`alloc_zeroed`). A buffer in the connectivity or graphics arena holds
 /// no frame of the allocator's: its region is reserved for the kernel's
 /// lifetime.
+///
+/// Each frame-backed buffer gets a serial number, from 1. A **mark** is the
+/// serial of the newest one at some moment ([`debug_mark_frame_buffers`]).
+/// `FREED_SINCE_MARK` counts the frees of buffers allocated after the mark,
+/// so the buffers allocated after the mark and still live are
+/// `FRAME_BUFFER_SERIAL - FRAME_BUFFER_MARK - FREED_SINCE_MARK`. That is
+/// counted by identity, not as a total: a buffer from before the mark being
+/// freed while a new one is kept does not cancel out.
 #[cfg(feature = "neo-test")]
-static LIVE_FRAME_BUFFERS: AtomicUsize = AtomicUsize::new(0);
+static FRAME_BUFFER_SERIAL: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test")]
+static FRAME_BUFFER_MARK: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test")]
+static FREED_SINCE_MARK: AtomicU64 = AtomicU64::new(0);
 
 /// Allocations and frees of a buffer that have started, and those running
-/// now. Both rise before the buffer's frames or `LIVE_FRAME_BUFFERS`
+/// now. Both rise before the buffer's frames or the counters above
 /// change, so a reader that sees none running, and the same number started
 /// before and after its read, read while no buffer was changing
 /// ([`debug_frames_when_quiet`]).
@@ -96,6 +108,9 @@ pub struct DmaBuffer {
     /// and is informational only (the SpanTable owns the free-side truth);
     /// for `Buddy` buffers it is the rounded power-of-two the buddy freed.
     backing: Backing,
+    /// A frame-backed buffer's serial number (0 for an arena buffer).
+    #[cfg(feature = "neo-test")]
+    serial: u64,
 }
 
 // SAFETY: the buffer owns its physical frames until Drop. Shared access is
@@ -130,7 +145,7 @@ impl DmaBuffer {
         }
 
         #[cfg(feature = "neo-test")]
-        LIVE_FRAME_BUFFERS.fetch_add(1, Ordering::SeqCst);
+        let serial = FRAME_BUFFER_SERIAL.fetch_add(1, Ordering::SeqCst) + 1;
         #[cfg(feature = "neo-test")]
         LIVE_DMA_BUFFERS.fetch_add(1, Ordering::AcqRel);
 
@@ -140,6 +155,8 @@ impl DmaBuffer {
             len,
             allocated_pages,
             backing: Backing::Buddy,
+            #[cfg(feature = "neo-test")]
+            serial,
         }))
     }
 
@@ -173,6 +190,8 @@ impl DmaBuffer {
             len,
             allocated_pages: pages,
             backing: Backing::Connectivity,
+            #[cfg(feature = "neo-test")]
+            serial: 0,
         }))
     }
 
@@ -208,6 +227,8 @@ impl DmaBuffer {
             len,
             allocated_pages: pages,
             backing: Backing::Graphics,
+            #[cfg(feature = "neo-test")]
+            serial: 0,
         }))
     }
 
@@ -280,31 +301,56 @@ pub fn debug_live_buffers() -> usize {
     LIVE_DMA_BUFFERS.load(Ordering::Acquire)
 }
 
-/// Live buffers that hold frames of the frame allocator.
+/// Set the mark at the newest frame-backed buffer: from here on,
+/// [`debug_frames_when_quiet`] counts the buffers allocated after this
+/// moment. Returns once the mark was set while no buffer was changing.
 #[cfg(feature = "neo-test")]
-pub fn debug_live_frame_buffers() -> usize {
-    LIVE_FRAME_BUFFERS.load(Ordering::SeqCst)
+pub fn debug_mark_frame_buffers() {
+    loop {
+        let started = BUFFER_CHANGES_STARTED.load(Ordering::SeqCst);
+        if BUFFER_CHANGES_RUNNING.load(Ordering::SeqCst) == 0 {
+            FRAME_BUFFER_MARK.store(FRAME_BUFFER_SERIAL.load(Ordering::SeqCst), Ordering::SeqCst);
+            FREED_SINCE_MARK.store(0, Ordering::SeqCst);
+            if BUFFER_CHANGES_RUNNING.load(Ordering::SeqCst) == 0
+                && BUFFER_CHANGES_STARTED.load(Ordering::SeqCst) == started
+            {
+                return;
+            }
+        }
+        core::hint::spin_loop();
+    }
 }
 
-/// The frame count and the number of live buffers that hold frames of the
-/// frame allocator, read together while no such buffer was being allocated
-/// or freed. `None` when one was: read again.
+/// Frame-backed buffers allocated after the mark and still live. Exact
+/// only when no buffer is changing; [`debug_frames_when_quiet`] is the
+/// read that knows.
+#[cfg(feature = "neo-test")]
+pub fn debug_frame_buffers_since_mark() -> u64 {
+    FRAME_BUFFER_SERIAL
+        .load(Ordering::SeqCst)
+        .wrapping_sub(FRAME_BUFFER_MARK.load(Ordering::SeqCst))
+        .wrapping_sub(FREED_SINCE_MARK.load(Ordering::SeqCst))
+}
+
+/// The frame count, and the number of frame-backed buffers allocated after
+/// the mark that are still live, read together while no frame-backed buffer
+/// was being allocated or freed. `None` when one was: read again.
 ///
 /// A block request holds these buffers only while it is in flight (the
 /// caller's data buffer on every driver; virtio-blk's header and status
-/// too). So a caller that gets `Some` with the count it saw before the
-/// requests began has a frame count no request was part of.
+/// too). So a caller that gets `Some((frames, 0))` has a frame count that
+/// no buffer allocated since the mark is part of.
 #[cfg(feature = "neo-test")]
-pub fn debug_frames_when_quiet() -> Option<(u64, usize)> {
+pub fn debug_frames_when_quiet() -> Option<(u64, u64)> {
     let started = BUFFER_CHANGES_STARTED.load(Ordering::SeqCst);
     let running = BUFFER_CHANGES_RUNNING.load(Ordering::SeqCst);
-    let live = LIVE_FRAME_BUFFERS.load(Ordering::SeqCst);
+    let since_mark = debug_frame_buffers_since_mark();
     let frames = mm::frames_in_use();
     let quiet = running == 0
-        && LIVE_FRAME_BUFFERS.load(Ordering::SeqCst) == live
+        && debug_frame_buffers_since_mark() == since_mark
         && BUFFER_CHANGES_RUNNING.load(Ordering::SeqCst) == 0
         && BUFFER_CHANGES_STARTED.load(Ordering::SeqCst) == started;
-    quiet.then_some((frames, live))
+    quiet.then_some((frames, since_mark))
 }
 
 impl Drop for DmaBuffer {
@@ -332,7 +378,9 @@ impl Drop for DmaBuffer {
         #[cfg(feature = "neo-test")]
         let _change = BufferChange::begin();
         #[cfg(feature = "neo-test")]
-        LIVE_FRAME_BUFFERS.fetch_sub(1, Ordering::SeqCst);
+        if self.serial > FRAME_BUFFER_MARK.load(Ordering::SeqCst) {
+            FREED_SINCE_MARK.fetch_add(1, Ordering::SeqCst);
+        }
         let base = self.phys.as_u64();
         mm::with_frame_alloc(|fa| {
             for page in 0..self.allocated_pages {
