@@ -267,7 +267,14 @@ RUNNER_STATUS="${RUNNER_STATUS:-1}"
 STATUS_BRANCH="runner/status"; readonly STATUS_BRANCH
 STATUS_DIR="$STATE/status"; STATUS_QUEUE="$STATE/status-queue"
 # No git call to origin for status work may run longer than this many seconds.
+# A positive whole number of seconds, 300 at most; anything else (0 would mean "no
+# limit" to the timeout program) is the default.
 STATUS_TIMEOUT="${STATUS_TIMEOUT:-30}"
+case "$STATUS_TIMEOUT" in ""|*[!0-9]*|0*) STATUS_TIMEOUT=30 ;; esac
+[ "${#STATUS_TIMEOUT}" -le 3 ] && [ "$STATUS_TIMEOUT" -le 300 ] || STATUS_TIMEOUT=30
+# The bound needs the `timeout` program. Without it nothing here could stop a call to
+# origin that hangs, so status work is not done at all (status_probe says so, once).
+have_timeout() { command -v timeout >/dev/null 2>&1; }
 # The name this runner's liveness file gets: one of four fixed words, never ONLY's text.
 case "$ONLY" in codex|deepseek|qwen) STATUS_ENGINE="$ONLY" ;; "") STATUS_ENGINE=all ;; *) STATUS_ENGINE="" ;; esac
 MAX_INTERRUPTS="${MAX_INTERRUPTS:-10}"
@@ -281,14 +288,12 @@ status_git() {
     git -c user.name=relay-runner -c user.email=runner@invalid -c commit.gpgsign=false -C "$STATUS_DIR" "$@"
 }
 # The same, for a call that talks to origin: it is stopped after STATUS_TIMEOUT seconds.
+# Never called without the timeout program: it refuses instead of running unbounded.
 status_net() {
-  if command -v timeout >/dev/null 2>&1; then
-    env GIT_AUTHOR_NAME=relay-runner GIT_AUTHOR_EMAIL=runner@invalid \
-        GIT_COMMITTER_NAME=relay-runner GIT_COMMITTER_EMAIL=runner@invalid \
-      timeout "$STATUS_TIMEOUT" git -c user.name=relay-runner -c user.email=runner@invalid -c commit.gpgsign=false -C "$STATUS_DIR" "$@"
-  else
-    status_git "$@"
-  fi
+  have_timeout || return 1
+  env GIT_AUTHOR_NAME=relay-runner GIT_AUTHOR_EMAIL=runner@invalid \
+      GIT_COMMITTER_NAME=relay-runner GIT_COMMITTER_EMAIL=runner@invalid \
+    timeout "$STATUS_TIMEOUT" git -c user.name=relay-runner -c user.email=runner@invalid -c commit.gpgsign=false -C "$STATUS_DIR" "$@"
 }
 
 # status_mark ID STATE TRIES CLASS: queue a marker. Refuses a line that is not of the
@@ -349,6 +354,11 @@ status_alive() {
 status_probe() {
   STATUS_PUSH=0
   [ "$RUNNER_STATUS" = 1 ] || return 0
+  if ! have_timeout; then
+    log "status: there is no timeout program here, so a call to origin could not be stopped; no status work is done in this run, markers are kept in the local queue and relays run as before"
+    echo 0 > "$STATE/status-can-push"
+    return 0
+  fi
   if status_checkout && status_alive &&
      status_net push --dry-run -q origin "status:refs/heads/$STATUS_BRANCH" >/dev/null 2>&1; then
     STATUS_PUSH=1
@@ -455,9 +465,11 @@ return_target() {
 }
 
 # origin_git ARGS: a git call from the runner's clone to origin, bounded in time.
+# Without the timeout program it does not ask at all (relay_outcome does not call it
+# then).
 origin_git() {
-  if command -v timeout >/dev/null 2>&1; then timeout "$STATUS_TIMEOUT" git -C "$REPO" "$@"
-  else git -C "$REPO" "$@"; fi
+  have_timeout || return 1
+  timeout "$STATUS_TIMEOUT" git -C "$REPO" "$@"
 }
 
 # relay_outcome ID RC SECTION: how the run ended: `done <class>`, `failed <class>` or
@@ -469,12 +481,16 @@ origin_git() {
 #   pending  origin could not be asked. That is not "absent": the RETURN may have
 #            been pushed. The relay is not run again and no try is counted; the
 #            question is asked again next cycle (settle_pending).
-# Only a line that names no file and branch in the known form uses the old rule (exit
-# 0 and a hex string in the reply), and then the class is unverified-done.
+# Only a line that names no file and branch in the known form, or a box with no
+# timeout program, uses the old rule (exit 0 and a hex string in the reply), and then
+# the class is unverified-done.
 relay_outcome() {
   local id="$1" rc="$2" target path branch last="$STATE/relay-$1.last" named=0 seen
   if [ "$rc" -eq 0 ] && grep -qE '\b[0-9a-f]{7,40}\b' "$last" 2>/dev/null; then named=1; fi
   target=$(return_target "$3")
+  # With no timeout program origin is not asked (a call that hung could not be
+  # stopped), so the RETURN can not be checked: the old rule, marked unverified.
+  have_timeout || target=""
   if [ -n "$target" ]; then
     path=${target%%	*}; branch=${target#*	}
     if git check-ref-format --branch "$branch" >/dev/null 2>&1; then

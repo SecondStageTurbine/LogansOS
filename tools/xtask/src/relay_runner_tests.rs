@@ -1430,3 +1430,102 @@ fn the_return_must_be_a_file_and_an_unreachable_origin_is_not_absence() {
     assert!(script.contains("cat-file -t \"refs/relay-check/$id:$path\" 2>/dev/null)\" = blob"));
     let _ = fs::remove_dir_all(&b.root);
 }
+
+/// Relay 863, item 2. STATUS_TIMEOUT is a positive whole number of seconds,
+/// 300 at most; anything else is the default, 30. (0 means "no limit" to the
+/// timeout program.)
+#[cfg(unix)]
+#[test]
+fn the_status_timeout_is_a_bounded_whole_number() {
+    let b = Scratch::new("timeout-value", &["chad"]).with_runner_repo();
+    for (given, want) in [
+        ("0", "30"),
+        ("00", "30"),
+        ("007", "30"),
+        ("-1", "30"),
+        ("abc", "30"),
+        ("1.5", "30"),
+        ("301", "30"),
+        ("99999999999999999999", "30"),
+        ("", "30"),
+        ("1", "1"),
+        ("5", "5"),
+        ("300", "300"),
+    ] {
+        let (code, _) = b.sh(
+            &[("STATUS_TIMEOUT", given), ("WANT", want)],
+            "[ \"$STATUS_TIMEOUT\" = \"$WANT\" ]",
+        );
+        assert_eq!(code, 0, "STATUS_TIMEOUT=`{given}` should become {want}");
+    }
+    let (code, _) = b.sh(&[], "unset STATUS_TIMEOUT; [ 1 = 1 ]");
+    assert_eq!(code, 0);
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+/// Relay 863, item 2. On a box with no `timeout` program nothing could stop
+/// a call to origin that hangs, so no status work is done at all: one log
+/// line, no call to origin, markers queued, and a relay's RETURN is not
+/// looked for on origin (the old rule, marked unverified).
+#[cfg(unix)]
+#[test]
+fn without_a_timeout_program_no_status_work_is_done() {
+    let b = Scratch::new("no-timeout", &["chad"]).with_runner_repo();
+    // A git that would hang for a minute on any call to origin, and says so.
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    let slow = b.root.join("bin/git");
+    fs::write(
+        &slow,
+        format!(
+            "#!/usr/bin/env bash\nfor a in \"$@\"; do case \"$a\" in fetch|push|ls-remote) echo \"$a\" >> \"$BOX/origin-calls\"; sleep 60 ;; esac; done\nexec '{real}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    Command::new("chmod").arg("+x").arg(&slow).status().unwrap();
+    let section = "RETURN `Plans/RETURN-1.md` on `codex/review-chad`";
+    let (code, log) = b.sh(
+        &[],
+        &format!(
+            "have_timeout() {{ return 1; }}\n\
+             SECONDS=0\n\
+             status_probe; [ \"$STATUS_PUSH\" = 0 ] || exit 3\n\
+             status_mark 3 gave-up 3 unknown; status_push; status_probe; status_push\n\
+             status_net ls-remote origin && exit 4\n\
+             origin_git ls-remote origin && exit 5\n\
+             printf abc1234 > \"$STATE/relay-9.last\"\n\
+             [ \"$(relay_outcome 9 0 '{section}')\" = 'done unverified-done' ] || exit 6\n\
+             printf blocked > \"$STATE/relay-9.last\"\n\
+             [ \"$(relay_outcome 9 0 '{section}')\" = 'failed no-commit-in-reply' ] || exit 7\n\
+             [ \"$SECONDS\" -le 5 ] || exit 8"
+        ),
+    );
+    fs::remove_file(&slow).unwrap();
+    assert_eq!(code, 0, "{log}");
+    assert!(
+        !b.root.join("origin-calls").exists(),
+        "origin was called: {}",
+        fs::read_to_string(b.root.join("origin-calls")).unwrap_or_default()
+    );
+    assert_eq!(
+        log.matches("there is no timeout program here").count(),
+        2,
+        "one line per probe: {log}"
+    );
+    assert!(
+        b.state("status-queue/3").is_some(),
+        "the marker stays queued"
+    );
+    assert_eq!(b.state("status-can-push").as_deref(), Some("0"));
+    // The loop probes once per start, so the line is logged once per run.
+    let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
+    assert!(script.contains("    [ -e \"$STATE/status-can-push\" ] || status_probe\n"));
+    assert!(
+        !script.contains("else\n    status_git \"$@\""),
+        "an unbounded fallback is back"
+    );
+    let _ = fs::remove_dir_all(&b.root);
+}
