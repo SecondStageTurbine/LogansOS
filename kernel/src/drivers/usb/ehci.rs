@@ -391,6 +391,7 @@ pub fn init() {
     // I-14: read the machine-wide isolation state before any controller
     // gets bus mastering (review 508 on #168).
     let state = crate::drivers::dma_isolation::state();
+    #[cfg(not(feature = "vtd"))]
     if let Err(why) = logic::isolation_verdict(state) {
         crate::serial_println!(
             "ehci: {} controller(s) found - not driven: {}",
@@ -399,6 +400,33 @@ pub fn init() {
         );
         REFUSED.store(found.len(), Ordering::SeqCst);
         return;
+    }
+    // OT-132 §4.1 (relay 760 F6): on a boot where VT-d is being enabled,
+    // EHCI is never driven, on any policy branch; `iommu::withhold_ehci`
+    // cleared its bus mastering before VT-d's first write and blocked it
+    // after. Otherwise the §6 table decides (arena-only runs E1's path).
+    #[cfg(feature = "vtd")]
+    {
+        if crate::drivers::iommu::ehci_withheld() {
+            crate::serial_println!(
+                "ehci: {} controller(s) not driven: VT-d is enabled on this boot (design §4.1)",
+                found.len()
+            );
+            REFUSED.store(found.len(), Ordering::SeqCst);
+            return;
+        }
+        use crate::drivers::vtd_policy_logic::{Action, Class, action};
+        let a = action(state, Class::UsbBound);
+        if a != Action::ArenaOnly {
+            crate::serial_println!(
+                "ehci: {} controller(s) found - not driven: {} (isolation={})",
+                found.len(),
+                a.line(),
+                state.name()
+            );
+            REFUSED.store(found.len(), Ordering::SeqCst);
+            return;
+        }
     }
     crate::serial_println!(
         "ehci: isolation={} - DMA in the fenced arena only",
@@ -421,8 +449,34 @@ pub fn init() {
     }
 }
 
+/// Controllers that reached the fence and passed it (the `usb_ehci_vtd`
+/// scenario).
+#[cfg(feature = "neo-test")]
+static FENCED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// See [`FENCED`].
+#[cfg(feature = "neo-test")]
+pub fn fenced() -> usize {
+    FENCED.load(Ordering::SeqCst)
+}
+
 /// Controllers found but refused by the isolation state.
 static REFUSED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The (c2) poke (`usb_ehci_vtd`): point controller `ctrl`'s async schedule at
+/// `phys`, a page outside the arena, so its next fetch is DMA the fence must
+/// fault. The async schedule is paused (and confirmed off) around the write.
+#[cfg(feature = "neo-test")]
+pub fn point_async_at(ctrl: usize, phys: u64) -> bool {
+    let op = CONTROLLERS.lock()[ctrl].op;
+    let _cmd = CMD_LOCK.lock();
+    let mut regs = Mmio(op);
+    if !logic::pause(&mut regs, logic::Schedule::Async) {
+        return false;
+    }
+    mmio_write32(op, logic::OP_ASYNCLISTADDR, phys as u32);
+    logic::resume(&mut regs, logic::Schedule::Async)
+}
 
 /// Controllers the isolation state refused (the `usb_ehci_iommu` scenario).
 #[cfg(feature = "neo-test")]
@@ -437,6 +491,9 @@ pub fn controllers() -> usize {
     (0..n).filter(|&i| !DEAD[i].load(Ordering::SeqCst)).count()
 }
 
+/// Bring one controller up (E1's path: no IOMMU, or one we don't drive; bus
+/// mastering first). Under `vtd` it is reached only on a boot where VT-d is
+/// not being enabled (design §4.1, relay 760 F6).
 fn bring_up(dev: PciDeviceId, arena_base: u64, arena_len: u64) -> Result<usize, &'static str> {
     let (bus, device, function) = dev.bdf();
     let base = pci::map_bar_region(dev, 0, 0, BAR_WINDOW).ok_or("bar0 map failed")?;

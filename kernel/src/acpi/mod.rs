@@ -25,6 +25,11 @@ pub mod dmar;
 
 #[path = "dmar_logic.rs"]
 pub mod dmar_logic;
+/// OT-132: DMAR scopes, segments, RMRR ranges and the preflight (pure).
+/// The VT-d init consumes it with the rest of the OT-132 kernel side.
+#[cfg(feature = "vtd")]
+#[allow(dead_code)]
+pub mod dmar_scope_logic;
 
 /// CP-69: the FADT PM timer and HPET locations (`lapic-timer` calibration).
 #[cfg(feature = "lapic-timer")]
@@ -337,6 +342,12 @@ pub fn iommu_tables(rsdp_phys: u64) -> Option<crate::drivers::dma_isolation_logi
         }
         // SAFETY: as above, for the length its header declares (at most 1 MiB).
         let intact = checksum_ok(unsafe { phys_slice(phys, len) });
+        // OT-132 gate seam: the DMAR reads as damaged (a bad checksum).
+        #[cfg(any(
+            feature = "neo-test-vtd-unreadable-active-storage",
+            feature = "neo-test-vtd-unreadable-units-off"
+        ))]
+        let intact = intact && &signature != b"DMAR";
         Child { signature, intact }
     });
     tables_from(children)

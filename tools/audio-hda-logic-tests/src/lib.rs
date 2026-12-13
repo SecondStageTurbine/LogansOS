@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Host tests for the HD Audio driver logic
 //! (`kernel/src/drivers/audio/hda_logic.rs`) and the audio admission decision
-//! (`kernel/src/drivers/audio/admit_logic.rs`).
+//! (`kernel/src/drivers/audio/admit_logic.rs`), with the DMAR parser it
+//! reads scopes through (`kernel/src/acpi/dmar_logic.rs`).
 //!
 //! The byte fixtures are laid out by hand. Their source is the Intel High
 //! Definition Audio specification rev. 1.0a as banked in
@@ -27,6 +28,15 @@ mod hda_logic;
 #[allow(dead_code)]
 #[path = "../../../kernel/src/drivers/audio/admit_logic.rs"]
 mod audio_admit_logic;
+
+// The admission decision reads device scopes with the kernel's shared DMAR
+// parser, by its kernel path (`crate::acpi::dmar_logic`).
+#[allow(dead_code)]
+#[path = "../../../kernel/src/acpi/dmar_logic.rs"]
+pub(crate) mod dmar_logic;
+mod acpi {
+    pub(crate) use super::dmar_logic;
+}
 
 #[cfg(test)]
 mod model;

@@ -391,6 +391,9 @@ xsave-fpu = []
 # OFF (the default), the ACPI/DMAR parse and the `iommu` driver are not compiled
 # at all — the kernel is bit-for-bit pre-VT-d (the Rule-1 kill-switch, ISC-6).
 vtd = []
+# Relay 707 F11: honour the `vtd=preflight` / `vtd=off` boot-entry tokens.
+# Only `iso --vtd-menu` (the Zenbook run image) builds it in.
+vtd-boot-menu = ["vtd"]
 # Phase 7.5 BUILD-W0/W1: the MT7601U WiFi arc. W0 = the host-tier WPA2/3
 # supplicant crypto library (PBKDF2/PRF/PTK-GTK, EAPOL-Key MIC, AES-CCMP,
 # PMKID, SAE). OFF by default ⇒ the crypto deps aren't pulled and the kernel is
@@ -2547,6 +2550,59 @@ neo-test-dma-isolation-ivrs = ["neo-test", "dma-isolation", "fb-progress-console
 # IOMMU this kernel doesn't drive (QEMU's intel-iommu, vtd not built) runs in
 # the fenced arena under the plain notice.
 neo-test-usb-ehci-iommu = ["neo-test", "usb-ehci"]
+# OT-132 §4.1 (relay 760 F6; it retires OT-123 E11's deferred bind behind
+# VT-d): EHCI and its UHCI companions on a machine whose IOMMU we drive are
+# never driven; bus mastering off before VT-d, the blocked domain after it.
+neo-test-usb-ehci-vtd = ["neo-test", "usb-storage", "usb-ehci", "vtd"]
+# Relay 724 F6: five EHCIs (one past the driver's cap), bus mastering on:
+# every one quiesced (bus mastering off, halted) before VT-d, the fifth
+# blocked after it.
+neo-test-usb-ehci-vtd-five = ["neo-test", "usb-ehci", "vtd"]
+# Relay 760 F6: VT-d attempted but not driven (the not-driven seam): EHCI
+# is still never driven, bus mastering stays 0.
+neo-test-usb-ehci-vtd-fallback = ["neo-test", "usb-ehci", "vtd", "dma-isolation"]
+# Relay 760 F6: an EHCI on a vtd kernel without the EHCI driver: bus
+# mastering cleared before VT-d and blocked after, all the same.
+neo-test-vtd-ehci-no-driver = ["neo-test", "vtd", "dma-isolation", "usb-host"]
+# OT-132: the xHCI behind an IOMMU we drive: quiesced before VT-d, fenced at
+# bind, a stick read through it; an out-of-arena DMA from it faults.
+neo-test-vtd-usb-fence = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+# OT-132 §10: the VT-d-in-images gate cells (design note §10).
+neo-test-vtd-invalidate-timeout = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-invalidate-timeout-qi = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-not-driven = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+neo-test-vtd-remap-failed = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+neo-test-vtd-unreadable-active-storage = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-unreadable-units-off = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-quiesce-fail-bme = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+neo-test-vtd-quiesce-fail-bar = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+neo-test-vtd-unbound-usb-blocked = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+neo-test-vtd-late-repoint = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-late-repoint-product = ["neo-test", "vtd", "dma-isolation"]
+# Relay 706: F1 (a failed fence never falls back to arena-only), F2 (vtd=off
+# proves firmware translation off), F3 (an unparsable DMAR refuses).
+neo-test-vtd-rtl8125-fence-fail = ["neo-test", "rtl8125", "vtd", "dma-isolation"]
+neo-test-vtd-off-firmware-te = ["neo-test", "vtd", "dma-isolation"]
+neo-test-vtd-dmar-unparsable = ["neo-test", "vtd", "dma-isolation"]
+# Relay 706 F4: a function no unit covers can't be fenced.
+neo-test-vtd-uncovered = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+# Relay 706 F8: the chosen xHCI fails after its grant; the cleanup runs.
+neo-test-vtd-xhci-bind-fail = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+# Relay 724 F8: the bind fails with the controller running; the guard
+# halts it (readable HCH), clears bus mastering and blocks it.
+neo-test-vtd-xhci-bind-fail-running = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+# Relay 724 F8: the arena is unavailable before the bind; the guard,
+# armed first, still blocks the chosen controller.
+neo-test-vtd-xhci-arena-fail = ["neo-test", "usb-storage", "vtd", "dma-isolation"]
+# Relay 707 F12: no framebuffer response: VT-d isn't enabled over it.
+neo-test-vtd-fb-unknown = ["neo-test", "vtd", "dma-isolation"]
+# Relay 725 N1: a class the table doesn't name (QEMU pci-serial, 0x0700)
+# has bus mastering cleared by the refusal sweep.
+neo-test-vtd-sweep-unnamed = ["neo-test", "vtd", "dma-isolation"]
+# Relay 724 (a)/725 N4: virtio-accel on a refusing state (the DMAR parse
+# is forced to fail): seen, refused, no queue, bus mastering 0.
+neo-test-vtd-virtio-accel-refused = ["neo-test", "vtd", "dma-isolation", "virtio-accel"]
+neo-test-vtd-stale-iotlb = ["neo-test", "vtd", "dma-isolation"]
 # OT-90 P2: power-off and restart scenarios. xtask judges them by QEMU's own
 # report of why it stopped (QMP SHUTDOWN/RESET reasons), not by debug-exit.
 neo-test-ot90-s5-exits-qemu = ["neo-test", "power-control"]

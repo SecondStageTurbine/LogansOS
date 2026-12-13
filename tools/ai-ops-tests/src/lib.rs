@@ -10714,6 +10714,320 @@ mod tests {
         assert_eq!(dmar::rmrr_segment(rmrr), Some(0));
     }
 
+    /// DMAR RMRR device scopes (trap E12) byte oracle. Hand-laid from the VT-d
+    /// spec's RMRR (§8.4) and device-scope (§8.3.1) layouts, cross-checked
+    /// against ACPICA `actbl1.h` (`ACPI_DMAR_DEVICE_SCOPE`: type, length,
+    /// flags, reserved, enumeration id, start bus; then `(device, function)`
+    /// pairs). One RMRR, `[0x7b80_0000, 0x7b9f_ffff]`, scoped to two
+    /// requesters: the EHCI at 00:1d.0 (one hop) and an endpoint behind the
+    /// root port 00:1c.0, whose secondary bus is 2 (two hops: 02:00.0).
+    /// Total length 90 bytes.
+    #[test]
+    fn dmar_rmrr_device_scope_byte_oracle() {
+        use super::dmar_logic as dmar;
+
+        #[rustfmt::skip]
+        const DMAR: [u8; 90] = [
+            // ── SDT header (36 bytes) ───────────────────────────────────────
+            b'D', b'M', b'A', b'R',          // signature
+            0x5a, 0x00, 0x00, 0x00,          // length = 90
+            0x01,                            // revision
+            0x00,                            // checksum (not checked here)
+            b'N', b'E', b'O', b'P', b'L', 0, // oem_id[6]
+            b'R', b'M', b'R', b'R', b'S', b'C', b'O', b'P', // oem_table_id[8]
+            0x01, 0x00, 0x00, 0x00,          // oem_revision
+            b'N', b'E', b'O', 0x00,          // creator_id
+            0x01, 0x00, 0x00, 0x00,          // creator_revision
+            // ── DMAR fixed fields (offset 36) ───────────────────────────────
+            0x26,                            // Host Address Width = 38 (39-bit)
+            0x00,                            // Flags
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,    // reserved[10]
+            // ── RMRR (offset 48, length 42 = 24 + 8 + 10) ───────────────────
+            0x01, 0x00,                      // type = 1 (RMRR)
+            0x2a, 0x00,                      // length = 42
+            0x00, 0x00,                      // reserved
+            0x00, 0x00,                      // segment = 0
+            0x00, 0x00, 0x80, 0x7b, 0x00, 0x00, 0x00, 0x00, // base  = 0x7b80_0000
+            0xff, 0xff, 0x9f, 0x7b, 0x00, 0x00, 0x00, 0x00, // limit = 0x7b9f_ffff
+            // scope 1: endpoint, length 8, flags 0, reserved 0, enum 0,
+            // start bus 0, path (0x1d, 0)  => 00:1d.0, sid 0x00e8
+            0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x1d, 0x00,
+            // scope 2: endpoint, length 10, start bus 0,
+            // path (0x1c, 0) (0x00, 0)  => behind 00:1c.0, then 00.0
+            0x01, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00,
+        ];
+
+        let structs: Vec<_> = dmar::DmarStructs::new(&DMAR).collect();
+        assert_eq!(structs.len(), 1);
+        let rmrr = &structs[0];
+        assert_eq!(rmrr.kind, dmar::DMAR_TYPE_RMRR);
+        assert_eq!(
+            dmar::rmrr_base_limit(rmrr),
+            Some((0x7b80_0000, 0x7b9f_ffff))
+        );
+
+        let scopes: Vec<_> = dmar::device_scopes(rmrr).collect();
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes[0].entry_type, dmar::DMAR_SCOPE_ENDPOINT);
+        assert_eq!(scopes[0].start_bus, 0);
+        assert_eq!(scopes[0].hops().collect::<Vec<_>>(), vec![(0x1d, 0)]);
+        assert_eq!(
+            scopes[1].hops().collect::<Vec<_>>(),
+            vec![(0x1c, 0), (0, 0)]
+        );
+
+        // The bridge at 00:1c.0 has secondary bus 2; nothing else is a bridge.
+        let secondary = |bus: u8, dev: u8, func: u8| match (bus, dev, func) {
+            (0, 0x1c, 0) => Some(2),
+            _ => None,
+        };
+        // 00:1d.0 = 0x00e8 (0x1d << 3).
+        assert_eq!(dmar::scope_source_id(&scopes[0], secondary), Some(0x00e8));
+        // 02:00.0 = 0x0200.
+        assert_eq!(dmar::scope_source_id(&scopes[1], secondary), Some(0x0200));
+        // A bridge whose secondary bus can't be read names no requester.
+        assert_eq!(dmar::scope_source_id(&scopes[1], |_, _, _| None), None);
+
+        // The DRHD scope parse in the older fixture is unchanged: a DRHD's
+        // scopes start at 16, an RMRR's at 24.
+        assert_eq!(dmar::DRHD_SCOPES_OFFSET, 16);
+        assert_eq!(dmar::RMRR_SCOPES_OFFSET, 24);
+    }
+
+    /// Device-scope parse totality: an odd path, a scope shorter than its
+    /// header plus one hop, a scope overrunning its structure, and a non-PCI
+    /// scope all end the walk or name nothing, without panicking.
+    #[test]
+    fn dmar_device_scope_parse_is_total() {
+        use super::dmar_logic as dmar;
+        let rmrr_with = |scope: &[u8]| {
+            let mut b = vec![0x01, 0x00, 0, 0, 0, 0, 0, 0];
+            b.extend_from_slice(&[0u8; 16]); // base, limit
+            b.extend_from_slice(scope);
+            let len = b.len() as u16;
+            b[2..4].copy_from_slice(&len.to_le_bytes());
+            b
+        };
+        // Odd path length (7 bytes: header + 1).
+        let b = rmrr_with(&[0x01, 0x07, 0, 0, 0, 0, 0x1d]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        assert_eq!(dmar::device_scopes(&s).count(), 0);
+        // No hop at all (length 6).
+        let b = rmrr_with(&[0x01, 0x06, 0, 0, 0, 0]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        assert_eq!(dmar::device_scopes(&s).count(), 0);
+        // Length claims past the structure.
+        let b = rmrr_with(&[0x01, 0x0a, 0, 0, 0, 0, 0x1d, 0]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        assert_eq!(dmar::device_scopes(&s).count(), 0);
+        // An IOAPIC scope (type 3) parses but names no PCI requester.
+        let b = rmrr_with(&[0x03, 0x08, 0, 0, 0, 0, 0x1d, 0]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        let scopes: Vec<_> = dmar::device_scopes(&s).collect();
+        assert_eq!(scopes.len(), 1);
+        assert_eq!(dmar::scope_source_id(&scopes[0], |_, _, _| Some(1)), None);
+        // A device number past 31 names nothing.
+        let b = rmrr_with(&[0x01, 0x08, 0, 0, 0, 0, 0x20, 0]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        let scopes: Vec<_> = dmar::device_scopes(&s).collect();
+        assert_eq!(dmar::scope_source_id(&scopes[0], |_, _, _| None), None);
+
+        // `malformed` tells a list cut short from one that ended: a good scope
+        // then a bad one yields the good one and reports the break; a list
+        // that ends cleanly (or is empty, or has no scopes at all) does not.
+        let mut b = rmrr_with(&[0x01, 0x08, 0, 0, 0, 0, 0x1d, 0]);
+        b.extend_from_slice(&[0x01, 0x07, 0, 0, 0, 0, 0x1a]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        let mut it = dmar::device_scopes(&s);
+        assert_eq!(it.by_ref().count(), 1);
+        assert!(it.malformed());
+        // One stray byte after a good scope: too short for a scope header.
+        let mut b = rmrr_with(&[0x01, 0x08, 0, 0, 0, 0, 0x1d, 0]);
+        b.push(0x01);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        let mut it = dmar::device_scopes(&s);
+        assert_eq!(it.by_ref().count(), 1);
+        assert!(it.malformed());
+        let b = rmrr_with(&[0x01, 0x08, 0, 0, 0, 0, 0x1d, 0]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        let mut it = dmar::device_scopes(&s);
+        assert_eq!(it.by_ref().count(), 1);
+        assert!(!it.malformed());
+        let b = rmrr_with(&[]);
+        let s = dmar::RemapStruct {
+            kind: dmar::DMAR_TYPE_RMRR,
+            bytes: &b,
+        };
+        let mut it = dmar::device_scopes(&s);
+        assert_eq!(it.by_ref().count(), 0);
+        assert!(!it.malformed());
+    }
+
+    /// The shared scope rule (trap E12 and the audio admission): whether an
+    /// RMRR's scopes name a requester, failing closed on what can't be
+    /// resolved. The requester is the EHCI at 00:1d.0, source-id 0x00e8.
+    /// Scope bytes are laid out by hand as in the test above (ACPICA
+    /// `ACPI_DMAR_DEVICE_SCOPE`: type, length, flags, reserved, enumeration
+    /// id, start bus, then (device, function) pairs).
+    #[test]
+    fn dmar_scope_match_fails_closed() {
+        use super::dmar_logic as dmar;
+        use dmar::ScopeMatch;
+        const EHCI: u16 = 0x00e8;
+        let rmrr_with = |scopes: &[&[u8]]| -> Vec<u8> {
+            let mut b = vec![0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+            b.extend_from_slice(&[0u8; 16]); // base, limit
+            for sc in scopes {
+                b.extend_from_slice(sc);
+            }
+            let len = b.len() as u16;
+            b[2..4].copy_from_slice(&len.to_le_bytes());
+            b
+        };
+        let ehci: &[u8] = &[0x01, 0x08, 0, 0, 0, 0x00, 0x1d, 0x00];
+        let igd: &[u8] = &[0x01, 0x08, 0, 0, 0, 0x00, 0x02, 0x00];
+        let ioapic: &[u8] = &[0x03, 0x08, 0, 0, 2, 0xf0, 0x1f, 0x07];
+        let bad: &[u8] = &[0x01, 0x07, 0, 0, 0, 0x00, 0x1d];
+        let check = |b: &[u8], secondary: &dyn Fn(u8, u8, u8) -> Option<u8>| {
+            let s = dmar::RemapStruct {
+                kind: dmar::DMAR_TYPE_RMRR,
+                bytes: b,
+            };
+            let mut it = dmar::device_scopes(&s);
+            dmar::scope_match(it.by_ref(), EHCI, secondary).cut_short(it.malformed())
+        };
+        let none = |_: u8, _: u8, _: u8| None;
+
+        assert_eq!(check(&rmrr_with(&[ehci]), &none), ScopeMatch::Names);
+        assert_eq!(check(&rmrr_with(&[ioapic, igd]), &none), ScopeMatch::Absent);
+        assert_eq!(check(&rmrr_with(&[]), &none), ScopeMatch::Absent);
+        // Cut short before the EHCI's entry: the parser never sees it, so the
+        // RMRR might be reserved for the EHCI.
+        assert_eq!(
+            check(&rmrr_with(&[igd, bad, ehci]), &none),
+            ScopeMatch::Unresolved
+        );
+        let mut cut = rmrr_with(&[igd, ehci]);
+        cut.truncate(cut.len() - 1);
+        assert_eq!(check(&cut, &none), ScopeMatch::Unresolved);
+        // Named before the break: it names the EHCI either way.
+        assert_eq!(check(&rmrr_with(&[ehci, bad]), &none), ScopeMatch::Names);
+        // A two-hop path through the root port at 00:1c.0 to bus 2's 00.0.
+        let deep: &[u8] = &[0x01, 0x0a, 0, 0, 0, 0x00, 0x1c, 0x00, 0x00, 0x00];
+        assert_eq!(check(&rmrr_with(&[deep]), &none), ScopeMatch::Unresolved);
+        assert_eq!(
+            check(&rmrr_with(&[deep]), &|_, _, _| Some(2)),
+            ScopeMatch::Absent
+        );
+        // The same path resolved onto bus 0, device 0x1d: the EHCI.
+        let deep_ehci: &[u8] = &[0x01, 0x0a, 0, 0, 0, 0x00, 0x1c, 0x00, 0x1d, 0x00];
+        assert_eq!(
+            check(&rmrr_with(&[deep_ehci]), &|_, _, _| Some(0)),
+            ScopeMatch::Names
+        );
+        // A bridge scope covers its sub-hierarchy, which isn't walked here.
+        let bridge: &[u8] = &[0x02, 0x08, 0, 0, 0, 0x00, 0x1c, 0x00];
+        assert_eq!(check(&rmrr_with(&[bridge]), &none), ScopeMatch::Unresolved);
+        // An endpoint with a device past 31 can't be resolved.
+        let wide: &[u8] = &[0x01, 0x08, 0, 0, 0, 0x00, 0x20, 0x00];
+        assert_eq!(check(&rmrr_with(&[wide]), &none), ScopeMatch::Unresolved);
+    }
+
+    /// The bus resolver reads the bus registers only on a PCI-to-PCI bridge
+    /// (relay 665). Config dwords are laid out by hand from Linux v6.12's
+    /// `pci_regs.h` (vendor 0x00, class 0x08 bits 31:16, header type 0x0C bits
+    /// 22:16, primary/secondary/subordinate 0x18 bytes 0..2; on a type-0
+    /// header 0x18 is BAR4) and `pci_ids.h` (`PCI_CLASS_BRIDGE_PCI` 0x0604).
+    #[test]
+    fn dmar_scope_resolver_requires_a_pci_bridge() {
+        use super::dmar_logic as dmar;
+        use dmar::ScopeMatch;
+        // (bus, device, function) -> config dwords at 0x00, 0x08, 0x0C, 0x18.
+        let config = |bus: u8, device: u8, function: u8, offset: u8| -> u32 {
+            let f = match (bus, device, function) {
+                // EHCI 00:1d.0, type 0: BAR4 at 0x18 = 0x0000_0500 (byte 1 = 5).
+                (0, 0x1d, 0) => [0x1234_8086, 0x0c03_2000, 0x0000_0000, 0x0000_0500],
+                // Root port 00:1c.0: type 1 (with the multi-function bit),
+                // class 0x0604, primary 0, secondary 2, subordinate 2.
+                (0, 0x1c, 0) => [0x5678_8086, 0x0604_0000, 0x0081_0000, 0x0002_0200],
+                // Root port 00:1c.1: a bridge firmware left unconfigured.
+                (0, 0x1c, 1) => [0x5679_8086, 0x0604_0000, 0x0001_0000, 0x0000_0000],
+                // 00:1e.0: header type 1 but class 0x0c03, not a bridge.
+                (0, 0x1e, 0) => [0x9abc_8086, 0x0c03_2000, 0x0001_0000, 0x0003_0300],
+                _ => return 0xffff_ffff,
+            };
+            match offset {
+                0x00 => f[0],
+                0x08 => f[1],
+                0x0c => f[2],
+                0x18 => f[3],
+                _ => 0,
+            }
+        };
+        let resolve =
+            |b: u8, d: u8, fu: u8| dmar::pci_bridge_secondary_bus(|o| config(b, d, fu, o));
+        assert_eq!(resolve(0, 0x1c, 0), Some(2));
+        assert_eq!(resolve(0, 0x1d, 0), None, "a type-0 endpoint: 0x18 is BAR4");
+        assert_eq!(resolve(0, 0x1c, 1), None, "secondary bus 0: unconfigured");
+        assert_eq!(
+            resolve(0, 0x1e, 0),
+            None,
+            "header type 1 but not class 0x0604"
+        );
+        assert_eq!(resolve(0, 0x03, 0), None, "absent");
+
+        let rmrr_with = |scope: &[u8]| -> Vec<u8> {
+            let mut b = vec![0x01, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+            b.extend_from_slice(&[0u8; 16]);
+            b.extend_from_slice(scope);
+            let len = b.len() as u16;
+            b[2..4].copy_from_slice(&len.to_le_bytes());
+            b
+        };
+        let check = |b: &[u8], sid: u16| {
+            let s = dmar::RemapStruct {
+                kind: dmar::DMAR_TYPE_RMRR,
+                bytes: b,
+            };
+            let mut it = dmar::device_scopes(&s);
+            dmar::scope_match(it.by_ref(), sid, resolve).cut_short(it.malformed())
+        };
+        // Two hops through the EHCI endpoint 00:1d.0, then device 2.0. Reading
+        // 0x18 there would give "bus 5" and the scope would name 05:02.0;
+        // it isn't a bridge, so the scope can't be resolved.
+        let through_endpoint = rmrr_with(&[0x01, 0x0a, 0, 0, 0, 0x00, 0x1d, 0x00, 0x02, 0x00]);
+        assert_eq!(check(&through_endpoint, 0x00e8), ScopeMatch::Unresolved);
+        assert_eq!(check(&through_endpoint, 0x0510), ScopeMatch::Unresolved);
+        // Through the real root port to 02:00.0: resolves.
+        let through_port = rmrr_with(&[0x01, 0x0a, 0, 0, 0, 0x00, 0x1c, 0x00, 0x00, 0x00]);
+        assert_eq!(check(&through_port, 0x0200), ScopeMatch::Names);
+        assert_eq!(check(&through_port, 0x00e8), ScopeMatch::Absent);
+    }
+
     /// DMAR parse totality (I-14(b) at the parse layer): a truncated buffer and a
     /// malformed zero-length structure must terminate safely, never panic/loop.
     #[test]

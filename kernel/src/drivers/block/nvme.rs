@@ -239,6 +239,11 @@ pub fn probe_pci(dev: Device) -> Result<(), ProbeError> {
         .submit(mmio, &mut cmd)
         .map_err(|_| ProbeError::QueueCreate)?;
 
+    #[cfg(feature = "neo-test-vtd-stale-iotlb")]
+    IO_SQ_PHYS.store(
+        io_sq.physical_addr().as_u64(),
+        core::sync::atomic::Ordering::Release,
+    );
     let mut cmd = NvmeCommand::new(ADMIN_CREATE_IO_SQ, 0);
     cmd.set_prp1(io_sq.physical_addr().as_u64());
     cmd.set_cdw10(((IO_QUEUE_DEPTH as u32 - 1) << 16) | IO_QUEUE_ID as u32);
@@ -1112,3 +1117,8 @@ unsafe fn mmio_write64(base: VirtAddr, offset: usize, value: u64) {
         write_volatile((base.as_u64() as usize + offset) as *mut u64, value.to_le());
     }
 }
+
+/// Gate read-back (OT-132 `vtd_stale_iotlb`): the I/O submission queue's
+/// physical address, a page the controller reads on every command.
+#[cfg(feature = "neo-test-vtd-stale-iotlb")]
+pub static IO_SQ_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);

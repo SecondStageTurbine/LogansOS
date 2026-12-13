@@ -8971,6 +8971,216 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-132 §4.1 (relay 760 F6): EHCI and its companions behind an IOMMU
+    // this kernel drives are never driven: bus mastering off before VT-d,
+    // blocked after. (OT-123 E11's deferred bind and its _nofence negative
+    // control are retired with it.)
+    TestScenario {
+        name: "usb_ehci_vtd",
+        feature: "neo-test-usb-ehci-vtd",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "usb_ehci_vtd_five",
+        feature: "neo-test-usb-ehci-vtd-five",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "usb_ehci_vtd_fallback",
+        feature: "neo-test-usb-ehci-vtd-fallback",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_ehci_no_driver",
+        feature: "neo-test-vtd-ehci-no-driver",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-132: the xHCI behind an IOMMU we drive: quiesced before VT-d,
+    // fenced at bind, a stick read through it; then an out-of-arena DMA from
+    // it (its event-ring segment table, which QEMU reads at once) must fault.
+    TestScenario {
+        name: "vtd_usb_fence",
+        feature: "neo-test-vtd-usb-fence",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-132 §10, the rest of the VT-d-in-images cells: injected
+    // invalidation failures (register and queued), an abort before TE, a unit
+    // left translating, a damaged DMAR (with and without firmware translation
+    // on), a failed USB quiesce (Q4, Q1), an unbound xHCI blocked, a late
+    // re-point refused, and a primed IOTLB entry that must not outlive a
+    // re-point.
+    TestScenario {
+        name: "vtd_invalidate_timeout",
+        feature: "neo-test-vtd-invalidate-timeout",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_invalidate_timeout_qi",
+        feature: "neo-test-vtd-invalidate-timeout-qi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_not_driven",
+        feature: "neo-test-vtd-not-driven",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_remap_failed",
+        feature: "neo-test-vtd-remap-failed",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_unreadable_active_storage",
+        feature: "neo-test-vtd-unreadable-active-storage",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_unreadable_units_off",
+        feature: "neo-test-vtd-unreadable-units-off",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_quiesce_fail_bme",
+        feature: "neo-test-vtd-quiesce-fail-bme",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_quiesce_fail_bar",
+        feature: "neo-test-vtd-quiesce-fail-bar",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_unbound_usb_blocked",
+        feature: "neo-test-vtd-unbound-usb-blocked",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_late_repoint",
+        feature: "neo-test-vtd-late-repoint",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // The same guard compiled exactly as a product kernel has it (no arming).
+    TestScenario {
+        name: "vtd_late_repoint_product",
+        feature: "neo-test-vtd-late-repoint-product",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Relay 706: F1, F2, F3.
+    TestScenario {
+        name: "vtd_rtl8125_fence_fail",
+        feature: "neo-test-vtd-rtl8125-fence-fail",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_off_firmware_te",
+        feature: "neo-test-vtd-off-firmware-te",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_dmar_unparsable",
+        feature: "neo-test-vtd-dmar-unparsable",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Relay 706 F4.
+    TestScenario {
+        name: "vtd_uncovered",
+        feature: "neo-test-vtd-uncovered",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Relay 706 F8.
+    TestScenario {
+        name: "vtd_xhci_bind_fail",
+        feature: "neo-test-vtd-xhci-bind-fail",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Relay 724 F8.
+    TestScenario {
+        name: "vtd_xhci_bind_fail_running",
+        feature: "neo-test-vtd-xhci-bind-fail-running",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_xhci_arena_fail",
+        feature: "neo-test-vtd-xhci-arena-fail",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Relay 707 F12.
+    TestScenario {
+        name: "vtd_fb_unknown",
+        feature: "neo-test-vtd-fb-unknown",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Relay 725 N1.
+    TestScenario {
+        name: "vtd_sweep_unnamed",
+        feature: "neo-test-vtd-sweep-unnamed",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Relay 724 (a) / 725 N4.
+    TestScenario {
+        name: "vtd_virtio_accel_refused",
+        feature: "neo-test-vtd-virtio-accel-refused",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "vtd_stale_iotlb",
+        feature: "neo-test-vtd-stale-iotlb",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-90 P2: power-off and restart. Judged by QMP (`qmp::judge`), not by
     // debug-exit; see `run_ot90_power_scenario`.
     TestScenario {
@@ -9452,6 +9662,39 @@ fn build_kernel_default(options: &BuildOptions) -> Result<(), String> {
 
 /// The product image's kernel features (`iso --with-model`). One list, so
 /// the image and CI's `image-kernel-build` compile the same kernel.
+/// OT-132 §10's gate cells, all on q35 + intel-iommu.
+const OT132_CELLS: &[&str] = &[
+    "vtd_invalidate_timeout",
+    "vtd_invalidate_timeout_qi",
+    "vtd_not_driven",
+    "vtd_remap_failed",
+    "vtd_unreadable_active_storage",
+    "vtd_unreadable_units_off",
+    "vtd_quiesce_fail_bme",
+    "vtd_quiesce_fail_bar",
+    "vtd_unbound_usb_blocked",
+    "vtd_late_repoint",
+    "vtd_late_repoint_product",
+    "vtd_stale_iotlb",
+    "vtd_rtl8125_fence_fail",
+    "vtd_off_firmware_te",
+    "vtd_dmar_unparsable",
+    "vtd_uncovered",
+    "vtd_xhci_bind_fail",
+    "vtd_xhci_bind_fail_running",
+    "vtd_xhci_arena_fail",
+    "vtd_fb_unknown",
+    "vtd_sweep_unnamed",
+    "vtd_virtio_accel_refused",
+];
+
+/// The OT-132 cells with two xHCIs (04.0 with a stick, 05.0 empty).
+const OT132_TWO_XHCI: &[&str] = &[
+    "vtd_quiesce_fail_bme",
+    "vtd_quiesce_fail_bar",
+    "vtd_unbound_usb_blocked",
+];
+
 const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     "desktop",
     // `atrium-pointer-forward`: the intro's desktop takes the pointer.
@@ -9465,6 +9708,11 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // calibrated LAPIC timer tick (CP-69).
     "fb-progress-console",
     "lapic-timer",
+    // OT-132: VT-d in the shipped image. USB is quiesced before it and fenced
+    // at bind; the isolation state follows what the units did. Here, not in
+    // Cargo's `desktop`: features only add, so `desktop` carrying it would
+    // make a `vtd`-off desktop build (the rollback) impossible.
+    "vtd",
     // Zenbook freeze lane: the lock-free corner status overlay. Image only:
     // the desktop scenarios read back every pixel.
     "freeze-watchdog",
@@ -9610,6 +9858,10 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
     }
     if usb_ehci_image() {
         kernel_features.push("usb-ehci".to_string());
+    }
+    // Relay 707 F11: only the run image's kernel honours `vtd=` tokens.
+    if ISO_VTD_MENU.load(std::sync::atomic::Ordering::SeqCst) {
+        kernel_features.push("vtd-boot-menu".to_string());
     }
     let ub_checks_on = product_image_ub_checks_on();
     eprintln!(
@@ -13074,7 +13326,23 @@ fn cmd_vendor_verify(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_iso(args: &[String]) -> Result<(), String> {
-    let (persist_mib, args) = split_persist_mib(args)?;
+    // OT-132 §8: the Zenbook VT-d run image's comparison entries.
+    let (vtd_menu, args): (Vec<String>, Vec<String>) =
+        args.iter().cloned().partition(|a| a == "--vtd-menu");
+    if !vtd_menu.is_empty() {
+        ISO_VTD_MENU.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Relay 707 F11: the menu is for the product kernel, built with the
+        // token parser (`vtd-boot-menu`) only here.
+        if !args.iter().any(|a| {
+            a == "--product-kernel" || a == "--with-model" || a.starts_with("--with-model=")
+        }) {
+            return Err(
+                "--vtd-menu needs the product kernel (--with-model or --product-kernel)"
+                    .to_string(),
+            );
+        }
+    }
+    let (persist_mib, args) = split_persist_mib(&args)?;
     if let Some(mib) = persist_mib {
         ISO_PERSIST_MIB.store(mib, std::sync::atomic::Ordering::SeqCst);
     }
@@ -13851,6 +14119,72 @@ fn xorriso_iso_args(epoch: &str, persist: Option<&Path>) -> Vec<std::ffi::OsStri
         args.push("-appended_part_as_gpt".into());
     }
     args
+}
+
+/// `iso --vtd-menu` (OT-132 §8): three boot entries.
+static ISO_VTD_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// OT-132 §8, the VT-d run image's boot menu: the source entry as is, then
+/// the same entry with `cmdline: vtd=preflight` (everything up to the first
+/// TE write, held, then boots on with VT-d off) and with `cmdline: vtd=off`
+/// (VT-d init skipped), for comparison. `timeout: 5` so the menu shows.
+fn vtd_menu_limine_conf(conf: &str) -> Result<String, String> {
+    let lines: Vec<&str> = conf.lines().collect();
+    let entries: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.starts_with('/'))
+        .map(|(i, _)| i)
+        .collect();
+    let [entry] = entries[..] else {
+        return Err(format!(
+            "limine.conf has {} entries; the VT-d menu is built from exactly one",
+            entries.len()
+        ));
+    };
+    if lines.iter().any(|l| {
+        l.trim_start().starts_with("cmdline:") || l.trim_start().starts_with("kernel_cmdline:")
+    }) {
+        return Err("limine.conf already passes a command line".to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut timeout_seen = false;
+    for line in &lines[..entry] {
+        if line.starts_with("timeout:") {
+            out.push("timeout: 5".to_string());
+            timeout_seen = true;
+        } else {
+            out.push((*line).to_string());
+        }
+    }
+    if !timeout_seen {
+        return Err("limine.conf has no top-level timeout: line".to_string());
+    }
+    let name = lines[entry];
+    let body = &lines[entry + 1..];
+    let protocol = body
+        .iter()
+        .position(|l| l.trim_start().starts_with("protocol:"))
+        .ok_or("limine.conf's entry has no protocol: line")?;
+    let indent: String = body[protocol]
+        .chars()
+        .take_while(|c| c.is_whitespace())
+        .collect();
+    out.push(name.to_string());
+    out.extend(body.iter().map(|l| (*l).to_string()));
+    for mode in ["vtd=preflight", "vtd=off"] {
+        out.push(String::new());
+        out.push(format!("{name} - {mode}"));
+        for (i, line) in body.iter().enumerate() {
+            out.push((*line).to_string());
+            if i == protocol {
+                out.push(format!("{indent}cmdline: {mode}"));
+            }
+        }
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    Ok(text)
 }
 
 /// OT-100 R3 (THINK §2.3): the persistent image's boot menu. The source
@@ -19108,7 +19442,8 @@ fn run_qemu_test_invocation(
 
     let virtio_accel_scenario = scenario.name == "virtio_accel_identity_roundtrip"
         || scenario.name == "virtio_accel_forward_equiv"
-        || scenario.name == "virtio_accel_migrate_roundtrip";
+        || scenario.name == "virtio_accel_migrate_roundtrip"
+        || scenario.name == "vtd_virtio_accel_refused";
     let machine = if virtio_accel_scenario {
         "q35,memory-backend=virtio_accel_mem"
     } else {
@@ -19222,6 +19557,12 @@ fn run_qemu_test_invocation(
         || scenario.name == "graphics_vtd_domain"
         || scenario.name == "rtl8125_vtd"
         || audio_hda_scenario_uses_iommu(scenario.name)
+        || scenario.name == "usb_ehci_vtd"
+        || scenario.name == "usb_ehci_vtd_five"
+        || scenario.name == "usb_ehci_vtd_fallback"
+        || scenario.name == "vtd_ehci_no_driver"
+        || scenario.name == "vtd_usb_fence"
+        || OT132_CELLS.contains(&scenario.name)
     {
         qemu.arg("-device")
             .arg("intel-iommu,intremap=off,caching-mode=on");
@@ -19236,6 +19577,11 @@ fn run_qemu_test_invocation(
     }
     if scenario.name == "dma_isolation_ivrs" || scenario.name == "audio_hda_amd_iommu" {
         qemu.arg("-device").arg("amd-iommu,intremap=off");
+    }
+    // Relay 725 N1: a function of a class the §6 table doesn't name (a PCI
+    // 16550, class 0x0700, standing in for ISH/HECI).
+    if scenario.name == "vtd_sweep_unnamed" {
+        qemu.arg("-device").arg("pci-serial");
     }
 
     if virtio_accel_scenario {
@@ -19349,6 +19695,7 @@ fn run_qemu_test_invocation(
 
     if scenario.name == "rtl8125_absent"
         || scenario.name == "rtl8125_vtd"
+        || scenario.name == "vtd_rtl8125_fence_fail"
         || scenario.name == "iwl_be211_absent"
     {
         // The RTL8125 containment stand-in: QEMU's rtl8139 (10ec:8139), no
@@ -19519,7 +19866,16 @@ fn run_qemu_test_invocation(
         qemu.arg("-trace").arg("usb_xhci_reset");
     }
 
-    if scenario.name == "usb_storage_read" || scenario.name == "usb_storage_off" {
+    if scenario.name == "usb_storage_read"
+        || scenario.name == "usb_storage_off"
+        || scenario.name == "vtd_usb_fence"
+        || scenario.name == "vtd_uncovered"
+        || scenario.name == "vtd_xhci_bind_fail"
+        || scenario.name == "vtd_xhci_bind_fail_running"
+        || scenario.name == "vtd_xhci_arena_fail"
+        || scenario.name == "vtd_not_driven"
+        || scenario.name == "vtd_remap_failed"
+    {
         // L3u-2: QEMU's Bulk-Only usb-storage (46f4:0001) on qemu-xhci,
         // holding the FAT32 fixture volume (the same image the phase3_fat32_*
         // scenarios mount from virtio).
@@ -19536,6 +19892,23 @@ fn run_qemu_test_invocation(
             .arg("usb-storage,drive=usbstick,bus=xhci0.0");
     }
 
+    if OT132_TWO_XHCI.contains(&scenario.name) {
+        // OT-132: two xHCIs at fixed slots: 04.0 with a stick (the one bound)
+        // and 05.0 empty (failed quiesce, or blocked).
+        let stick = workspace_root()
+            .join(TEST_OUTPUT_REL)
+            .join(format!("{}-usbstick.raw", scenario.name));
+        let stick = prepare_fat32_storage_disk(&stick)?;
+        qemu.arg("-device").arg("qemu-xhci,id=xhci0,addr=04.0");
+        qemu.arg("-device").arg("qemu-xhci,id=xhci1,addr=05.0");
+        qemu.arg("-drive").arg(format!(
+            "if=none,id=usbstick,format=raw,file={}",
+            stick.display()
+        ));
+        qemu.arg("-device")
+            .arg("usb-storage,drive=usbstick,bus=xhci0.0");
+    }
+
     if scenario.name == "usb_ehci_hid" {
         // OT-123 E1: QEMU's HID devices offer high speed on usb-ehci, so the
         // EHCI driver drives them on root ports (no transaction translator).
@@ -19544,6 +19917,37 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
     }
 
+    if scenario.name == "vtd_ehci_no_driver" {
+        qemu.arg("-device").arg("usb-ehci,id=ehci0");
+    }
+    if scenario.name == "usb_ehci_vtd_five" {
+        // Relay 724 F6: one past the EHCI driver's cap of four.
+        for i in 0..5 {
+            qemu.arg("-device").arg(format!("usb-ehci,id=ehcif{i}"));
+        }
+    }
+    if scenario.name == "usb_ehci_vtd" || scenario.name == "usb_ehci_vtd_fallback" {
+        // OT-123 E11: the ich9 shape, an EHCI at 00:1d.7 with three UHCI
+        // companions at 00:1d.0-2 (trap E13), the stick on the EHCI.
+        let stick = workspace_root()
+            .join(TEST_OUTPUT_REL)
+            .join(format!("{}-usbstick.raw", scenario.name));
+        let stick = prepare_fat32_storage_disk(&stick)?;
+        qemu.arg("-device")
+            .arg("ich9-usb-ehci1,id=ehci0,addr=1d.7,multifunction=on");
+        for (f, port) in [(0, 0), (1, 2), (2, 4)] {
+            qemu.arg("-device").arg(format!(
+                "ich9-usb-uhci{},masterbus=ehci0.0,firstport={port},addr=1d.{f},multifunction=on",
+                f + 1
+            ));
+        }
+        qemu.arg("-drive").arg(format!(
+            "if=none,id=usbstick,format=raw,file={}",
+            stick.display()
+        ));
+        qemu.arg("-device")
+            .arg("usb-storage,drive=usbstick,bus=ehci0.0");
+    }
     if scenario.name == "usb_ehci_hs" {
         // OT-123 E1: the same stick on an EHCI-only machine. QEMU's usb-ehci
         // offers high speed to usb-storage; there is no xHCI and no
@@ -20847,6 +21251,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "install_claim_identity"
         || scenario.name == "virtio_blk_io_gate_contention"
         || scenario.name == "vtd_fence"
+        || scenario.name == "vtd_stale_iotlb"
         || scenario.name == "ot90_quiesce"
         || scenario.name == "ot90_quiesce_heap_held"
         || scenario.name == "graphics_vtd_domain"
@@ -20959,7 +21364,7 @@ fn prepare_bare_metal_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>,
         // test fences the NVMe (device4), the AHCI disk (device3) is the
         // evidence log-sink. The NVMe disk is a plain raw (the scenario only
         // reads LBA 0 to provoke the fenced out-of-arena DMA).
-        "vtd_fence" => {
+        "vtd_fence" | "vtd_stale_iotlb" => {
             let device0 =
                 prepare_raw_storage_disk(&output_dir.join(format!("{scenario_name}.device0.raw")))?;
             let device1 =
@@ -21721,6 +22126,7 @@ fn scenario_uses_nvme_disk(scenario_name: &str) -> bool {
     // GRAPHICS domain (the real Gen9 iGPU is bare-metal-only).
     scenario_name.starts_with("phase3_nvme_")
         || scenario_name == "vtd_fence"
+        || scenario_name == "vtd_stale_iotlb"
         || scenario_name == "graphics_vtd_domain"
 }
 
@@ -30762,6 +31168,13 @@ fn write_limine_conf(
     if let Some((width, height)) = desktop_resolution() {
         conf = inject_limine_resolution(&conf, width, height)?;
     }
+    // OT-132 §8: likewise last; it can't share a menu with persistence.
+    if ISO_VTD_MENU.load(std::sync::atomic::Ordering::SeqCst) {
+        if iso_persist_mib().is_some() {
+            return Err("--vtd-menu and --persist-mib both write the boot menu".to_string());
+        }
+        conf = vtd_menu_limine_conf(&conf)?;
+    }
     // OT-100 R3: last, so the "try" entry copies every module line above.
     if iso_persist_mib().is_some() {
         conf = persist_limine_conf(&conf)?;
@@ -33544,6 +33957,42 @@ mod tests {
         assert!(err.contains("669799936"), "{err}");
         let _ = fs::remove_dir_all(&dir);
         assert!(check_product_model_files(&dir.join("absent.neom"), &vocab).is_err());
+    }
+
+    /// OT-132 §8: the VT-d run image's menu: the entry, then the same entry
+    /// with `cmdline: vtd=preflight` and with `cmdline: vtd=off`.
+    #[test]
+    fn vtd_menu_adds_two_entries() {
+        let conf = "timeout: 0\n\n/LogansOS\n    protocol: limine\n    path: boot():/boot/kernel\n    module_path: boot():/m\n";
+        let out = vtd_menu_limine_conf(conf).expect("menu");
+        assert!(out.starts_with("timeout: 5\n"));
+        assert_eq!(out.matches("\n/LogansOS").count(), 3);
+        assert!(out.contains(
+            "/LogansOS - vtd=preflight\n    protocol: limine\n    cmdline: vtd=preflight\n"
+        ));
+        assert!(out.contains("/LogansOS - vtd=off\n    protocol: limine\n    cmdline: vtd=off\n"));
+        assert_eq!(out.matches("module_path: boot():/m").count(), 3);
+        assert!(
+            vtd_menu_limine_conf("timeout: 0\n/A\n  protocol: limine\n  cmdline: x\n").is_err()
+        );
+    }
+
+    /// OT-132 §9: image A builds VT-d and the isolation state; Cargo's
+    /// `desktop` and `product` don't carry `vtd`, so the rollback build (image
+    /// A's list minus `vtd`) stays possible.
+    #[test]
+    fn image_a_has_vtd_and_desktop_does_not() {
+        assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"vtd"));
+        let kernel = include_str!("../../../kernel/Cargo.toml");
+        for name in ["desktop", "product"] {
+            let start = kernel
+                .find(&format!("\n{name} = ["))
+                .unwrap_or_else(|| panic!("no `{name}` feature"));
+            let list = &kernel[start..];
+            let list = &list[..list.find("\n]").expect("unterminated feature list")];
+            assert!(!list.contains("\"vtd\""), "`{name}` must not pull in `vtd`");
+        }
+        assert!(kernel.contains("\ndesktop = [") && kernel.contains("\"dma-isolation\""));
     }
 
     /// Image A does not wait for bring-up evidence: `boot-evidence-holds` is

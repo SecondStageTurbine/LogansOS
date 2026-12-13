@@ -115,3 +115,229 @@ pub fn notice_on_progress_console() -> bool {
 pub fn notice_raised() -> bool {
     NOTICE_RAISED.load(Ordering::Acquire)
 }
+
+/// OT-132 §3: refine a `Remapping` table classification with what VT-d init
+/// actually did. Written once, before any DMA driver starts; only a
+/// `Remapping` row is refined, so a damaged or AMD table is never
+/// relabelled. A refinement to `NotDriven` raises the notice, as #171's own
+/// `NotDriven` does (J.c., 2026-12-05).
+#[cfg(feature = "vtd")]
+pub fn record_vtd(outcome: crate::drivers::iommu::vtd_state_logic::State, reason: &str) {
+    use crate::drivers::iommu::vtd_state_logic::State;
+    if state() != Isolation::Remapping {
+        return;
+    }
+    let refined = match outcome {
+        State::Remapping => Isolation::Remapping,
+        State::NoIommu => Isolation::NoIommu,
+        State::NotDriven => Isolation::NotDriven,
+        State::Unreadable => Isolation::Unreadable,
+        State::RemapFailed => Isolation::RemapFailed,
+    };
+    STATE.store(refined.code(), Ordering::Release);
+    crate::serial_println!(
+        "[ kernel ] dma: isolation={} reason={} (after vtd init) notice={}",
+        refined.name(),
+        reason,
+        refined.needs_notice()
+    );
+    if refined.needs_notice() && !NOTICE_RAISED.swap(true, Ordering::AcqRel) {
+        #[cfg(feature = "fb-progress-console")]
+        {
+            let line = format_args!("[ kernel ] NOTICE: {}\n", logic::NOTICE);
+            crate::drivers::console::serial::print_except_progress(line);
+            let drawn = crate::drivers::fb::progress::write_fmt_drawn(line, CONSOLE_ATTEMPTS);
+            NOTICE_ON_CONSOLE.store(drawn, Ordering::Release);
+        }
+        #[cfg(not(feature = "fb-progress-console"))]
+        crate::serial_println!("[ kernel ] NOTICE: {}", logic::NOTICE);
+    }
+}
+
+/// OT-132 §6: on a VT-d image, the states where **every** DMA driver,
+/// storage included, refuses: `tables-unreadable` (J.c., 2026-12-05: a
+/// damaged DMAR can hide translation firmware left on) and `remap-failed`
+/// (a unit may still translate with tables we don't vouch for). `None`
+/// when DMA may run.
+#[cfg(feature = "vtd")]
+pub fn refuses_all_dma() -> Option<&'static str> {
+    use crate::drivers::vtd_policy_logic::{Action, Class, action};
+    // Relay 724 (c): an undecided state is the refusing column too, so the
+    // sweep runs on it (no local exception to the table).
+    let s = state();
+    (action(s, Class::Storage) == Action::Refuse).then(|| s.name())
+}
+
+/// OT-132 §6: before block init, on a state that refuses every DMA driver,
+/// clear firmware's bus mastering on every function a DMA driver would own,
+/// say what was done and, on an image with `boot-evidence-holds`, hold it on
+/// screen 30 s (the screen is the GOP framebuffer; it needs no storage).
+#[cfg(feature = "vtd")]
+pub fn hold_if_refusing() {
+    // Gate seam (the refusing cells): firmware leaves bus mastering on every
+    // storage function, so the sweep has something to clear.
+    #[cfg(any(
+        feature = "neo-test-vtd-unreadable-active-storage",
+        feature = "neo-test-vtd-unreadable-units-off",
+        feature = "neo-test-vtd-remap-failed",
+        feature = "neo-test-vtd-dmar-unparsable",
+        feature = "neo-test-vtd-sweep-unnamed"
+    ))]
+    for d in crate::drivers::pci::enumerate_all() {
+        if d.class_code == 0x01 && (d.subclass == 0x06 || d.subclass == 0x08) {
+            let c = crate::drivers::pci::command(d);
+            crate::drivers::pci::write_command_dword(d, c | 0x6);
+        }
+    }
+    // Gate seam (vtd_sweep_unnamed, relay 725 N1): a class the table doesn't
+    // name (QEMU's pci-serial, class 0x0700, stands in for ISH/HECI) has bus
+    // mastering on.
+    #[cfg(feature = "neo-test-vtd-sweep-unnamed")]
+    for d in crate::drivers::pci::enumerate_all() {
+        if d.class_code == 0x07 {
+            let c = crate::drivers::pci::command(d);
+            crate::drivers::pci::write_command_dword(d, c | 0x4);
+        }
+    }
+    #[cfg(feature = "neo-test")]
+    STORAGE_BME_BEFORE_BLOCK.store(storage_bme_now(), Ordering::Release);
+    let Some(why) = refuses_all_dma() else {
+        return;
+    };
+    // Relay 725: on a table-unreadable boot VT-d init never ran, so the
+    // reason is #171's.
+    let reason = match crate::drivers::iommu::outcome() {
+        Some((_, reason)) => crate::drivers::iommu::reason_text(reason),
+        None => alloc::string::String::from("tables-unreadable (ACPI root, FADT or a child table)"),
+    };
+    let swept = strip_bus_mastering();
+    crate::serial_println!(
+        "[ kernel ] dma: isolation={} reason={}: bus mastering cleared on {}, already off on {}, UNCONTAINED on {}; left as firmware set them {} (bus mastering on {}: display, USB4, bridges whose downstream functions are each swept, and non-requesters, each named above)",
+        why,
+        reason,
+        swept.cleared,
+        swept.already_off,
+        swept.stuck,
+        swept.left,
+        swept.left_on
+    );
+    #[cfg(feature = "boot-evidence-holds")]
+    {
+        let start = unsafe { core::arch::x86_64::_rdtsc() };
+        // At least 30 s on any TSC up to 10 GHz.
+        while unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) < 300_000_000_000 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// What the refusal sweep did.
+#[cfg(feature = "vtd")]
+struct Swept {
+    cleared: usize,
+    already_off: usize,
+    stuck: usize,
+    /// Functions left as firmware set them (display, USB4, and the
+    /// deny-list's non-DMA functions), and how many of them have bus
+    /// mastering on.
+    left: usize,
+    left_on: usize,
+}
+
+/// Relay 707 F2/F3, relay 725 N1: on a refusing state nothing will bind,
+/// but firmware may have left bus mastering on. Clear it on every function
+/// whose §6 action says bus mastering is off (`Action::sweeps`). That is
+/// every function except display, USB4 and the deny-list of non-DMA
+/// functions (`vtd_policy_logic::classify`), so a class the table doesn't
+/// name (an NPU, ISH/HECI, Thunderbolt) is cleared too. COMMAND is written
+/// as a dword with the STATUS half 0 (trap R14) and read back; a bit that
+/// won't clear is UNCONTAINED. Each function left alone is named.
+#[cfg(feature = "vtd")]
+fn strip_bus_mastering() -> Swept {
+    use crate::drivers::pci;
+    use crate::drivers::vtd_policy_logic::{action, classify};
+    let state = state();
+    let mut out = Swept {
+        cleared: 0,
+        already_off: 0,
+        stuck: 0,
+        left: 0,
+        left_on: 0,
+    };
+    for d in pci::enumerate_all() {
+        let class = classify(
+            d.class_code,
+            d.subclass,
+            d.prog_if,
+            d.vendor_id,
+            d.device_id,
+            cfg!(feature = "rtl8125-dma-without-iommu"),
+        );
+        let command = pci::command(d);
+        let sweep = class.is_some_and(|c| action(state, c).sweeps());
+        if !sweep {
+            out.left += 1;
+            let on = command & 0x4 != 0;
+            out.left_on += usize::from(on);
+            crate::serial_println!(
+                "[ kernel ] dma: {:02x}:{:02x}.{} class={:02x}{:02x} left as firmware set it ({}) bme={}",
+                d.bus,
+                d.device,
+                d.function,
+                d.class_code,
+                d.subclass,
+                match class {
+                    Some(c) => action(state, c).line(),
+                    // Relay 761: a bridge forwards for the functions below
+                    // it; each of those was swept on its own.
+                    None if d.class_code == 0x06 => {
+                        "a bridge: forwards for the functions below it, each swept on its own"
+                    }
+                    None => "not a DMA requester",
+                },
+                u8::from(on)
+            );
+            continue;
+        }
+        if command & 0x4 == 0 {
+            out.already_off += 1;
+            continue;
+        }
+        pci::write_command_dword(d, command & !0x4);
+        let now = pci::command(d);
+        let word = if now == 0xffff || now & 0x4 != 0 {
+            out.stuck += 1;
+            "UNCONTAINED (bus mastering won't clear)"
+        } else {
+            out.cleared += 1;
+            "refused: bus mastering 1 -> 0"
+        };
+        crate::serial_println!(
+            "[ kernel ] dma: {:02x}:{:02x}.{} class={:02x}{:02x} {}",
+            d.bus,
+            d.device,
+            d.function,
+            d.class_code,
+            d.subclass,
+            word
+        );
+    }
+    out
+}
+
+/// Gate read-back (OT-132): how many AHCI/NVMe functions had bus mastering
+/// on just before block init (firmware may have left it on; a refusing
+/// boot must not add to it).
+#[cfg(all(feature = "vtd", feature = "neo-test"))]
+pub static STORAGE_BME_BEFORE_BLOCK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// AHCI and NVMe functions with bus mastering on, now.
+#[cfg(all(feature = "vtd", feature = "neo-test"))]
+pub fn storage_bme_now() -> usize {
+    crate::drivers::pci::enumerate_all()
+        .into_iter()
+        .filter(|d| d.class_code == 0x01 && (d.subclass == 0x06 || d.subclass == 0x08))
+        .filter(|d| crate::drivers::pci::command(*d) & 0x4 != 0)
+        .count()
+}

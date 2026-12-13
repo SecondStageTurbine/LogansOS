@@ -1376,6 +1376,60 @@ const SCENARIO: &str = "dma_isolation_dmar";
 const SCENARIO: &str = "dma_isolation_ivrs";
 #[cfg(feature = "neo-test-usb-ehci-iommu")]
 const SCENARIO: &str = "usb_ehci_iommu";
+#[cfg(feature = "neo-test-usb-ehci-vtd")]
+const SCENARIO: &str = "usb_ehci_vtd";
+#[cfg(feature = "neo-test-usb-ehci-vtd-five")]
+const SCENARIO: &str = "usb_ehci_vtd_five";
+#[cfg(feature = "neo-test-usb-ehci-vtd-fallback")]
+const SCENARIO: &str = "usb_ehci_vtd_fallback";
+#[cfg(feature = "neo-test-vtd-ehci-no-driver")]
+const SCENARIO: &str = "vtd_ehci_no_driver";
+#[cfg(feature = "neo-test-vtd-usb-fence")]
+const SCENARIO: &str = "vtd_usb_fence";
+#[cfg(feature = "neo-test-vtd-invalidate-timeout")]
+const SCENARIO: &str = "vtd_invalidate_timeout";
+#[cfg(feature = "neo-test-vtd-invalidate-timeout-qi")]
+const SCENARIO: &str = "vtd_invalidate_timeout_qi";
+#[cfg(feature = "neo-test-vtd-not-driven")]
+const SCENARIO: &str = "vtd_not_driven";
+#[cfg(feature = "neo-test-vtd-remap-failed")]
+const SCENARIO: &str = "vtd_remap_failed";
+#[cfg(feature = "neo-test-vtd-unreadable-active-storage")]
+const SCENARIO: &str = "vtd_unreadable_active_storage";
+#[cfg(feature = "neo-test-vtd-unreadable-units-off")]
+const SCENARIO: &str = "vtd_unreadable_units_off";
+#[cfg(feature = "neo-test-vtd-quiesce-fail-bme")]
+const SCENARIO: &str = "vtd_quiesce_fail_bme";
+#[cfg(feature = "neo-test-vtd-quiesce-fail-bar")]
+const SCENARIO: &str = "vtd_quiesce_fail_bar";
+#[cfg(feature = "neo-test-vtd-unbound-usb-blocked")]
+const SCENARIO: &str = "vtd_unbound_usb_blocked";
+#[cfg(feature = "neo-test-vtd-late-repoint")]
+const SCENARIO: &str = "vtd_late_repoint";
+#[cfg(feature = "neo-test-vtd-late-repoint-product")]
+const SCENARIO: &str = "vtd_late_repoint_product";
+#[cfg(feature = "neo-test-vtd-rtl8125-fence-fail")]
+const SCENARIO: &str = "vtd_rtl8125_fence_fail";
+#[cfg(feature = "neo-test-vtd-off-firmware-te")]
+const SCENARIO: &str = "vtd_off_firmware_te";
+#[cfg(feature = "neo-test-vtd-dmar-unparsable")]
+const SCENARIO: &str = "vtd_dmar_unparsable";
+#[cfg(feature = "neo-test-vtd-uncovered")]
+const SCENARIO: &str = "vtd_uncovered";
+#[cfg(feature = "neo-test-vtd-xhci-bind-fail")]
+const SCENARIO: &str = "vtd_xhci_bind_fail";
+#[cfg(feature = "neo-test-vtd-xhci-bind-fail-running")]
+const SCENARIO: &str = "vtd_xhci_bind_fail_running";
+#[cfg(feature = "neo-test-vtd-xhci-arena-fail")]
+const SCENARIO: &str = "vtd_xhci_arena_fail";
+#[cfg(feature = "neo-test-vtd-fb-unknown")]
+const SCENARIO: &str = "vtd_fb_unknown";
+#[cfg(feature = "neo-test-vtd-sweep-unnamed")]
+const SCENARIO: &str = "vtd_sweep_unnamed";
+#[cfg(feature = "neo-test-vtd-virtio-accel-refused")]
+const SCENARIO: &str = "vtd_virtio_accel_refused";
+#[cfg(feature = "neo-test-vtd-stale-iotlb")]
+const SCENARIO: &str = "vtd_stale_iotlb";
 #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
 const SCENARIO: &str = "ot90_s5_exits_qemu";
 #[cfg(feature = "neo-test-ot90-restart-second-boot")]
@@ -2060,7 +2114,34 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-none",
     feature = "neo-test-dma-isolation-dmar",
     feature = "neo-test-dma-isolation-ivrs",
-    feature = "neo-test-usb-ehci-iommu"
+    feature = "neo-test-usb-ehci-iommu",
+    feature = "neo-test-usb-ehci-vtd",
+    feature = "neo-test-usb-ehci-vtd-five",
+    feature = "neo-test-usb-ehci-vtd-fallback",
+    feature = "neo-test-vtd-ehci-no-driver",
+    feature = "neo-test-vtd-usb-fence",
+    feature = "neo-test-vtd-invalidate-timeout",
+    feature = "neo-test-vtd-invalidate-timeout-qi",
+    feature = "neo-test-vtd-not-driven",
+    feature = "neo-test-vtd-remap-failed",
+    feature = "neo-test-vtd-unreadable-active-storage",
+    feature = "neo-test-vtd-unreadable-units-off",
+    feature = "neo-test-vtd-quiesce-fail-bme",
+    feature = "neo-test-vtd-quiesce-fail-bar",
+    feature = "neo-test-vtd-unbound-usb-blocked",
+    feature = "neo-test-vtd-late-repoint",
+    feature = "neo-test-vtd-late-repoint-product",
+    feature = "neo-test-vtd-rtl8125-fence-fail",
+    feature = "neo-test-vtd-off-firmware-te",
+    feature = "neo-test-vtd-dmar-unparsable",
+    feature = "neo-test-vtd-uncovered",
+    feature = "neo-test-vtd-xhci-bind-fail",
+    feature = "neo-test-vtd-xhci-bind-fail-running",
+    feature = "neo-test-vtd-xhci-arena-fail",
+    feature = "neo-test-vtd-fb-unknown",
+    feature = "neo-test-vtd-sweep-unnamed",
+    feature = "neo-test-vtd-virtio-accel-refused",
+    feature = "neo-test-vtd-stale-iotlb"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -6301,6 +6382,81 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-ehci-iommu")]
     run_usb_ehci_iommu();
+
+    #[cfg(any(
+        feature = "neo-test-usb-ehci-vtd",
+        feature = "neo-test-usb-ehci-vtd-five",
+        feature = "neo-test-usb-ehci-vtd-fallback",
+        feature = "neo-test-vtd-ehci-no-driver"
+    ))]
+    run_ehci_withheld();
+
+    #[cfg(feature = "neo-test-vtd-usb-fence")]
+    run_vtd_usb_fence();
+
+    #[cfg(feature = "neo-test-vtd-invalidate-timeout")]
+    ot132::run_invalidate_timeout();
+
+    #[cfg(feature = "neo-test-vtd-invalidate-timeout-qi")]
+    ot132::run_invalidate_timeout();
+
+    #[cfg(feature = "neo-test-vtd-not-driven")]
+    ot132::run_not_driven();
+
+    #[cfg(feature = "neo-test-vtd-remap-failed")]
+    ot132::run_remap_failed();
+
+    #[cfg(feature = "neo-test-vtd-unreadable-active-storage")]
+    ot132::run_unreadable();
+
+    #[cfg(feature = "neo-test-vtd-unreadable-units-off")]
+    ot132::run_unreadable();
+
+    #[cfg(feature = "neo-test-vtd-quiesce-fail-bme")]
+    ot132::run_quiesce_fail();
+
+    #[cfg(feature = "neo-test-vtd-quiesce-fail-bar")]
+    ot132::run_quiesce_fail();
+
+    #[cfg(feature = "neo-test-vtd-unbound-usb-blocked")]
+    ot132::run_unbound_blocked();
+
+    #[cfg(feature = "neo-test-vtd-late-repoint")]
+    ot132::run_late_repoint();
+
+    #[cfg(feature = "neo-test-vtd-late-repoint-product")]
+    ot132::run_late_repoint_product();
+
+    #[cfg(feature = "neo-test-vtd-rtl8125-fence-fail")]
+    ot132::run_rtl8125_fence_fail();
+
+    #[cfg(feature = "neo-test-vtd-off-firmware-te")]
+    ot132::run_off_firmware_te();
+
+    #[cfg(feature = "neo-test-vtd-dmar-unparsable")]
+    ot132::run_dmar_unparsable();
+
+    #[cfg(feature = "neo-test-vtd-uncovered")]
+    ot132::run_uncovered();
+
+    #[cfg(any(
+        feature = "neo-test-vtd-xhci-bind-fail",
+        feature = "neo-test-vtd-xhci-bind-fail-running",
+        feature = "neo-test-vtd-xhci-arena-fail"
+    ))]
+    ot132::run_xhci_bind_fail();
+
+    #[cfg(feature = "neo-test-vtd-fb-unknown")]
+    ot132::run_fb_unknown();
+
+    #[cfg(feature = "neo-test-vtd-sweep-unnamed")]
+    ot132::run_sweep_unnamed();
+
+    #[cfg(feature = "neo-test-vtd-virtio-accel-refused")]
+    ot132::run_virtio_accel_refused();
+
+    #[cfg(feature = "neo-test-vtd-stale-iotlb")]
+    ot132::run_stale_iotlb();
 
     #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
     run_ot90_s5_exits_qemu();
@@ -17849,7 +18005,8 @@ fn run_dma_arena_fence() -> ! {
 /// vIOMMU-translated proxy device and poke it into an out-of-domain DMA.
 #[cfg(any(
     feature = "neo-test-vtd-fence",
-    feature = "neo-test-graphics-vtd-domain"
+    feature = "neo-test-graphics-vtd-domain",
+    feature = "neo-test-vtd-stale-iotlb"
 ))]
 static VTD_C2_POKE: crate::sync::SwitchMutex<
     Option<(
@@ -17860,7 +18017,8 @@ static VTD_C2_POKE: crate::sync::SwitchMutex<
 
 #[cfg(any(
     feature = "neo-test-vtd-fence",
-    feature = "neo-test-graphics-vtd-domain"
+    feature = "neo-test-graphics-vtd-domain",
+    feature = "neo-test-vtd-stale-iotlb"
 ))]
 extern "C" fn vtd_c2_poke_worker() -> ! {
     // Take the request out of the lock BEFORE the (blocking, faulting) read so
@@ -31358,7 +31516,11 @@ fn run_usb_hotplug() -> ! {
 /// untranslated: the keyboard's set 2 is read as set 1 and the decode fails.
 /// The QEMU stand-in for the RTL8125 containment legs: QEMU's own rtl8139
 /// (10ec:8139). Only its PCI COMMAND register is exercised.
-#[cfg(any(feature = "neo-test-rtl8125-absent", feature = "neo-test-rtl8125-vtd"))]
+#[cfg(any(
+    feature = "neo-test-rtl8125-absent",
+    feature = "neo-test-rtl8125-vtd",
+    feature = "neo-test-vtd-rtl8125-fence-fail"
+))]
 fn rtl8125_stand_in() -> crate::drivers::pci::Device {
     let Some(dev) = crate::drivers::pci::enumerate_all()
         .into_iter()
@@ -45463,6 +45625,24 @@ pub(crate) fn login_cut_fired(step: u64, op: &[u8], lba: u64) -> ! {
 }
 
 fn debug_exit(code: u32) -> ! {
+    // Relay 724/760 F9: every vtd cell's success exit (all of them come
+    // through here) also proves the lock holder made no counted allocation
+    // under the VT-d state lock, on whatever path it took.
+    #[cfg(feature = "vtd")]
+    if code == EXIT_SUCCESS {
+        let n = crate::drivers::iommu::allocations_under_state();
+        if n != 0 {
+            serial_println!("OT132 allocations under the vtd state lock: {}", n);
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=vtd_alloc_under_state",
+                SCENARIO
+            );
+            crate::scenario::phase(crate::scenario::ScenarioPhase::Fail("FAIL"));
+            crate::log::flush();
+            write_debug_exit_port(EXIT_FAILURE);
+            crate::arch::halt_forever();
+        }
+    }
     if code == EXIT_SUCCESS {
         crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     } else if code == EXIT_FAILURE {
@@ -51369,6 +51549,92 @@ fn run_usb_ehci_iommu() -> ! {
     debug_exit(EXIT_SUCCESS);
 }
 
+/// Design §4.1 (relay 760 F6): on a boot where VT-d is being enabled, EHCI
+/// and its UHCI/OHCI companions are never driven. Each cell's seam leaves
+/// their bus mastering on; every one must have been withheld with bus
+/// mastering read back 0 before VT-d's first write, still read 0, and (where
+/// translation is on) sit in the blocked domain; the EHCI driver binds
+/// nothing.
+/// - `usb_ehci_vtd`: ich9's EHCI and three UHCI companions, a stick on it.
+/// - `usb_ehci_vtd_five`: five EHCIs (one past the driver's cap).
+/// - `usb_ehci_vtd_fallback`: VT-d attempted but not driven (NotDriven):
+///   still never driven, no domain claimed.
+/// - `vtd_ehci_no_driver`: an EHCI on a kernel without the EHCI driver.
+#[cfg(any(
+    feature = "neo-test-usb-ehci-vtd",
+    feature = "neo-test-usb-ehci-vtd-five",
+    feature = "neo-test-usb-ehci-vtd-fallback",
+    feature = "neo-test-vtd-ehci-no-driver"
+))]
+fn run_ehci_withheld() -> ! {
+    use crate::drivers::{iommu, pci};
+    let fallback = cfg!(feature = "neo-test-usb-ehci-vtd-fallback");
+    // ich9's EHCI and three UHCI companions (usb_ehci_vtd, the fallback),
+    // five plain EHCIs, or one.
+    let want = if cfg!(feature = "neo-test-usb-ehci-vtd") || fallback {
+        4
+    } else if cfg!(feature = "neo-test-usb-ehci-vtd-five") {
+        5
+    } else {
+        1
+    };
+    let list = iommu::withheld_list();
+    let functions: alloc::vec::Vec<_> = pci::enumerate_all()
+        .into_iter()
+        .filter(|d| {
+            d.class_code == 0x0c && d.subclass == 0x03 && matches!(d.prog_if, 0x00 | 0x10 | 0x20)
+        })
+        .collect();
+    let mut ok = list.len() == want && functions.len() == want;
+    for ((b, d, f), off, before) in &list {
+        let dev = functions.iter().find(|x| x.bdf() == (*b, *d, *f));
+        let bme = dev.is_some_and(|x| pci::command(*x) & 0x4 != 0);
+        let sid = ((*b as u16) << 8) | ((*d as u16) << 3) | *f as u16;
+        let domain = iommu::context_domain(sid);
+        let want_domain = if fallback { None } else { Some(4) };
+        serial_println!(
+            "USB_EHCI_WITHHELD {:02x}:{:02x}.{} off_before_vtd={} before={} bme_now={} domain={:?}",
+            b,
+            d,
+            f,
+            off,
+            before,
+            bme,
+            domain
+        );
+        ok &= *off && *before && !bme && domain == want_domain;
+    }
+    #[cfg(feature = "usb-ehci")]
+    let bound = crate::drivers::usb::ehci::controllers();
+    #[cfg(not(feature = "usb-ehci"))]
+    let bound = 0;
+    let state = {
+        #[cfg(feature = "dma-isolation")]
+        {
+            crate::drivers::dma_isolation::state().name()
+        }
+        #[cfg(not(feature = "dma-isolation"))]
+        {
+            "-"
+        }
+    };
+    serial_println!(
+        "USB_EHCI_WITHHELD functions={} withheld={} bound={} state={} fallback={}",
+        functions.len(),
+        list.len(),
+        bound,
+        state,
+        fallback
+    );
+    if !ok || bound != 0 || iommu::ehci_withheld() != true {
+        fail("reason=ehci_not_withheld");
+    }
+    if fallback && iommu::enabled() {
+        fail("reason=ehci_fallback_translation_on");
+    }
+    pass("usb_ehci_withheld=ok bme=0 never_driven");
+}
+
 /// OT-123: the machine-wide device-isolation state, decided once at boot from
 /// the firmware tables (`drivers::dma_isolation`). QEMU q35 publishes no DMAR
 /// and no IVRS by default (`dma_isolation_none`); `-device intel-iommu` adds a
@@ -51432,4 +51698,852 @@ fn run_dma_isolation() -> ! {
     }
     serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
     debug_exit(EXIT_SUCCESS);
+}
+
+/// OT-132 `vtd_usb_fence` (design §10): on q35 + intel-iommu with a
+/// qemu-xhci and a usb-storage stick. The xHCI was quiesced before VT-d,
+/// put in the fence domain at bind, and granted bus mastering last; a block
+/// read through it works (every buffer it uses is in the arena). Then the
+/// negative control: its event-ring segment table pointed outside the arena
+/// (QEMU reads the table at once) must fault, from the xHCI's source-id, at
+/// an address outside the arena.
+#[cfg(feature = "neo-test-vtd-usb-fence")]
+fn run_vtd_usb_fence() -> ! {
+    use crate::drivers::block::DmaBuffer;
+    use crate::drivers::usb::{quiesce, quiesce_logic::Outcome};
+    use crate::drivers::{dma_arena, iommu, pci};
+
+    let Some(dev) = pci::enumerate_all()
+        .into_iter()
+        .find(|d| d.class_code == 0x0c && d.subclass == 0x03 && d.prog_if == 0x30)
+    else {
+        fail("reason=vtd_usb_no_xhci");
+    };
+    let (b, d, f) = dev.bdf();
+    let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
+    let state = iommu::outcome().map(|(s, _)| s);
+    let quiesced = matches!(quiesce::outcome((b, d, f)), Some(Outcome::Quiesced(_)));
+    let domain = iommu::context_domain(sid);
+    let bme = pci::command(dev) & 0x4 != 0;
+    let stick = crate::drivers::usb::devices()
+        .into_iter()
+        .any(|u| u.vendor_id == 0x46f4 && u.product_id == 0x0001);
+    let read_ok = match crate::drivers::block::find_device_by_driver("usb-storage") {
+        Some((_, device)) => {
+            let one = DmaBuffer::alloc_in_arena(512).unwrap_or_else(|_| fail("reason=alloc"));
+            // SAFETY: freshly allocated, exclusively ours.
+            device.read_block(0, core::slice::from_ref(&one)).is_ok()
+                && unsafe { one.as_slice()[510] == 0x55 && one.as_slice()[511] == 0xaa }
+        }
+        None => false,
+    };
+    iommu::poll_faults();
+    serial_println!(
+        "VTD_USB_FENCE bring-up faults={} last_sid={:#06x} last_addr={:#x}",
+        iommu::faults_recorded(),
+        iommu::last_fault_source_id(),
+        iommu::last_fault_addr()
+    );
+    serial_println!(
+        "VTD_USB_FENCE sid={:#06x} state={:?} quiesced={} domain={:?} bme={} stick={} read={}",
+        sid,
+        state,
+        quiesced,
+        domain,
+        bme,
+        stick,
+        read_ok
+    );
+    if state != Some(iommu::vtd_state_logic::State::Remapping)
+        || !quiesced
+        || domain != Some(iommu::DID_FENCE_ID)
+        || !bme
+        || !stick
+        || !read_ok
+    {
+        fail("reason=vtd_usb_bring_up");
+    }
+
+    // (c2): out-of-arena DMA from the xHCI. Last: it ends the controller.
+    let Some((arena_base, arena_len)) = dma_arena::bounds() else {
+        fail("reason=vtd_usb_no_arena");
+    };
+    let poke = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=alloc"));
+    let phys = poke.physical_addr().as_u64();
+    if phys >= arena_base && phys < arena_base + arena_len {
+        fail_with_hex("reason=vtd_usb_poke_page_in_arena phys", phys);
+    }
+    iommu::reset_fault_counters();
+    if !crate::drivers::usb::xhci::test_point_erst_at(phys) {
+        fail("reason=vtd_usb_poke_not_applied");
+    }
+    let mut seen = false;
+    for _ in 0..2_000_000u64 {
+        iommu::poll_faults();
+        if iommu::faults_recorded() > 0 {
+            seen = true;
+            break;
+        }
+        crate::sched::yield_now();
+    }
+    if !seen {
+        fail("reason=vtd_usb_no_fault_on_out_of_arena_dma");
+    }
+    if iommu::last_fault_source_id() != sid {
+        fail_with_hex(
+            "reason=vtd_usb_fault_wrong_sid got",
+            iommu::last_fault_source_id() as u64,
+        );
+    }
+    let addr = iommu::last_fault_addr();
+    if addr >= arena_base && addr < arena_base + arena_len {
+        fail_with_hex("reason=vtd_usb_fault_addr_in_arena addr", addr);
+    }
+    serial_println!("VTD_USB_FENCE fault sid={:#06x} addr={:#x}", sid, addr);
+    pass("vtd_usb_fence=ok quiesced=true fenced=true read=ok out_of_arena=faulted");
+}
+
+// ── OT-132 §10: the VT-d-in-images gate cells ────────────────────────────────────
+
+/// OT-132 gate seam (`vtd_unreadable_active_storage`): before the isolation
+/// state is decided, turn translation on in QEMU's unit (base 0xfed90000)
+/// with a root table of its own (every entry not present: all DMA blocked),
+/// as firmware's pre-boot DMA protection would. The kernel must never touch
+/// it: the DMAR reads as damaged, so the units are never read.
+#[cfg(any(
+    feature = "neo-test-vtd-unreadable-active-storage",
+    feature = "neo-test-vtd-off-firmware-te"
+))]
+pub fn ot132_seam_firmware_translation() {
+    use x86_64::PhysAddr;
+    let Some(root) = crate::mm::with_frame_alloc(|fa| fa.allocate_blocks(0)) else {
+        return;
+    };
+    let root = root.start_address().as_u64();
+    // SAFETY: a fresh frame, ours.
+    unsafe {
+        core::ptr::write_bytes(
+            crate::mm::phys_to_virt(PhysAddr::new(root)).as_mut_ptr::<u8>(),
+            0,
+            4096,
+        );
+    }
+    let base = crate::mm::map_kernel_mmio_page(PhysAddr::new(0xfed9_0000)).as_u64();
+    // SAFETY: QEMU's remapping unit's register page.
+    unsafe {
+        let w32 = |off: u64, v: u32| core::ptr::write_volatile((base + off) as *mut u32, v);
+        let r32 = |off: u64| core::ptr::read_volatile((base + off) as *const u32);
+        core::ptr::write_volatile((base + 0x20) as *mut u64, root);
+        w32(0x18, 1 << 30);
+        for _ in 0..10_000_000 {
+            if r32(0x1c) & (1 << 30) != 0 {
+                break;
+            }
+        }
+        w32(0x18, 1 << 31);
+        for _ in 0..10_000_000 {
+            if r32(0x1c) & (1 << 31) != 0 {
+                break;
+            }
+        }
+        serial_println!("OT132 seam: firmware translation on, gsts={:#x}", r32(0x1c));
+    }
+}
+
+#[cfg(any(
+    feature = "neo-test-vtd-invalidate-timeout",
+    feature = "neo-test-vtd-invalidate-timeout-qi",
+    feature = "neo-test-vtd-not-driven",
+    feature = "neo-test-vtd-remap-failed",
+    feature = "neo-test-vtd-unreadable-active-storage",
+    feature = "neo-test-vtd-unreadable-units-off",
+    feature = "neo-test-vtd-quiesce-fail-bme",
+    feature = "neo-test-vtd-quiesce-fail-bar",
+    feature = "neo-test-vtd-unbound-usb-blocked",
+    feature = "neo-test-vtd-late-repoint",
+    feature = "neo-test-vtd-late-repoint-product",
+    feature = "neo-test-vtd-stale-iotlb",
+    feature = "neo-test-vtd-rtl8125-fence-fail",
+    feature = "neo-test-vtd-off-firmware-te",
+    feature = "neo-test-vtd-dmar-unparsable",
+    feature = "neo-test-vtd-uncovered",
+    feature = "neo-test-vtd-xhci-bind-fail",
+    feature = "neo-test-vtd-xhci-bind-fail-running",
+    feature = "neo-test-vtd-xhci-arena-fail",
+    feature = "neo-test-vtd-fb-unknown",
+    feature = "neo-test-vtd-sweep-unnamed",
+    feature = "neo-test-vtd-virtio-accel-refused"
+))]
+#[allow(dead_code)]
+mod ot132 {
+    #[allow(unused_imports)]
+    use super::{fail, fail_with_hex, pass};
+    #[allow(unused_imports)]
+    use crate::drivers::dma_isolation_logic::Isolation;
+    use crate::drivers::pci::{self, Device};
+    use crate::serial_println;
+
+    /// The fenced arena (64 pages, as `vtd_fence` takes it) for a cell with no
+    /// USB driver to reserve it first.
+    pub fn ensure_arena() {
+        let _ = crate::drivers::dma_arena::init(64);
+        if crate::drivers::dma_arena::bounds().is_none() {
+            fail("reason=vtd_cell_no_arena");
+        }
+    }
+
+    pub fn sid(d: Device) -> u16 {
+        ((d.bus as u16) << 8) | ((d.device as u16) << 3) | d.function as u16
+    }
+
+    pub fn find(class: u8, subclass: u8, prog_if: Option<u8>) -> Option<Device> {
+        pci::enumerate_all().into_iter().find(|d| {
+            d.class_code == class
+                && d.subclass == subclass
+                && prog_if.is_none_or(|p| d.prog_if == p)
+        })
+    }
+
+    /// Storage bus mastering just before the refusal sweep (the refusing
+    /// cells' seam sets it on every storage function, as firmware may).
+    fn before_block() -> usize {
+        crate::drivers::dma_isolation::STORAGE_BME_BEFORE_BLOCK
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Every AHCI and NVMe function: bus mastering read now.
+    fn storage_bme() -> (usize, usize) {
+        let mut n = 0;
+        let mut on = 0;
+        for d in pci::enumerate_all() {
+            if d.class_code == 0x01 && (d.subclass == 0x06 || d.subclass == 0x08) {
+                n += 1;
+                if pci::command(d) & 0x4 != 0 {
+                    on += 1;
+                }
+            }
+        }
+        (n, on)
+    }
+
+    /// `vtd_unreadable_*`: the state is tables-unreadable; VT-d init never
+    /// ran; no block device bound; no disk controller has bus mastering.
+    #[cfg(any(
+        feature = "neo-test-vtd-unreadable-active-storage",
+        feature = "neo-test-vtd-unreadable-units-off"
+    ))]
+    pub fn run_unreadable() -> ! {
+        let state = crate::drivers::dma_isolation::state();
+        let (controllers, bme) = storage_bme();
+        let devices = crate::drivers::block::device_count();
+        let init_ran = crate::drivers::iommu::outcome().is_some();
+        serial_println!(
+            "OT132 unreadable state={} init_ran={} block_devices={} storage_controllers={} storage_bme={} before_block={}",
+            state.name(),
+            init_ran,
+            devices,
+            controllers,
+            bme,
+            before_block()
+        );
+        if state != Isolation::Unreadable
+            || init_ran
+            || devices != 0
+            || controllers == 0
+            || before_block() == 0
+            || bme != 0
+        {
+            fail("reason=vtd_unreadable_storage_not_refused");
+        }
+        pass("vtd_unreadable=ok storage=refused");
+    }
+
+    /// `vtd_not_driven`: §3.1 aborted before TE: NotDriven, the notice, the
+    /// xHCI arena-only with a stick read through it.
+    #[cfg(feature = "neo-test-vtd-not-driven")]
+    pub fn run_not_driven() -> ! {
+        use crate::drivers::iommu::{self, vtd_state_logic as st};
+        let outcome = iommu::outcome();
+        let state = crate::drivers::dma_isolation::state();
+        let notice = crate::drivers::dma_isolation::notice_raised();
+        let read_ok = super::ot132_read_stick();
+        serial_println!(
+            "OT132 not_driven outcome={:?} state={} notice={} read={}",
+            outcome,
+            state.name(),
+            notice,
+            read_ok
+        );
+        if outcome
+            != Some((
+                st::State::NotDriven,
+                st::Reason::Unsupported(st::Unsupported::Sagaw, 0),
+            ))
+            || state != Isolation::NotDriven
+            || !notice
+            || iommu::enabled()
+            || !read_ok
+        {
+            fail("reason=vtd_not_driven");
+        }
+        pass("vtd_not_driven=ok notice=raised usb=arena-only");
+    }
+
+    /// `vtd_remap_failed`: unit 0 left translating: RemapFailed; storage, net
+    /// and USB refused; the boot reached the harness.
+    #[cfg(feature = "neo-test-vtd-remap-failed")]
+    pub fn run_remap_failed() -> ! {
+        use crate::drivers::iommu::{self, vtd_state_logic as st};
+        let outcome = iommu::outcome();
+        let state = crate::drivers::dma_isolation::state();
+        let (controllers, bme) = storage_bme();
+        let devices = crate::drivers::block::device_count();
+        let xhci_bme = find(0x0c, 0x03, Some(0x30)).is_some_and(|d| pci::command(d) & 0x4 != 0);
+        let usb = crate::drivers::usb::devices().len();
+        serial_println!(
+            "OT132 remap_failed outcome={:?} state={} block_devices={} storage_bme={}/{} before_block={} xhci_bme={} usb_devices={}",
+            outcome,
+            state.name(),
+            devices,
+            bme,
+            controllers,
+            before_block(),
+            xhci_bme,
+            usb
+        );
+        if !matches!(
+            outcome,
+            Some((
+                st::State::RemapFailed,
+                st::Reason::RemapFailed(0, st::LeftOn::Translation)
+            ))
+        ) || state != Isolation::RemapFailed
+            || devices != 0
+            || before_block() == 0
+            || bme != 0
+            || xhci_bme
+            || usb != 0
+        {
+            fail("reason=vtd_remap_failed_not_refused");
+        }
+        pass("vtd_remap_failed=ok storage=refused usb=refused");
+    }
+
+    /// `vtd_invalidate_timeout[_qi]`: injected failures in round 1, round 2
+    /// and the cleanup round, both kinds, on a function nothing drives (the
+    /// VGA). A refused re-point leaves the entry not present and grants
+    /// stay allowed; a failed cleanup marks the requester unconfirmed.
+    #[cfg(any(
+        feature = "neo-test-vtd-invalidate-timeout",
+        feature = "neo-test-vtd-invalidate-timeout-qi"
+    ))]
+    pub fn run_invalidate_timeout() -> ! {
+        ensure_arena();
+        use crate::drivers::iommu;
+        use core::sync::atomic::Ordering;
+        let Some(vga) = find(0x03, 0x00, None) else {
+            fail("reason=vtd_inv_no_vga");
+        };
+        let s = sid(vga);
+        let arm = |rounds: u8, kind: u8| {
+            iommu::INJECT_UNIT.store(0, Ordering::Release);
+            iommu::INJECT_KIND.store(kind, Ordering::Release);
+            iommu::INJECT_ROUND.store(rounds, Ordering::Release);
+        };
+        // A clean re-point first (and the queued interface, in the _qi cell).
+        if !iommu::fence_source_id(s) || iommu::context_domain(s) != Some(iommu::DID_FENCE_ID) {
+            fail("reason=vtd_inv_clean_repoint");
+        }
+        for kind in [1u8, 2] {
+            for round in [1u8, 2] {
+                arm(1 << round, kind);
+                let ok = iommu::fence_source_id(s);
+                arm(0, 0);
+                let domain = iommu::context_domain(s);
+                serial_println!(
+                    "OT132 inv kind={} round={} repoint={} domain={:?} grant={}",
+                    kind,
+                    round,
+                    ok,
+                    domain,
+                    iommu::grant_allowed(s)
+                );
+                if ok || domain.is_some() || !iommu::grant_allowed(s) {
+                    fail("reason=vtd_inv_refusal_wrong");
+                }
+                if !iommu::identity_source_id(s) {
+                    fail("reason=vtd_inv_restore");
+                }
+            }
+        }
+        // Round 1 and the cleanup round fail: unconfirmed, never granted.
+        arm((1 << 1) | (1 << 3), 1);
+        let ok = iommu::fence_source_id(s);
+        arm(0, 0);
+        serial_println!(
+            "OT132 inv cleanup-failed repoint={} domain={:?} grant={}",
+            ok,
+            iommu::context_domain(s),
+            iommu::grant_allowed(s)
+        );
+        if ok || iommu::context_domain(s).is_some() || iommu::grant_allowed(s) {
+            fail("reason=vtd_inv_unconfirmed_wrong");
+        }
+        pass("vtd_invalidate_timeout=ok rounds=1,2,cleanup kinds=timeout,error");
+    }
+
+    /// `vtd_late_repoint_product`: the guard as a product kernel builds it
+    /// (nothing arms it): any re-point after AP bring-up is refused.
+    #[cfg(feature = "neo-test-vtd-late-repoint-product")]
+    pub fn run_late_repoint_product() -> ! {
+        use crate::drivers::iommu;
+        ensure_arena();
+        let Some(vga) = find(0x03, 0x00, None) else {
+            fail("reason=vtd_late_no_vga");
+        };
+        let ok = iommu::fence_source_id(sid(vga));
+        let domain = iommu::context_domain(sid(vga));
+        serial_println!("OT132 late(product) repoint={} domain={:?}", ok, domain);
+        if ok || domain != Some(1) {
+            fail("reason=vtd_late_repoint_product_not_refused");
+        }
+        pass("vtd_late_repoint_product=ok refused=true entry=unchanged armed=never");
+    }
+
+    /// Relay 706 F1, `vtd_rtl8125_fence_fail`: with the no-IOMMU opt-in on,
+    /// a fence that fails on a driven IOMMU refuses (no arena-only
+    /// fallback), with the cleanup round confirmed and with it failing (the
+    /// requester then unconfirmed); bus mastering stays off either way.
+    #[cfg(feature = "neo-test-vtd-rtl8125-fence-fail")]
+    pub fn run_rtl8125_fence_fail() -> ! {
+        use crate::drivers::iommu;
+        use crate::drivers::net::rtl8125;
+        use core::sync::atomic::Ordering;
+        let dev = super::rtl8125_stand_in();
+        for (rounds, label) in [(1u8 << 1, "refused"), ((1 << 1) | (1 << 3), "unconfirmed")] {
+            iommu::INJECT_UNIT.store(0, Ordering::Release);
+            iommu::INJECT_KIND.store(1, Ordering::Release);
+            iommu::INJECT_ROUND.store(rounds, Ordering::Release);
+            let mode = rtl8125::bind_containment(dev, true);
+            iommu::INJECT_ROUND.store(0, Ordering::Release);
+            let granted = rtl8125::grant_bus_master(dev, mode);
+            let bme = rtl8125::bus_master_set(dev);
+            serial_println!(
+                "OT132 rtl8125 {} mode={:?} granted={} bme={} grant_allowed={}",
+                label,
+                mode,
+                granted,
+                bme,
+                iommu::grant_allowed(sid(dev))
+            );
+            if granted || bme {
+                fail("reason=vtd_rtl8125_granted_after_failed_fence");
+            }
+        }
+        if iommu::grant_allowed(sid(dev)) {
+            fail("reason=vtd_rtl8125_not_unconfirmed");
+        }
+        pass("vtd_rtl8125_fence_fail=ok refused=true unconfirmed=true bme=0");
+    }
+
+    /// Relay 706 F2, `vtd_off_firmware_te`: firmware left translation on;
+    /// the boot entry says `vtd=off` (forced by the seam). VT-d must turn the
+    /// unit off and prove it before declaring not-driven.
+    #[cfg(feature = "neo-test-vtd-off-firmware-te")]
+    pub fn run_off_firmware_te() -> ! {
+        use crate::drivers::iommu::{self, vtd_state_logic as st};
+        let base = crate::mm::map_kernel_mmio_page(x86_64::PhysAddr::new(0xfed9_0000)).as_u64();
+        // SAFETY: QEMU's remapping unit's register page; GSTS is read-only.
+        let gsts = unsafe { core::ptr::read_volatile((base + 0x1c) as *const u32) };
+        let outcome = iommu::outcome();
+        serial_println!("OT132 vtd_off outcome={:?} gsts={:#x}", outcome, gsts);
+        if outcome
+            != Some((
+                st::State::NotDriven,
+                st::Reason::Skipped(st::Skip::Disabled),
+            ))
+            || gsts & (1 << 31) != 0
+            || crate::drivers::dma_isolation::state() != Isolation::NotDriven
+        {
+            fail("reason=vtd_off_not_proven_off");
+        }
+        pass("vtd_off_firmware_te=ok tes=0 state=not-driven");
+    }
+
+    /// Relay 706 F3, `vtd_dmar_unparsable`: the DMAR is intact but the
+    /// detailed parse finds no unit (forced): tables-unreadable, and no
+    /// storage binds.
+    #[cfg(feature = "neo-test-vtd-dmar-unparsable")]
+    pub fn run_dmar_unparsable() -> ! {
+        let state = crate::drivers::dma_isolation::state();
+        let devices = crate::drivers::block::device_count();
+        let (controllers, bme) = storage_bme();
+        serial_println!(
+            "OT132 dmar_unparsable state={} block_devices={} storage_bme={}/{} before_block={}",
+            state.name(),
+            devices,
+            bme,
+            controllers,
+            before_block()
+        );
+        if state != Isolation::Unreadable || devices != 0 || before_block() == 0 || bme != 0 {
+            fail("reason=vtd_dmar_unparsable_not_refused");
+        }
+        pass("vtd_dmar_unparsable=ok state=tables-unreadable storage=refused");
+    }
+
+    /// Relay 706 F4, `vtd_uncovered`: no unit covers the xHCI (its scope is
+    /// dropped by the seam): its fence refuses, so it is never granted bus
+    /// mastering and stays identity.
+    #[cfg(feature = "neo-test-vtd-uncovered")]
+    pub fn run_uncovered() -> ! {
+        use crate::drivers::iommu;
+        let Some(xhci) = find(0x0c, 0x03, Some(0x30)) else {
+            fail("reason=vtd_uncovered_no_xhci");
+        };
+        let bme = pci::command(xhci) & 0x4 != 0;
+        let domain = iommu::context_domain(sid(xhci));
+        let usb = crate::drivers::usb::devices().len();
+        serial_println!(
+            "OT132 uncovered bme={} domain={:?} usb_devices={}",
+            bme,
+            domain,
+            usb
+        );
+        if bme || domain != Some(1) || usb != 0 {
+            fail("reason=vtd_uncovered_fenced_anyway");
+        }
+        pass("vtd_uncovered=ok refused=true bme=0");
+    }
+
+    /// Relay 706/724 F8 (design §4.5 A4, A10, A11): the chosen xHCI's bind
+    /// fails, and the guard runs.
+    /// - `vtd_xhci_bind_fail`: after the grant, rings handed over, still
+    ///   halted;
+    /// - `vtd_xhci_bind_fail_running`: with the controller running;
+    /// - `vtd_xhci_arena_fail`: the arena is unavailable before the bind.
+    ///
+    /// Each requires bus mastering read back 0, the blocked domain read
+    /// back, and the halt evidence the exit implies: HCH read readable and
+    /// set (or, before the controller was ever started, the early Q4's).
+    #[cfg(any(
+        feature = "neo-test-vtd-xhci-bind-fail",
+        feature = "neo-test-vtd-xhci-bind-fail-running",
+        feature = "neo-test-vtd-xhci-arena-fail"
+    ))]
+    pub fn run_xhci_bind_fail() -> ! {
+        use crate::drivers::iommu;
+        let Some(xhci) = find(0x0c, 0x03, Some(0x30)) else {
+            fail("reason=vtd_xhci_bind_fail_no_xhci");
+        };
+        let bme = pci::command(xhci) & 0x4 != 0;
+        let domain = iommu::context_domain(sid(xhci));
+        let usb = crate::drivers::usb::devices().len();
+        let last = crate::drivers::usb::xhci::last_bind_failure();
+        let want_halt = if cfg!(feature = "neo-test-vtd-xhci-arena-fail") {
+            4
+        } else {
+            1
+        };
+        serial_println!(
+            "OT132 xhci_bind_fail bme={} domain={:?} usb_devices={} guard={:?} want_halt={}",
+            bme,
+            domain,
+            usb,
+            last,
+            want_halt
+        );
+        if bme || domain != Some(4) || usb != 0 || last != Some((want_halt, true, Some(4))) {
+            fail("reason=vtd_xhci_bind_fail_not_cleaned_up");
+        }
+        pass("vtd_xhci_bind_fail=ok halted bme=0 domain=blocked");
+    }
+
+    /// Relay 707 F12, `vtd_fb_unknown`: no framebuffer response (forced):
+    /// the preflight refuses before any TE write; NotDriven, the notice.
+    #[cfg(feature = "neo-test-vtd-fb-unknown")]
+    pub fn run_fb_unknown() -> ! {
+        use crate::drivers::iommu::{self, vtd_state_logic as st};
+        let outcome = iommu::outcome();
+        let state = crate::drivers::dma_isolation::state();
+        let notice = crate::drivers::dma_isolation::notice_raised();
+        serial_println!(
+            "OT132 fb_unknown outcome={:?} state={} notice={} enabled={}",
+            outcome,
+            state.name(),
+            notice,
+            iommu::enabled()
+        );
+        if outcome
+            != Some((
+                st::State::NotDriven,
+                st::Reason::Unsupported(st::Unsupported::FbUnknown, 0),
+            ))
+            || state != Isolation::NotDriven
+            || !notice
+            || iommu::enabled()
+        {
+            fail("reason=vtd_fb_unknown");
+        }
+        pass("vtd_fb_unknown=ok state=not-driven notice=raised");
+    }
+
+    /// Relay 725 N1, `vtd_sweep_unnamed`: tables-unreadable (the DMAR parse
+    /// is forced to fail); a class-0x07 function (QEMU pci-serial, standing
+    /// in for ISH/HECI, a class the table doesn't name) had bus mastering on
+    /// before the sweep and reads it off after.
+    #[cfg(feature = "neo-test-vtd-sweep-unnamed")]
+    pub fn run_sweep_unnamed() -> ! {
+        let state = crate::drivers::dma_isolation::state();
+        let Some(serial) = pci::enumerate_all()
+            .into_iter()
+            .find(|d| d.class_code == 0x07)
+        else {
+            fail("reason=vtd_sweep_unnamed_no_class_07");
+        };
+        let bme = pci::command(serial) & 0x4 != 0;
+        serial_println!(
+            "OT132 sweep_unnamed state={} class={:02x}{:02x} bme={} before_block={}",
+            state.name(),
+            serial.class_code,
+            serial.subclass,
+            bme,
+            before_block()
+        );
+        if state != Isolation::Unreadable || bme || before_block() == 0 {
+            fail("reason=vtd_sweep_unnamed_bme_left_on");
+        }
+        pass("vtd_sweep_unnamed=ok class=0700 bme=0");
+    }
+
+    /// Relay 724 (a) / 725 N4, `vtd_virtio_accel_refused`: on
+    /// tables-unreadable the virtio-accel probe reads the §6 paravirtual
+    /// row and refuses: the device was seen, the probe did not complete, no
+    /// queue is ready, and its bus mastering reads 0.
+    #[cfg(feature = "neo-test-vtd-virtio-accel-refused")]
+    pub fn run_virtio_accel_refused() -> ! {
+        let state = crate::drivers::dma_isolation::state();
+        let probe = crate::drivers::accel::virtio_accel::last_probe_snapshot();
+        let Some(dev) = pci::enumerate_all()
+            .into_iter()
+            .find(|d| d.vendor_id == 0x1af4 && d.device_id == 0x1040 + 41)
+        else {
+            fail("reason=vtd_virtio_accel_refused_no_device");
+        };
+        let bme = pci::command(dev) & 0x4 != 0;
+        serial_println!(
+            "OT132 virtio_accel_refused state={} seen={} probe_ok={} queue_ready={} bme={}",
+            state.name(),
+            probe.seen,
+            probe.probe_ok,
+            probe.queue_ready,
+            bme
+        );
+        if state != Isolation::Unreadable
+            || !probe.seen
+            || probe.probe_ok
+            || probe.queue_ready
+            || bme
+        {
+            fail("reason=vtd_virtio_accel_not_refused");
+        }
+        pass("vtd_virtio_accel_refused=ok refused bme=0");
+    }
+
+    /// `vtd_late_repoint`: after AP bring-up, an armed refusal.
+    #[cfg(feature = "neo-test-vtd-late-repoint")]
+    pub fn run_late_repoint() -> ! {
+        ensure_arena();
+        use crate::drivers::iommu;
+        use core::sync::atomic::Ordering;
+        let Some(vga) = find(0x03, 0x00, None) else {
+            fail("reason=vtd_late_no_vga");
+        };
+        iommu::ENFORCE_LATE_REPOINT.store(true, Ordering::Release);
+        let ok = iommu::fence_source_id(sid(vga));
+        iommu::ENFORCE_LATE_REPOINT.store(false, Ordering::Release);
+        let domain = iommu::context_domain(sid(vga));
+        serial_println!("OT132 late repoint={} domain={:?}", ok, domain);
+        if ok || domain != Some(1) {
+            fail("reason=vtd_late_repoint_not_refused");
+        }
+        pass("vtd_late_repoint=ok refused=true entry=unchanged");
+    }
+
+    /// `vtd_quiesce_fail_*`: the second xHCI (device 5, bus mastering set
+    /// first) fails Q4 or Q1: Q5 still clears bus mastering; it is
+    /// quiesce-failed, never bound, identity; the first is fenced.
+    #[cfg(any(
+        feature = "neo-test-vtd-quiesce-fail-bme",
+        feature = "neo-test-vtd-quiesce-fail-bar"
+    ))]
+    pub fn run_quiesce_fail() -> ! {
+        use crate::drivers::iommu;
+        use crate::drivers::usb::{
+            quiesce,
+            quiesce_logic::{Outcome, Step},
+        };
+        let want = if cfg!(feature = "neo-test-vtd-quiesce-fail-bar") {
+            Step::Bar
+        } else {
+            Step::Halt
+        };
+        let Some(bad) = pci::enumerate_all().into_iter().find(|d| d.device == 5) else {
+            fail("reason=vtd_qf_no_second_xhci");
+        };
+        let Some(good) = pci::enumerate_all().into_iter().find(|d| d.device == 4) else {
+            fail("reason=vtd_qf_no_first_xhci");
+        };
+        let o = quiesce::outcome(bad.bdf());
+        let bme = pci::command(bad) & 0x4 != 0;
+        let bad_domain = iommu::context_domain(sid(bad));
+        let good_domain = iommu::context_domain(sid(good));
+        serial_println!(
+            "OT132 quiesce_fail outcome={:?} bme={} bad_domain={:?} good_domain={:?}",
+            o,
+            bme,
+            bad_domain,
+            good_domain
+        );
+        if o != Some(Outcome::Failed(want))
+            || bme
+            || bad_domain != Some(1)
+            || good_domain != Some(iommu::DID_FENCE_ID)
+        {
+            fail("reason=vtd_quiesce_fail_wrong");
+        }
+        pass("vtd_quiesce_fail=ok bme=0 identity=true bound=other");
+    }
+
+    /// `vtd_unbound_usb_blocked`: the second xHCI is quiesced and in the
+    /// blocked domain; turning its bus mastering back on and making it read
+    /// (its ERST) faults, from its own source-id.
+    #[cfg(feature = "neo-test-vtd-unbound-usb-blocked")]
+    pub fn run_unbound_blocked() -> ! {
+        use crate::drivers::block::DmaBuffer;
+        use crate::drivers::iommu;
+        let Some(bad) = pci::enumerate_all().into_iter().find(|d| d.device == 5) else {
+            fail("reason=vtd_ub_no_second_xhci");
+        };
+        let s = sid(bad);
+        let domain = iommu::context_domain(s);
+        serial_println!("OT132 unbound domain={:?}", domain);
+        if domain != Some(4) {
+            fail("reason=vtd_ub_not_blocked");
+        }
+        // Relay 706 F5: QEMU's unit doesn't snoop (ECAP.C = 0), so every
+        // table frame, the blocked domain's empty root included, was flushed
+        // whole before anything pointed at it.
+        let (zeroed, flushed) = iommu::frame_flush_counts();
+        serial_println!("OT132 unbound frames zeroed={} flushed={}", zeroed, flushed);
+        if zeroed == 0 || flushed != zeroed {
+            fail("reason=vtd_ub_frames_not_flushed");
+        }
+        let target = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=alloc"));
+        let phys = target.physical_addr().as_u64();
+        let Some(base) = pci::map_bar_region(bad, 0, 0, 0x10000) else {
+            fail("reason=vtd_ub_bar");
+        };
+        pci::write_command_dword(bad, pci::command(bad) | 0x6);
+        iommu::reset_fault_counters();
+        // SAFETY: the controller's BAR window, mapped above.
+        unsafe {
+            let rd = |o: u64| core::ptr::read_volatile((base.as_u64() + o) as *const u32);
+            let rt = base.as_u64() + (rd(0x18) & !0x1f) as u64;
+            core::ptr::write_volatile((rt + 0x28) as *mut u32, 1);
+            core::ptr::write_volatile((rt + 0x30) as *mut u32, phys as u32);
+            core::ptr::write_volatile((rt + 0x34) as *mut u32, (phys >> 32) as u32);
+        }
+        let mut seen = false;
+        for _ in 0..2_000_000u64 {
+            iommu::poll_faults();
+            if iommu::faults_recorded() > 0 {
+                seen = true;
+                break;
+            }
+            crate::sched::yield_now();
+        }
+        serial_println!(
+            "OT132 unbound fault={} sid={:#06x} addr={:#x}",
+            seen,
+            iommu::last_fault_source_id(),
+            iommu::last_fault_addr()
+        );
+        if !seen || iommu::last_fault_source_id() != s {
+            fail("reason=vtd_ub_no_fault");
+        }
+        pass("vtd_unbound_usb_blocked=ok blocked=true faulted=true");
+    }
+
+    /// `vtd_stale_iotlb`: a disk controller reads into buffer B through
+    /// identity (priming the IOTLB for B's page), is re-pointed to the fence
+    /// domain, and reads into B again: that must fault at B's page.
+    #[cfg(feature = "neo-test-vtd-stale-iotlb")]
+    pub fn run_stale_iotlb() -> ! {
+        ensure_arena();
+        use crate::drivers::block::DmaBuffer;
+        use crate::drivers::iommu;
+        // The NVMe, as `vtd_fence` uses it (the AHCI disk is the log sink).
+        let Some((_, device)) = crate::drivers::block::find_device_by_driver("nvme") else {
+            fail("reason=vtd_stale_no_disk");
+        };
+        let ctrl = find(0x01, 0x08, None).unwrap_or_else(|| fail("reason=vtd_stale_no_controller"));
+        let buf = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=alloc"));
+        let page = buf.physical_addr().as_u64() & !0xfff;
+        if device.read_block(0, core::slice::from_ref(&buf)).is_err() {
+            fail("reason=vtd_stale_prime_read");
+        }
+        iommu::reset_fault_counters();
+        if !iommu::fence_source_id(sid(ctrl)) {
+            fail("reason=vtd_stale_fence");
+        }
+        *super::VTD_C2_POKE.lock() = Some((device, buf));
+        crate::sched::spawn("vtd-stale-poke", super::vtd_c2_poke_worker);
+        let mut seen = false;
+        for _ in 0..2_000_000u64 {
+            iommu::poll_faults();
+            if iommu::faults_recorded() > 0 {
+                seen = true;
+                break;
+            }
+            crate::sched::yield_now();
+        }
+        let addr = iommu::last_fault_addr();
+        serial_println!(
+            "OT132 stale fault={} addr={:#x} primed_page={:#x}",
+            seen,
+            addr,
+            page
+        );
+        if !seen || iommu::last_fault_source_id() != sid(ctrl) {
+            fail("reason=vtd_stale_no_fault");
+        }
+        // The read touches its submission-queue entry before the data
+        // buffer; both pages were reached through identity by the priming
+        // read, so a fault on either is the stale-entry control.
+        let sq =
+            crate::drivers::block::nvme::IO_SQ_PHYS.load(core::sync::atomic::Ordering::Acquire);
+        let sq_end = sq + 16 * 64;
+        let on_sq = addr >= (sq & !0xfff) && addr < sq_end;
+        serial_println!("OT132 stale sq=[{:#x},{:#x}) on_sq={}", sq, sq_end, on_sq);
+        if addr & !0xfff != page && !on_sq {
+            fail_with_hex("reason=vtd_stale_fault_elsewhere addr", addr);
+        }
+        pass("vtd_stale_iotlb=ok primed_then_fenced=faulted");
+    }
+}
+
+/// A block read through the USB stick (the `vtd_*` USB cells).
+#[cfg(feature = "neo-test-vtd-not-driven")]
+fn ot132_read_stick() -> bool {
+    use crate::drivers::block::DmaBuffer;
+    match crate::drivers::block::find_device_by_driver("usb-storage") {
+        Some((_, device)) => {
+            let one = DmaBuffer::alloc_in_arena(512).unwrap_or_else(|_| fail("reason=alloc"));
+            // SAFETY: freshly allocated, exclusively ours.
+            device.read_block(0, core::slice::from_ref(&one)).is_ok()
+                && unsafe { one.as_slice()[510] == 0x55 && one.as_slice()[511] == 0xaa }
+        }
+        None => false,
+    }
 }

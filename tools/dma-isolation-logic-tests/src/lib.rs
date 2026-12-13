@@ -8,6 +8,281 @@
 #[path = "../../../kernel/src/drivers/dma_isolation_logic.rs"]
 mod dma_isolation_logic;
 
+/// OT-132 §6 as one table (relays 706/707); VT-d builds only.
+#[cfg(all(test, feature = "vtd"))]
+#[path = "../../../kernel/src/drivers/vtd_policy_logic.rs"]
+mod vtd_policy_logic;
+
+/// The design's §6 table, cell by cell, against the one function every
+/// VT-d driver path reads.
+#[cfg(all(test, feature = "vtd"))]
+mod policy {
+    use super::dma_isolation_logic::Isolation;
+    use super::vtd_policy_logic::{
+        Action, Action::*, Class, Observed, Seen, action, census_policy, classify,
+    };
+
+    /// `docs/DESIGN-2026-12-05-ot132-vtd-in-images.md` §6, one row per
+    /// class: `[Remapping, NotDriven/NoIommu, Unreadable/RemapFailed]`.
+    /// The design lists the USB4 router as "identity" under Remapping: it
+    /// sits in the identity domain with bus mastering as firmware left it,
+    /// which is `AsFirmware` here (the census shows its domain). Audio is
+    /// OT-126's rule (proven remapping, the arena alone, else refused).
+    /// EHCI is "as xHCI", so the old `isolation_plan` rows are the `UsbBound`
+    /// row (Remapping defers until fenced).
+    const DESIGN: &[(Class, [Action; 3])] = &[
+        (Class::UsbBound, [Fence, ArenaOnly, Refuse]),
+        (Class::UsbUnbound, [Blocked, Halted, Halted]),
+        // Relay 725 N3: §6's "any USB controller whose quiesce failed".
+        (
+            Class::UsbQuiesceFailed,
+            [QuiesceFailed, QuiesceFailed, QuiesceFailed],
+        ),
+        // Relay 760 F6: EHCI/UHCI/OHCI on a boot where VT-d is enabled.
+        (Class::UsbWithheld, [Blocked, BmeOff, BmeOff]),
+        (Class::Usb4, [AsFirmware, AsFirmware, AsFirmware]),
+        (Class::Rtl8125 { opt_in: false }, [Fence, Refuse, Refuse]),
+        (Class::Rtl8125 { opt_in: true }, [Fence, ArenaOnly, Refuse]),
+        (Class::Wifi, [Fence, ArenaOnly, Refuse]),
+        (Class::Paravirtual, [Identity, Physical, Refuse]),
+        (Class::Storage, [Identity, Physical, Refuse]),
+        (Class::Display, [Identity, Physical, AsFirmware]),
+        // Relay 724 (a): new GPU work, only in the graphics domain.
+        (Class::Gpu, [Fence, Refuse, Refuse]),
+        (Class::Audio, [Fence, ArenaOnly, Refuse]),
+        (Class::Unclaimed, [AsFirmware, AsFirmware, Refuse]),
+    ];
+
+    /// Each state and its column; `Unknown` (not decided) is the refusing
+    /// column.
+    const STATES: &[(Isolation, usize)] = &[
+        (Isolation::Remapping, 0),
+        (Isolation::NotDriven, 1),
+        (Isolation::NoIommu, 1),
+        (Isolation::Unreadable, 2),
+        (Isolation::RemapFailed, 2),
+        (Isolation::Unknown, 2),
+    ];
+
+    #[test]
+    fn the_design_table_cell_by_cell() {
+        for &(class, row) in DESIGN {
+            for &(state, column) in STATES {
+                let a = action(state, class);
+                assert_eq!(a, row[column], "{state:?} x {class:?}");
+                // Census-only observations never come from the table.
+                assert!(
+                    !matches!(a, Graphics | Uncontained),
+                    "{state:?} x {class:?}"
+                );
+            }
+        }
+    }
+
+    /// The rule both reviews state: off a proven `Remapping`, nothing gets
+    /// bus mastering except under J.c.'s arena rule or physically where no
+    /// unit translates; on the refusing states, nothing at all.
+    #[test]
+    fn nothing_is_granted_on_a_refusing_state() {
+        for &(class, _) in DESIGN {
+            for state in [
+                Isolation::Unreadable,
+                Isolation::RemapFailed,
+                Isolation::Unknown,
+            ] {
+                assert!(
+                    !action(state, class).grants_bus_mastering(),
+                    "{state:?} x {class:?}"
+                );
+            }
+            for state in [Isolation::NotDriven, Isolation::NoIommu] {
+                assert!(
+                    !matches!(action(state, class), Fence | Identity | Blocked),
+                    "{state:?} x {class:?} claims a domain no unit walks"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_action_has_its_own_line() {
+        let all = [
+            Fence,
+            Identity,
+            Physical,
+            ArenaOnly,
+            Blocked,
+            Halted,
+            Refuse,
+            AsFirmware,
+            QuiesceFailed,
+            Graphics,
+            Uncontained,
+            BmeOff,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            assert!(a.line().starts_with("dma="), "{a:?}");
+            for b in &all[i + 1..] {
+                assert_ne!(a.line(), b.line());
+            }
+        }
+        assert!(ArenaOnly.line().contains("not hardware-contained"));
+        assert!(Refuse.line().contains("bus mastering off"));
+    }
+
+    /// Relay 707 F2/F3 and relay 725 N1: the sweep clears every function
+    /// whose action says bus mastering off, which on a refusing state is
+    /// everything but display, USB4 and the non-DMA deny-list (bridges,
+    /// memory controllers, SMBus, the IOMMU function). The classes the old
+    /// allow-list skipped (NPU 0x12, ISH/HECI 0x07, Thunderbolt 0x0880,
+    /// LPSS 0x0c80) are cleared.
+    #[test]
+    fn the_sweep_is_a_deny_list() {
+        let swept = |c: u8, s: u8, p: u8, v: u16, d: u16| {
+            classify(c, s, p, v, d, false)
+                .is_some_and(|k| action(Isolation::RemapFailed, k).sweeps())
+        };
+        assert!(swept(0x01, 0x06, 0x01, 0x8086, 0x2922)); // AHCI
+        assert!(swept(0x01, 0x08, 0x02, 0x1b36, 0x0010)); // NVMe
+        assert!(swept(0x01, 0x00, 0x00, 0x1af4, 0x1001)); // virtio-blk
+        assert!(swept(0x01, 0x04, 0x00, 0x8086, 0x09ab)); // RAID (VMD)
+        assert!(swept(0x02, 0x00, 0x00, 0x10ec, 0x8125)); // RTL8125
+        assert!(swept(0x02, 0x80, 0x00, 0x8086, 0x272b)); // BE211
+        assert!(swept(0x04, 0x03, 0x00, 0x8086, 0x2668)); // HD Audio
+        assert!(swept(0x0c, 0x03, 0x30, 0x1b36, 0x000d)); // xHCI
+        assert!(swept(0x0c, 0x03, 0x20, 0x8086, 0x24cd)); // EHCI
+        assert!(swept(0x0d, 0x11, 0x00, 0x8087, 0x0aaa)); // wireless
+        assert!(swept(0x12, 0x00, 0x00, 0x8086, 0x7d1d)); // NPU
+        assert!(swept(0x07, 0x80, 0x00, 0x8086, 0x7e70)); // HECI
+        assert!(swept(0x07, 0x00, 0x02, 0x1b36, 0x0002)); // pci-serial (the cell)
+        assert!(swept(0x08, 0x80, 0x00, 0x8086, 0x7ec2)); // Thunderbolt NHI
+        assert!(swept(0x0c, 0x80, 0x00, 0x8086, 0x7e78)); // LPSS
+        assert!(swept(0x00, 0x00, 0x00, 0x1234, 0x0001)); // unclassified
+        assert!(!swept(0x03, 0x00, 0x00, 0x8086, 0x7d51)); // display
+        assert!(!swept(0x0c, 0x03, 0x40, 0x8086, 0x7ec4)); // USB4
+        assert!(!swept(0x06, 0x04, 0x00, 0x8086, 0x7ecc)); // bridge
+        assert!(!swept(0x06, 0x00, 0x00, 0x8086, 0x29c0)); // host bridge
+        assert!(!swept(0x0c, 0x05, 0x00, 0x8086, 0x7e22)); // SMBus
+        assert!(!swept(0x08, 0x06, 0x00, 0x1022, 0x1631)); // IOMMU function
+        assert!(!swept(0x05, 0x00, 0x00, 0x1af4, 0x1110)); // memory controller
+        assert_eq!(
+            classify(0x12, 0x00, 0x00, 0x8086, 0x7d1d, false),
+            Some(Class::Unclaimed)
+        );
+        assert_eq!(
+            classify(0x07, 0x80, 0x00, 0x8086, 0x7e70, false),
+            Some(Class::Unclaimed)
+        );
+        assert_eq!(
+            classify(0x02, 0x00, 0x00, 0x10ec, 0x8125, true),
+            Some(Class::Rtl8125 { opt_in: true })
+        );
+    }
+
+    fn seen(class: Option<Class>, driver_built: bool, seen: Seen, bme: bool) -> Observed {
+        Observed {
+            class,
+            driver_built,
+            quiesce_failed: false,
+            withheld: false,
+            seen,
+            bme,
+        }
+    }
+
+    /// Relay 725 N2: the census's `policy=` says what holds, not what the
+    /// class alone would get.
+    #[test]
+    fn the_census_policy_says_what_holds() {
+        let r = Isolation::Remapping;
+        // A non-DMA function prints `-`.
+        assert_eq!(
+            census_policy(r, seen(None, true, Seen::Identity, false)),
+            None
+        );
+        // The BE211 with no driver built: as firmware left it, not "fenced".
+        let wifi = seen(Some(Class::Wifi), false, Seen::Identity, false);
+        assert_eq!(census_policy(r, wifi), Some(AsFirmware));
+        // A bound xHCI in the fence domain.
+        let usb = seen(Some(Class::UsbBound), true, Seen::Fence, true);
+        assert_eq!(census_policy(r, usb), Some(Fence));
+        // An unbound xHCI in the blocked domain.
+        let unbound = seen(Some(Class::UsbBound), true, Seen::Blocked, false);
+        assert_eq!(census_policy(r, unbound), Some(Blocked));
+        // A quiesce-failed xHCI: its own row, never "fenced".
+        let failed = Observed {
+            quiesce_failed: true,
+            ..seen(Some(Class::UsbBound), true, Seen::Identity, false)
+        };
+        assert_eq!(census_policy(r, failed), Some(QuiesceFailed));
+        // ...and with bus mastering stuck on: UNCONTAINED.
+        let failed_on = Observed {
+            bme: true,
+            ..failed
+        };
+        assert_eq!(census_policy(r, failed_on), Some(Uncontained));
+        // Relay 761: on boots with no identity domain the failed row makes
+        // no domain claim (the census's domain= field says what holds).
+        let failed_nd = Observed {
+            seen: Seen::Untranslated,
+            ..failed
+        };
+        assert_eq!(
+            census_policy(Isolation::NotDriven, failed_nd),
+            Some(QuiesceFailed)
+        );
+        assert!(!QuiesceFailed.line().contains("identity"));
+        // A USB controller whose fence was refused (identity, bus mastering
+        // off) is refused, not fenced.
+        let refused = seen(Some(Class::UsbBound), true, Seen::Identity, false);
+        assert_eq!(census_policy(r, refused), Some(Refuse));
+        // The iGPU narrowed to the graphics domain.
+        let gfx = seen(Some(Class::Display), true, Seen::Graphics, true);
+        assert_eq!(census_policy(r, gfx), Some(Graphics));
+        // A refusing state: storage with a stuck bit is UNCONTAINED; with it
+        // off, refused; display keeps firmware's bit and says so.
+        for state in [Isolation::Unreadable, Isolation::RemapFailed] {
+            let stuck = seen(Some(Class::Storage), true, Seen::Untranslated, true);
+            assert_eq!(census_policy(state, stuck), Some(Uncontained));
+            let off = seen(Some(Class::Storage), true, Seen::Untranslated, false);
+            assert_eq!(census_policy(state, off), Some(Refuse));
+            let display = seen(Some(Class::Display), true, Seen::Untranslated, true);
+            assert_eq!(census_policy(state, display), Some(AsFirmware));
+        }
+        // Relay 760 F6: a withheld EHCI blocked on Remapping; where the
+        // re-point didn't hold, or no unit translates, only "bus mastering
+        // off"; with it stuck on, UNCONTAINED.
+        let ehci = Observed {
+            withheld: true,
+            ..seen(Some(Class::UsbBound), true, Seen::Blocked, false)
+        };
+        assert_eq!(census_policy(r, ehci), Some(Blocked));
+        let ehci_identity = Observed {
+            seen: Seen::Identity,
+            ..ehci
+        };
+        assert_eq!(census_policy(r, ehci_identity), Some(BmeOff));
+        let ehci_nd = Observed {
+            seen: Seen::Untranslated,
+            ..ehci
+        };
+        assert_eq!(census_policy(Isolation::NotDriven, ehci_nd), Some(BmeOff));
+        let ehci_on = Observed {
+            bme: true,
+            ..ehci_nd
+        };
+        assert_eq!(
+            census_policy(Isolation::NotDriven, ehci_on),
+            Some(Uncontained)
+        );
+        // No IOMMU we drive: storage physical, USB arena-only.
+        let storage = seen(Some(Class::Storage), true, Seen::Untranslated, true);
+        assert_eq!(census_policy(Isolation::NotDriven, storage), Some(Physical));
+        let arena = seen(Some(Class::UsbBound), true, Seen::Untranslated, true);
+        assert_eq!(census_policy(Isolation::NoIommu, arena), Some(ArenaOnly));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::dma_isolation_logic::{
@@ -146,14 +421,7 @@ mod tests {
 
     #[test]
     fn no_iommu_and_not_driven_allow_the_arena_alone_and_raise_the_notice() {
-        let all = [
-            Isolation::Unknown,
-            Isolation::Remapping,
-            Isolation::NoIommu,
-            Isolation::NotDriven,
-            Isolation::Unreadable,
-        ];
-        for s in all {
+        for &s in ALL {
             // J.c., 2026-12-05: an IOMMU this kernel does not drive runs
             // like no IOMMU. Remapping, unreadable and unknown never do.
             let arena = matches!(s, Isolation::NoIommu | Isolation::NotDriven);
@@ -162,19 +430,31 @@ mod tests {
         }
     }
 
+    /// Every state this build has (relay 706 F11: `RemapFailed` on a VT-d
+    /// build).
+    const ALL: &[Isolation] = &[
+        Isolation::Unknown,
+        Isolation::Remapping,
+        Isolation::NoIommu,
+        Isolation::NotDriven,
+        Isolation::Unreadable,
+        #[cfg(feature = "vtd")]
+        Isolation::RemapFailed,
+    ];
+
     #[test]
     fn codes_round_trip_and_unknown_bytes_are_unknown() {
-        for s in [
-            Isolation::Unknown,
-            Isolation::Remapping,
-            Isolation::NoIommu,
-            Isolation::NotDriven,
-            Isolation::Unreadable,
-        ] {
+        for &s in ALL {
             assert_eq!(Isolation::from_code(s.code()), s);
         }
         assert_eq!(Isolation::from_code(0), Isolation::Unknown);
+        // Relay 706 F11: code 5 is `RemapFailed` on a VT-d build, unknown
+        // otherwise.
+        #[cfg(feature = "vtd")]
+        assert_eq!(Isolation::from_code(5), Isolation::RemapFailed);
+        #[cfg(not(feature = "vtd"))]
         assert_eq!(Isolation::from_code(5), Isolation::Unknown);
+        assert_eq!(Isolation::from_code(6), Isolation::Unknown);
         assert_eq!(Isolation::from_code(0xff), Isolation::Unknown);
         assert_eq!(Isolation::NoIommu.name(), "no-iommu");
         assert_eq!(Isolation::NotDriven.name(), "iommu-not-driven");
