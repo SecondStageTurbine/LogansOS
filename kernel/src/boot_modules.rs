@@ -141,17 +141,14 @@ pub fn find(suffix: &str) -> Option<&'static [u8]> {
 /// The spawnable module `name`: the ordinary module whose path is exactly
 /// `/modules/neo-<name>` (a suffix match could pick a different module whose
 /// path merely ends the same way). Consumable modules are never returned.
-pub fn find_spawn(name: &str) -> Option<crate::SpawnModule> {
-    let module = modules()
+pub fn find_spawn_entry(name: &str) -> Option<&'static limine::file::File> {
+    let module = *modules()
         .iter()
         .find(|m| crate::is_spawn_module_path(m.path(), name))?;
     if is_consumable(module.path()) {
         return None;
     }
-    Some(crate::SpawnModule {
-        path: module.path(),
-        bytes: module_bytes(module),
-    })
+    Some(module)
 }
 
 /// Take the consumable module whose path ends with `suffix`, once. `None` if

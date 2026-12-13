@@ -35176,6 +35176,95 @@ PROBEAPP idling before exit ms=2000
 mod netdial_holders_image_tests {
     use super::*;
 
+    /// Every kernel source file, with its path relative to `kernel/src`.
+    fn kernel_sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for entry in fs::read_dir(dir).expect("read kernel/src") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let rel = path.strip_prefix(root).expect("rel").display().to_string();
+                    out.push((rel, fs::read_to_string(&path).expect("read source")));
+                }
+            }
+        }
+        let root = workspace_root().join("kernel/src");
+        let mut out = Vec::new();
+        walk(&root, &root, &mut out);
+        out
+    }
+
+    /// Relay 870 item 1: a process's `Loaded` identity always names the
+    /// boot entry its bytes came from, by construction:
+    /// - `SpawnModule` and `LoadedPath` are built only in `spawn_module.rs`,
+    ///   from one Limine entry, and their fields are private;
+    /// - the spawn body takes an `Image` (identity and bytes from one value),
+    ///   and the functions and constructor that take an identity are private.
+    #[test]
+    fn spawn_module_is_built_only_here() {
+        let sources = kernel_sources();
+        let own = sources
+            .iter()
+            .find(|(rel, _)| rel == "spawn_module.rs")
+            .map(|(_, text)| text.as_str())
+            .expect("spawn_module.rs");
+        for (rel, text) in &sources {
+            if rel == "spawn_module.rs" {
+                continue;
+            }
+            for needle in ["SpawnModule {", "LoadedPath(", "fn from_entry("] {
+                assert!(
+                    !text.contains(needle),
+                    "`{needle}` outside spawn_module.rs, in {rel}"
+                );
+            }
+        }
+        assert!(own.contains(
+            "pub struct SpawnModule {\n    path: &'static str,\n    bytes: &'static [u8],\n}"
+        ));
+        assert!(own.contains("pub struct LoadedPath(&'static str);"));
+        assert!(own.contains("    fn from_entry(") && !own.contains("pub fn from_entry("));
+
+        let process = sources
+            .iter()
+            .find(|(rel, _)| rel == "sched/process.rs")
+            .map(|(_, text)| text.as_str())
+            .expect("process.rs");
+        for private in [
+            "fn new_user_from(",
+            "fn spawn_user_stdio(",
+            "fn spawn_user_in(",
+            "enum Image<'a> {",
+        ] {
+            assert!(process.contains(private), "{private}");
+            assert!(
+                !process.contains(&format!("pub {private}"))
+                    && !process.contains(&format!("pub(crate) {private}")),
+                "{private} must stay private"
+            );
+        }
+        assert_eq!(
+            process.matches("Process::new_user_from(").count(),
+            1,
+            "new_user_from is called only by spawn_user_body!"
+        );
+        // Every use of the spawn body passes one image's identity and bytes.
+        let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        let flat = squash(process);
+        let uses: Vec<_> = flat.match_indices("spawn_user_body!(").collect();
+        assert!(uses.len() >= 2);
+        for (at, _) in uses {
+            let after = &flat[at..];
+            assert!(
+                after.contains("image.identity(), image.bytes(),")
+                    && after.find("image.identity(), image.bytes(),") < after.find(')'),
+                "a spawn_user_body! use not from one image: {}",
+                &after[..after.len().min(120)]
+            );
+        }
+    }
+
     /// xtask's required lines are neo-init's own expected lines.
     #[test]
     fn netdial_holders_lines_match_neo_init() {

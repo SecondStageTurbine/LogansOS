@@ -128,6 +128,8 @@ const NON_CORE_PATHS: &[&str] = &[
     "kernel/src/boot_medium.rs",
     "kernel/src/boot_model_logic.rs",
     "kernel/src/boot_modules.rs",
+    // K0: a spawnable module's boot entry (pure lookup, no lock).
+    "kernel/src/spawn_module.rs",
     // #16 (L7.1): write-once TSC stamps and firmware-table reads; no lock,
     // scheduler or per-CPU state.
     "kernel/src/boot_time.rs",

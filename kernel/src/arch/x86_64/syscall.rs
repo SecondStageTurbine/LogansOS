@@ -2159,7 +2159,7 @@ fn sys_spawn_impl(
     // makes (`/modules/neo-<name>`; the boot modules never change). Spawn's
     // policy decisions read this resolved path, never the caller's string
     // (K0, THINK §1, §1a).
-    let child_module: Option<&'static str> = crate::find_spawn_module(name).map(|m| m.path);
+    let child_module: Option<&'static str> = crate::find_spawn_module(name).map(|m| m.path());
     let mut inherited: alloc::vec::Vec<InheritedHandle> =
         alloc::vec::Vec::with_capacity(handles_count);
     if handles_count > 0 {
@@ -10866,7 +10866,7 @@ mod netdial_seam {
             child_of(dial_h, true)?,
             child_of(chan_h, false)?,
         ];
-        let bytes = crate::find_spawn_module("worker").ok_or(ENOENT)?.bytes;
+        let bytes = crate::find_spawn_module("worker").ok_or(ENOENT)?.bytes();
         let pid = process::spawn_user("unknown-holder", bytes, &inherited).map_err(|_| EINVAL)?;
         let caller = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
         let installed = process::install_cap(
@@ -10896,8 +10896,7 @@ mod netdial_seam {
             suffix
         );
         Ok(i64::from(
-            module == process::ModuleIdentity::Loaded("/modules/neo-shell")
-                && suffix == "/modules/x/neo-shell",
+            module.path() == Some("/modules/neo-shell") && suffix == "/modules/x/neo-shell",
         ))
     }
 

@@ -513,7 +513,8 @@ pub fn alloc_pid() -> ProcessId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModuleIdentity {
     /// The exact path of the boot-module entry this process's ELF came from.
-    Loaded(&'static str),
+    /// Only `spawn_module` makes a `LoadedPath`, from the entry itself.
+    Loaded(crate::spawn_module::LoadedPath),
     /// Not started from a resolved module entry (raw bytes, the kernel):
     /// matches no policy row.
     Unknown,
@@ -523,7 +524,7 @@ impl ModuleIdentity {
     /// The path, or `None` for `Unknown` (the logic modules' form).
     pub fn path(self) -> Option<&'static str> {
         match self {
-            ModuleIdentity::Loaded(path) => Some(path),
+            ModuleIdentity::Loaded(path) => Some(path.as_str()),
             ModuleIdentity::Unknown => None,
         }
     }
@@ -820,7 +821,8 @@ impl Process {
     }
 
     /// A user process with the identity its spawn resolved (K0, THINK §1).
-    pub fn new_user_from(name: &'static str, module: ModuleIdentity, pmap: Pmap) -> Self {
+    /// Private: only `spawn_user_body!` calls it, with an image's identity.
+    fn new_user_from(name: &'static str, module: ModuleIdentity, pmap: Pmap) -> Self {
         // OT-61 C2.2b: the process's handles charge its own account.
         #[cfg(feature = "obj-quota")]
         let handles = HandleTable::with_account(pmap.account().cloned());
@@ -4912,13 +4914,33 @@ pub fn spawn_user(
     elf_bytes: &[u8],
     inherited: &[InheritedHandle],
 ) -> Result<ProcessId, SpawnError> {
-    spawn_user_stdio(
-        name,
-        ModuleIdentity::Unknown,
-        elf_bytes,
-        inherited,
-        SpawnStdio::NONE,
-    )
+    spawn_user_stdio(name, Image::Raw(elf_bytes), inherited, SpawnStdio::NONE)
+}
+
+/// What a spawn loads: a resolved boot-module entry (its identity and bytes
+/// are the entry's, together), or raw bytes (`Unknown`). The spawn body
+/// takes one of these, never an identity and bytes separately, so no caller
+/// can pair one entry's identity with other code (relay 870 item 1).
+#[derive(Clone, Copy)]
+enum Image<'a> {
+    Loaded(crate::SpawnModule),
+    Raw(&'a [u8]),
+}
+
+impl<'a> Image<'a> {
+    fn identity(self) -> ModuleIdentity {
+        match self {
+            Image::Loaded(module) => module.identity(),
+            Image::Raw(_) => ModuleIdentity::Unknown,
+        }
+    }
+
+    fn bytes(self) -> &'a [u8] {
+        match self {
+            Image::Loaded(module) => module.bytes(),
+            Image::Raw(bytes) => bytes,
+        }
+    }
 }
 
 /// [`spawn_user`] from a resolved boot-module entry: the process's identity
@@ -4929,13 +4951,7 @@ pub fn spawn_user_loaded(
     module: crate::SpawnModule,
     inherited: &[InheritedHandle],
 ) -> Result<ProcessId, SpawnError> {
-    spawn_user_stdio(
-        name,
-        ModuleIdentity::Loaded(module.path),
-        module.bytes,
-        inherited,
-        SpawnStdio::NONE,
-    )
+    spawn_user_stdio(name, Image::Loaded(module), inherited, SpawnStdio::NONE)
 }
 
 /// [`spawn_user`] with a stdio selection (L1a.1 step 2b), already checked
@@ -4943,26 +4959,25 @@ pub fn spawn_user_loaded(
 /// its caller resolved.
 fn spawn_user_stdio(
     name: &'static str,
-    module: ModuleIdentity,
-    elf_bytes: &[u8],
+    image: Image<'_>,
     inherited: &[InheritedHandle],
     stdio: SpawnStdio,
 ) -> Result<ProcessId, SpawnError> {
     #[cfg(not(feature = "mem-quota"))]
     {
-        spawn_user_body!(name, module, elf_bytes, inherited, Pmap::new(), stdio)
+        spawn_user_body!(
+            name,
+            image.identity(),
+            image.bytes(),
+            inherited,
+            Pmap::new(),
+            stdio
+        )
     }
     // OT-61 C2.2: an unbudgeted child shares its spawner's memory account.
     #[cfg(feature = "mem-quota")]
     {
-        spawn_user_in(
-            name,
-            module,
-            elf_bytes,
-            inherited,
-            caller_mem_account(),
-            stdio,
-        )
+        spawn_user_in(name, image, inherited, caller_mem_account(), stdio)
     }
 }
 
@@ -5016,8 +5031,7 @@ pub fn spawn_user_by_name_budgeted(
         crate::mm::mem_account_logic::MemAccount::child(&caller_mem_account(), limit_frames);
     spawn_user_in(
         name_to_static(name),
-        ModuleIdentity::Loaded(module.path),
-        module.bytes,
+        Image::Loaded(module),
         inherited,
         account,
         SpawnStdio::NONE,
@@ -5028,8 +5042,7 @@ pub fn spawn_user_by_name_budgeted(
 #[cfg(feature = "mem-quota")]
 fn spawn_user_in(
     name: &'static str,
-    module: ModuleIdentity,
-    elf_bytes: &[u8],
+    image: Image<'_>,
     inherited: &[InheritedHandle],
     account: Arc<crate::mm::mem_account_logic::MemAccount>,
     stdio: SpawnStdio,
@@ -5043,8 +5056,8 @@ fn spawn_user_in(
             .map_err(|_| SpawnError::ObjQuota)?;
     let spawned = spawn_user_body!(
         name,
-        module,
-        elf_bytes,
+        image.identity(),
+        image.bytes(),
         inherited,
         Pmap::new_charged(account),
         stdio
@@ -5077,8 +5090,7 @@ pub fn spawn_user_by_name_budgeted2(
     );
     spawn_user_in(
         name_to_static(name),
-        ModuleIdentity::Loaded(module.path),
-        module.bytes,
+        Image::Loaded(module),
         inherited,
         account,
         SpawnStdio::NONE,
@@ -5103,8 +5115,7 @@ pub fn spawn_user_by_name(
     let module = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
     spawn_user_stdio(
         name_to_static(name),
-        ModuleIdentity::Loaded(module.path),
-        module.bytes,
+        Image::Loaded(module),
         inherited,
         SpawnStdio::NONE,
     )
@@ -5123,8 +5134,7 @@ pub fn spawn_user_by_name_stdio(
     let module = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
     spawn_user_stdio(
         name_to_static(name),
-        ModuleIdentity::Loaded(module.path),
-        module.bytes,
+        Image::Loaded(module),
         inherited,
         stdio,
     )
