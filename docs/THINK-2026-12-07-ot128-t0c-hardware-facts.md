@@ -80,13 +80,30 @@ T0b's record is version 1, 40 bytes. T0c adds **version 2**, a superset:
 | 48 | 4 | CPU features usable on every admitted CPU at the end of bring-up |
 | 52 | 4 | reserved, 0 |
 
-The freeze is one function, called once from `main.rs` right after `bring_up_aps()`, behind `machine-report`:
-- it reads the ready bits and the recorded features once;
-- it stores the three values in write-once atomics;
-- nothing ever changes them afterwards.
+The freeze is one function, called once from `main.rs` right after `bring_up_aps()`, behind `machine-report`.
 
-An AP that becomes ready after the freeze is up (D counts it) but isn't admitted (B doesn't). That is the boot-log
-"degraded" case. B is the count the kernel had when bring-up decided.
+**Admission closes at the freeze, and a late AP never runs** (relay 838 item 1). Revision 3 let an AP that missed the
+freeze come up afterwards and take work, which no feature check could cover. Revision 4 closes admission instead:
+- **One admission word:** an `AtomicU64`. Bit *i* (1 to 63) is AP *i*, admitted; bit 0 is `CLOSED`. The BSP is
+  always admitted and isn't in the word.
+- **The AP side**, in `ap_entry`, after `enable_sse` and the `cpu_id` check, before it touches any shared state (the
+  same point a rejected AP halts, `smp.rs`):
+  1. it reads CPUID and XGETBV, and stores its usable features in its own slot (`Relaxed`);
+  2. it sets its bit with a compare-and-swap loop (`AcqRel`) that fails if `CLOSED` is set;
+  3. if `CLOSED` was set, it counts itself in `APS_LATE` and calls `halt_forever()`, exactly as a rejected AP does.
+     It never initializes its scheduler, never sets its ready bit, and never runs work this boot.
+- **The freeze:** one `fetch_or(CLOSED)` (`AcqRel`). It returns the exact admitted set, linearized with every AP's
+  CAS: an AP is either in that set or halts. B is the set's population plus the BSP. The frozen features are the
+  intersection of the BSP's and every admitted AP's recorded features. They are the features of every CPU that can
+  run anything this boot, with no exceptions.
+- **An admitted AP that is still initializing at the freeze** is in B and in the intersection, and may become ready
+  later. That's safe: its features are in the set. If it hangs in init, B over-counts a CPU that never works, which
+  costs speed and never correctness.
+- **XCR0 at the record point:** `enable_sse` applies the BSP's XSAVE policy (#52), and an AP that can't take it is
+  rejected there, so XGETBV after it reads the XCR0 the AP will run with. The build checks that this holds; if any of
+  that setup moves later in `ap_entry`, the record and the CAS move with it, still before shared state.
+- **This replaces T0b's sticky flag** (set at the first ready mark) for T0c's frozen features. T0b's live v1 record
+  keeps its own rule.
 
 - **Why not add these to v1 now:** T0b is under review as v1. Changing its ABI now would reopen a review that is
   nearly closed, for fields only T0c reads.
@@ -129,11 +146,12 @@ same A. It is **degraded** when B is below it.
   is discarded, because it was measured on fewer cores; the next load measures again.
 - **When A changes,** that is a hardware change whatever B says, and `cpus_admitted_max` restarts from this boot's B.
 
-**What a degraded boot may load** (relay 830 item 1). On a degraded boot the stored choice is kept, but before any
-model is opened the fit and feature check runs against what *this* boot can run:
-- **Features:** the build's required features must be in the stored complete-boot features **and** in this boot's
-  frozen features. A low-feature core missing this boot must not widen the check: it could still come up late and run
-  work, as an AP past the freeze does (§2.3).
+**What a degraded boot may load** (relay 830 item 1, relay 838 item 1). On a degraded boot the stored choice is kept,
+but before any model is opened the fit and feature check runs against what *this* boot can run:
+- **Features:** the build's required features must be in this boot's frozen features. Those are exact. Since
+  admission closes at the freeze (§2.3), no CPU outside the admitted set runs anything this boot, so a missing
+  low-feature core can't come up late and run work. (Revision 3 also required the stored complete features, as a
+  guard against late cores. With admission closed that guard isn't needed, and is dropped.)
 - **Memory:** this boot's usable RAM (§2.6).
 - **If the check fails,** this boot runs Q, the setting is kept, and the health notice says why: "2 of 16 cores didn't
   start; Arthur's larger model needs AVX-VNNI, which this boot can't guarantee, so Arthur is using the quick model."
@@ -141,23 +159,60 @@ model is opened the fit and feature check runs against what *this* boot can run:
 - **If it passes,** the choice runs. Its stored speed was measured on more cores, and the machine page says so
   (§3.3).
 
-**A core that never comes back.** A permanently dead core makes every boot degraded, indefinitely. So:
-- **The picker counts consecutive degraded boots** with the same A and the same B, in one `Raw32` key,
-  `DegradedRun`. A complete boot, or a degraded boot with a different B, resets it.
-- **After N = 3,** the health notice changes from "this boot" to a question, pending like any notice (§3.4): "2 of 16
-  cores haven't started on the last 3 boots. Treat 14 as this machine's normal count?"
-  - **If the owner accepts,** this boot's B becomes `cpus_admitted_max`, and its features, the intersection over the
-    CPUs that do start, become the stored features, committed as a `Shrank` would be. The stored speed is discarded
-    and measured again. Later boots at 14 are complete.
-  - **If the owner declines or doesn't answer,** nothing changes: every boot stays degraded, the check above still
-    protects each load, and the question is asked again after the next 3.
-- **Why 3.** A one-off miss (a slow AP on a busy host, a firmware hiccup) is unlikely to repeat on three boots in a
-  row with the same count; a dead core repeats every time. On a machine booted daily, 3 reaches the owner within a
-  few days. Fewer, and one bad boot could start the question; more, and a dead core would be "degraded" for a week of
-  daily use with no way to make it normal. Each degraded boot already shows the health line, so the owner isn't left
-  uninformed in between.
-- **The owner decides, never the picker:** lowering the machine's normal count is a change to what "this machine" is,
-  and the vision says Arthur doesn't make those silently.
+**A core that doesn't start on several boots running** (relay 830 item 1, relay 838 items 2 and 3). The picker
+never concludes a core is dead. It notices that the same count has been missing on 3 boots in a row, asks the owner
+whether to treat that count as normal, and keeps the question until the owner answers it or the count changes.
+
+**The state** is one `Raw32` settings key, `CoreRun`:
+- bits 0 to 1, the state: 0 `Normal`, 1 `Counting`, 2 `Asked`;
+- bits 8 to 15, *n*: degraded boots counted in this run;
+- bits 16 to 23, *b*: the admitted count the run is about (at most 64).
+
+It is meaningful only for the stored A, and an A change resets it.
+
+**When it changes:**
+- once per boot, at classification, right after the freeze;
+- on an owner answer, during a boot.
+
+Every transition writes all its keys in **one settings-record write**. `settings-core` writes the whole record to
+whichever of its two copies doesn't hold the current generation. A power cut therefore leaves either the old record
+or the new one: a transition happens completely or not at all. If a boot's classification write is lost, the next
+boot classifies afresh, counting one degraded boot fewer, which only delays the question.
+
+**The state machine.** This boot's B is "complete" when it equals the stored maximum, "refined" when it exceeds it
+with the same A, and "degraded at b" when it is below it.
+
+| # | State | Event | Next state | Written (one record) | Owner sees |
+|---|---|---|---|---|---|
+| 1 | `Normal` | complete boot | `Normal` | nothing for `CoreRun`; facts per §3.4 if another fact changed | nothing |
+| 2 | `Normal` | refined boot | `Normal` | max = B, frozen features, speed = 0 | nothing (not a hardware change) |
+| 3 | `Normal` | degraded at *b* | `Counting(b, 1)` | `CoreRun` | the health line (§3.3) |
+| 4 | `Counting(b, n)`, n + 1 < 3 | degraded at *b* | `Counting(b, n + 1)` | `CoreRun` | the health line |
+| 5 | `Counting(b, 2)` | degraded at *b* | `Asked(b)` | `CoreRun` | the question, pending (§3.4) |
+| 6 | `Counting(b, n)` | degraded at *b′* ≠ *b* | `Counting(b′, 1)` | `CoreRun` | the health line |
+| 7 | `Counting(b, n)` | complete or refined boot | `Normal` | `CoreRun` (plus row 2's keys if refined) | nothing |
+| 8 | `Asked(b)` | degraded at *b*, including a reboot with no answer | `Asked(b)` | nothing | the question again, once this boot |
+| 9 | `Asked(b)` | degraded at *b′* ≠ *b* | `Counting(b′, 1)` | `CoreRun` | the question is withdrawn; the health line |
+| 10 | `Asked(b)` | complete or refined boot | `Normal` | `CoreRun` (plus row 2's keys if refined) | the question is withdrawn |
+| 11 | `Asked(b)` | owner accepts, this boot's B = *b* | `Normal` | max = *b*, frozen features, speed = 0, `CoreRun` = `Normal` | "14 cores is now this machine's normal count." This boot is now complete. |
+| 12 | `Asked(b)` | owner accepts, this boot's B ≠ *b* | `Asked(b)` | nothing | "The core count changed since you were asked; nothing was changed." Unreachable by rows 9 and 10, which withdraw the question at boot before it can be shown; kept as a guard. |
+| 13 | `Asked(b)` | owner declines | `Counting(b, 0)` | `CoreRun` | nothing more; asked again after 3 more degraded boots at *b* (rows 4 and 5 from n = 0) |
+| 14 | any | A changed | `Normal` | facts per §3.4 (a hardware change), max = B, `CoreRun` = `Normal` | the hardware-change notice |
+
+**What the table settles:**
+- **A reboot with no answer** keeps the question (row 8). Revision 3 lost it until boot 6.
+- **An answer after the count changed** can't apply to the wrong count: the boot that sees the new count withdraws
+  the question first (rows 9 and 10), and row 12 guards anyway.
+- **Accepting is undone by the hardware itself.** If the missing core comes back, the next boot is refined (row 2) and
+  restores the higher count and the wider features quietly. So an owner who accepts after 3 transient misses loses
+  nothing lasting.
+- **Why 3.** A one-off miss (a slow AP on a busy host, a firmware hiccup) rarely repeats on three boots in a row at the
+  same count, while a core that stays missing repeats every time. On a machine booted daily, 3 reaches the owner
+  within a few days. Each degraded boot already shows the health line, so the owner isn't uninformed in between. The
+  wording claims nothing about the core ("haven't started on the last 3 boots"), because 3 misses don't prove it's
+  dead.
+- **The owner decides, never the picker:** lowering the machine's normal count changes what "this machine" is, and
+  the vision says Arthur doesn't make those silently.
 
 ### 2.6 RAM: compared by what it decides, never as identity (relay 823 item 4)
 
@@ -299,7 +354,7 @@ nothing. **Revision 2 separates the facts from the notice:**
 | `FactsCpus`, `FactsCpusAdmittedMax`, `FactsFeatures`, `FactsGpuGib` | `Raw32` | The picker, per §2.5 and §3.4 |
 | `MeasuredMsPerToken` | `Raw32`, 0 = not measured | The picker, after a measurement on the current facts |
 | `NoticePending`, `NoticeFrom*` | `Raw32` | The picker creates them; an owner acknowledgment clears them (§3.4) |
-| `DegradedRun` | `Raw32`: consecutive degraded boots, with the B they share | The picker (§2.5) |
+| `CoreRun` | `Raw32`: the state, *n* and *b* (§2.5's table) | The picker, at boot classification and on an owner answer, each transition in one record write |
 
 **How that is enforced** (relay 823 item 6: the type doesn't do it):
 - **The choice** is enforced by the store's existing write policy, not by the `Choice` type. Every new key is added
@@ -323,11 +378,20 @@ nothing. **Revision 2 separates the facts from the notice:**
   - GPU 0 → 8 GiB (Grew) and back (Shrank);
   - **degraded:** same A, B below the stored maximum, with the late AP's features missing from the intersection:
     `Degraded`, nothing committed (relay 823 item 1's case);
-  - **degraded load check:** a build needing a feature the stored complete features have but this boot's lack runs Q,
-    with the pin kept; a build needing a feature only this boot's (wider) intersection has is refused too (relay 830's
-    case);
-  - **dead core:** 3 degraded boots at the same B raise the question; accepting commits B and the features; declining
-    keeps every boot degraded and asks again after 3 more; a complete boot resets the run;
+  - **degraded load check:** a build needing a feature this boot's frozen features lack runs Q, with the pin kept
+    (relay 830's case); a build needing only features the frozen set has runs, even if the stored complete set lacked
+    one, because no CPU outside the frozen set runs this boot (§2.3);
+  - **`CoreRun`, one KAT per row of §2.5's table** (14 rows), on a pure `next(state, event) -> (state, writes)`.
+    Called out among them:
+    - three degraded boots at 14 of 16: the question (rows 3 to 5);
+    - **a reboot after the threshold with no answer:** still `Asked(14)`, the question shown again (row 8);
+    - **an answer after the count changed:** a boot at 13 withdraws `Asked(14)` and starts `Counting(13, 1)` (row 9);
+      an accept arriving with B ≠ *b* changes nothing (row 12);
+    - **a decline:** `Counting(14, 0)`, and the question returns after exactly 3 more degraded boots at 14 (row 13);
+    - **the resets:** a complete boot (rows 7 and 10), a different count (rows 6 and 9), an A change (row 14);
+    - **accept, then the core returns:** row 11, then row 2 restores the higher count;
+  - **cut safety:** each transition's keys are in one encoded record; a KAT encodes the before and after records and
+    checks that no intermediate record exists for the transition (one `encode` per transition);
   - **refined:** same A, B above the stored maximum: committed quietly, speed discarded;
   - **RAM:** usable RAM down 1.5 GiB with the choice still fitting gives no notice; the same with the choice no longer
     fitting falls back with the "usable memory" notice (relay 823 item 4's case).
@@ -351,6 +415,12 @@ nothing. **Revision 2 separates the facts from the notice:**
   - This is item 5's failure, made a test.
 - **QEMU, B below A:** a test-only feature that leaves one AP out of the freeze (as C0's `neo-test-perf-probe-sparse` does, on its branch). B < A,
   the fingerprint facts are unchanged, and the scenario sees the "didn't start" state.
+- **QEMU, a late AP never runs** (relay 838 item 1): a test-only feature holds one AP before its admission CAS until
+  after the freeze, then releases it.
+  - The AP must halt: `APS_LATE` = 1, its ready bit never set, no work ever runs on it.
+  - B and the frozen features exclude it.
+  - A fork-join job over every reported CPU must complete without that CPU (its slot stolen, or never published).
+  - With admission left open (the control), the late AP becomes ready, and the scenario FAILs on its ready bit.
 - **The kill-switch:** with `tier-picker` off, the boot model is today's fixed choice, and the product kernel is
   byte-identical (the T0b method: build ID fixed, `-Zlocation-detail=none`, paths remapped).
 
@@ -406,3 +476,12 @@ to take the recommendation (CLAUDE.md, "Decisions the PM takes on the recommenda
 | 1, a core that never comes back | OPEN | §2.5: on a degraded boot, the fit and feature check runs before any load, against the stored complete features AND this boot's (so a missing core can't widen it); if it fails, Q runs and the setting is kept. A dead core: after N = 3 consecutive degraded boots at the same count, the owner is asked whether that count is the machine's normal; accepting commits it, declining keeps every boot degraded and protected. Why 3 is in §2.5. §3.1's `Degraded` row, §4's keys and §5's KATs updated. |
 | 3, 4, 5, 6 | CLOSED | No change. |
 | 8, prior art | With the build dispatch | No change. |
+
+## Relay 838, answered (revision 4)
+
+| Item | Verdict | What changed |
+|---|---|---|
+| 1, a late core on a degraded boot | OPEN | §2.3: admission closes at the freeze. One admission word: an AP sets its bit by CAS before touching shared state, and the freeze's `fetch_or(CLOSED)` returns the exact set. An AP that arrives later halts on the rejected-AP path and never runs. §2.5's load check therefore uses this boot's exact frozen features. §5: a QEMU test holds an AP past the freeze, with a control. |
+| 2, the owner question's durable state | OPEN | §2.5: one `CoreRun` key (state, *n*, *b*) and the state table, 14 rows: what is stored on reaching the threshold, a reboot with no answer (the question stays), an answer after the count changed (withdrawn first, guarded anyway), a decline. Every transition is one settings-record write, so a cut applies it fully or not at all. |
+| 3, keys and tests | OPEN | §4: `CoreRun` replaces `DegradedRun`. §5: one KAT per table row, the four named cases called out, plus cut safety and the late-AP QEMU test. |
+| 4, relay 830 closures | CLOSED | No change. |
