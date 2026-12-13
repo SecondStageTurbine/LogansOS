@@ -323,8 +323,8 @@ Each last commit below is the default branch's tip, read with `git clone --depth
 
 | Project | How it interrupts a spring | What we take | License | Last commit |
 |---|---|---|---|---|
-| Flutter, `AnimationController.animateWith(SpringSimulation)` (`packages/flutter/lib/src/animation/animation_controller.dart`, `.../physics/spring_simulation.dart`) | A new simulation starts at the controller's current value with its current velocity | The rule (retarget from value and velocity, never restart from rest), as design; no code (Dart) | BSD-3-Clause | `13b903daf`, 2026-12-13; very active |
-| AndroidX `dynamicanimation` (`SpringAnimation.java`, `SpringForce.java`) | `animateToFinalPosition` moves the target of a running spring; velocity carries over | The same rule, as a cross-check; no code (Java) | Apache-2.0 | `e644fd530`, 2026-12-13; active (monorepo) |
+| Flutter, `AnimationController.animateWith(SpringSimulation)` (`packages/flutter/lib/src/animation/animation_controller.dart`, `.../physics/spring_simulation.dart`) | The caller builds the new `SpringSimulation` from the controller's current `value` and `velocity` | The rule (retarget from value and velocity, never restart from rest), as design; no code (Dart) | BSD-3-Clause | `13b903daf`, 2026-12-13; very active |
+| AndroidX `dynamicanimation` (`SpringAnimation.java`, `SpringForce.java`) | `animateToFinalPosition` on a running spring moves its target at the next frame (`mPendingPosition`); the running velocity carries over | The same rule, as a cross-check; no code (Java) | Apache-2.0 | `e644fd530`, 2026-12-13; active (monorepo) |
 | react-spring (`pmndrs/react-spring`) | A new target mid-flight keeps the current velocity | Nothing beyond the rule | MIT | `f04909a39`, 2026-12-01; active |
 | Motion (`motiondivision/motion`, formerly Framer Motion) | Interrupting a spring hands its velocity to the next | Nothing beyond the rule | MIT | `e8b778f69`, 2026-12-11; active |
 | niri (`YaLTeR/niri`, `src/animation/spring.rs`), a Rust Wayland compositor with spring window animations | Not read: GPL | Nothing; listed so no seat copies from it | GPL-3.0 | `87b894424`, 2026-12-12; active |
