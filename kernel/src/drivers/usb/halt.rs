@@ -154,34 +154,116 @@ pub enum Disposition {
     Unclassified,
 }
 
-/// A line staged under a class lock and printed after it is released (CP-71).
+/// A line staged under a class lock and printed after it is released (CP-71:
+/// the HID device locks run with interrupts off).
 #[must_use]
 pub enum Staged {
     None,
-    Record {
+    Line {
         driver: &'static str,
         device: u8,
         ep: u8,
+        what: Line,
+    },
+}
+
+/// What a staged line says.
+pub enum Line {
+    Recorded {
         code: u32,
     },
+    Recovered {
+        ms: u64,
+        k: usize,
+    },
+    Failed {
+        code: u32,
+        k: usize,
+        stage: hl::Stage,
+    },
+    Dead {
+        code: u32,
+        stage: Option<hl::Stage>,
+        tries: usize,
+    },
+    Gone,
 }
 
 impl Staged {
     pub fn emit(self) {
-        if let Staged::Record {
+        let Staged::Line {
             driver,
             device,
             ep,
-            code,
+            what,
         } = self
-        {
-            crate::serial_println!(
-                "usb: halt driver={} device={} ep={:#04x} code={}: recorded, recovering",
-                driver,
-                device,
-                ep,
-                code
-            );
+        else {
+            return;
+        };
+        match what {
+            Line::Recorded { code } => {
+                crate::serial_println!(
+                    "usb: halt driver={} device={} ep={:#04x} code={}: recorded, recovering",
+                    driver,
+                    device,
+                    ep,
+                    code
+                );
+            }
+            Line::Recovered { ms, k } => {
+                crate::serial_println!(
+                    "usb: halt driver={} device={} ep={:#04x} recovered in {} ms (try {}/{})",
+                    driver,
+                    device,
+                    ep,
+                    ms,
+                    k,
+                    hl::PIPE_ATTEMPTS
+                );
+            }
+            Line::Failed { code, k, stage } => {
+                crate::serial_println!(
+                    "usb: halt driver={} device={} ep={:#04x} code={}: try {}/{} failed at {:?}",
+                    driver,
+                    device,
+                    ep,
+                    code,
+                    k,
+                    hl::PIPE_ATTEMPTS,
+                    stage
+                );
+            }
+            Line::Dead { code, stage, tries } => match stage {
+                Some(stage) => {
+                    crate::serial_println!(
+                        "usb: halt driver={} device={} ep={:#04x} code={}: {:?} failed - recovery gave up after {} tries in 10 s - replug the device",
+                        driver,
+                        device,
+                        ep,
+                        code,
+                        stage,
+                        tries
+                    );
+                }
+                None => {
+                    crate::serial_println!(
+                        "usb: halt driver={} device={} ep={:#04x} code={}: recovery gave up after {} tries in 10 s - replug the device",
+                        driver,
+                        device,
+                        ep,
+                        code,
+                        tries
+                    );
+                }
+            },
+            Line::Gone => {
+                crate::serial_println!(
+                    "usb: halt driver={} device={} ep={:#04x}: device gone - not recovering",
+                    driver,
+                    device,
+                    ep
+                );
+            }
         }
     }
 }
@@ -268,40 +350,48 @@ impl Guard {
                 self.rec.record(code, ticks());
                 HALTS.fetch_add(1, Ordering::Relaxed);
                 HALTED.fetch_add(1, Ordering::AcqRel);
-                (
-                    Disposition::Hold,
-                    Staged::Record {
-                        driver: self.driver,
-                        device: self.device,
-                        ep: self.ep,
-                        code,
-                    },
-                )
+                (Disposition::Hold, self.line(Line::Recorded { code }))
             }
         }
     }
 
+    fn line(&self, what: Line) -> Staged {
+        Staged::Line {
+            driver: self.driver,
+            device: self.device,
+            ep: self.ep,
+            what,
+        }
+    }
+
     /// The service step's admission at `now` (§3.2 step 1): Go means the
-    /// caller takes the device and the pipe out and calls [`attempt`].
-    pub fn admit(&mut self, budget: &mut DeviceBudget, now: u64) -> Admit {
+    /// caller takes the device and the pipe out and calls [`attempt`]. A
+    /// give-up's line is returned to print after the lock.
+    pub fn admit(&mut self, budget: &mut DeviceBudget, now: u64) -> (Admit, Staged) {
         let was_halted = matches!(self.rec.state, State::Halted { .. });
+        let code = self.code();
         let admit = self.rec.admit(&mut budget.0, now);
-        match admit {
+        let line = match admit {
             Admit::Go { .. } => {
                 HALTED.fetch_sub(1, Ordering::AcqRel);
                 ATTEMPTS.fetch_add(1, Ordering::Relaxed);
                 self.started = now;
+                Staged::None
             }
             Admit::GiveUp { tries } => {
                 if was_halted {
                     HALTED.fetch_sub(1, Ordering::AcqRel);
                 }
                 GIVE_UPS.fetch_add(1, Ordering::Relaxed);
-                self.give_up_line(tries);
+                self.line(Line::Dead {
+                    code,
+                    stage: None,
+                    tries,
+                })
             }
-            Admit::Wait => {}
-        }
-        admit
+            Admit::Wait => Staged::None,
+        };
+        (admit, line)
     }
 
     fn code(&self) -> u32 {
@@ -311,20 +401,9 @@ impl Guard {
         }
     }
 
-    fn give_up_line(&self, tries: usize) {
-        crate::serial_println!(
-            "usb: halt driver={} device={} ep={:#04x} code={}: recovery gave up after {} tries in 10 s - replug the device",
-            self.driver,
-            self.device,
-            self.ep,
-            self.code(),
-            tries
-        );
-    }
-
-    /// The attempt ended (§3.2 step 4): the state, the counters and one line.
-    /// Called with the class lock held again; prints nothing slow (one line).
-    pub fn finish(&mut self, outcome: Outcome, k: usize) {
+    /// The attempt ended (§3.2 step 4): the state and the counters, under the
+    /// class lock; the line is returned to print after it.
+    pub fn finish(&mut self, outcome: Outcome, k: usize) -> Staged {
         let now = ticks();
         let tries = self.rec.window.used(now);
         let code = self.code();
@@ -332,49 +411,26 @@ impl Guard {
         match outcome {
             Outcome::Recovered => {
                 RECOVERIES.fetch_add(1, Ordering::Relaxed);
-                crate::serial_println!(
-                    "usb: halt driver={} device={} ep={:#04x} recovered in {} ms (try {}/{})",
-                    self.driver,
-                    self.device,
-                    self.ep,
-                    now.saturating_sub(self.started) * hl::TICK_MS,
+                self.line(Line::Recovered {
+                    ms: now.saturating_sub(self.started) * hl::TICK_MS,
                     k,
-                    hl::PIPE_ATTEMPTS
-                );
+                })
             }
             Outcome::Failed(stage) => {
                 HALTED.fetch_add(1, Ordering::AcqRel);
-                crate::serial_println!(
-                    "usb: halt driver={} device={} ep={:#04x} code={}: try {}/{} failed at {:?}",
-                    self.driver,
-                    self.device,
-                    self.ep,
-                    code,
-                    k,
-                    hl::PIPE_ATTEMPTS,
-                    stage
-                );
+                self.line(Line::Failed { code, k, stage })
             }
             Outcome::Dead(stage) => {
                 GIVE_UPS.fetch_add(1, Ordering::Relaxed);
-                crate::serial_println!(
-                    "usb: halt driver={} device={} ep={:#04x} code={}: {:?} failed - recovery gave up after {} tries in 10 s - replug the device",
-                    self.driver,
-                    self.device,
-                    self.ep,
+                self.line(Line::Dead {
                     code,
-                    stage,
-                    tries
-                );
+                    stage: Some(stage),
+                    tries,
+                })
             }
             Outcome::Gone => {
                 GONE.fetch_add(1, Ordering::Relaxed);
-                crate::serial_println!(
-                    "usb: halt driver={} device={} ep={:#04x}: device gone - not recovering",
-                    self.driver,
-                    self.device,
-                    self.ep
-                );
+                self.line(Line::Gone)
             }
         }
     }
