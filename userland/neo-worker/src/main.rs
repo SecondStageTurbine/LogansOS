@@ -2691,17 +2691,21 @@ mod socket_lineage {
             net_dial_rights::DIAL | net_dial_rights::NON_PUBLIC | net_dial_rights::LISTEN,
         );
         let Ok(cap) = sys_recv_grant(CONTROL, max) else {
+            say(b"[ neo-worker ] socket lineage FAILED acceptor grant\n");
             return 77;
         };
         let addr = SockAddr::Inet6(SockAddrIn6::new_loopback(port));
         let Ok(listener) = sys_net_listen_tcp_with_cap(NetDialCap(cap), &addr, 4) else {
+            say(b"[ neo-worker ] socket lineage FAILED acceptor listen\n");
             return 78;
         };
         if sys_send(CONTROL, b"l") != 1 {
+            say(b"[ neo-worker ] socket lineage FAILED acceptor send\n");
             return 79;
         }
         let mut go = [0u8; 2];
         if sys_recv(CONTROL, &mut go) != 2 || &go != b"go" {
+            say(b"[ neo-worker ] socket lineage FAILED acceptor go\n");
             return 80;
         }
         match sys_net_accept_tcp(listener) {

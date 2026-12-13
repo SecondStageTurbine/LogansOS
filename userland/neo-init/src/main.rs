@@ -9442,12 +9442,26 @@ mod socket_lineage_tests {
     fn wait_receiver_parked(recv: Handle) -> Result<(), i32> {
         for _ in 0..1_000_000 {
             // SAFETY: a test syscall taking two integers.
-            if unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 2, u64::from(recv.0), 0) } == 1 {
-                return Ok(());
+            match unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 2, u64::from(recv.0), 0) } {
+                1 => return Ok(()),
+                r if r < 0 => return Err(seam_failed(b"receiver_parked", r, 118)),
+                _ => {}
             }
             sys_sched_yield();
         }
         Err(112)
+    }
+
+    /// A lineage seam or probe syscall answered an error: say which and what
+    /// (relay 916 item 5: an error is not "not parked yet"), and fail with
+    /// `code`.
+    fn seam_failed(what: &[u8], errno: i64, code: i32) -> i32 {
+        let msg = alloc::format!(
+            "[ neo-init ] net_socket_lineage FAILED seam {} errno={errno}\n",
+            core::str::from_utf8(what).unwrap_or("?")
+        );
+        let _ = sys_write(1, msg.as_ptr(), msg.len());
+        code
     }
 
     /// T4: spawn a worker with `[control, socket]` in the child role. With
@@ -9625,8 +9639,10 @@ mod socket_lineage_tests {
     fn wait_parked() -> Result<(), i32> {
         for _ in 0..1_000_000 {
             // SAFETY: a test syscall taking two integers.
-            if unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 0, 0, 0) } == 1 {
-                return Ok(());
+            match unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 0, 0, 0) } {
+                1 => return Ok(()),
+                r if r < 0 => return Err(seam_failed(b"parked", r, 119)),
+                _ => {}
             }
             sys_sched_yield();
         }
