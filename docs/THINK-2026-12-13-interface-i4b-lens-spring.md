@@ -75,59 +75,124 @@ So "bloom, Esc, bloom again before rest" is three retargets (256, 0, 256) from w
 recomposes T, because the new Lens session's pixels are new. A failed present during a bloom is handled as main's
 `show_lens` handles it: the Lens is set hidden and the spring is cut (§3.3) to rest at 0.
 
-### 3.3 Cuts: what else may change the pixels under a moving spring
+### 3.3 What the screen shows mid-flight, and what cuts the spring
 
-F and T are valid only while nothing else changes the Lens's rects or the geometry they were captured in. Each path
-below that can do so first **cuts** the spring, then makes its own change. A cut is:
-1. `jump` to the current logical target (256 if the Lens is logically shown, else 0);
-2. present the ordinary state of the Lens's rects from a fresh composition;
-3. log `DESKTOP spring cut reason=R`;
-4. set `lens_spring` to `None`.
+Line numbers in §3.3 and §3.4 are main at `b51c04631`, from searches of `userland/neo-init/src` (the commands are
+given, so a reviewer can re-run them).
 
-After a cut no spring frame can be drawn, because there is no spring.
+**Every pixel on the screen goes through three places.** In the desktop-session WM the only `sys_fb_present` is in
+`commit_present_rects` (`:1323`). Its callers are (search `commit_present_rects(\|commit_present(`):
+- `Scene::present` → `compose` (every ordinary present: client, sprite, Workfield, busy emblem, chips, Home's field,
+  the views);
+- the pointer's frame (`:722`), which also composes each rect with `compose`;
+- DM-1's `play` (`:8203`). It never runs while a spring moves: a transition is a `view` cut (below).
 
-| Path | Where it starts (main) | `R` | Cut, then |
-|---|---|---|---|
-| Lock engaging (Super+L, the idle lock) | `lock::lock_input` | `lock` | the lock's input swap and its paint (§3.5) |
-| A SAK escape to the Spine (Super+Escape, Super+Space, Super+Tab) | `pointer::take_sak` → `Action` | `sak` | the view switch |
-| View change: Home ↔ window view, hold or resume, the Lens view | `Scene::view_transition` (from `home::hold`, `home::resume`, the Lens view), `show_home`, `show_window` | `view` | the view's own transition (DM-1, as today) |
-| Geometry: a resize, a refit, a window moved, a docked Lens's slide | `refit_pending_for_dock`, the pointer's move and resize paths, `show_lens`'s bloom origin | `layout` | the new layout's paint |
-| Mode: the focus light, Reduce Transparency, the motion profile | `set_focused`, the settings apply path | `mode` | the mode's repaint |
-| A client present whose damage intersects the spring's `bounds` | `commit_present`/`present` for a client | `client` | that present |
-| Any other base repaint intersecting `bounds` (a Workfield sync, a chip repaint) | `repaint_chrome` | `repaint` | that repaint |
+The spring's own frames use `commit_present_rects` directly.
 
-Two rules hold this in place rather than a list that can drift:
-- **A structural backstop.** `repaint_chrome` and the client present paths begin with `cut_if_intersects(rect, R)`.
-  It cuts when the rect intersects a moving spring's `bounds` and the caller isn't the spring itself. A path missing
-  from the table is then still cut before it paints.
-- **Not a cut:**
-  - Arthur's client presents never intersect the Lens's rects (main's `repaint_lens` comment: "these regions never
-    cover" the client);
-  - I3b's light never paints inside glass, and the Lens frame is glass;
-  - so both run beside a moving spring. Their damage is unioned into the frame's presents.
+**So `compose` shows the spring.** While a spring moves, `compose` takes the Lens's rects from the spring's current
+frame (F and T at weight `a`, with the iris), not from the Lens's logical state. A present that overlaps a moving
+bloom therefore needs no cut. That covers the sprite over the Lens, a drag outline, a client present, the Workfield's
+present and the light: each shows the bloom as it is at that frame. (Without this, a sprite moving over a blooming
+Lens would flash the fully open Lens under it.)
 
-### 3.4 Park and loops: never park past a moving spring's frame
+**What does need a cut: a write to a plane `compose` reads under the spring.** `compose` reads:
+- the base plane and the glow plane (both WM-painted);
+- the clients' buffers (never under the Lens's rects, main's `repaint_lens` comment);
+- the Lens's copy (changed only by `show_lens`, §3.2);
+- the lock's plane (§3.5).
 
-On main there is no park "reason". Each loop computes one deadline as the minimum of its bounds and passes it to
-`Scene::park`:
-- `busy_deadline`, the apps tick and the latch (main `desktop_session.rs:2955-2985`);
-- `lock::park_deadline_ns` inside `park` (`:488-490`);
-- I3b-0 adds `presence_deadline()` at the same site (`claude/ot127-i3b0-presence-wm:2988`).
+A write to the base or glow plane inside the spring's `bounds` invalidates F or T. Every such write on main
+(search `base\.slice_mut\|scene\.base\b\|glow\.slice_mut\|mem::replace(&mut scene.base`):
 
-The spring does the same, and nothing more:
-- `lens_spring_deadline()` is `next_ns` while a spring moves, and `u64::MAX` at rest. Every loop that parks with the
-  scene reachable folds it in with `.min()`. Those are the loops that already call `lock::service`: the session
-  loop, the window view's tick, Home's loop and the Lens view's loop (`lock.rs:305-311`).
-- So **a park never sleeps past a moving spring's next frame**, and once every spring and the light rest, the
-  deadline is what it would be without them.
-- The tick after the park draws that frame. The oversleep witness measures each park against the spring's own
-  `next_ns`, as I3b-0's `presence_parked` does against the light's.
-- **Waits that can't reach the scene** (the `HANDOFF` closures, `lock::guard_input`'s callers) cut the spring
-  (`R = handoff`) before they start, so no spring is ever left moving with no loop to step it.
-- **If Seat J's park rule lands first,** the spring's deadline becomes one input to it, the same shape as the light's.
-  The rule's pinned list gains that row, reviewed as `GrantsRequested` was.
-- **The invariant, asserted in debug builds and by the scenario:** after any park returns, a moving spring's
-  `next_ns` is at most one frame period in the future, or it is already due.
+| Site | Function | Plane | What it is | In I4b |
+|---|---|---|---|---|
+| `:990` | `repaint_reframed` | base | a window reframed | through the guard: `layout` cut if it meets `bounds` |
+| `:1086, :1112, :1121, :1138` | `repaint_chrome` | base | any chrome repaint (focus, chips, Spine, Workfield on Home) | through the guard: `repaint` cut |
+| `:1092, :1143` | `repaint_chrome` | glow | the focus light | through the guard: `mode` cut |
+| `:909` | `apply_configure` | glow | a client's new size | through the guard: `layout` cut |
+| `:945` | `reset_client_size` | glow | a client's size reset | through the guard: `layout` cut |
+| `:12578` | `win_light` | glow | the focused window's light | through the guard: `mode` cut |
+| `:8548, :8554` | `show_window` | base | the view switch to the window view | a `view` cut, before it |
+| `:11185` | `repaint_lens` | base | the Lens's own regions | the spring's own start (§3.2); never a cut |
+| `:11317` | `workfield::sync`, window view | base | **the reviewer's case:** a Workfield member removed mid-spring paints the base and presents directly, bypassing `repaint_chrome` | through the guard: `repaint` cut, then its paint and present |
+| `lock.rs:677, :711` | `lock::show` | base (swapped) | the lock screen | §3.5: the lock cuts first |
+
+**The guard is structural, not a list to keep in sync.**
+- The base and glow planes become reachable only through `Scene::base_mut(rect, R)` and `Scene::glow_mut(rect, R)`.
+  Each cuts a moving spring whose `bounds` meet `rect` (reason `R`) before returning the plane. `repaint_lens`'s
+  spring path is the only caller exempt, as `R = spring`.
+- A host test in neo-init (the `include_str!` pattern of xtask's `product_image_pairs_the_busy_emblem`) scans
+  `desktop_session*.rs`. It fails if `base.slice_mut()`, `glow.slice_mut()` or a `mem::replace` of `base` appears
+  outside those two accessors. A new path can't skip the guard without failing the build's tests.
+
+**A cut** is:
+1. `jump` to the logical target;
+2. drop the spring (`lens_spring = None`);
+3. present the Lens's rects from a fresh composition, which is now the logical state;
+4. log `DESKTOP spring cut reason=R`;
+5. return to the caller, which makes its own write and present.
+
+No spring frame can follow a cut, because there is no spring.
+
+| `R` | Paths |
+|---|---|
+| `lock`, `sak` | §3.5 |
+| `view` | `view_transition` (Home ↔ window, hold, resume, the Lens view), `show_home`, `show_window`, the installer and power views |
+| `layout` | `repaint_reframed`, `apply_configure`, `reset_client_size`, `refit_pending_for_dock`, the pointer's move and resize, the bloom origin |
+| `mode` | the focus light (`set_focused`, `win_light`), Reduce Transparency, the motion profile |
+| `repaint` | `repaint_chrome` (the chips, the Spine, the Workfield on Home), `workfield::sync` in the window view |
+| `panel` | the permission picker and the confirm panel (`permission::ask`, `:1182`, presents over the whole screen) |
+| `handoff` | §3.4's waits that can't reach the scene |
+
+### 3.4 Park and loops: every wait that serves the scene steps the spring
+
+**Which tree.** On main there is no presence code. The claim "the spring's deadline joins the light's" holds on
+I3b-0's branch (`claude/ot127-i3b0-presence-wm:2988`, `presence_deadline()`), which I4b will stack on or follow.
+Against main alone the claim is about the spring's deadline only.
+
+**The spring steps in three places, chosen so that every serving wait passes through one:**
+1. **`Scene::park`** (`:470`). At entry it calls `lens_spring_tick()`. Inside, it folds `lens_spring_deadline()`
+   into `deadline_ns` with `.min()`, beside `lock::park_deadline_ns` (`:488-490`). The deadline is `next_ns` while a
+   spring moves and `u64::MAX` at rest. So every parking wait both steps a due frame and never sleeps past the next
+   one. This lives in `park` itself, not in its callers, so a new parking loop is covered without change.
+2. **`Scene::pointer_tick`** (`:543`), right after its `lock::service` (`:551`). Every spinning wait under
+   `desktop-pointer` calls it, or `serve_wait`.
+3. **`serve_wait`** (`:7344`), right after its `lock::service`. It is the service step of `poll_control`'s spin
+   (`:7362`, the reviewer's case: a client's control reply pending), the served link (`:1665`), `reap_served`
+   (`:2424`) and Arthur's exit wait (`:2486`).
+
+`desktop-lens-spring` requires `desktop-pointer` and `desktop-park`, so these are present in every image that can
+run a spring.
+
+**Every wait that serves the scene on main, classified.** Search `lock::service(\|\.park(\|sys_wait_any(\|
+guard_input()\|serve_wait(\|wait_until(`:
+
+| Site | Function | Steps the spring through |
+|---|---|---|
+| `:551` | `Scene::pointer_tick` | itself (2) |
+| `:2341` | `settle_arthur_a` | `pointer_tick` |
+| `:2801, :2859` | `arthur_session_turns` (session loop) | `pointer_tick`, then `park` (`:2974`) |
+| `:3308` | `arthur_session_turns`, the lend's `between` | `pointer_tick` |
+| `:4559` | `apps::serve_input` | `pointer_tick` |
+| `:7346` | `serve_wait` | itself (3); serves `:1665`, `:2424`, `:2486`, `:7374` |
+| `:7122` | `recv_proof` | `park` |
+| `:8574, :8611` | `home::read_intent` (Home) | `park` |
+| `:11081, :11092` | the Lens view | `park` |
+| `permission.rs:535` | `recv_part` | `pointer_tick` |
+| `permission.rs:1097` | the picker's loop | not stepped: the picker is a `panel` cut before it is drawn (`:1182`) |
+| `installer_view.rs:141`, `power_view.rs:113` | their `next_input` | `park`. Entering either view is a `view` cut, so no spring is moving there |
+| `login.rs:525`, `setup.rs:613` | sign-in's and setup's `idle` | `park`. No session yet, so no spring (`debug_assert`) |
+| `:7331` | `recv_control` (spins on `guard_input`, can't reach the scene) | not stepped: its callers cut (`handoff`) before entering it |
+| `:8186, :8210` | DM-1's `play` (`wait_until`) | not stepped: every transition is a `view` cut first |
+| `:502` | `Scene::park`'s own `sys_wait_any` | itself (1) |
+
+**Kept true by a test, not by this table.** The same neo-init source-scan test lists the functions allowed to call
+`lock::service`, `.park(`, `sys_wait_any`, `guard_input` and `wait_until`, each with its row above. A new caller fails
+the test until it is classified here and given a step or a cut.
+
+**The invariant, asserted in debug builds and by the scenario:** after any park returns, a moving spring's frame is
+due, or at most one period away. Every serving wait steps a due frame within one pass. With the I3b-0 branch
+underneath, the same holds with the light's deadline in the same `min`.
 
 ### 3.5 The lock and the SAK close every window
 
