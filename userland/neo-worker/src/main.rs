@@ -2433,14 +2433,26 @@ mod socket_lineage {
 
     /// `SYS_TEST_LINEAGE_SEAM(1, h)`: whether socket `h` is closed, and its
     /// unread bytes.
-    fn probe(socket: TcpSocketHandle) -> Option<(bool, u64)> {
+    /// A negative answer is an error, reported at once with a line (relay
+    /// 931): it is never read as "nothing unread yet".
+    fn probe(socket: TcpSocketHandle) -> Result<(bool, u64), i64> {
         // SAFETY: a test syscall taking two integers.
         let r = unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 1, u64::from(socket.0), 0) };
         if r < 0 {
-            None
+            failed(b"probe", r);
+            Err(r)
         } else {
-            Some(((r >> 32) != 0, (r as u64) & 0xffff_ffff))
+            Ok(((r >> 32) != 0, (r as u64) & 0xffff_ffff))
         }
+    }
+
+    /// `[ neo-worker ] socket lineage FAILED <what> errno=<e>`.
+    fn failed(what: &[u8], errno: i64) {
+        let line = alloc::format!(
+            "[ neo-worker ] socket lineage FAILED {} errno={errno}\n",
+            core::str::from_utf8(what).unwrap_or("?")
+        );
+        say(line.as_bytes());
     }
 
     struct Conn {
@@ -2554,7 +2566,7 @@ mod socket_lineage {
                 .filter(|c| c.port == port)
                 .nth(nth.wrapping_sub(1));
             if let Some(conn) = conn {
-                let (closed, unread) = probe(conn.socket).ok_or(68)?;
+                let (closed, unread) = probe(conn.socket).map_err(|_| 68)?;
                 if closed {
                     return Ok(alloc::format!("rst:{unread}"));
                 }
@@ -2597,10 +2609,14 @@ mod socket_lineage {
                         _ => b"got:other",
                     }
                 }
-                Err(EBADF) => return 66,
+                Err(EBADF) => {
+                    failed(b"receiver grant", EBADF);
+                    return 66;
+                }
                 Err(_) => b"err",
             };
             if sys_send(CONTROL, receipt) != receipt.len() as i64 {
+                say(b"[ neo-worker ] socket lineage FAILED receiver report\n");
                 return 67;
             }
         }
@@ -2625,17 +2641,28 @@ mod socket_lineage {
             meta_rights::USE | meta_rights::DERIVE | meta_rights::REVOKE,
             net_dial_rights::DIAL | net_dial_rights::NON_PUBLIC,
         );
-        sys_recv_grant(CONTROL, max).ok().map(NetDialCap)
+        match sys_recv_grant(CONTROL, max) {
+            Ok(cap) => Some(NetDialCap(cap)),
+            Err(e) => {
+                failed(b"dial cap grant", e);
+                None
+            }
+        }
     }
 
     fn dial_with(cap: NetDialCap, port: u16) -> Option<TcpSocketHandle> {
+        let mut last = EAGAIN;
         for _ in 0..4096 {
             match sys_net_dial(cap, HOST, port) {
                 Ok(socket) => return Some(socket),
                 Err(EAGAIN) => sys_sched_yield(),
-                Err(_) => return None,
+                Err(e) => {
+                    last = e;
+                    break;
+                }
             }
         }
+        failed(b"dial", last);
         None
     }
 
@@ -2643,6 +2670,7 @@ mod socket_lineage {
         if sys_send(CONTROL, word) == word.len() as i64 {
             0
         } else {
+            say(b"[ neo-worker ] socket lineage FAILED report\n");
             79
         }
     }
@@ -2661,13 +2689,17 @@ mod socket_lineage {
         };
         let mut arrived = false;
         for _ in 0..4096 {
-            if matches!(probe(socket), Some((_, unread)) if unread >= 1) {
-                arrived = true;
-                break;
+            match probe(socket) {
+                Ok((_, unread)) if unread >= 1 => {
+                    arrived = true;
+                    break;
+                }
+                Ok(_) => sys_sched_yield(),
+                Err(_) => return 74,
             }
-            sys_sched_yield();
         }
         if !arrived {
+            say(b"[ neo-worker ] socket lineage FAILED reader: the peer's byte never arrived\n");
             return 74;
         }
         let mut buf = [0xAAu8; 1];
