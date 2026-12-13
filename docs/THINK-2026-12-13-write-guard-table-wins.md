@@ -172,10 +172,13 @@ remainders zero; it preserves them. They are zero today only because both things
 the installer's seed expansion) write zeros there. A volume created some other way, for example an image copied
 onto a used disk with a tool that skips the image's zero runs, would keep the disk's old bytes in those three
 remainders, and the kernel would carry them forever. Under r4 block 0's remainder still makes that volume read-only (rule V), and the two secondary slots are
-simply not witnessed: the volume arms unless a probe finds something recognised there. Two ways to make the rule hold by the kernel's own hand rather than
-by its producers', for decision 7: (a) the superblock writer writes the whole 4,096-byte block, zeros after the
-512 bytes; or (b) the rule excepts those remainders and the guard's probes simply never excuse a hit there.
-(a) is the smaller rule and is recommended.
+simply not witnessed: the volume arms unless a probe finds something recognised there. 
+**Settled one way in the rule** (this is the same hole relay 947 found, seen from the writer's side): the guard
+never assumes a copy block's remainder is zero; it checks. A copy block whose remainder is not zero is not
+vouched for. For block 0 that means rule V refuses the claim; for a secondary slot it means the slot is not
+witnessed and the probes read it. So the rule holds whatever the superblock writer does, and no kernel writer
+has to change for it. Making the superblock writer write its whole block, zeros after the 512 bytes, would stop
+the kernel carrying stale bytes forward and is good hygiene; it is not something the guard relies on.
 
 **No other case was found.** A freed block that is reused is always rebuilt from a zeroed buffer and written
 whole, for every kind of block.
@@ -525,8 +528,8 @@ Each has a recommendation. 1 and 2 answer relay 900's item 9.
    exception), and every file hashed before a volume is written**
    (4.1). *Recommended:* adopt the zero rule (it is what closes relay 923's slack case). The audit in 4.1a found
    every writer already obeys it except one: the superblock copies' blocks are preserved, not zeroed, and are
-   zero today only because mkfs and the installer make them so. So the decision includes making the superblock
-   writer write its whole block (recommended), or excepting those three remainders; and take the lazy form of hashing (a file is hashed when a probe hits it) unless the full
+   zero today only because mkfs and the installer make them so. The rule does not rely on that (4.1a): a
+   copy block's remainder is checked, never assumed. Take the lazy form of hashing (a file is hashed when a probe hits it) unless the full
    read at boot is acceptable. The zero rule is a new statement about the format, so it is decided, not assumed.
 
 ## 12. Build order, once approved
