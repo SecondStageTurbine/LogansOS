@@ -368,7 +368,11 @@ fn claim_dump_slot() -> bool {
 /// OT-tick-1 step 1: the per-CPU counters and where every thread is, every
 /// [`TICK_DIAG_TICKS`] (test only, `neo-test-tick-diag`).
 #[cfg(feature = "neo-test-tick-diag")]
-const TICK_DIAG_TICKS: u64 = 200;
+const TICK_DIAG_TICKS: u64 = if cfg!(feature = "neo-test-tick-preempt-ring3-boot-busy") {
+    20
+} else {
+    200
+};
 #[cfg(feature = "neo-test-tick-diag")]
 static TICK_DIAG_LAST: AtomicU64 = AtomicU64::new(0);
 

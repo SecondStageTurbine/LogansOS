@@ -1609,6 +1609,14 @@ neo-test-tick-preempt-ring3-spin-waiter = ["neo-test-tick-preempt-ring3"]
 # Control: a ring-3 thread is preempted only on every second tick (each slice
 # doubles): must FAIL tick_preempt_ring3_starved.
 neo-test-tick-preempt-ring3-slow-preempt = ["neo-test-tick-preempt-ring3"]
+# Control: the second spinner (pid 3) stays ready but is passed over whenever
+# another thread is ready: must FAIL tick_preempt_ring3_thread_starved.
+neo-test-tick-preempt-ring3-starve-spinner = ["neo-test-tick-preempt-ring3"]
+# Control: the boot thread runs on the BSP for the first second (before
+# neo-init), and the diagnostic samples every 20 ticks, so samples see a kernel
+# thread before the phase: must PASS (boot-time work isn't the measurement),
+# and fails tick_preempt_ring3_control_vacuous if no sample saw it.
+neo-test-tick-preempt-ring3-boot-busy = ["neo-test-tick-preempt-ring3"]
 neo-test-lapic-timer = ["neo-test", "lapic-timer"]
 neo-test-lapic-timer-x2apic = ["neo-test-lapic-timer"]
 # lapic_timer_demote: the first armed mode is silent (masked), so it must be

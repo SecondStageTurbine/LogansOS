@@ -1069,6 +1069,12 @@ extern "C" fn _kernel_start() -> ! {
         }
     }
 
+    // `tick_preempt_ring3`'s boot-busy control: the boot thread keeps the BSP
+    // for the first second, before neo-init exists (boot-time work).
+    #[cfg(feature = "neo-test-tick-preempt-ring3-boot-busy")]
+    while arch::x86_64::timer::TICKS.load(core::sync::atomic::Ordering::Relaxed) < 100 {
+        core::hint::spin_loop();
+    }
     #[cfg(feature = "neo-test")]
     test_harness::run_selected_scenario(spawn_neo_init);
 

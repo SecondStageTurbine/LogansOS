@@ -886,6 +886,21 @@ fn rotate_compute(
     dest: WhichQueue,
 ) -> Option<SwitchParams> {
     let sched = current_scheduler();
+    // `tick_preempt_ring3`'s starved-spinner control: the second spinner
+    // (pid 3: neo-init is 1, the spinners 2 and 3, the compute process 4)
+    // stays ready but is passed over whenever anything else is ready.
+    #[cfg(feature = "neo-test-tick-preempt-ring3-starve-spinner")]
+    if s.ready.len() > 1
+        && let Some(first) = s.ready.pop_front()
+    {
+        // The pop just freed a slot, so the push back can't fail.
+        let pushed = if first.pid.0 == 3 {
+            s.ready.push_back(first)
+        } else {
+            s.ready.push_front(first)
+        };
+        assert!(pushed.is_ok(), "starve-spinner control: ready ring push");
+    }
     let next = match s.ready.pop_front() {
         Some(next) => next,
         None => match dest {
@@ -1456,6 +1471,15 @@ pub fn on_tick() {
     if consume_preempt_defer() {
         return;
     }
+    // `tick_preempt_ring3`: which ring-3 process held the BSP at each of its
+    // ticks during the measurement (each must make progress).
+    #[cfg(feature = "neo-test-tick-preempt-ring3")]
+    if per_cpu::current_cpu_id() == 0 && tick_preempt_phase::ACTIVE.load(Ordering::Relaxed) {
+        let pid = current_pid().0;
+        if pid != 0 {
+            tick_preempt_phase::tick(pid);
+        }
+    }
     // `tick_preempt_ring3`'s slow-preemption control: a ring-3 thread is
     // preempted on every second tick only, so each slice doubles.
     #[cfg(feature = "neo-test-tick-preempt-ring3-slow-preempt")]
@@ -1510,6 +1534,7 @@ pub(crate) fn tick_diag_dump(now: u64) {
             snap.ready_len,
             snap.idle_tid
         );
+        #[cfg(feature = "neo-test-tick-preempt-ring3")]
         if idx == 0 {
             snap.record_bsp();
         }
@@ -1531,22 +1556,83 @@ pub(crate) fn tick_diag_dump(now: u64) {
     }
 }
 
-/// The most runnable threads, and runnable kernel threads, any tick-diagnostic
-/// sample saw on the BSP (test only; `tick_preempt_ring3`'s runnable set).
-#[cfg(feature = "neo-test-tick-diag")]
-static TICK_DIAG_BSP_RUNNABLE_MAX: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
-#[cfg(feature = "neo-test-tick-diag")]
-static TICK_DIAG_BSP_KERNEL_MAX: core::sync::atomic::AtomicU64 =
-    core::sync::atomic::AtomicU64::new(0);
+/// `tick_preempt_ring3` (test only, its own feature): what the BSP ran
+/// during the measurement. The **phase** is the run of tick-diagnostic samples
+/// that see the scenario's three ring-3 processes runnable on the BSP: it
+/// starts at the first such sample and ends at the first sample after it that
+/// sees fewer (relay 927 item 4). Only in-phase samples count toward the
+/// runnable set, so boot-time work before the processes exist can't fail a
+/// fair run; boot-time kernel threads are kept apart, for the control that
+/// shows it.
+#[cfg(feature = "neo-test-tick-preempt-ring3")]
+pub mod tick_preempt_phase {
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-/// (most runnable threads, most runnable kernel threads) the BSP's samples saw.
-#[cfg(feature = "neo-test-tick-diag")]
-pub fn tick_diag_bsp_runnable_max() -> (u64, u64) {
-    (
-        TICK_DIAG_BSP_RUNNABLE_MAX.load(Ordering::Relaxed),
-        TICK_DIAG_BSP_KERNEL_MAX.load(Ordering::Relaxed),
-    )
+    /// The ring-3 processes the scenario puts on the BSP (two spinners and
+    /// the compute process).
+    pub const USERS: u64 = 3;
+    pub static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static RUNNABLE_MAX: AtomicU64 = AtomicU64::new(0);
+    static KERNEL_MAX: AtomicU64 = AtomicU64::new(0);
+    static PREPHASE_KERNEL_MAX: AtomicU64 = AtomicU64::new(0);
+    /// Per ring-3 process seen current on a BSP tick during the phase: its
+    /// pid (0 = free slot) and how many ticks (relay 927 item 2).
+    const SLOTS: usize = 8;
+    static PIDS: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+    static TICKS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+    /// One BSP sample: `runnable` threads, `kernel` of them kernel threads.
+    pub fn sample(runnable: u64, kernel: u64) {
+        if runnable - kernel >= USERS {
+            STARTED.store(true, Ordering::Relaxed);
+            ACTIVE.store(true, Ordering::Relaxed);
+            SAMPLES.fetch_add(1, Ordering::Relaxed);
+            RUNNABLE_MAX.fetch_max(runnable, Ordering::Relaxed);
+            KERNEL_MAX.fetch_max(kernel, Ordering::Relaxed);
+        } else if STARTED.load(Ordering::Relaxed) {
+            ACTIVE.store(false, Ordering::Relaxed);
+        } else {
+            PREPHASE_KERNEL_MAX.fetch_max(kernel, Ordering::Relaxed);
+        }
+    }
+
+    /// A BSP timer tick during the phase, with ring-3 process `pid` current.
+    pub fn tick(pid: u32) {
+        // Only the BSP's tick calls this, so slots are claimed by one CPU.
+        for (slot, ticks) in PIDS.iter().zip(TICKS.iter()) {
+            let held = slot.load(Ordering::Relaxed);
+            if held == 0 {
+                slot.store(pid, Ordering::Relaxed);
+            }
+            if held == 0 || held == pid {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+        }
+    }
+
+    /// (in-phase samples, most runnable, most kernel, most kernel before the
+    /// phase).
+    pub fn summary() -> (u64, u64, u64, u64) {
+        (
+            SAMPLES.load(Ordering::Relaxed),
+            RUNNABLE_MAX.load(Ordering::Relaxed),
+            KERNEL_MAX.load(Ordering::Relaxed),
+            PREPHASE_KERNEL_MAX.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Each ring-3 process's in-phase BSP ticks, as (pid, ticks).
+    pub fn ticks() -> [(u32, u64); SLOTS] {
+        core::array::from_fn(|i| {
+            (
+                PIDS[i].load(Ordering::Relaxed),
+                TICKS[i].load(Ordering::Relaxed),
+            )
+        })
+    }
 }
 
 /// The most thread rows one CPU's tick-diagnostic snapshot keeps (test only).
@@ -1612,7 +1698,8 @@ impl TickDiagSnap {
 
     /// `tick_preempt_ring3`: the BSP's runnable threads at this sample (the
     /// current one unless it is idle, and the ready ring), and how many of
-    /// them are kernel threads; each kept as a maximum over the run.
+    /// them are kernel threads, for [`tick_preempt_phase`].
+    #[cfg(feature = "neo-test-tick-preempt-ring3")]
     fn record_bsp(&self) {
         let mut runnable = 0u64;
         let mut kernel = 0u64;
@@ -1625,8 +1712,7 @@ impl TickDiagSnap {
                 }
             }
         }
-        TICK_DIAG_BSP_RUNNABLE_MAX.fetch_max(runnable, Ordering::Relaxed);
-        TICK_DIAG_BSP_KERNEL_MAX.fetch_max(kernel, Ordering::Relaxed);
+        tick_preempt_phase::sample(runnable, kernel);
     }
 
     fn push(&mut self, role: &'static str, t: &Thread) {

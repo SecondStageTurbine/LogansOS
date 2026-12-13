@@ -4219,28 +4219,52 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     {
         let exit_code = _ipc_smoke();
         // The limit (neo-init's `tick_preempt::MAX_GAP_NS`) is computed for a
-        // rotation of exactly RUNNABLE threads on the BSP, none of them a
-        // kernel thread. The diagnostic's samples are what was measured; any
-        // other set fails here by name, before the gap verdict, because the
-        // limit doesn't apply to it (the #218 red: the boot thread's yield
-        // loop was a fourth runnable thread at every sample).
-        const RUNNABLE: u64 = 3;
-        let (runnable, kernel) = crate::sched::scheduler::tick_diag_bsp_runnable_max();
+        // rotation of exactly the three ring-3 processes on the BSP, no kernel
+        // thread. What was measured is the phase (`tick_preempt_phase`): the
+        // diagnostic samples that saw the three runnable. Any other set fails
+        // here by name, before the gap verdict, because the limit doesn't
+        // apply to it (the #218 red: the boot thread's yield loop was a fourth
+        // runnable thread at every sample).
+        use crate::sched::scheduler::tick_preempt_phase as phase;
+        let (samples, runnable, kernel, prephase_kernel) = phase::summary();
         serial_println!(
-            "TICKPRE runnable_set bsp_max={} kernel_max={} expected={}",
+            "TICKPRE runnable_set phase_samples={} bsp_max={} kernel_max={} expected={} prephase_kernel_max={}",
+            samples,
             runnable,
             kernel,
-            RUNNABLE
+            phase::USERS,
+            prephase_kernel
         );
-        if runnable != RUNNABLE || kernel != 0 {
-            serial_println!(
-                "NEO_TEST/1 event=FAIL name={} reason=tick_preempt_ring3_runnable_set runnable={} kernel={} expected={}",
-                SCENARIO,
-                runnable,
-                kernel,
-                RUNNABLE
-            );
+        let fail_named = |reason: &str| -> ! {
+            serial_println!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
             debug_exit(EXIT_FAILURE);
+        };
+        if samples == 0 {
+            fail_named("tick_preempt_ring3_no_phase");
+        }
+        if runnable != phase::USERS || kernel != 0 {
+            fail_named("tick_preempt_ring3_runnable_set");
+        }
+        // Relay 927 item 2: each of the three made progress on the BSP during
+        // the phase (a thread kept ready but never chosen fails here). A fair
+        // share over a phase of at least one 2 s sample period is ~60 ticks.
+        const MIN_TICKS: u64 = 20;
+        let ticks = phase::ticks();
+        let mut ran = 0u64;
+        for (pid, n) in ticks.iter().filter(|(pid, _)| *pid != 0) {
+            serial_println!("TICKPRE progress pid={} ticks={}", pid, n);
+            if *n >= MIN_TICKS {
+                ran += 1;
+            }
+        }
+        if ran != phase::USERS {
+            fail_named("tick_preempt_ring3_thread_starved");
+        }
+        // The boot-busy control is vacuous unless a sample saw boot-time
+        // kernel work before the phase.
+        #[cfg(feature = "neo-test-tick-preempt-ring3-boot-busy")]
+        if prephase_kernel == 0 {
+            fail_named("tick_preempt_ring3_control_vacuous");
         }
         if exit_code == 0 {
             pass("tick_preempt_ring3=ok spinners=2 compute_worst_gap<=40ms");

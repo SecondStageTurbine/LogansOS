@@ -2713,6 +2713,15 @@ mod tick_preempt {
     /// runner's speed (30 ms locally, 40 ms on #213's run, 60 ms on #218's).
     /// A host that stalls the guest for two ticks or more can still exceed
     /// the limit; that is the residual of an emulated clock.
+    ///
+    /// **The contract, precisely** (relay 927 item 2): the scenario bounds how
+    /// long the compute process waits for the BSP, and the kernel requires each
+    /// of the three to make progress during the measurement
+    /// (`tick_preempt_ring3_thread_starved`). It does not bound each slice: a
+    /// spinner that overruns its slice by one tick (C, A, A, B: a 40 ms gap) is
+    /// within the one tick of slack and passes. Pinning every slice to one tick
+    /// would make the verdict follow the runner's tick timing again, which is
+    /// what this limit's derivation removes.
     pub const RUNNABLE: u64 = 3;
     pub const TICK_NS: u64 = 10_000_000;
     pub const MAX_GAP_NS: u64 = (RUNNABLE - 1 + 2) * TICK_NS;
