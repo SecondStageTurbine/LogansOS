@@ -32678,10 +32678,15 @@ fn run_serial_probe() -> ! {
     }
     // SAFETY: filled by the read; not shared with a request.
     let bytes = unsafe { buffer.as_slice() };
-    let needle: &[u8] = b"uart: com1 ";
-    let in_sink = bytes.windows(needle.len()).filter(|w| *w == needle).count();
+    let count = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
+    let in_sink = count(b"uart: com1 ");
+    // The stopped-mirror summary's own notice, in the sink: every
+    // `mirror=not-drawn` occurrence, and how many are exactly the one
+    // expected line (count 1, the line's end).
+    let not_drawn_any = count(b"mirror=not-drawn");
+    let not_drawn_exact = count(b"serial-timing: mirror=not-drawn summary_mirror_failed=1\n");
     serial_println!(
-        "serial_probe verdict={:?} deliveries uart={} mirror={} sink={} failed mirror={} sink={} sink_lines={} com1_writes_after_probe={} boot_summary_mirror={} second_summary_mirror={}",
+        "serial_probe verdict={:?} deliveries uart={} mirror={} sink={} failed mirror={} sink={} sink_lines={} sink_not_drawn={}/{} com1_writes_after_probe={} boot_summary_mirror={} second_summary_mirror={}",
         presence::verdict_for_test(),
         uart,
         mirror,
@@ -32689,6 +32694,8 @@ fn run_serial_probe() -> ! {
         mirror_failed,
         sink_failed,
         in_sink,
+        not_drawn_exact,
+        not_drawn_any,
         writes,
         mirror_summary,
         second_summary
@@ -32715,6 +32722,12 @@ fn run_serial_probe() -> ! {
     }
     if in_sink != want_lines {
         fail("reason=sink_line_count");
+    }
+    // Relay 962 3B: the not-drawn notice reaches a healthy sink exactly once
+    // (absent UART included: there the sink is its only immediate carrier);
+    // a degraded sink has none.
+    if not_drawn_any != want_lines || not_drawn_exact != want_lines {
+        fail("reason=sink_not_drawn_count");
     }
     if !mirror_summary {
         fail("reason=boot_summary_not_drawn");

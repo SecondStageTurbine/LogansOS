@@ -157,8 +157,9 @@ counters are counts.
 
 **What is timed:**
 - **the UART half of `_print` and of `write_bytes`:** the `SERIAL` section, lock wait included, counted only when a
-  port exists. Both TSC reads are inside the IF-off closure: the first right after the port check, the second
-  right after the write;
+  port exists. Both TSC reads are inside the IF-off closure: the first at its start, **before** `SERIAL.lock()`
+  and the port check (so the lock wait is included), the second right after the write. A sample is recorded only
+  when the port existed;
 - **the mirror half of `_print`:** `progress::write_fmt`, counted only when the mirror was on. It counts attempts:
   a draw that drops glyphs, or skips because the console was busy, is counted and timed like a drawn one.
 
@@ -358,9 +359,10 @@ build: the features-off kernel is still byte-identical to main.
 |---|---|---|---|
 | 2: counts were success flags | a second delivery still read 1 | every delivery `fetch_add`s (§1.1 Counting) | the duplicate control: a second mirror delivery FAILs `delivery_counts` |
 | 2: a failed sink delivery left no record | degraded sink, `sink` read 0 and nothing said why | `sink_failed` counted; `probe_sink=failed` in every summary (§1.1) | `serial_probe_sink_failed`: counters 1/1/0 with `sink_failed=1`, 0 sink lines, exit `probe_sink=failed` |
-| 3A: UART timing endpoints outside the IF-off section | an interrupt between the read and the lock inflated the UART half | both reads inside the `without_interrupts` closure, after the port check, in `_print` and `write_bytes` (§2) | `serial_probe_absent` exit line: `uart n=0 total=0` (no port, no count) |
+| 3A: UART timing endpoints outside the IF-off section | an interrupt between the read and the lock inflated the UART half | both reads inside the `without_interrupts` closure (the first before taking `SERIAL`), in `_print` and `write_bytes` (§2) | `serial_probe_absent` exit line: `uart n=0 total=0` (no port, no count) |
 | 3B: a not-drawn summary was not counted | the failure lived only in a UART line | `summary_mirror_failed` counted, printed by every later summary, and also written to the sink (§2 step 4) | all three scenarios run a summary after `progress::stop()` and require `summary_mirror_failed=1` in the exit line, and (with a UART) exactly one `mirror=not-drawn` line |
 | 3C: the xtask oracle checked substrings | `serial-timing: at=exit uart n=bogus mirror n=bogus` passed | the exit line is parsed field by field (§2 Test) | xtask unit test `serial_probe_transcripts_are_parsed_and_counted_exactly`: the bogus line, a missing field, a non-number, a bad status, a worst above its total, `summary_mirror_failed=0`, two probe lines, no not-drawn line, a UART count on absent, a probe line on absent, and `probe_sink=ok` on sink-failed all fail |
+| 3B (relay 962): the not-drawn notice's line was counted only on a present UART, by prefix | `summary_mirror_failed=10`, or two notices, passed; with no UART, deleting the sink write kept every scenario green | xtask counts every notice and requires exactly one, equal to `…summary_mirror_failed=1` (none on the absent debugcon transcript); the kernel reads the sink back and requires the notice exactly once (0 for the failed sink) | xtask unit test (count 10, two notices); `sink_not_drawn_count` in all three scenarios; the sink write deleted fails `serial_probe_absent` |
 | note: snapshot loads | not one transaction | stated (§2 step 1) | — |
 | note: `LOST_NEWLINES` replay | the tries don't bound the work under the lock | stated (§2 step 3) | — |
 | note: TSC sync | the invariant bit doesn't prove cross-CPU sync | stated (§2 TSC endpoints) | — |

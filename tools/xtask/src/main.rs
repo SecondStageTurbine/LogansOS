@@ -23632,10 +23632,16 @@ fn check_serial_probe_transcript(scenario: &str, serial: &str) -> Result<(), Str
         ));
     }
     let t = parse_serial_timing(exits[0])?;
-    let not_drawn = serial
+    // Every not-drawn notice on the transcript, and whether each is exactly
+    // the one expected (count 1).
+    let not_drawn_lines: Vec<&str> = serial
         .lines()
-        .filter(|l| l.starts_with("serial-timing: mirror=not-drawn summary_mirror_failed=1"))
-        .count();
+        .filter(|l| l.starts_with("serial-timing: mirror=not-drawn"))
+        .collect();
+    let not_drawn_exact = not_drawn_lines
+        .iter()
+        .all(|l| *l == "serial-timing: mirror=not-drawn summary_mirror_failed=1");
+    let not_drawn = not_drawn_lines.len();
     if present {
         if probe_lines.len() != 1 || !probe_lines[0].starts_with("uart: com1 present scr_ok=1 ") {
             return Err(format!(
@@ -23646,9 +23652,9 @@ fn check_serial_probe_transcript(scenario: &str, serial: &str) -> Result<(), Str
         if t.uart_n == 0 {
             return Err(format!("the UART half was not counted: `{}`", exits[0]));
         }
-        if not_drawn != 1 {
+        if not_drawn != 1 || !not_drawn_exact {
             return Err(format!(
-                "{not_drawn} `mirror=not-drawn` UART lines (want 1)"
+                "`mirror=not-drawn` UART lines {not_drawn_lines:?} (want exactly one, with summary_mirror_failed=1)"
             ));
         }
     } else {
@@ -23662,6 +23668,13 @@ fn check_serial_probe_transcript(scenario: &str, serial: &str) -> Result<(), Str
             return Err(format!(
                 "a UART half was counted with no UART: `{}`",
                 exits[0]
+            ));
+        }
+        // The notice is UART-only and there is no UART, so the debugcon
+        // transcript has none; the kernel requires it once in the sink.
+        if not_drawn != 0 {
+            return Err(format!(
+                "`mirror=not-drawn` lines {not_drawn_lines:?} with no UART (want none on debugcon)"
             ));
         }
     }
@@ -32229,6 +32242,17 @@ mod tests {
         assert!(check_serial_probe_transcript("serial_probe_present", &twice).is_err());
         let no_nd = format!("uart: com1 present scr_ok=1 lsr=0x60\n{exit}");
         assert!(check_serial_probe_transcript("serial_probe_present", &no_nd).is_err());
+        // Relay 962 3B: a notice with the wrong count, or two notices.
+        let ten = present.replace(
+            "mirror=not-drawn summary_mirror_failed=1",
+            "mirror=not-drawn summary_mirror_failed=10",
+        );
+        assert!(check_serial_probe_transcript("serial_probe_present", &ten).is_err());
+        let two_notices = present.replace(
+            nd,
+            &format!("{nd}serial-timing: mirror=not-drawn summary_mirror_failed=2\n"),
+        );
+        assert!(check_serial_probe_transcript("serial_probe_present", &two_notices).is_err());
         // Absent: no probe line, no UART half.
         let absent_exit = exit.replace(
             "uart n=40 total_us=100 worst_us=9",
