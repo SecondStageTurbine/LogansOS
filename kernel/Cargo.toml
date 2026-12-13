@@ -1612,10 +1612,17 @@ neo-test-tick-preempt-ring3-slow-preempt = ["neo-test-tick-preempt-ring3"]
 # Control: the second spinner (pid 3) stays ready but is passed over whenever
 # another thread is ready: must FAIL tick_preempt_ring3_thread_starved.
 neo-test-tick-preempt-ring3-starve-spinner = ["neo-test-tick-preempt-ring3"]
-# Control: the boot thread runs on the BSP for the first second (before
-# neo-init), and the diagnostic samples every 20 ticks, so samples see a kernel
-# thread before the phase: must PASS (boot-time work isn't the measurement),
-# and fails tick_preempt_ring3_control_vacuous if no sample saw it.
+# Control (relay 939 schedule c): the same from the window's 200th tick on, as
+# if the spinner blocked partway: must FAIL tick_preempt_ring3_thread_starved.
+neo-test-tick-preempt-ring3-starve-late = ["neo-test-tick-preempt-ring3"]
+# Control (relay 939 schedule b): after recording the start mark, the syscall
+# keeps neo-init runnable (a yield loop) for a tick before returning: the
+# marker still runnable beside A, B, C. Must PASS within the marker allowance;
+# fails tick_preempt_ring3_control_vacuous unless the marker showed at more
+# ticks than a plain run's one.
+neo-test-tick-preempt-ring3-marker-linger = ["neo-test-tick-preempt-ring3"]
+# Control: the boot thread holds the BSP for its first 100 ticks, before
+# neo-init exists (boot-time work, before the window): must PASS.
 neo-test-tick-preempt-ring3-boot-busy = ["neo-test-tick-preempt-ring3"]
 neo-test-lapic-timer = ["neo-test", "lapic-timer"]
 neo-test-lapic-timer-x2apic = ["neo-test-lapic-timer"]

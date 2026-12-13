@@ -232,6 +232,13 @@ pub fn note_rotate(cpu: u32, ready_len: usize, current_tid: u64, current_is_user
     CURRENT_IS_USER[idx].store(u64::from(current_is_user), Ordering::Relaxed);
 }
 
+/// `tick_preempt_ring3`: CPU `cpu`'s ready-ring length as of its last rotate
+/// (lock-free, from the mirror above).
+#[cfg(feature = "neo-test-tick-preempt-ring3")]
+pub fn ready_len_mirror(cpu: usize) -> u64 {
+    READY_LEN.get(cpu).map_or(0, |c| c.load(Ordering::Relaxed))
+}
+
 /// A CPU is considered present for dump purposes once it has shown any activity
 /// at all. Avoids printing 64 rows of zeros for a 4-CPU gate run.
 fn cpu_active(idx: usize) -> bool {
@@ -368,11 +375,7 @@ fn claim_dump_slot() -> bool {
 /// OT-tick-1 step 1: the per-CPU counters and where every thread is, every
 /// [`TICK_DIAG_TICKS`] (test only, `neo-test-tick-diag`).
 #[cfg(feature = "neo-test-tick-diag")]
-const TICK_DIAG_TICKS: u64 = if cfg!(feature = "neo-test-tick-preempt-ring3-boot-busy") {
-    20
-} else {
-    200
-};
+const TICK_DIAG_TICKS: u64 = 200;
 #[cfg(feature = "neo-test-tick-diag")]
 static TICK_DIAG_LAST: AtomicU64 = AtomicU64::new(0);
 

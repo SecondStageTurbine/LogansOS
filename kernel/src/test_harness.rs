@@ -4219,51 +4219,56 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     {
         let exit_code = _ipc_smoke();
         // The limit (neo-init's `tick_preempt::MAX_GAP_NS`) is computed for a
-        // rotation of exactly the three ring-3 processes on the BSP, no kernel
-        // thread. What was measured is the phase (`tick_preempt_phase`): the
-        // diagnostic samples that saw the three runnable. Any other set fails
-        // here by name, before the gap verdict, because the limit doesn't
-        // apply to it (the #218 red: the boot thread's yield loop was a fourth
-        // runnable thread at every sample).
+        // rotation of exactly the three ring-3 processes on the BSP. The window
+        // is the scenario's own (neo-init marks the start, C the end); the
+        // kernel counted every BSP tick in it (`tick_preempt_phase`). Each
+        // check fails by name, before the gap verdict.
         use crate::sched::scheduler::tick_preempt_phase as phase;
-        let (samples, runnable, kernel, prephase_kernel) = phase::summary();
+        let w = phase::summary();
         serial_println!(
-            "TICKPRE runnable_set phase_samples={} bsp_max={} kernel_max={} expected={} prephase_kernel_max={}",
-            samples,
-            runnable,
-            kernel,
-            phase::USERS,
-            prephase_kernel
+            "TICKPRE window starts={} ends={} ticks={} pids={:?} ran={:?} marker_ticks={} foreign_ticks={} foreign_pid={} over_ticks={}",
+            w.starts,
+            w.ends,
+            w.ticks,
+            w.pids,
+            w.ran,
+            w.marker_ticks,
+            w.foreign_ticks,
+            w.foreign_pid,
+            w.over_ticks
         );
         let fail_named = |reason: &str| -> ! {
             serial_println!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
             debug_exit(EXIT_FAILURE);
         };
-        if samples == 0 {
+        // One window, opened and closed by the scenario, three members.
+        if w.starts != 1 || w.ends != 1 || w.pids.contains(&0) {
             fail_named("tick_preempt_ring3_no_phase");
         }
-        if runnable != phase::USERS || kernel != 0 {
+        if w.ticks < phase::MIN_TICKS {
+            fail_named("tick_preempt_ring3_phase_short");
+        }
+        // Nothing but the three (and, briefly, the marker on its way to
+        // blocking) held the BSP or was runnable beside them.
+        if w.foreign_ticks != 0
+            || w.marker_ticks > phase::MARKER_ALLOWANCE
+            || w.over_ticks > phase::MARKER_ALLOWANCE
+        {
             fail_named("tick_preempt_ring3_runnable_set");
         }
-        // Relay 927 item 2: each of the three made progress on the BSP during
-        // the phase (a thread kept ready but never chosen fails here). A fair
-        // share over a phase of at least one 2 s sample period is ~60 ticks.
-        const MIN_TICKS: u64 = 20;
-        let ticks = phase::ticks();
-        let mut ran = 0u64;
-        for (pid, n) in ticks.iter().filter(|(pid, _)| *pid != 0) {
-            serial_println!("TICKPRE progress pid={} ticks={}", pid, n);
-            if *n >= MIN_TICKS {
-                ran += 1;
-            }
-        }
-        if ran != phase::USERS {
+        // Each of the three got at least 1/5 of the window's ticks. Fair is
+        // 1/3; a one-tick overrun (C, A, A, B) still leaves 1/4. A spinner
+        // never chosen, or passed over from before 60% of the window on,
+        // falls below 1/5. A ratio of one clock's ticks: no tick duration or
+        // sampling enters it.
+        if w.ran.iter().any(|&n| n * phase::SHARE_DEN < w.ticks) {
             fail_named("tick_preempt_ring3_thread_starved");
         }
-        // The boot-busy control is vacuous unless a sample saw boot-time
-        // kernel work before the phase.
-        #[cfg(feature = "neo-test-tick-preempt-ring3-boot-busy")]
-        if prephase_kernel == 0 {
+        // The marker-linger control is vacuous unless the lingering marker
+        // showed as a fourth runnable thread at more ticks than a plain run's
+        // one (the marker still in the ready ring at the window's first tick).
+        #[cfg(feature = "neo-test-tick-preempt-ring3-marker-linger")]
+        if w.marker_ticks + w.over_ticks <= 1 {
             fail_named("tick_preempt_ring3_control_vacuous");
         }
         if exit_code == 0 {

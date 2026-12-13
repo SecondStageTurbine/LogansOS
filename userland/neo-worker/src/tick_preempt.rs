@@ -12,6 +12,8 @@
 use libneo::{CLOCK_MONOTONIC, Handle, sys_clock_gettime, sys_recv, sys_send};
 
 const PARENT: Handle = Handle(0);
+/// `tick_preempt_ring3` kernels only (`kernel/src/arch/x86_64/syscall.rs`).
+const SYS_TEST_TICK_PHASE: u64 = 0xF0C;
 /// How long the compute process measures.
 const RUN_NS: u64 = 5_000_000_000;
 
@@ -51,6 +53,11 @@ fn compute() -> i32 {
         prev = t;
         reads += 1;
     }
+    // Relay 939: the measurement window ends where this process's measurement
+    // does (neo-init opened it once A, B and C existed). A refusal leaves the
+    // window open, which the kernel reports as no phase.
+    // SAFETY: SYS_TEST_TICK_PHASE takes scalars only.
+    let _ = unsafe { libneo::raw3(SYS_TEST_TICK_PHASE, 1, 0, 0) };
     let mut out = [0u8; 16];
     out[..8].copy_from_slice(&worst.to_le_bytes());
     out[8..].copy_from_slice(&reads.to_le_bytes());

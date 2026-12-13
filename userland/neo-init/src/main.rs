@@ -2714,10 +2714,11 @@ mod tick_preempt {
     /// A host that stalls the guest for two ticks or more can still exceed
     /// the limit; that is the residual of an emulated clock.
     ///
-    /// **The contract, precisely** (relay 927 item 2): the scenario bounds how
-    /// long the compute process waits for the BSP, and the kernel requires each
-    /// of the three to make progress during the measurement
-    /// (`tick_preempt_ring3_thread_starved`). It does not bound each slice: a
+    /// **The contract, precisely** (relays 927 and 939): the scenario bounds
+    /// how long the compute process waits for the BSP, and the kernel requires
+    /// each of the three to hold the BSP for at least 1/5 of the ticks of the
+    /// window this scenario declares (`tick_preempt_ring3_thread_starved`;
+    /// fair is 1/3). It does not bound each slice: a
     /// spinner that overruns its slice by one tick (C, A, A, B: a 40 ms gap) is
     /// within the one tick of slack and passes. Pinning every slice to one tick
     /// would make the verdict follow the runner's tick timing again, which is
@@ -2725,6 +2726,8 @@ mod tick_preempt {
     pub const RUNNABLE: u64 = 3;
     pub const TICK_NS: u64 = 10_000_000;
     pub const MAX_GAP_NS: u64 = (RUNNABLE - 1 + 2) * TICK_NS;
+    /// `tick_preempt_ring3` kernels only (`kernel/src/arch/x86_64/syscall.rs`).
+    const SYS_TEST_TICK_PHASE: u64 = 0xF0C;
 
     fn say(m: &[u8]) {
         let _ = sys_write(1, m.as_ptr(), m.len());
@@ -2756,6 +2759,14 @@ mod tick_preempt {
         let Ok((_, a)) = worker(1) else { return 10 };
         let Ok((_, b)) = worker(1) else { return 11 };
         let Ok((chan, c)) = worker(2) else { return 12 };
+        // The measurement window (relay 939): A, B and C exist; the kernel
+        // takes them as its set (every live user process but this one) and
+        // counts every BSP tick until C closes the window.
+        // SAFETY: SYS_TEST_TICK_PHASE takes scalars only.
+        if unsafe { libneo::raw3(SYS_TEST_TICK_PHASE, 0, 0, 0) } != 0 {
+            say(b"TICKPRE window start refused\n");
+            return 14;
+        }
         let mut result = [0u8; 16];
         let got = sys_recv(chan, &mut result);
         let _ = sys_kill(a);
