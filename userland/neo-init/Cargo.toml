@@ -192,6 +192,17 @@ reduce-motion = ["desktop-motion"]
 # mid frame until a key (the scenario's mid-transition capture).
 desktop-motion-boot-test = ["desktop-motion", "desktop-lens-boot-test"]
 desktop-motion-rm-boot-test = ["desktop-motion-boot-test", "reduce-motion"]
+# OT-127 I4b: the Lens bloom on a spring (`desktop_session/lens_spring.rs`):
+# profile Full in the window view, every request a retarget from where it is.
+# Needs the pointer's polling loop (the spring steps in `pointer_tick`,
+# `serve_wait` and `park`). Off: DM-1's bloom, bit for bit.
+desktop-lens-spring = ["desktop-lens-pointer", "desktop-motion", "neo-atrium/spring"]
+# Boot tests: desktop_full_boot's session with the spring (and park), the
+# bloom held at frame 4 until the pointer moves; the kill variant then kills
+# the Lens (the close from mid-bloom); the RM twin under Reduce Motion.
+desktop-spring-boot-test = ["desktop-lens-spring", "desktop-full-boot-test", "desktop-park"]
+desktop-spring-kill-test = ["desktop-spring-boot-test"]
+desktop-spring-rm-boot-test = ["desktop-lens-spring", "desktop-full-boot-test", "desktop-park", "reduce-motion"]
 # OT-22 rung 1 (kernel `wait-multiplex`): every WM loop that polled in a
 # spin (the session loop, Home, the Lens view, the proof wait) parks in
 # SYS_WAIT_ANY on its channel, input route, SAK latch and focus instead.

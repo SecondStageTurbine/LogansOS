@@ -44,6 +44,8 @@ fn slot(scene: &Scene) -> Rect {
 }
 
 fn show(scene: &mut Scene, rows: Vec<String>) -> Result<(), i32> {
+    // OT-127 I4b: a view over the whole screen (a `view` cut).
+    spring_guard!(scene, scene.geo.screen, b"view");
     scene.chrome.set_card(rows);
     let r = slot(scene);
     scene.repaint_chrome(r);

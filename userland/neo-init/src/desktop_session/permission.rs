@@ -1052,6 +1052,8 @@ fn ask(
     action: u16,
     path: &str,
 ) -> Result<(Choice, Option<String>), i32> {
+    // OT-127 I4b: the picker is drawn over the whole screen (a `panel` cut).
+    spring_guard!(scene, scene.geo.screen, b"panel");
     use picker_core::{Input, Mode, Outcome, Picker};
     if lock::locked() {
         log(b"answer=deny reason=locked", action, path);

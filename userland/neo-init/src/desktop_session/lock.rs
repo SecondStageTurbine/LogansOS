@@ -177,6 +177,25 @@ pub fn locking() -> bool {
 
 /// `pointer::take_sak`'s bits: Super+L asks to lock; any chord or produced
 /// event restarts the idle time.
+/// OT-127 I4b (§3.5): the lock is engaged, or asked for and not yet engaged
+/// (Super+L latched by `note_sak`, or the idle lock due), so nothing it would
+/// cover may be drawn. Reads the latch without taking it.
+#[cfg(feature = "desktop-lens-spring")]
+pub fn requested_or_locked() -> bool {
+    if !ARMED.load(Ordering::Acquire) {
+        return false;
+    }
+    if locked() || REQUESTED.load(Ordering::Acquire) {
+        return true;
+    }
+    let idle_ns = now_ns().saturating_sub(LAST_INPUT_NS.load(Ordering::Acquire));
+    #[cfg(feature = "atrium-settings-store")]
+    let limit = super::settings::idle_ns();
+    #[cfg(not(feature = "atrium-settings-store"))]
+    let limit = IDLE_NS;
+    limit != 0 && idle_ns >= limit
+}
+
 pub fn note_sak(bits: u8) {
     if bits & SAK_ACTIVITY != 0 {
         SEEN_ACTIVITY.store(true, Ordering::Release);
@@ -322,6 +341,8 @@ pub fn service(scene: &mut Scene) -> Result<bool, i32> {
         let Some((reason, idle_ns)) = due() else {
             return Ok(false);
         };
+        // OT-127 I4b (§3.5): cut a moving spring before the lock engages.
+        spring_guard!(scene, scene.geo.screen, b"lock");
         lock_input(reason, idle_ns)?;
     }
     if PAINT_PENDING.swap(false, Ordering::AcqRel) {
@@ -674,6 +695,8 @@ pub(super) fn paint_view(
             Err(c) => return (Err(193 + c), line),
         },
     };
+    // OT-127 I4b: the lock is drawn over a settled scene (§3.5).
+    spring_guard!(scene, scene.geo.screen, b"lock");
     let base = core::mem::replace(&mut scene.base, view);
     let home = scene.home.replace(HomeState {
         focused: true,
@@ -708,6 +731,7 @@ pub(super) fn paint_view(
         Some(HomeState { line, .. }) => line,
         None => Default::default(),
     };
+    spring_guard!(scene, scene.geo.screen, b"lock");
     *plane = Some(core::mem::replace(&mut scene.base, base));
     (shown.map(|_| ()).map_err(|c| 100 + c), line)
 }

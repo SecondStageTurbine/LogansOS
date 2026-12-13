@@ -45,6 +45,23 @@
 //! (DS-1), `desktop-di1-pointer-decision` (DI-1), `dl1-docked-lens` and
 //! `dm1-motion`; the scene's normative spec is `neo_atrium`'s crate doc.
 
+/// OT-127 I4b: before a write to the base or glow plane over `rect`, cut a
+/// moving Lens spring whose rects it meets (`desktop-lens-spring`, the
+/// design's §3.3). Without the feature it expands to nothing.
+macro_rules! spring_guard {
+    ($scene:expr, $rect:expr, $why:expr) => {
+        #[cfg(feature = "desktop-lens-spring")]
+        $scene.spring_guard($rect, $why);
+    };
+}
+
+#[cfg(feature = "desktop-lens-spring")]
+mod lens_spring;
+#[cfg(all(feature = "desktop-lens-spring", feature = "atrium-windows"))]
+compile_error!(
+    "desktop-lens-spring draws in the single-window compose; the window set has its own"
+);
+
 #[cfg(not(feature = "desktop-glass"))]
 use libneo::atrium_desktop::{self, DesktopLayout};
 use libneo::atrium_protocol::{
@@ -328,6 +345,17 @@ struct Scene {
     motion_to: Plane,
     #[cfg(feature = "desktop-motion")]
     motion_profile: neo_atrium::motion::Profile,
+    /// OT-127 I4b: the Lens's bloom in flight, its own writes exempt from the
+    /// guard (`spring_own`), a guard's failed present for the next tick, and
+    /// (test) the hold's release asking the loop to kill the Lens.
+    #[cfg(feature = "desktop-lens-spring")]
+    lens_spring: Option<lens_spring::LensSpring>,
+    #[cfg(feature = "desktop-lens-spring")]
+    spring_own: bool,
+    #[cfg(feature = "desktop-lens-spring")]
+    spring_fault: Option<i32>,
+    #[cfg(feature = "desktop-spring-kill-test")]
+    spring_kill: bool,
     /// Boot test: the Home focus the next Home ↔ window transition holds on,
     /// at its mid frame, until a key arrives (the scenario's capture).
     #[cfg(feature = "desktop-motion-boot-test")]
@@ -419,6 +447,14 @@ impl Scene {
                 .1,
             #[cfg(feature = "desktop-motion")]
             motion_profile: motion::profile(),
+            #[cfg(feature = "desktop-lens-spring")]
+            lens_spring: None,
+            #[cfg(feature = "desktop-lens-spring")]
+            spring_own: false,
+            #[cfg(feature = "desktop-lens-spring")]
+            spring_fault: None,
+            #[cfg(feature = "desktop-spring-kill-test")]
+            spring_kill: false,
             #[cfg(feature = "desktop-motion-boot-test")]
             motion_hold: None,
             #[cfg(feature = "desktop-intro")]
@@ -467,7 +503,7 @@ impl Scene {
     /// polls exactly as before (the wait is level-triggered, its mask
     /// unused). A failed wait (EAGAIN: no park slot) costs one spin.
     #[cfg(feature = "desktop-park")]
-    fn park(&self, extra: &[libneo::WaitItem], deadline_ns: u64) -> i64 {
+    fn park(&mut self, extra: &[libneo::WaitItem], deadline_ns: u64) -> i64 {
         use libneo::{WAIT_ITEMS_MAX, WAIT_KIND_INPUT, WAIT_KIND_SAK, WaitItem};
         let mut items = [WaitItem::default(); WAIT_ITEMS_MAX];
         let mut n = 0;
@@ -490,6 +526,18 @@ impl Scene {
         // never sleeps past it (and, locked, the lock screen gets its tick).
         #[cfg(feature = "login")]
         let deadline_ns = deadline_ns.min(lock::park_deadline_ns());
+        // OT-127 I4b (§3.4): a due spring frame is drawn now, and the park
+        // never sleeps past the next one. A failed frame is kept for the
+        // next tick (the park has no error path).
+        #[cfg(feature = "desktop-lens-spring")]
+        let deadline_ns = {
+            if let Err(code) = self.lens_spring_tick() {
+                self.spring_fault.get_or_insert(code);
+            }
+            deadline_ns.min(self.lens_spring_deadline())
+        };
+        #[cfg(feature = "desktop-lens-spring")]
+        let park_start = monotonic_ns();
         // A1b step 6 (test only): the tick pacing is a time too, every
         // 500 ms (`apps::tick_others`).
         #[cfg(feature = "windows-tick-test")]
@@ -500,6 +548,8 @@ impl Scene {
         // the launch-proof wait, which must not spin on a latch it left
         // (audit H1).
         let rc = libneo::sys_wait_any(&items[..n], deadline_ns);
+        #[cfg(feature = "desktop-lens-spring")]
+        self.lens_spring_parked(park_start);
         // Test only: every park is counted, so `park-latch-test` can show
         // whether Home's loop sleeps or spins.
         #[cfg(feature = "park-latch-test")]
@@ -551,6 +601,9 @@ impl Scene {
         if lock::service(self)? {
             return Ok(());
         }
+        // OT-127 I4b (§3.4): every spinning wait steps the spring here.
+        #[cfg(feature = "desktop-lens-spring")]
+        self.lens_spring_tick()?;
         let Some(pointer_state) = self.pointer.as_mut() else {
             return Ok(());
         };
@@ -906,6 +959,7 @@ impl Scene {
             .map_err(|_| Fault::Wm(92))?;
         self.geo = geometry(&self.chrome);
         damage = damage.union(&self.repaint_reframed(old));
+        spring_guard!(self, self.geo.glow, b"layout");
         if let Some(glow) = self.glow.as_mut() {
             self.chrome
                 .fill_glow_strided(glow.slice_mut(), self.glow_stride, self.focused);
@@ -942,6 +996,7 @@ impl Scene {
             return Ok(());
         }
         let damage = self.repaint_reframed(old);
+        spring_guard!(self, self.geo.glow, b"layout");
         if let Some(glow) = self.glow.as_mut() {
             self.chrome
                 .fill_glow_strided(glow.slice_mut(), self.glow_stride, self.focused);
@@ -986,6 +1041,7 @@ impl Scene {
                     .collect();
             }
             for piece in &pieces {
+                spring_guard!(self, *piece, b"layout");
                 self.chrome.paint_rect(
                     self.base.slice_mut(),
                     stride,
@@ -1081,6 +1137,7 @@ impl Scene {
     /// S1 repaints its whole (cheap, flat) base on any change.
     #[cfg(not(feature = "desktop-glass"))]
     fn repaint_chrome(&mut self, _damage: Rect) {
+        spring_guard!(self, self.geo.screen, b"repaint");
         let layout = self.chrome;
         atrium_desktop::paint_base(
             self.base.slice_mut(),
@@ -1098,6 +1155,8 @@ impl Scene {
     /// resize or docked Lens changes what lies under its glass).
     #[cfg(feature = "desktop-glass")]
     fn repaint_chrome(&mut self, damage: Rect) {
+        // The glow below is the whole plane: a repaint touches it everywhere.
+        spring_guard!(self, damage.union(&self.geo.glow), b"repaint");
         let stride = self.geo.screen.w;
         let damage = atrium_rect(damage);
         // DS-1: the Home view is repainted exactly where asked (its callers
@@ -1261,6 +1320,9 @@ impl Scene {
             damage,
         )
         .map_err(|_| 40)?;
+        // OT-127 I4b: a moving spring's frame over the Lens's rects.
+        #[cfg(feature = "desktop-lens-spring")]
+        self.spring_overlay(written);
         Ok(self.overlay(written))
     }
 
@@ -2606,6 +2668,7 @@ fn arthur_session_turns(
     // model, so the WM polls for 'M' and keeps the pointer live meanwhile.
     #[cfg(not(feature = "arthur-contained"))]
     {
+        spring_guard!(scene, scene.geo.screen, b"handoff");
         if !recv_control(session, b'G') {
             return 21;
         }
@@ -2638,6 +2701,9 @@ fn arthur_session_turns(
     // queue held before reading a key), then the focus light is shown.
     // OT-133: the discard (his `K`, the intent, his `D`) is served and
     // bounded in image A; it and the present share the scene, one at a time.
+    // OT-127 I4b (§3.4): the handoff's waits can't reach the scene; no spring
+    // moves through them.
+    spring_guard!(scene, scene.geo.screen, b"handoff");
     #[cfg(feature = "desktop-home")]
     let cell = core::cell::RefCell::new(&mut *scene);
     #[cfg(all(
@@ -2825,6 +2891,10 @@ fn arthur_session_turns(
             // retried like theirs, his next request waiting until it's taken.
             // Jarvis #133 re-check (2): a Lens that died is noticed while
             // the WM polls, not at the session's end.
+            #[cfg(feature = "desktop-spring-kill-test")]
+            if scene.take_spring_kill() {
+                lens::kill_for_test(&lens);
+            }
             #[cfg(feature = "desktop-lens")]
             match lens::watch(scene, &mut lens) {
                 // `desktop-workfield-death-test`: then Arthur fails too.
@@ -7344,6 +7414,9 @@ fn recv_control(session: Handle, expected: u8) -> bool {
 fn serve_wait(scene: &mut Scene) -> Result<(), i32> {
     #[cfg(feature = "login")]
     lock::service(scene)?;
+    // OT-127 I4b (§3.4): the waits on a client step the spring too.
+    #[cfg(feature = "desktop-lens-spring")]
+    scene.lens_spring_tick()?;
     #[cfg(not(feature = "desktop-intro"))]
     scene.pointer_idle();
     #[cfg(feature = "desktop-intro")]
@@ -8124,6 +8197,14 @@ mod motion {
             rects: &[Rect],
             client: bool,
         ) -> Result<Option<Run>, i32> {
+            // OT-127 I4b: DM-1's frames reuse the spring's F and T planes,
+            // and a view or focus change invalidates them: cut first.
+            #[cfg(feature = "desktop-lens-spring")]
+            self.spring_cut(if kind == Kind::Focus {
+                b"mode"
+            } else {
+                b"view"
+            })?;
             let plan = motion::plan(self.motion_profile, kind);
             let screen = self.geo.screen;
             let mut set = [Rect::default(); MAX_RECTS];
@@ -8331,7 +8412,7 @@ mod motion {
         }
     }
 
-    fn copy_rect(dst: &mut [u32], src: &[u32], stride: usize, r: Rect) {
+    pub(super) fn copy_rect(dst: &mut [u32], src: &[u32], stride: usize, r: Rect) {
         for y in r.y..r.y + r.h {
             let row = y * stride + r.x;
             dst[row..row + r.w].copy_from_slice(&src[row..row + r.w]);
@@ -8506,6 +8587,7 @@ mod home {
         /// Switch the base to the Home view, the WM holding the keyboard;
         /// `held`: Arthur yielded and stays alive behind Home.
         pub fn show_home(&mut self, focused: bool, held: bool) {
+            spring_guard!(self, self.geo.screen, b"view");
             // DS-1c: Home starts with the selection on Arthur's chip (a
             // pointer selection made in the window view never carries over).
             #[cfg(feature = "desktop-lens")]
@@ -8538,6 +8620,7 @@ mod home {
         /// Switch the base to the window view (unfocused until the client's
         /// own focus is activated).
         pub fn show_window(&mut self) {
+            spring_guard!(self, self.geo.screen, b"view");
             self.home = None;
             // Painted whole, not through `repaint_chrome`: that clips window
             // repaints to the focus regions, and the field's glow reaches
@@ -11024,7 +11107,10 @@ mod lens {
 
     /// `desktop-workfield-death-test`: kill the Lens just shown, as a fault
     /// of its own would end it; [`watch`] must notice.
-    #[cfg(feature = "desktop-workfield-death-test")]
+    #[cfg(any(
+        feature = "desktop-workfield-death-test",
+        feature = "desktop-spring-kill-test"
+    ))]
     pub fn kill_for_test(slot: &Slot) {
         if let Some(live) = slot.session.as_ref() {
             let _ = sys_kill(live.process);
@@ -11148,6 +11234,17 @@ mod lens {
         /// bounding box would span Arthur's client, which this present does
         /// not carry.
         pub fn show_lens(&mut self, on: bool) -> Result<(), i32> {
+            // OT-127 I4b: profile Full in the window view, on a spring.
+            #[cfg(feature = "desktop-lens-spring")]
+            if self.lens_spring_takes(on) {
+                let shown = self.show_lens_spring(on);
+                if shown.is_err() && on {
+                    // A bloom that failed is refused, as below.
+                    self.chrome.set_lens(false);
+                    let _ = self.spring_cut(b"failed");
+                }
+                return shown;
+            }
             // DL-1: a Lens shown after the window moved re-blurs its glass:
             // a move's blur, not a re-blur during typing.
             #[cfg(feature = "desktop-pointer")]
@@ -11178,6 +11275,7 @@ mod lens {
             let mut rects = [Rect::default(); 2];
             for (slot, r) in rects.iter_mut().zip(self.chrome.layout.lens_regions()) {
                 *slot = super::wm_rect(r);
+                spring_guard!(self, *slot, b"repaint");
                 if self.home.is_some() {
                     self.repaint_chrome(*slot);
                 } else {
@@ -11309,6 +11407,7 @@ mod workfield {
         }
         let stride = scene.geo.screen.w;
         for r in &damage {
+            spring_guard!(scene, wm_rect(*r), b"repaint");
             if scene.home.is_some() {
                 scene.repaint_chrome(wm_rect(*r));
             } else {
@@ -12551,6 +12650,7 @@ mod wins {
         /// Fill the glow plane with the focused window's light (nothing when
         /// no window has the focus, or its light outgrows the plane).
         fn win_light(&mut self) -> Result<(), i32> {
+            spring_guard!(self, self.geo.glow, b"mode");
             let focused = self.wins.set.focused();
             let Some(id) = focused else {
                 self.wins.light = None;
