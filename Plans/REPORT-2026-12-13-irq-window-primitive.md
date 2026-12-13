@@ -7,7 +7,8 @@ build adds **the primitive only**. No syscall calls `irq_window` or `with_irqs_o
 
 ## What it adds
 
-- **A held-spin-lock count per thread** (`kernel/src/sync/held.rs`). Every spin primitive charges the count when
+- **A held-spin-lock count per thread** (`kernel/src/sync/held.rs`, the pure rules the host KAT mounts, and
+  `held_kernel.rs`, the per-CPU side; `sync::held` re-exports both). Every spin primitive charges the count when
   it acquires and discharges it when it releases: `SwitchMutex` (and the `IrqSafeMutex` built on it), `TicketMutex`,
   and the counted `Once`/`Lazy` in `kernel/src/sync/spin.rs`, which charge while their initializer runs.
   - Each lock stores the counter it charged (`held::Charge`), and that counter is swapped out at release. A switch
@@ -33,12 +34,12 @@ The claims are these.
 
 | Claim | Evidence |
 |---|---|
-| With no caller, the window feature changes no loaded byte | `product` release kernel with and without `syscall-irq-windows`: `objcopy -O binary` images identical (SHA-256 `32b09ca1…cd88`), same `size`. Only symbol hashes differ (the crate's feature set) |
+| With no caller, the window feature adds no code | `product` release kernel with and without `syscall-irq-windows`: same `size` (text 1301881, data 44888, bss 4210361); the same 1,381 symbols at the same sizes once the crate hash in mangled names is normalized; no `irq_window` symbol in either. The raw images are **not** byte-identical: the function order follows the crate hash, which the feature set changes (one earlier build happened to match; the final tree's does not) |
 | Counting matches main's lock behaviour | `irq_window_primitive`, step 1: each lock kind counts 1, a failed `try_lock` counts nothing, and a failed `IrqSafeMutex::try_lock` leaves IF as it was; the guard restores IF; `Once`/`Lazy` run their initializer once, charged, and are 0 after |
 | Token order and per-thread attribution | KATs `a_release_after_the_switch_is_charged_to_the_acquirer_not_the_next_thread`, `the_token_discharges_exactly_once`, `a_reused_counter_starts_clean`; guest step 5: a thread on the same CPU holds a lock across 100 yields while the main thread's count stays 0, and the holder's count goes 1 → 0 |
 | The window opens only where it may | Guest step 2: at count 0 with IRQ0 pending in the PIC IRR, the window takes the tick and leaves IF off. Step 3: under a lock, the window is a counted skip and the tick stays pending |
 | The count is what makes the skip | `irq_window_count_off_control` (nothing counted): the window under the same lock opens and takes the tick |
-| Nothing else regressed | Local QEMU sweep: the smoke list plus the SMP, thread, TLB, kill, futex and timer scenarios (debug builds, so the balance asserts run on each) |
+| Nothing else regressed | Local QEMU sweep at `NEO_SMP=4` (CI's setting), debug builds so the balance asserts run: 57 scenarios (the smoke list, the SMP, thread, TLB, kill, futex and timer scenarios, and this build's two), 56 pass. `lapic_timer_tick_x2apic` fails with `mode=xAPIC` and fails the same way on main's base `cb95ee623` in this container (its QEMU gives no x2APIC), so it isn't this change. After the `held` split, 7 of them re-ran green (both of this build's, `kill_at_exit`, `threads_futex`, `smp_per_cpu_scheduler_smoke`, `smp_cross_cpu_migration_reap`, `inference_stack_shootdown`) |
 
 ## Forgotten-guard and explicit-unlock audit (THINK §8)
 
@@ -64,6 +65,10 @@ Every `mem::forget` of a guard, and every explicit unlock, in `kernel/src` outsi
 | CP-93 (flag check then return to user with IF on) | **N/A:** no window is placed on the return path; `irq_window` leaves IF as it found it (off) | Guest step 2 (`if_after=off`) |
 | CP-64 (long IF=0 while shootdown-ready) | **N/A here:** this build adds no window to any syscall; each later row guards it with THINK §7's shootdown leg | — |
 | CP-49, CP-99 (SMAP across a switch; user-copy fault recovery) | **N/A here:** no copy loop opens a window yet; the rows that add them carry B4 | — |
+
+**Host builds.** `TicketMutex` counts only under `cfg(target_os = "none")`, because a host crate mounts it
+(`cap-graph-logic-tests`). The kernel is always built for that target, so the real kernel always counts it.
+`tools/slab-magazine-tests` mounts `slab.rs` and gets a `sync::spin` shim with the `spin` crate's own types.
 
 ## Commands
 
