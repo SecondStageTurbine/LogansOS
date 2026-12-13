@@ -1483,6 +1483,8 @@ const SCENARIO: &str = "phase3_neofs_cache_index_crosscheck_noevict";
 const SCENARIO: &str = "phase3_neofs_cache_index_off";
 #[cfg(feature = "neo-test-boot-time")]
 const SCENARIO: &str = "boot_time";
+#[cfg(feature = "neo-test-machine-report")]
+const SCENARIO: &str = "machine_report";
 #[cfg(feature = "neo-test-phase3-neofs-allocator-reuse-guard")]
 const SCENARIO: &str = "phase3_neofs_allocator_reuse_guard";
 #[cfg(feature = "neo-test-phase3-neofs-reboot-persistence-small-file")]
@@ -1846,6 +1848,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-phase3-neofs-cache-evict",
     feature = "neo-test-phase3-neofs-cache-evict-off",
     feature = "neo-test-boot-time",
+    feature = "neo-test-machine-report",
     feature = "neo-test-phase3-neofs-allocator-reuse-guard",
     feature = "neo-test-phase3-neofs-reboot-persistence-small-file",
     feature = "neo-test-phase3-neofs-fsync-noop-write-through",
@@ -6458,6 +6461,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_neofs_cache_evict();
     #[cfg(feature = "neo-test-boot-time")]
     run_boot_time();
+
+    #[cfg(feature = "neo-test-machine-report")]
+    run_machine_report();
 
     #[cfg(feature = "neo-test-phase3-neofs-allocator-reuse-guard")]
     run_phase3_neofs_allocator_reuse_guard();
@@ -38268,6 +38274,223 @@ fn boot_time_copyout_legs(record: &[u8]) -> &'static str {
         debug_exit(EXIT_FAILURE);
     }
     "straddle+hole+unmapped+ro+past-half"
+}
+
+// OT-128 T0b: `SYS_MACHINE_REPORT`. The record's bytes are checked on the
+// host (`tools/machine-report-logic-tests`); here, the syscall's own checks
+// and the measurements' sanity on the gate's QEMU machine. The copy-out goes
+// through `Pmap::write_user_bytes`, whose bad-buffer legs `boot_time` checks.
+#[cfg(feature = "neo-test-machine-report")]
+fn run_machine_report() -> ! {
+    use crate::machine_report_logic::{FEATURES_ALL, MACHINE_REPORT_V1_LEN, decode, encode};
+    let r = crate::machine_report::snapshot();
+    // The CPUs up are a snapshot of the ready bits, so the check is a range,
+    // not a recount: at least this CPU, never more than Limine reported.
+    let reported = crate::arch::x86_64::smp::reported_cpu_count() as u32;
+    serial_println!(
+        "machine_report features={:#x} ram_usable={} free={} cores={} reported={} bandwidth_mbps={} gpu={}",
+        r.features,
+        r.ram_usable_bytes,
+        r.free_bytes,
+        r.cores_online,
+        reported,
+        r.bandwidth_mbps,
+        r.usable_gpu_bytes
+    );
+    if r.ram_usable_bytes == 0 {
+        fail("reason=machine_report_no_ram");
+    }
+    if r.free_bytes == 0 || r.free_bytes > r.ram_usable_bytes {
+        fail("reason=machine_report_free_out_of_range");
+    }
+    if r.cores_online == 0 || r.cores_online > reported {
+        fail("reason=machine_report_cores");
+    }
+    if r.features & !FEATURES_ALL != 0 {
+        fail("reason=machine_report_undefined_feature");
+    }
+    // xtask runs this scenario on `-cpu max`, which has AVX2; the kernel's
+    // XSAVE setup enables its state in XCR0, so it must be reported. With
+    // the hetero feature CPU 1 recorded no AVX2, so the intersection over
+    // the CPUs up must drop it (relay 778 F3).
+    let has_avx2 = r.features & crate::machine_report_logic::FEATURE_AVX2 != 0;
+    if cfg!(feature = "neo-test-machine-report-hetero") {
+        if has_avx2 || r.cores_online < 2 || !crate::arch::x86_64::per_cpu::tlb_shootdown_ready(1) {
+            fail("reason=machine_report_hetero_not_intersected");
+        }
+    } else if !has_avx2 {
+        fail("reason=machine_report_no_avx2_on_cpu_max");
+    }
+    // Relay 792 F3: CPU 1 reading as not ready (quiescing for a shootdown)
+    // leaves the CPU count but not the features: it still vetoes what it
+    // lacks. With the hetero feature, AVX2 must stay out.
+    let (cores_q, features_q) = crate::machine_report::cpus_up_without_for_test(1);
+    if features_q != r.features || cores_q + 1 != r.cores_online {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=machine_report_quiesced_cpu_dropped features={:#x} quiesced_features={:#x} cores={} quiesced_cores={}",
+            SCENARIO,
+            r.features,
+            features_q,
+            r.cores_online,
+            cores_q
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    if r.bandwidth_mbps != 0 || r.usable_gpu_bytes != 0 {
+        fail("reason=machine_report_unmeasured_not_zero");
+    }
+    if decode(&encode(&r)) != Some(r) {
+        fail("reason=machine_report_record_roundtrip");
+    }
+    // A second snapshot after an allocation sees less free memory: the field
+    // is measured now, not cached at boot.
+    let frame = crate::mm::with_frame_alloc(|fa| fa.allocate_blocks(8))
+        .unwrap_or_else(|| fail("reason=machine_report_alloc"));
+    let during = crate::machine_report::snapshot().free_bytes;
+    let counted_during = machine_report_counted_vs_walked();
+    crate::mm::with_frame_alloc(|fa| fa.deallocate_blocks(frame, 8));
+    if during >= r.free_bytes {
+        fail("reason=machine_report_free_not_live");
+    }
+    // The kept count equals a full walk of the free lists (relay 778 F2), in
+    // one lock hold so nothing moves between them: at the start, with an
+    // order-8 block out (split on the way), and after it coalesces back.
+    let counted_after = machine_report_counted_vs_walked();
+    if counted_during + 256 != counted_after {
+        fail("reason=machine_report_count_not_tracking");
+    }
+    // Splits and coalesces: 64 single pages taken one by one (each split
+    // pushes buddies) and freed in reverse (each free merges with a free
+    // buddy, unlinking it). The count must equal the walk after every step,
+    // and return to where it started.
+    let mut pages = [None; 64];
+    for slot in pages.iter_mut() {
+        *slot = crate::mm::with_frame_alloc(|fa| fa.allocate_blocks(0));
+        if slot.is_none() {
+            fail("reason=machine_report_alloc");
+        }
+        machine_report_counted_vs_walked();
+    }
+    for slot in pages.iter_mut().rev() {
+        if let Some(f) = slot.take() {
+            crate::mm::with_frame_alloc(|fa| fa.deallocate_blocks(f, 0));
+        }
+        machine_report_counted_vs_walked();
+    }
+    if machine_report_counted_vs_walked() != counted_after {
+        fail("reason=machine_report_count_not_restored");
+    }
+    let ancestors = machine_report_ancestor_legs();
+    let mut kernel_buf = [0u8; MACHINE_REPORT_V1_LEN];
+    let wrong_len = crate::arch::x86_64::syscall::debug_sys_machine_report_for_test(
+        kernel_buf.as_mut_ptr() as u64,
+        MACHINE_REPORT_V1_LEN - 1,
+    );
+    let kernel_addr = crate::arch::x86_64::syscall::debug_sys_machine_report_for_test(
+        kernel_buf.as_mut_ptr() as u64,
+        MACHINE_REPORT_V1_LEN,
+    );
+    if wrong_len != crate::errno::EINVAL
+        || kernel_addr >= 0
+        || kernel_buf != [0; MACHINE_REPORT_V1_LEN]
+    {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=machine_report_syscall_checks wrong_len={} kernel_addr={}",
+            SCENARIO,
+            wrong_len,
+            kernel_addr
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} machine_report=ok features={:#x} cores={} syscall_wrong_len={} syscall_kernel_addr={} free_live=ok free_counted=walk ancestors={}",
+        SCENARIO,
+        r.features,
+        r.cores_online,
+        wrong_len,
+        kernel_addr,
+        ancestors
+    );
+    debug_exit(EXIT_SUCCESS);
+}
+
+/// The allocator's kept free-page count and a full walk of its free lists,
+/// read in one lock hold; FAILs unless equal. Returns the count.
+#[cfg(feature = "neo-test-machine-report")]
+fn machine_report_counted_vs_walked() -> u64 {
+    let (counted, walked) = crate::mm::with_frame_alloc(|fa| {
+        let (primary, admitted) = fa.free_pages_by_zone();
+        let walked = admitted
+            .iter()
+            .flatten()
+            .fold(primary, |sum, &p| sum.saturating_add(p));
+        (fa.free_pages_counted(), walked)
+    });
+    if counted != walked {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=machine_report_count_not_walk counted={} walked={}",
+            SCENARIO,
+            counted,
+            walked
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    counted
+}
+
+/// Relay 778 F1: `write_user_bytes` refuses a page that an ancestor entry
+/// makes read-only. A scratch address space maps one writable page; for each
+/// ancestor (PML4E, PDPTE, PDE) in turn, WRITABLE is cleared there, the copy
+/// must be refused with the page untouched, and the bit is restored. Then
+/// the same copy must land, so the refusals came from the ancestor alone.
+#[cfg(feature = "neo-test-machine-report")]
+fn machine_report_ancestor_legs() -> &'static str {
+    use crate::mm::pmap::{Pmap, flags};
+    use x86_64::VirtAddr;
+    let pmap = Pmap::new().unwrap_or_else(|_| fail("reason=machine_report_pmap_new"));
+    let va = pmap
+        .allocate_user_region(4096, flags::USER_DATA_RW)
+        .unwrap_or_else(|_| fail("reason=machine_report_region"));
+    let read_back = |out: &mut [u8; 40]| {
+        let pa = pmap
+            .translate(VirtAddr::new(va))
+            .unwrap_or_else(|| fail("reason=machine_report_readback_unmapped"));
+        // SAFETY: a present frame of the scratch Pmap, read via the HHDM.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                crate::mm::phys_to_virt(pa).as_ptr::<u8>(),
+                out.as_mut_ptr(),
+                40,
+            )
+        };
+    };
+    let record = [0xA5u8; 40];
+    for level in 0..3 {
+        if !pmap.debug_set_ancestor_writable(va, level, false) {
+            fail("reason=machine_report_ancestor_setup");
+        }
+        let refused = pmap.write_user_bytes(va, &record).is_err();
+        let mut back = [0u8; 40];
+        read_back(&mut back);
+        pmap.debug_set_ancestor_writable(va, level, true);
+        if !refused || back != [0u8; 40] {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=machine_report_ancestor_ro_written level={} refused={}",
+                SCENARIO,
+                level,
+                refused
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+    }
+    let mut back = [0u8; 40];
+    if pmap.write_user_bytes(va, &record).is_err() || {
+        read_back(&mut back);
+        back != record
+    } {
+        fail("reason=machine_report_ancestor_control");
+    }
+    "pml4e+pdpte+pde"
 }
 
 #[cfg(feature = "neo-test-phase3-neofs-allocator-reuse-guard")]

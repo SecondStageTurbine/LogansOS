@@ -252,7 +252,7 @@ pub(crate) enum PmapLockSite {
     ProtectUser,
     MapBorrowedRegion,
     UnmapBorrowedRegion,
-    #[cfg(feature = "boot-time")]
+    #[cfg(any(feature = "boot-time", feature = "machine-report"))]
     WriteUserBytes,
     WithUserFrame,
 }
@@ -270,7 +270,7 @@ impl PmapLockSite {
             PmapLockSite::ProtectUser => "protect_user",
             PmapLockSite::MapBorrowedRegion => "map_borrowed_region",
             PmapLockSite::UnmapBorrowedRegion => "unmap_borrowed_region",
-            #[cfg(feature = "boot-time")]
+            #[cfg(any(feature = "boot-time", feature = "machine-report"))]
             PmapLockSite::WriteUserBytes => "write_user_bytes",
             PmapLockSite::WithUserFrame => "with_user_frame",
         }
@@ -1103,7 +1103,7 @@ impl Pmap {
     /// frames while the lock is still held, so no other thread can unmap or
     /// downgrade a page between the check and the write. The caller has
     /// checked `[va, va + len)` lies in the user half.
-    #[cfg(feature = "boot-time")]
+    #[cfg(any(feature = "boot-time", feature = "machine-report"))]
     pub fn write_user_bytes(&self, va: u64, src: &[u8]) -> Result<(), PmapError> {
         let len = src.len() as u64;
         if len == 0 {
@@ -1150,9 +1150,11 @@ impl Pmap {
     }
 
     /// Lock-held walk for [`Pmap::write_user_bytes`]: the 4 KiB frame behind
-    /// `va` when every level is PRESENT + USER_ACCESSIBLE and the leaf is
-    /// also WRITABLE; `None` for any unmapped level or a huge page.
-    #[cfg(feature = "boot-time")]
+    /// `va` when every level, the three ancestors and the leaf, is PRESENT +
+    /// USER_ACCESSIBLE + WRITABLE (the hardware ANDs R/W down the walk, so a
+    /// read-only ancestor makes the page read-only to ring 3; relay 778 F1);
+    /// `None` for any unmapped level, a read-only level or a huge page.
+    #[cfg(any(feature = "boot-time", feature = "machine-report"))]
     fn user_writable_frame_locked(
         &self,
         _g: &IrqSafeGuard<'_, PmapState>,
@@ -1161,7 +1163,8 @@ impl Pmap {
         if va >= 0x0000_8000_0000_0000 {
             return None;
         }
-        let need = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        let need =
+            PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE;
         let indices = page_indices(VirtAddr::new(va));
         // SAFETY: read-only walk through HHDM-mapped tables, under the lock.
         let mut current =
@@ -1176,10 +1179,48 @@ impl Pmap {
         }
         let leaf = &current[indices[3] as usize];
         let f = leaf.flags();
-        if leaf.is_unused() || !f.contains(need | PageTableFlags::WRITABLE) {
+        if leaf.is_unused() || !f.contains(need) {
             return None;
         }
         Some(PhysFrame::containing_address(leaf.addr()))
+    }
+
+    /// Test only (relay 778 F1): set or clear WRITABLE on the ancestor entry
+    /// of `va` at `level` (0 the PML4E, 1 the PDPTE, 2 the PDE), under the
+    /// lock. Returns false if that level isn't a present table entry. Only for
+    /// a scratch Pmap that no CPU has loaded: no TLB flush is done, and the
+    /// copy under test reads the tables, never the TLB.
+    #[cfg(feature = "neo-test-machine-report")]
+    pub fn debug_set_ancestor_writable(&self, va: u64, level: usize, writable: bool) -> bool {
+        if level > 2 || va >= 0x0000_8000_0000_0000 {
+            return false;
+        }
+        let _g = self.lock_inner(PmapLockSite::WriteUserBytes);
+        let indices = page_indices(VirtAddr::new(va));
+        // SAFETY: walk through HHDM-mapped tables of this Pmap, under its
+        // lock; only the WRITABLE bit of one present non-huge entry changes.
+        let mut table = unsafe {
+            &mut *(phys_to_virt(self.pml4_frame.start_address()).as_mut_ptr::<PageTable>())
+        };
+        for (depth, &idx) in indices.iter().take(3).enumerate() {
+            let e = &mut table[idx as usize];
+            let f = e.flags();
+            if e.is_unused() || f.contains(PageTableFlags::HUGE_PAGE) {
+                return false;
+            }
+            if depth == level {
+                let f = if writable {
+                    f | PageTableFlags::WRITABLE
+                } else {
+                    f - PageTableFlags::WRITABLE
+                };
+                let addr = e.addr();
+                e.set_addr(addr, f);
+                return true;
+            }
+            table = unsafe { &mut *(phys_to_virt(e.addr()).as_mut_ptr::<PageTable>()) };
+        }
+        false
     }
 
     /// Map caller-provided frames as **borrowed** leaves at the mmap

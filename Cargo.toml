@@ -19,6 +19,8 @@ members = [
     "userland/fetch-proto",
     "userland/nmc1-client",
     "userland/settings-core",
+    # OT-128 T0a: the model tier rule (B-12); no I/O, nothing calls it yet.
+    "userland/tier-core",
     "userland/i18n-core",
     "userland/files-core",
     "userland/neo-files",
@@ -86,6 +88,8 @@ members = [
     "tools/audio-hda-logic-tests",
     "tools/rtc-logic-tests",
     "tools/boot-time-logic-tests",
+    # OT-128 T0b: the SYS_MACHINE_REPORT record and the CPU-feature decode.
+    "tools/machine-report-logic-tests",
     "tools/tz-logic-tests",
     "tools/ntls-logic-tests",
     "tools/handle-info-logic-tests",

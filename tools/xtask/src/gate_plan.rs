@@ -73,6 +73,9 @@ const SMP_CORE_PATHS: &[&str] = &[
     "kernel/src/ipc/",
     "kernel/src/watchdog.rs",
     "kernel/src/drivers/block/virtio_blk.rs",
+    // OT-128 T0b (relay 778 F4): reads every CPU's ready bit and recorded
+    // features, and the frame allocator under its lock, on a syscall path.
+    "kernel/src/machine_report.rs",
 ];
 
 /// The machinery that judges a run, and the build environment (THINK 2.3
@@ -132,6 +135,9 @@ const NON_CORE_PATHS: &[&str] = &[
     // scheduler or per-CPU state.
     "kernel/src/boot_time.rs",
     "kernel/src/boot_time_logic.rs",
+    // OT-128 T0b: the record's layout and the CPUID/XCR0 decode, pure (the
+    // runtime half, `machine_report.rs`, is SMP core).
+    "kernel/src/machine_report_logic.rs",
     "kernel/src/errno.rs",
     "kernel/src/install_bundle_logic.rs",
     "kernel/src/install_ui_logic.rs",
@@ -790,6 +796,10 @@ mod tests {
         assert_eq!(class("kernel/src/drivers/block/nvme.rs"), Some(NonCore));
         assert_eq!(class("kernel/src/ai/par_matmul.rs"), Some(SmpCore));
         assert_eq!(class("kernel/src/ai/generate.rs"), Some(NonCore));
+        // OT-128 T0b (relay 778 F4): the runtime measurements are SMP core,
+        // their pure record and decode aren't.
+        assert_eq!(class("kernel/src/machine_report.rs"), Some(SmpCore));
+        assert_eq!(class("kernel/src/machine_report_logic.rs"), Some(NonCore));
         // What judges a run, and the build environment: alone.
         assert_eq!(class("kernel/src/test_harness.rs"), Some(Gate));
         assert_eq!(class("kernel/src/test_harness_pipe.rs"), Some(Gate));
