@@ -41,6 +41,17 @@ jobs:
       DOCKER_CONFIG: ${{ github.workspace }}/.docker
       CONTAINER_PATH: /workspace/.rustup-home/toolchains/nightly-2026-04-16-x86_64-unknown-linux-gnu/bin:/workspace/.cargo-home/bin:/home/neo/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
     steps:
+      # The record calls the commit the `main` commit, and the runbook images
+      # are built from main: refuse any other ref (relay 855 item 2).
+      - name: Refuse any ref but main
+        env:
+          RUN_REF: ${{ github.ref }}
+        run: |
+          if [ "$RUN_REF" != "refs/heads/main" ]; then
+            echo "::error::the Lenovo run image is built from main only; this run is on ${RUN_REF}"
+            exit 1
+          fi
+
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
@@ -137,7 +148,12 @@ jobs:
           echo "${MODEL_SHA256}  $d/${MODEL_FILE}" | sha256sum -c -
           ls -l "$d"
 
+      # The commit and ref reach the shell as environment variables, never
+      # as expression text inside the script (relay 855 item 3).
       - name: Build the run image in the dev container
+        env:
+          SHA: ${{ github.sha }}
+          REF: ${{ github.ref_name }}
         run: |
           docker compose run --rm \
             --user "$(id -u):$(id -g)" \
@@ -151,18 +167,20 @@ jobs:
             -e MODEL_FILE \
             -e MODEL_REPO \
             -e MODEL_REV \
-            -e SHA="${{ github.sha }}" \
-            -e REF="${{ github.ref_name }}" \
+            -e SHA \
+            -e REF \
             neo \
             bash scripts/preview/build-lenovo-run-image.sh
 
       - name: Check the record against the ISO
+        env:
+          SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           cat target/lenovo/RUN-IMAGE.txt
           want=$(sed -n 's/^ISO SHA-256: *//p' target/lenovo/RUN-IMAGE.txt)
           echo "${want}  target/lenovo/neoplutarch.iso" | sha256sum -c -
-          grep -q "^main commit:  ${{ github.sha }} " target/lenovo/RUN-IMAGE.txt
+          grep -q "^main commit:  ${SHA} " target/lenovo/RUN-IMAGE.txt
           echo "### Lenovo run image" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat target/lenovo/RUN-IMAGE.txt >> "$GITHUB_STEP_SUMMARY"

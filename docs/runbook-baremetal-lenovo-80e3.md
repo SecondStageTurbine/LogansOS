@@ -61,7 +61,12 @@ From the code at `main`:
 
   The partition table only takes claims away (`:585-611`), never adds one. A blank, wiped or foreign disk carries
   none of the three, so it has no claim, `writes_allowed()` is false (`kernel/src/drivers/block/mod.rs:466-468`),
-  and every write is refused.
+  and every write is refused:
+  - `write_block` asks `write_allowed` and returns `WriteRefused` before the driver sees the request
+    (`mod.rs:665-669`);
+  - `write_allowed`/`write_range_allowed` (`mod.rs:493-516`) let a write through only if its whole byte range lies
+    in one armed extent, and with no claims there is none;
+  - the judgement logs the refusal for a device with no claim (`mod.rs:524-541`).
 - **Nothing in the first-boot image tries to write it:**
   - the image's kernel features have no `installer` (so no install claim, the one path past the guard) and no
     block log sink (`PRODUCT_IMAGE_KERNEL_FEATURES`, `tools/xtask/src/main.rs:9457-9559`);
