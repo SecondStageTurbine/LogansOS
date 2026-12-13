@@ -1089,9 +1089,17 @@ mod tests {
         assert_eq!(f.c.read16(0x52), 0x0081);
         // The refused MSI-X setup masked (one write); the fallback then
         // disabled MSI-X before touching MSI.
-        assert_eq!(f.trace[0], (0x72, 2, 0xc001));
-        assert_eq!(f.trace[1], (0x72, 2, 0x4001));
-        assert_eq!(f.trace.last(), Some(&(0x52, 2, 0x0081)));
+        assert_eq!(
+            f.trace,
+            vec![
+                (0x72, 2, 0xc001),
+                (0x72, 2, 0x4001),
+                (0x54, 4, 0xfee0_0000),
+                (0x58, 4, 0),
+                (0x5c, 2, 0x41),
+                (0x52, 2, 0x0081),
+            ]
+        );
     }
 
     #[test]
@@ -1104,6 +1112,8 @@ mod tests {
         assert_eq!(done.result.unwrap_err().why, Refusal::NoAddress);
         assert_eq!(f.c.read16(0x72), 0x0001);
         assert_eq!(f.c.read16(0x52), 0x0080);
+        // MSI-X off; MSI was never on, so silencing it writes nothing.
+        assert_eq!(f.trace, vec![(0x72, 2, 0x0001)]);
     }
 
     #[test]
@@ -1113,9 +1123,17 @@ mod tests {
         assert_eq!(done.msix, MsixBefore::WasOff);
         assert_eq!(done.result, Ok(()));
         assert_eq!(f.c.read16(0x72), 0x0001);
-        // The MSI address, upper dword, data and control: four writes, none
-        // of them to MSI-X.
+        // The MSI address, upper dword, data and control: none to MSI-X.
         assert_eq!(f.writes, 4);
+        assert_eq!(
+            f.trace,
+            vec![
+                (0x54, 4, 0xfee0_0000),
+                (0x58, 4, 0),
+                (0x5c, 2, 0x41),
+                (0x52, 2, 0x0081),
+            ]
+        );
     }
 
     #[test]

@@ -302,7 +302,7 @@ pub enum Refusal {
     /// The MSI-X table's BAR region couldn't be mapped.
     TableUnmapped,
     /// MSI setup: the function's MSI-X Enable wouldn't clear, and MSI and
-    /// MSI-X must never both be enabled (PCI 3.0 §6.8.2.3).
+    /// MSI-X must never both be enabled (PCI 3.0 §6.8.3.3).
     MsixStillOn,
 }
 
@@ -375,7 +375,7 @@ pub struct MsiSetup {
 ///
 /// `msix_cap` is the function's MSI-X capability, if it has one (found with
 /// the same extent). Its Enable is cleared first, before any check, so the
-/// function never has both on (PCI 3.0 §6.8.2.3) and a refused MSI leaves
+/// function never has both on (PCI 3.0 §6.8.3.3) and a refused MSI leaves
 /// no MSI-X behind to block the INTx fallback. Firmware may have left
 /// MSI-X on, or a refused MSI-X setup left it enabled and masked before this
 /// fallback.
