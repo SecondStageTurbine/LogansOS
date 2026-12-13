@@ -313,7 +313,7 @@ fn an_open_relay_queued_long_ago_is_overdue() {
     assert_eq!(
         out,
         format!(
-            "relay 1: overdue, queued 21 hours ago (chad, commit {short}) with no RETURNED or WITHDRAWN note\n"
+            "relay 1: overdue, queued 21 hours ago (chad, GPT, commit {short}) with no RETURNED or WITHDRAWN note\n"
         ),
         "{err}"
     );
@@ -417,5 +417,147 @@ fn an_open_relay_queued_long_ago_is_overdue() {
     let (code, out) = overdue(&at(70));
     assert_eq!(code, 1);
     assert_eq!(out.lines().count(), 2, "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `scripts/overdue-relays.sh` adds what the runner's status branch says:
+/// the relay's marker, and whether that engine's runner has been heard from
+/// in the last two hours. If it has not, the line says "runner status
+/// unknown"; no marker is never read as "not given up".
+#[cfg(unix)]
+#[test]
+fn overdue_relays_says_what_the_runner_reported() {
+    const T0: u64 = 1_800_000_000;
+    const HOUR: u64 = 3600;
+    let dir = std::env::temp_dir().join(format!("relay-lint-status-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("Plans")).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    fs::write(dir.join(D), "").unwrap();
+    fs::write(
+        dir.join("Plans/RELAY-QUEUE.md"),
+        format!(
+            "RELAY 1 | chad | GPT-6.1-Sol | high | {D} | given up on\n\
+             RELAY 2 | janus | GPT-6-Luna | high | {D} | no marker, runner alive\n\
+             RELAY 3 | dexter | DeepSeek | high | {D} | given up on, runner silent since\n\
+             RELAY 4 | depak | DeepSeek | high | {D} | no marker, runner silent\n\
+             RELAY 5 | prometheus | Qwen | - | {D} | that engine's runner never reported\n"
+        ),
+    )
+    .unwrap();
+    commit_at(&dir, T0);
+    let stamp = |epoch: u64| {
+        let out = Command::new("date")
+            .args(["-u", "-d", &format!("@{epoch}"), "+%Y-%m-%dT%H:%MZ"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let overdue = |args: &[&str]| {
+        let out = Command::new("bash")
+            .arg(workspace_root().join("scripts/overdue-relays.sh"))
+            .args(["--ref", "main", "--now", &(T0 + 40 * HOUR).to_string()])
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &dir)
+            .output()
+            .expect("run overdue-relays");
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+
+    // No status branch here: every line says so.
+    let (code, out) = overdue(&["--status-ref", "status"]);
+    assert_eq!(code, 1);
+    assert_eq!(out.lines().count(), 6, "{out}");
+    assert!(
+        out.lines()
+            .skip(1)
+            .all(|l| l.ends_with("; runner status unknown (no status here: fetch it)")),
+        "{out}"
+    );
+
+    // The runner's branch: markers for 1 and 3; the codex runner was heard
+    // from an hour ago, the deepseek runner 30 hours ago, qwen's never.
+    git(&dir, &["checkout", "-q", "--orphan", "status"]);
+    git(&dir, &["rm", "-rfq", "."]);
+    fs::create_dir_all(dir.join("relays")).unwrap();
+    fs::create_dir_all(dir.join("runners")).unwrap();
+    let when = stamp(T0 + 9 * HOUR);
+    fs::write(
+        dir.join("relays/1"),
+        format!("1\tgave-up\t3\texit-nonzero\t{when}\n"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("relays/3"),
+        format!("3\tgave-up\t0\tinterrupted\t{when}\n"),
+    )
+    .unwrap();
+    // A file that is not a marker of the fixed shape is not repeated.
+    fs::write(
+        dir.join("relays/2"),
+        "2\tgave-up\t3\t/home/someone/secret\tsoon\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("runners/codex"),
+        format!("{}\n", stamp(T0 + 39 * HOUR)),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("runners/deepseek"),
+        format!("{}\n", stamp(T0 + 10 * HOUR)),
+    )
+    .unwrap();
+    commit_at(&dir, T0 + 39 * HOUR);
+    git(&dir, &["checkout", "-q", "main"]);
+
+    let (code, out) = overdue(&["--status-ref", "status"]);
+    assert_eq!(code, 1);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], "overdue relays:");
+    assert!(
+        lines[1].ends_with(&format!(
+            "; runner: gave-up, exit-nonzero, after 3 tries ({when})"
+        )),
+        "{}",
+        lines[1]
+    );
+    assert!(lines[2].ends_with("; runner: no marker"), "{}", lines[2]);
+    assert!(
+        lines[3].ends_with(&format!(
+            "; runner: gave-up, interrupted, after 0 tries ({when}); runner status unknown (the deepseek runner was last heard from 30 hours ago)"
+        )),
+        "{}",
+        lines[3]
+    );
+    assert!(
+        lines[4].ends_with(
+            "; runner: no marker; runner status unknown (the deepseek runner was last heard from 30 hours ago)"
+        ),
+        "{}",
+        lines[4]
+    );
+    assert!(
+        lines[5].ends_with(
+            "; runner: no marker; runner status unknown (the qwen runner has never been heard from)"
+        ),
+        "{}",
+        lines[5]
+    );
+    assert!(!out.contains("secret"), "{out}");
+    // It reads refs that are already here, and nothing else.
+    let script = fs::read_to_string(workspace_root().join("scripts/overdue-relays.sh")).unwrap();
+    for word in ["git fetch", "git push", "curl", "gh "] {
+        let used = script
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .any(|l| l.contains(word));
+        assert!(!used, "overdue-relays must not use `{word}`");
+    }
     let _ = fs::remove_dir_all(&dir);
 }

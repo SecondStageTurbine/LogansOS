@@ -248,8 +248,8 @@ awk -v from="$from" -v unrelated_file="$tmp/unrelated" -v ages_file="$tmp/ages" 
       seconds = now - queued_at[id]
       hours = int(seconds / 3600)
       if (seconds > stale_hours * 3600) {
-        coder = f[2]
-        found[id] = found[id] "relay " id ": overdue, queued " hours " hours ago (" coder ", commit " queued_by[id] ") with no RETURNED or WITHDRAWN note\n"
+        coder = f[2]; model = f[3]
+        found[id] = found[id] "relay " id ": overdue, queued " hours " hours ago (" coder ", " model ", commit " queued_by[id] ") with no RETURNED or WITHDRAWN note\n"
       }
     }
   }
