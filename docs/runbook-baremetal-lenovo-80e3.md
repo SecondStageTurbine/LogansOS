@@ -53,6 +53,12 @@ link to the **Lenovo run image** workflow run, and the firmware is already set (
 
 "Stop" means that's the evidence for the next image: no more boots are needed.
 
+**A USB endpoint halt is not the router (B-23).** On `status=no-lease`, compare `tx_complete` with the attempt count
+(the N in `dhcp_attempts=N/4`), and look in the video for a `cdc-ecm: bulk-in completion code=` or
+`cdc-ecm: bulk-out completion code=` line. If `tx_complete` is lower than N, or either line is there, the adapter's
+USB pipe halted: note it, and don't change router ports for it. A second boot, or unplugging and replugging the
+adapter before it, may clear it.
+
 **Send back**
 - [ ] Every photo and video, named or noted by boot (boot 1 rung 1, boot 2 rung 2, …).
 - [ ] At least once: a sharp photo (or a clear video frame) of the `pci: network …` lines from early in the boot.
