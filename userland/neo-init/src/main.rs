@@ -550,31 +550,43 @@ mod product_integration_tests {
     }
 
     /// 0, or which check failed: 1 a legacy network syscall answered, 2 slot
-    /// 0 isn't the root NetDial, 3 slot 1 passed for one.
+    /// 0 isn't a NetDial with the root's scope, 3 slot 1 passed for one, 4 a
+    /// probe's child couldn't be revoked again.
     ///
     /// The product kernel has no `SYS_HANDLE_INFO` (only `browser-runtime`,
     /// `cap-rooted-open` or `installer` compile it; #215's first full run
-    /// failed on it), so slot 0 is tested by what only a NetDial can do:
-    /// derive a narrower NetDial. The derive checks the kind first (`EBADF`
-    /// for any other handle); the child is revoked again. Slot 1 (the
-    /// GpuSubmit) must refuse it, so the check can tell the slots apart.
+    /// failed on it), so slot 0 is tested by what only the root NetDial can
+    /// do: derive two children of unrelated scope. A scope is either an exact
+    /// host or the root's `*`, and an exact port or the root's `0`
+    /// (`net_dial_cap_logic::scope_allows`), so a capability that derives
+    /// both `phase4.test:4433` and `root-probe.invalid:80` has the root's
+    /// scope; one already narrowed to either refuses the other. The derive
+    /// checks the kind first (`EBADF` for any other handle). Each child is
+    /// revoked again, and a failed revoke fails the stage. Slot 1 (the
+    /// GpuSubmit) must refuse the derive, so the check tells the slots apart.
     pub fn network_closed() -> i32 {
         use libneo::{EBADF, Handle, NetDialCap, sys_net_dial_cap_derive, sys_revoke};
-        const HOST: &str = "phase4.test";
-        const PORT: u16 = 4433;
+        const SCOPES: [(&str, u16); 2] = [("phase4.test", 4433), ("root-probe.invalid", 80)];
         if !super::legacy_egress::closed() {
             return 1;
         }
-        match sys_net_dial_cap_derive(NetDialCap(Handle(0)), HOST, PORT) {
-            Ok(child) => {
-                let _ = sys_revoke(child.0);
+        for (host, port) in SCOPES {
+            match sys_net_dial_cap_derive(NetDialCap(Handle(0)), host, port) {
+                Ok(child) => {
+                    if sys_revoke(child.0) != 0 {
+                        return 4;
+                    }
+                }
+                Err(_) => return 2,
             }
-            Err(_) => return 2,
         }
-        match sys_net_dial_cap_derive(NetDialCap(Handle(1)), HOST, PORT) {
+        let (host, port) = SCOPES[0];
+        match sys_net_dial_cap_derive(NetDialCap(Handle(1)), host, port) {
             Err(e) if e == EBADF => 0,
             Ok(child) => {
-                let _ = sys_revoke(child.0);
+                if sys_revoke(child.0) != 0 {
+                    return 4;
+                }
                 3
             }
             Err(_) => 3,
