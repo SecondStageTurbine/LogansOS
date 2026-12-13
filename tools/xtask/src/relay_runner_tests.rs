@@ -1107,3 +1107,39 @@ fn done_means_the_return_is_on_origin() {
     assert!(!script.contains("&& echo \"$id\" >> \"$STATE/done\""));
     let _ = fs::remove_dir_all(&b.root);
 }
+
+/// A relay whose coder has no folder is reported once, and that report does
+/// not hide a later give-up on the same relay once the folder exists.
+#[cfg(unix)]
+#[test]
+fn a_missing_folder_is_reported_once_and_hides_nothing() {
+    let b = Scratch::new("nofolder", &["chad"]).with_runner_repo();
+    let (code, log) = b.sh(
+        &[],
+        "no_folder 4 \"$WORKERS/nobody\" || exit 3; no_folder 4 \"$WORKERS/nobody\" || exit 3\n\
+         no_folder 4 \"$WORKERS/chad\" && exit 4; exit 0",
+    );
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(log.matches("relay 4: no folder").count(), 1, "{log}");
+    assert!(
+        !log.contains("nobody"),
+        "the folder's path is not logged: {log}"
+    );
+    let marker = b.state("status-queue/4").unwrap();
+    assert!(marker.starts_with("4\tgave-up\t0\tno-folder\t"), "{marker}");
+    // The folder appears, the relay runs and fails three times: that give-up
+    // is reported too.
+    let (code, log) = b.sh(
+        &[],
+        "for n in 1 2 3; do begin_relay 4; end_relay 4 failed exit-nonzero; done; given_up 4 || exit 3",
+    );
+    assert_eq!(code, 0, "{log}");
+    let marker = b.state("status-queue/4").unwrap();
+    assert!(
+        marker.starts_with("4\tgave-up\t3\texit-nonzero\t"),
+        "{marker}"
+    );
+    let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
+    assert!(script.contains("      no_folder \"$id\" \"$dir\" && continue"));
+    let _ = fs::remove_dir_all(&b.root);
+}

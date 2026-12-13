@@ -438,6 +438,20 @@ given_up() {
   return 0
 }
 
+# no_folder ID DIR: true when the coder has no folder, so the relay can not run. It is
+# said once, on the status branch and in the log. The relay is looked at again every
+# cycle and runs as soon as the folder is there; this notice has its own flag, so a
+# later give-up on the same relay is still reported.
+no_folder() {
+  [ ! -d "$2" ] || return 1
+  if [ ! -e "$STATE/nofolder-$1" ]; then
+    : > "$STATE/nofolder-$1"
+    log "relay $1: no folder for its coder in the workers folder"
+    status_mark "$1" gave-up "$(cat "$STATE/tries-$1" 2>/dev/null || echo 0)" no-folder
+  fi
+  return 0
+}
+
 # Sourced with RELAY_RUNNER_LIB=1 (the host tests): the functions only, no loop.
 if [ "${RELAY_RUNNER_LIB:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 
@@ -463,13 +477,7 @@ while true; do
       [ -n "$ONLY" ] && [ "$(engine "$model")" != "$ONLY" ] && continue
       given_up "$id" && continue                       # the status branch and the log say why; the PM re-queues it
       dir="$WORKERS/$coder"
-      if [ ! -d "$dir" ]; then
-        if [ ! -e "$STATE/gaveup-$id" ]; then
-          : > "$STATE/gaveup-$id"; log "relay $id: no folder $dir"
-          status_mark "$id" gave-up "$(cat "$STATE/tries-$id" 2>/dev/null || echo 0)" no-folder
-        fi
-        continue
-      fi
+      no_folder "$id" "$dir" && continue
       running=$(find "$STATE" -maxdepth 1 -name 'lock-*' -type d | wc -l)
       [ "$running" -ge "$MAX_PARALLEL" ] && { log "relay $id: $running running (max $MAX_PARALLEL), next cycle"; continue; }
       lock="$STATE/lock-$coder"
