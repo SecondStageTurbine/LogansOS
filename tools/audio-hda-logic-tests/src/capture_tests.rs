@@ -864,14 +864,16 @@ fn taps_db(f: f64) -> f64 {
 
 #[test]
 fn decimator_taps_meet_the_documented_limits_across_the_band() {
-    // Documented in audio_resample.rs: within 0.002 dB to 6 kHz, at least
+    // Documented in audio_resample.rs: within 0.0022 dB to 6 kHz (measured
+    // worst 0.00216 dB; the earlier 0.002 dB claim was below it, relay 802),
+    // at least
     // 71.8 dB down from 10 kHz to Nyquist. Swept every 10 Hz (the worst
     // stopband point, -71.88 dB, sits between the generator's 50 Hz steps).
     let mut worst_pass = 0.0f64;
     for f in (0..=600).map(|k| k as f64 * 10.0) {
         worst_pass = worst_pass.max(taps_db(f).abs());
     }
-    assert!(worst_pass <= 0.0025, "passband ripple {worst_pass} dB");
+    assert!(worst_pass <= 0.0022, "passband ripple {worst_pass} dB");
     let mut worst_stop = f64::MIN;
     for f in (1_000..=2_400).map(|k| k as f64 * 10.0) {
         worst_stop = worst_stop.max(taps_db(f));

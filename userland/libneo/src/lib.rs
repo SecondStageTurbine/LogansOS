@@ -1772,6 +1772,8 @@ pub fn sys_audio_read(stream: u32, buf: &mut [u8]) -> i64 {
 pub struct Capture16k {
     stream: u32,
     dec: audio_resample::Decimator,
+    /// The kernel's overrun count already reported to the caller.
+    overruns_seen: u64,
 }
 
 impl Capture16k {
@@ -1793,6 +1795,7 @@ impl Capture16k {
         Ok(Self {
             stream: s as u32,
             dec: audio_resample::Decimator::new(),
+            overruns_seen: 0,
         })
     }
 
@@ -1811,14 +1814,37 @@ impl Capture16k {
         sys_audio_control(self.stream, audio_abi::ACTION_STOP)
     }
 
+    /// Overruns (and lost laps) reported so far.
+    pub fn overruns(&self) -> u64 {
+        self.overruns_seen
+    }
+
     /// Read up to one period and decimate it into `out`. `Ok(n)` samples
     /// written (0 is possible: a read too short to complete a sample);
     /// `Err(EAGAIN)` with nothing staged, or the read's errno.
+    ///
+    /// **An overrun is reported, never hidden** (relay 802). When capture
+    /// overran or lost a lap, the kernel stopped the stream (XRUN) and kept
+    /// what was staged before the gap. Those samples are returned first;
+    /// then, instead of `EAGAIN`, one read returns `Err(EPIPE)` (ALSA's
+    /// convention for an xrun): the 16 kHz output has a gap at that point.
+    /// The filter history is reset, so no output sample mixes audio from
+    /// both sides of the gap. Call [`Capture16k::start`] to capture again.
     pub fn read(&mut self, out: &mut [i16]) -> Result<usize, i64> {
         let mut buf = [0u8; 1920];
         let frames = self.dec.frames_fitting(out.len()).min(480);
         let r = sys_audio_read(self.stream, &mut buf[..frames * 4]);
-        let res = if r < 0 {
+        let res = if r == EAGAIN {
+            match sys_audio_query(self.stream, audio_abi::QUERY_OVERRUNS) {
+                q if q < 0 => Err(q),
+                q if q as u64 > self.overruns_seen => {
+                    self.overruns_seen = q as u64;
+                    self.dec.reset();
+                    Err(EPIPE)
+                }
+                _ => Err(EAGAIN),
+            }
+        } else if r < 0 {
             Err(r)
         } else {
             let (n, dropped) = self.dec.process(&buf[..r as usize * 4], out);
