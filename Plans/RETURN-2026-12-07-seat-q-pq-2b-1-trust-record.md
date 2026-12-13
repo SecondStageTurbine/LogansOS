@@ -136,3 +136,46 @@ both crates. The two earlier mutation controls were not re-run in this round.
 
 **Still not done:** the kernel-private store's pure rule lives on `claude/ot129-pq-2b-1a` (see that branch's
 RETURN and its design note); the close-gate waits for the rebase.
+
+## The sequence floor per release key version (2026-12-13, after J.c.'s acceptance)
+
+Range: `bd59f17f6..` the head named in my message to the PM. **The byte layout is unchanged.** The rule as built
+is the layout note's section 3a; the plan's section 19 and its section 4 tables say the same
+(`claude/ot129-pq-2b-think`).
+
+| Relay 824 required | Where |
+|---|---|
+| Ordering is (release key version, sequence); at mark good under a root-authorised higher key version the floor becomes the newly good release's own sequence | `Record::good` |
+| 1. Admission compares within the authenticated release key version; a new-version release with a low nonzero sequence is admitted to trial and the old floor stays until good | `verify_release` (`Device::installed_release_key_version`) and `Record::placed` |
+| 2. Rule 5 compares each live slot within its own key version; the old slot's signed sequence is not rewritten | `Record::check` |
+| 3. `min_installed_sequence` must be 0 on the release that crosses, then normal use | `verify_release` (`TooOldToUpgrade`); plan 4.3's table |
+| `check_step` rule 2 as he worded it | `check_step`, `crossed_at_good` |
+| None of a root-only rotation, a manifest's claimed version, a compiled anchor or a pending rotation resets it | `nothing_else_lowers_the_floor`, one numbered part each |
+
+**Two things I added that the relay did not ask for, both narrowing:**
+- Rule 3 also refuses a stored root that names a lower release key version than the root before it. `advance`
+  already refuses that with signatures; the record needs it so "the key version of a slot's root" is well ordered.
+- `placed` requires the release to be under the key version the offered rotations reach (`RootNotReached`
+  otherwise). Without it, a release under the old key offered together with a rotation to a new key would be
+  marked good with the old numbering's floor carried into the new version.
+
+**A changed expectation in two rung 2a tests, not a weakening.** `release_keys_follow_the_root` and
+`the_kernels_root_is_not_newer_than_the_trusted_root` verified a key-version-2 release that applies over sequence
+3 on a device at key version 1. Under required change 3 that release is refused, so the tests now assert the
+refusal and then use `min_installed_sequence` 0. `a_record_that_breaks_a_rule_is_not_read` had "a placed slot not
+above the floor" on the hand-laid record, whose placed slot is under a new key version; that negative is now made
+on a one-pair chain, with a control that the hand-laid bytes are a record. No assert was loosened, no test
+removed, no timeout or budget changed.
+
+**`neo-sign verify` has one new required option,** `--installed-key-version N`.
+
+**Run:** `cargo test -p signed-manifest-tests`: 59 passed (51 before). `cargo test -p neo-sign`: 9 passed.
+Clippy `-D warnings` clean on `signed-manifest-core`, `signed-manifest-tests` and `neo-sign`, all targets;
+`cargo fmt --all --check` clean. Four mutation controls, each run and then reverted: `good` never resets (6 tests
+fail), `placed` takes an old-key release (1), `check_step` lets the floor fall on any key rise (1), the verifier
+compares across key versions (1).
+
+**Not run:** the close-gate, QEMU, the kernel or image builds. The branch is still stacked on the old rung 2b.0
+tip; it is re-stacked when #212 and #219 land.
+
+**Still open, and not mine to decide:** the policy epoch floor has no recovery (plan section 19, last paragraph).

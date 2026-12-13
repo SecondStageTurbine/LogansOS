@@ -18,7 +18,7 @@ Integers are little-endian and fixed-width. Nothing is optional. Every record ha
 | 10 | 2 | format version, 1 |
 | 12 | 4 | zero |
 | 16 | 8 | generation, from 1. Of the two copies, the readable one with the higher generation is the record |
-| 24 | 8 | `good_sequence`: the highest release sequence marked good |
+| 24 | 8 | `good_sequence`: the highest release sequence marked good under the committed release key version (the one the chain tip names). See section 3a |
 | 32 | 4 | `policy_epoch` floor |
 | 36 | 1 | slot count, 2 |
 | 37 | 1 | *c*: rotations on the chain, above the base |
@@ -107,11 +107,17 @@ generations 1, 2 and 3.
 
 1. The generation is at least 1.
 2. *c* + *p* is at most 8.
-3. The base is a root object, and each rotation is exactly one version above the root before it.
+3. The base is a root object, and each rotation is exactly one version above the root before it and names no
+   lower release key version.
 4. **No slot that is not empty has an anchor version below the base's** (the base rule's invariant, plan 4.1).
 5. A slot holding a release: its anchor is not above the root it was admitted under; that root is on the chain if
-   the slot is good, and reached by the chain plus the pending rotations otherwise; its sequence is at most
-   `good_sequence` if it is good and above it otherwise; its manifest hash is not all zeros.
+   the slot is good, and reached by the chain plus the pending rotations otherwise; its manifest hash is not all
+   zeros. Its sequence is compared with `good_sequence` only within its own release key version, the one its
+   admitted root names (section 3a):
+   - a good slot under the committed key version has a sequence at most `good_sequence`; a good slot under an
+     earlier key version is not compared;
+   - a slot that is not good is under the key version the pending rotations reach. If that is the committed one,
+     its sequence is above `good_sequence`; if it is higher, any sequence from 1.
 6. At least one slot is good.
 7. Pending rotations exist only while a slot is placed or on trial.
 8. The epoch floor is not below the chain tip's own policy epoch.
@@ -126,6 +132,74 @@ the PM accepted both on 2026-12-07 after relay 783 (Dexter); the plan now states
 
 A copy that breaks one is not a record. With both copies unreadable the device is in the plan's "no readable
 record" row (4.6).
+
+## 3a. The sequence floor across a release key change
+
+J.c. accepted this on 2026-12-13, as relay 824 (Jarvis) conditioned it. **The byte layout did not change**: no
+field was added, moved or resized. What changed is the meaning of `good_sequence` and the rules that read it.
+
+**Ordering is (release key version, sequence).** A release's key version is the one named by the root it was
+admitted under. The record reads it from its stored roots (the base, the chain, the pending rotations), never
+from the manifest. The **committed** key version is the chain tip's.
+
+| Change | What happens to the floor |
+|---|---|
+| `placed`, release under a key version below the committed one | refused (`Rollback`), whatever its sequence |
+| `placed`, release under the committed key version | sequence must be above the floor |
+| `placed`, release under a higher key version (reached by the rotations offered with it) | any sequence from 1; the floor is untouched |
+| `trial` | untouched |
+| `good`, committed key version unchanged | rises to the release's sequence if that is higher |
+| `good`, the pending rotations raise the committed key version | **becomes the release's own sequence, even if lower** |
+
+Nothing else lowers it:
+- a rotation that keeps the release pair (the key version doesn't change);
+- a version a manifest claims for itself (the record never reads one; the verifier refuses it);
+- a kernel's compiled anchor (`placing` records it and changes no floor);
+- a rotation that is only pending (alone it is refused; with its release the floor waits for `good`; if the update
+  is abandoned the rotation is dropped).
+
+`check_step` rule 2 is now: the policy epoch floor never falls; the committed key version never falls; under one
+key version the sequence floor never falls. It may fall only in the change where the old pending rotations become
+the end of the chain, none stay pending, the base is the same, one slot goes from trial to good with the rest of
+its entry unchanged, the other slot's entry is untouched, and the new floor is that release's sequence.
+`check_step` compares two records' layout. That the rotations are signed and the release verified under the new
+tip is the worker's precondition.
+
+**The old slot.** After the change the old good slot keeps its entry, signed sequence included. Rule 5 doesn't
+compare it with the new floor. It is not bootable under the new pair: its release verifies only under the root it
+was admitted under.
+
+**The verifier.** `Device` now carries the installed release key version beside the installed sequence (both from
+the record). `verify_release` refuses a release under a lower key version (`Rollback`); under the same one it
+checks the sequence and `min_installed_sequence` as before; under a higher one it accepts any sequence from 1 and
+requires `min_installed_sequence` to be 0 (`TooOldToUpgrade` otherwise). The installed sequence is in the old
+numbering, so the first release under a new key can't name a release it applies over. Within the new key version
+the field means what it always did.
+
+**What the reset does not recover.** The policy epoch floor never falls, key change or not. A release signer who
+marks good a release at policy epoch 2^32 − 1 leaves the device there: a later release under a new key must carry
+that epoch too. `a_key_change_does_not_lower_the_policy_epoch` shows it. Changing who may raise the epoch is a
+separate decision (plan section 19).
+
+**Worked example.** The record of section 2 with three fields changed by hand is the record of a release that
+crosses to key version 2 (root 2 names release pair 2):
+
+```
+    24  fe ff ff ff ff ff ff ff                       good_sequence 2^64 − 2 (key version 1's floor)
+    56  fe ff ff ff ff ff ff ff                       slot A sequence 2^64 − 2
+   144  01 00 00 00 00 00 00 00                       slot B sequence 1 (the first under key version 2)
+```
+
+`the_hand_laid_record_of_a_key_change` lays these out, reseals the checksum, and checks that the state changes
+give the same bytes and the decoder the same record. When slot B is marked good, offset 24 becomes
+`01 00 00 00 00 00 00 00` and the rotation moves from pending to the chain (offset 37 becomes 1, offset 38
+becomes 0).
+
+**Tests** (`tools/signed-manifest-tests/src/trust.rs`): relay 824's fixture admitted, trialled and marked good;
+an old-key release refused afterwards at the largest sequence; each of the four non-authorisers; a committed key
+version not resetting twice; the step rule; a power cut at every write around the change. Four mutation controls
+were run and each failed the tests it should: `good` never resetting, `placed` taking an old-key release,
+`check_step` letting the floor fall on any key rise, and the verifier comparing across key versions.
 
 ## 4. The copies
 
@@ -215,7 +289,7 @@ code or text is borrowed.
 | A counter kept apart from the release version, which need not rise with every release, so that older releases with the same counter stay installable | MCUboot's security counter | `policy_epoch` is that counter; `sequence` is the version. Same-epoch fallback is the plan's 4.3 |
 | The counter "must be stored in a non-volatile and trusted component" | MCUboot | Not met, and stated: the floors are on NeoFS, protected only by who can write them (plan 4.2, decision 3(e)). A TPM counter is the later home (plan section 8) |
 | A refusal should say which kind of attack it is, and a refused update must leave the device able to update again | Uptane, the ECU's verification rules | Each `Refusal` names its rule. A refusal changes nothing: every change returns a new record or an error |
-| **Fast-forward.** Whoever holds a signing key can sign a version number so high that no honest update is ever newer. Recovery: when the key that signs a counter is rotated, the trusted counter under the old key is discarded | TUF, root update step 11 ("in order to recover from fast-forward attacks"); Uptane has the same step | **Not handled. See the finding below** |
+| **Fast-forward.** Whoever holds a signing key can sign a version number so high that no honest update is ever newer. Recovery: when the key that signs a counter is rotated, the trusted counter under the old key is discarded | TUF, root update step 11 ("in order to recover from fast-forward attacks"); Uptane has the same step | Handled for the sequence floor, as of 2026-12-13 (section 3a). Not for the policy epoch. See below |
 
 ### A finding from the read: `good_sequence` has no recovery from fast-forward
 
@@ -233,4 +307,7 @@ byte: the field is there. It changes two rules: "the floors only rise" gains thi
 floor, and `check_step` rule 2 must allow it. `policy_epoch` is signed by the root, and a root-key compromise has
 no recovery in any of these designs, so it stays as it is.
 
-I have not built this. It is the plan's rule to change, and the PM's call.
+**Outcome.** J.c. accepted this on 2026-12-13 with three changes the reviewer required (relay 824): admission and
+rule 5 compare within a release key version, and the release that crosses must apply over nothing. It is built;
+section 3a is the rule as built. One correction to the paragraph above: the release signer can raise the policy
+epoch too (a manifest's epoch need only be at least its root's), and that floor is not reset.
