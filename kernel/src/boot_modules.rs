@@ -500,7 +500,8 @@ pub struct Preloaded {
 }
 
 #[cfg(feature = "boot-model-preload")]
-static PRELOADED: spin::Once<alloc::vec::Vec<Preloaded>> = spin::Once::new();
+static PRELOADED: crate::sync::spin::Once<alloc::vec::Vec<Preloaded>> =
+    crate::sync::spin::Once::new();
 
 /// Whether the consumable module ending in `suffix` is still untaken.
 #[cfg(feature = "boot-model-preload")]

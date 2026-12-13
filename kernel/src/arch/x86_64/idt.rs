@@ -21,7 +21,7 @@ use core::arch::global_asm;
 #[cfg(feature = "neo-test")]
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::Lazy;
+use crate::sync::spin::Lazy;
 use x86_64::VirtAddr;
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{

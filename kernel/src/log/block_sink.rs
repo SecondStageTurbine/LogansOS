@@ -6,10 +6,10 @@
 
 extern crate alloc;
 
+use crate::sync::spin::Mutex;
 use alloc::sync::Arc;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use spin::Mutex;
 
 use crate::drivers::block::{BlockDevice, BlockError, BlockResult, DmaBuffer};
 use crate::serial_println;
@@ -564,7 +564,7 @@ const PANIC_LOCK_SPINS: u32 = 1_000_000;
 
 /// `try_lock`, retried for a bounded number of spins.
 #[cfg(feature = "fb-progress-console")]
-fn try_lock_bounded<T>(lock: &Mutex<T>) -> Option<spin::MutexGuard<'_, T>> {
+fn try_lock_bounded<T>(lock: &Mutex<T>) -> Option<crate::sync::spin::MutexGuard<'_, T>> {
     for _ in 0..PANIC_LOCK_SPINS {
         if let Some(guard) = lock.try_lock() {
             return Some(guard);
@@ -724,7 +724,7 @@ pub fn flush_pending() {
 /// Test-only: hold `SINK` as a preempted logger would (the OT-83 F1
 /// discriminator).
 #[cfg(feature = "neo-test-admission-park-kill-sink-held")]
-pub fn hold_sink_for_test() -> spin::MutexGuard<'static, Option<BlockDeviceLogSink>> {
+pub fn hold_sink_for_test() -> crate::sync::spin::MutexGuard<'static, Option<BlockDeviceLogSink>> {
     SINK.lock()
 }
 

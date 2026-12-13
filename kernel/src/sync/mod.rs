@@ -4,9 +4,11 @@
 //! Keep synchronization mechanisms that participate in low-level kernel ABI
 //! here instead of depending on third-party private layouts.
 
+pub mod held;
 pub mod irqsafe_mutex;
 pub mod lock_owner;
 pub mod park_mutex;
+pub mod spin;
 pub mod switch_mutex;
 pub mod ticket_mutex;
 

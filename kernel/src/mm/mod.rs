@@ -24,8 +24,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::sync::spin::{Mutex, Once};
 use limine::memmap::Entry;
-use spin::{Mutex, Once};
 use x86_64::instructions::tlb;
 use x86_64::registers::control::Cr3Flags;
 use x86_64::structures::paging::{

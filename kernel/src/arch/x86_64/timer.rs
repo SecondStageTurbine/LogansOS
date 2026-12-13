@@ -350,6 +350,10 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
         // ...and make its x87/SSE save load-bearing, as the test-vector body does.
         crate::arch::x86_64::idt::irq_test_clobber_xmm();
     }
+    // THINK long-IF=0 §5.2: a handler charges the interrupted thread's
+    // counter and must release before it may switch away.
+    #[cfg(debug_assertions)]
+    let held_on_entry = crate::sync::held::current();
     TICKS.fetch_add(1, Ordering::Relaxed);
     // OT-61 C1.1 hang discriminator: count ticks PER CPU. The expectation is
     // that every AP reads 0 — this is PIC IRQ0 (vector 32), delivered to the
@@ -411,6 +415,14 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
     // OT-93: likewise for a thread of a force-killed process.
     if interrupted_cs & 3 == 3 {
         crate::sched::exit_current_if_force_killed();
+    }
+    #[cfg(debug_assertions)]
+    {
+        let now = crate::sync::held::current();
+        assert!(
+            now == held_on_entry,
+            "timer: the handler left the held-spin count at {now}, entered at {held_on_entry}"
+        );
     }
     sched::on_tick();
 }

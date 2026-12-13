@@ -572,6 +572,9 @@ fn init_cpu_scheduler(
     assert!(idx < per_cpu::MAX_CPUS, "sched: cpu_id exceeds MAX_CPUS");
     let current = Thread::adopt_current(bootstrap_name);
     let current_thread_id = current.id.0;
+    // The adopted thread's counter, published below with its id: the Box
+    // keeps it at this address while the scheduler holds the thread.
+    let current_held: *const core::sync::atomic::AtomicU32 = &current.held_spin;
 
     // OT-49: give this CPU an idle thread — the always-available switch target
     // for a thread leaving the CPU when nothing else is runnable. Its stack and
@@ -603,6 +606,9 @@ fn init_cpu_scheduler(
         .swap(ptr.cast(), Ordering::AcqRel);
     assert!(old.is_null(), "sched: per-CPU scheduler initialized twice");
     per_cpu::set_current_thread_id(current_thread_id);
+    // SAFETY: `current_held` points into the adopted thread's slab Box, now
+    // owned by this CPU's scheduler for as long as the thread runs.
+    crate::sync::held::publish(unsafe { &*current_held });
 
     let scheduler = unsafe { &*ptr };
     serial_println!(
@@ -911,6 +917,7 @@ fn rotate_compute(
     prev.state = prev_state;
     s.current.state = ThreadState::Running;
     per_cpu::set_current_thread_id(s.current.id.0);
+    crate::sync::held::publish(&s.current.held_spin);
     #[cfg(feature = "browser-runtime")]
     per_cpu::set_current_pid(u64::from(s.current.pid.0));
     crate::observability::record_dispatch(s.ready.len());
@@ -1745,6 +1752,15 @@ pub fn enter_syscall() {
 /// either published `force_killed` before it (seen here) or finds the thread
 /// running and outside the syscall, and its IPI is taken in ring 3.
 pub fn leave_syscall() {
+    // THINK long-IF=0 §5.2: a syscall returns to ring 3 holding no spin lock,
+    // so the held-spin count is balanced on every syscall the gate runs.
+    #[cfg(debug_assertions)]
+    if let Some(n) = crate::sync::held::thread_count() {
+        assert!(
+            n == 0,
+            "leave_syscall: returning to ring 3 holding {n} spin lock(s)"
+        );
+    }
     let killed = {
         let mut s = current_scheduler().inner.lock();
         s.current.in_syscall = false;
@@ -2538,6 +2554,7 @@ where
             prev.preempt_defer_ticks = 0;
             s.current.state = ThreadState::Running;
             per_cpu::set_current_thread_id(s.current.id.0);
+            crate::sync::held::publish(&s.current.held_spin);
             #[cfg(feature = "browser-runtime")]
             per_cpu::set_current_pid(u64::from(s.current.pid.0));
             crate::observability::record_dispatch(s.ready.len());
@@ -2603,6 +2620,7 @@ where
         prev.preempt_defer_ticks = 0;
         s.current.state = ThreadState::Running;
         per_cpu::set_current_thread_id(s.current.id.0);
+        crate::sync::held::publish(&s.current.held_spin);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
         crate::observability::record_dispatch(s.ready.len());
@@ -2665,6 +2683,7 @@ where
         prev.preempt_defer_ticks = 0;
         s.current.state = ThreadState::Running;
         per_cpu::set_current_thread_id(s.current.id.0);
+        crate::sync::held::publish(&s.current.held_spin);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
         crate::observability::record_dispatch(s.ready.len());
@@ -2744,6 +2763,7 @@ where
         prev.preempt_defer_ticks = 0;
         s.current.state = ThreadState::Running;
         per_cpu::set_current_thread_id(s.current.id.0);
+        crate::sync::held::publish(&s.current.held_spin);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
         crate::observability::record_dispatch(s.ready.len());

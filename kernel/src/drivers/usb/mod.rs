@@ -224,7 +224,8 @@ static DEVICES: SwitchMutex<Vec<Arc<UsbDevice>>> =
     SwitchMutex::new_ordered(Vec::new(), crate::sync::lock_order::USB_CORE);
 /// Which driver claimed which slot (the USB summary's `driver=` column).
 #[cfg(feature = "xhci-silicon")]
-static CLAIMS: spin::Mutex<Vec<(u8, &'static str)>> = spin::Mutex::new(Vec::new());
+static CLAIMS: crate::sync::spin::Mutex<Vec<(u8, &'static str)>> =
+    crate::sync::spin::Mutex::new(Vec::new());
 
 /// (slot, driver name) for every claimed device.
 #[cfg(feature = "xhci-silicon")]

@@ -15,10 +15,10 @@
 //! tearing protection beyond that; double-buffering arrives with the
 //! userspace compositor in Phase 3.
 
+use crate::sync::spin::Mutex;
 use core::ptr::NonNull;
 use core::slice;
 use limine::framebuffer::Framebuffer;
-use spin::Mutex;
 
 #[cfg(feature = "framebuffer-console")]
 pub mod console;
