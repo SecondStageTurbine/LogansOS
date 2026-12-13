@@ -99,6 +99,11 @@ desktop-actions = ["desktop-home", "libneo/atrium-permission"]
 desktop-actions-probe = ["desktop-actions"]
 # OT-133's boot test: Arthur stalls at the point the WM's test wrote to
 # `/neofs/.arthur/memory/stall` before launching him, and never answers there.
+# Test only (`desktop_yield_front_boot`): Arthur waits 2 s between reading
+# his Esc and sending the Yield, the window in which the WM can switch the
+# front to another client before it reads the Yield (on a real image, the
+# scheduling gap between his read and the WM's next look at his channel).
+yield-delay-test = ["desktop-home"]
 arthur-stall-probe = ["desktop-home", "desktop-resize", "arthur-ready-size"]
 # OT-133: `G` carries the size of the model he loads. Only for a WM built
 # with `arthur-contained`, which reads it; an older WM takes `G` in one byte
