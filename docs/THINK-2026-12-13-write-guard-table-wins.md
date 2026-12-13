@@ -123,11 +123,51 @@ What a read-only mount hands the guard for a volume it has verified:
 Then the free map is checked against the tree: no reachable block is marked free, and nothing past the
 high-water mark is.
 
-**"What is not hashed is zero" is a new rule about the format.** The kernel's data writer pads every block with
-zeros (`write_content_blocks_cached`), and mkfs builds in zeroed buffers, so volumes we wrote should already
-obey it; the build must show that for every writer (inode blocks, pointer blocks, copy blocks, partial writes)
-before the rule is relied on. A volume that breaks it is not damaged; it is read-only under the guard until
-rewritten. Decision 7.
+**"What is not hashed is zero" is a new rule about the format.** A volume that breaks it is not damaged; it is
+read-only under the guard until rewritten. Decision 7. Whether today's writers already obey it was audited
+(next).
+
+#### 4.1a The audit of every writer (read of `main`, 2026-12-13; nothing was run)
+
+Every NeoFS writer in the kernel (`kernel/src/fs/neofs/`), `tools/neofs-mkfs`, the xtask image builders and the
+installer's seed step was read for one question: is every byte outside the hashed range written as zero,
+including after a shrink then a grow and when a freed block is reused? I checked the inode writer, the cache's
+partial write, truncate and the seed expansion myself; the rest is a read-only sweep with file and line for each.
+
+| Writer | Where | How it writes | Verdict |
+|---|---|---|---|
+| Every inode write (create, write, truncate, replace, mkdir, large write, directory inode) | `inode.rs:2317-2332` `write_inode_to_cache` | A zeroed 4,096-byte buffer, 256 bytes copied in, the whole block written | **Zero**, also when a freed block is reused |
+| File data (write, truncate, replace) | `inode.rs:3178-3193` `write_content_blocks_cached` | A zeroed buffer per block, the content copied in; the content is exactly the new length | **Zero** |
+| Partial, extending and appending writes | `inode.rs:757-835` `commit_regular_write`, `:2968-2986` | The whole file is rebuilt into new blocks: exactly `file_size` bytes read, holes filled with zeros inside the hashed length | **Zero** |
+| Truncate: shrink, and grow after shrink | `inode.rs:837-910` | Copies `min(old, new)` bytes, extends with zeros, writes to **fresh** blocks; the old tail is not carried | **Zero** in both orders |
+| Pointer blocks | `inode.rs:1571-1686`, `:3195-3206`; `tree_logic.rs:212` | A zeroed block with only the used slots set | **Zero** |
+| Large one-piece files | `inode.rs:600-652` `write_large_run` | The run's tail filled with zeros before the write | **Zero** |
+| Directories (create, add, remove, rename, rmdir) | `inode.rs:1725-1769`; `dir_ops.rs:395-426` | Rebuilt from the list of entries into a zeroed block; `file_size` is entries × 64; a removed entry leaves nothing | **Zero** |
+| Free map (commit, grow, GC) | `inode.rs:3552-3571`, `:716-755`, `:3342-3358` | Whole blocks from the in-memory map, which starts zero and is extended with zeros; bits at or past the volume's end are never set | Hashed whole |
+| **Superblock copies** | `inode.rs:3605-3628` → `cache.rs:341-416` `write_bytes_at` | **512 bytes merged into the block already on the device** (a read, then an overwrite of the span) | **Keeps whatever is there.** Nothing in the kernel ever zeroes bytes 512 to 4,095 of blocks 0, 256 and 16,384 |
+| mkfs | `tools/neofs-mkfs/src/format.rs:342-1113`, `:2150-2177` | A new all-zero sparse file; every inode, data, directory and pointer block from a zeroed block | **Zero** |
+| mkfs's image variants; xtask's image builders | `format.rs:2201-2479`; `tools/xtask/src/main.rs` | Rewrite superblocks over zero tails, or add blocks built the same way; no in-place patching of a tree | **Zero** |
+| The installer's seed | `installer.rs:682-702`; `install_bundle_logic.rs:297-310` `expand_into` | Fills the buffer with zeros, then copies the stored runs: every byte of the seed's span is written, holes included | **Zero** over the seed; beyond it, blocks join the tree only when allocated, and every allocation writes a whole block |
+
+**One finding against the rule as r3 states it: the three superblock copy blocks.** The kernel never makes their
+remainders zero; it preserves them. They are zero today only because both things that create a volume (mkfs, and
+the installer's seed expansion) write zeros there. A volume created some other way, for example an image copied
+onto a used disk with a tool that skips the image's zero runs, would keep the disk's old bytes in those three
+remainders, and the kernel would carry them forever. Under r3 that volume is read-only (rule V checks block 0's
+remainder; the walk checks the other two). Two ways to make the rule hold by the kernel's own hand rather than
+by its producers', for decision 7: (a) the superblock writer writes the whole 4,096-byte block, zeros after the
+512 bytes; or (b) the rule excepts those remainders and the guard's probes simply never excuse a hit there.
+(a) is the smaller rule and is recommended.
+
+**No other case was found.** A freed block that is reused is always rebuilt from a zeroed buffer and written
+whole, for every kind of block.
+
+**Limits of the audit.** It is a reading, not a test: the build owes a test per writer (write, then read the
+block back and check the bytes past the hashed range), including shrink-then-grow and reuse. It read `main`,
+where the kernel-private put of rung 2b.1a does not exist; that writer must be audited when it lands. The block
+drivers under the `BlockDevice` trait were not read; a whole-sector write is assumed to write exactly those
+sectors. One oddity noted and believed unreachable: a directory written with no entries would record one block
+and a length of zero (`inode.rs:1738-1751`), which the inode parser rejects (`format.rs:202-208`).
 
 **What mount does today, and what this adds.** Today (`kernel/src/fs/neofs/mount.rs`): the root's hash, the root
 directory's contents, each root entry's inode and (unless it is a model file) its contents, the free map's hash,
@@ -449,8 +489,10 @@ Each has a recommendation. 1 and 2 answer relay 900's item 9.
    product paths rely on it.
 
 7. **"What is not hashed is zero" as a rule of the format, and every file hashed before a volume is written**
-   (4.1). *Recommended:* adopt the zero rule (it is what closes relay 923's slack case, and our writers should
-   already obey it); and take the lazy form of hashing (a file is hashed when a probe hits it) unless the full
+   (4.1). *Recommended:* adopt the zero rule (it is what closes relay 923's slack case). The audit in 4.1a found
+   every writer already obeys it except one: the superblock copies' blocks are preserved, not zeroed, and are
+   zero today only because mkfs and the installer make them so. So the decision includes making the superblock
+   writer write its whole block (recommended), or excepting those three remainders; and take the lazy form of hashing (a file is hashed when a probe hits it) unless the full
    read at boot is acceptable. The zero rule is a new statement about the format, so it is decided, not assumed.
 
 ## 12. Build order, once approved
