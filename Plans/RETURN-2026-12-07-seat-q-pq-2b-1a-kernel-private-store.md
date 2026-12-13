@@ -263,7 +263,32 @@ feature it is as it was. It should still get its own read.
 
 ### What was run
 
-@@TVRUNS@@
+| Check | Result |
+|---|---|
+| `boot_neofs_newer_release` (kernel without `trust-store`, type-2 disk) | Pass. Boot prints `this disk was installed by a newer release of LogansOS; it is not mounted and nothing on it is changed`, never "no valid NeoFS superblock"; the superblock with a byte changed in its body, in its checksum, or at byte 12 is `InvalidSuperblock` |
+| `trust_store_power_cut` (type-2 disk), on the final code | Pass, 525 s: 730 cuts, 2,150 states, all the old record or the new; damaged copy; **a type-1 volume mounts, has no record, and `trust_replace` is refused (`UnsupportedType`)**; **three superblock copies that disagree**: a known whole copy mounts whatever the others are, else a whole newer copy gives `NewerFormat`, else `NoValidSuperblock` (six cases) |
+| `trust_store_private` (type-2 disk) | Pass, host cross-check included |
+| `boot_neofs_no_valid_superblock`, `block_write_guard`, `neofs_dir_ops`, `arthur_store_gate`, `mount_authority` | Pass |
+| `cargo test -p neofs-mkfs` | 11 passed, the hand-laid superblock at each version among them |
+| `cargo test -p block-guard-logic-tests`, and again with `--features trust-store` | 70 passed each way |
+| `cargo test -p signed-manifest-tests`, `-p neofs-dir-ops-logic-tests`, `-p xtask` | 60, 16, 280 passed |
+| Kernel clippy `-D warnings`: default and `--features trust-store` | Clean |
+| Kernel clippy with each new scenario feature | No error that `neo-test-mount-authority` does not also give on this base |
+| Host clippy on `neofs-mkfs`, `block-guard-logic-tests` (both ways), `xtask`; `cargo fmt --all --check` | Clean |
+| From a clean clone of the pushed branch | The fixture is there; `the_kernel_scenarios_chain_is_this_chain` passes; the scenario's kernel compiles |
+
+### Relay 878's three open items
+
+| Item | Done |
+|---|---|
+| 5. The fixture was not in Git (`.gitignore` ignores `*.bin`) | `tools/signed-manifest-tests/fixtures/trust-chain-9.bin` is tracked, with an ignore exception that names it. The host test holds it to the chain the record's tests sign. Checked from a clean clone (above) |
+| 1. The visibility inventory | Note 12.1 gains the stale directory handle (`ESTALE` after the kernel rewrites the root) and the `stat_at` count on a folder that holds a private object, both stated as permitted metadata visibility; the 88 blocks are qualified as the live trees only |
+| 3. Cleanup after a failed create was promised unconditionally | Note 12.3 now says which failures release the reserved blocks and which do not (a failure inside the allocation, and a failed directory publish), and that those stay taken until the next mount or sweep. No code changed: it is NeoFS's existing allocator limit |
+
+**Item 7's conditions.** Type version: the checksum is checked before the diagnosis (tested: a bent type-2
+superblock is `InvalidSuperblock`); precedence among known, newer and damaged copies is stated in the note and the
+spec and tested (six cases); the note and spec say a reader never formats or repairs because of it, and that the
+diagnosis does not vouch for the rest of the volume. Epoch: see rung 2b.1's RETURN (`7e1071008`).
 
 ### Was anything weakened
 
