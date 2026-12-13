@@ -1603,6 +1603,9 @@ jobs:
     #                 rule compiled under its own feature; both off is the default)
     #   arthur-store-gate: the gate's scenario (its test-only grantable cap)
     #   neofs-dir-ops-arthur: F0's scenario with the gate's ancestor walk measured
+    #   login-tier-facts, login-tier-facts-v1-control: OT-128 T0c's two-boot
+    #                 scenario's kernel (the sign-in kernel plus machine-report), and
+    #                 with its control (relay 882 item 8)
     #
     # -A dead_code is deliberate: cross-feature scaffolding gated at the umbrella
     # level is "never used" when only a subset of features is enabled in one build.
@@ -1637,6 +1640,8 @@ jobs:
             "arthur-store-gate|neo-test-arthur-store-gate"
             "neofs-dir-ops-arthur|neo-test-neofs-dir-ops-arthur"
             "sak-grants|sak-grants,sak-lock-route"
+            "login-tier-facts|neo-test-login-tier-facts"
+            "login-tier-facts-v1-control|neo-test-login-tier-facts,neo-test-machine-report-v1-control"
           )
           failed=()
           for entry in "${configs[@]}"; do

@@ -25,7 +25,9 @@ compile_error!(
 use spin::Mutex;
 
 pub use drbg::Csprng;
-#[cfg(feature = "neo-test")]
+// Its one user is the `kernel_rng_selftest` scenario: gated on it, so other
+// neo-test configurations lint clean (relay 882 item 8).
+#[cfg(feature = "neo-test-kernel-rng-selftest")]
 pub use kat::{KatResult, run_all_kats};
 
 /// Maximum bytes a single SYS_GETRANDOM call may request (ISC-2 D3).
