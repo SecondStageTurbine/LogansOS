@@ -18,16 +18,19 @@ impl Rect {
         Self { x, y, w, h }
     }
 
+    /// The right edge, saturating: a rect reaching past `usize::MAX` ends
+    /// there (identical for every rect that fits).
     pub const fn right(&self) -> usize {
-        self.x + self.w
+        self.x.saturating_add(self.w)
     }
 
+    /// The bottom edge, saturating like [`Rect::right`].
     pub const fn bottom(&self) -> usize {
-        self.y + self.h
+        self.y.saturating_add(self.h)
     }
 
     pub const fn contains(&self, x: usize, y: usize) -> bool {
-        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+        x >= self.x && y >= self.y && x < self.right() && y < self.bottom()
     }
 
     pub const fn is_empty(&self) -> bool {
