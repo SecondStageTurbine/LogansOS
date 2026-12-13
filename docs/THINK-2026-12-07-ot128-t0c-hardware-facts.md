@@ -129,6 +129,36 @@ same A. It is **degraded** when B is below it.
   is discarded, because it was measured on fewer cores; the next load measures again.
 - **When A changes,** that is a hardware change whatever B says, and `cpus_admitted_max` restarts from this boot's B.
 
+**What a degraded boot may load** (relay 830 item 1). On a degraded boot the stored choice is kept, but before any
+model is opened the fit and feature check runs against what *this* boot can run:
+- **Features:** the build's required features must be in the stored complete-boot features **and** in this boot's
+  frozen features. A low-feature core missing this boot must not widen the check: it could still come up late and run
+  work, as an AP past the freeze does (§2.3).
+- **Memory:** this boot's usable RAM (§2.6).
+- **If the check fails,** this boot runs Q, the setting is kept, and the health notice says why: "2 of 16 cores didn't
+  start; Arthur's larger model needs AVX-VNNI, which this boot can't guarantee, so Arthur is using the quick model."
+  Nothing is loaded that this boot can't run, which is §3.1's rule applied to a degraded boot as to any other.
+- **If it passes,** the choice runs. Its stored speed was measured on more cores, and the machine page says so
+  (§3.3).
+
+**A core that never comes back.** A permanently dead core makes every boot degraded, indefinitely. So:
+- **The picker counts consecutive degraded boots** with the same A and the same B, in one `Raw32` key,
+  `DegradedRun`. A complete boot, or a degraded boot with a different B, resets it.
+- **After N = 3,** the health notice changes from "this boot" to a question, pending like any notice (§3.4): "2 of 16
+  cores haven't started on the last 3 boots. Treat 14 as this machine's normal count?"
+  - **If the owner accepts,** this boot's B becomes `cpus_admitted_max`, and its features, the intersection over the
+    CPUs that do start, become the stored features, committed as a `Shrank` would be. The stored speed is discarded
+    and measured again. Later boots at 14 are complete.
+  - **If the owner declines or doesn't answer,** nothing changes: every boot stays degraded, the check above still
+    protects each load, and the question is asked again after the next 3.
+- **Why 3.** A one-off miss (a slow AP on a busy host, a firmware hiccup) is unlikely to repeat on three boots in a
+  row with the same count; a dead core repeats every time. On a machine booted daily, 3 reaches the owner within a
+  few days. Fewer, and one bad boot could start the question; more, and a dead core would be "degraded" for a week of
+  daily use with no way to make it normal. Each degraded boot already shows the health line, so the owner isn't left
+  uninformed in between.
+- **The owner decides, never the picker:** lowering the machine's normal count is a change to what "this machine" is,
+  and the vision says Arthur doesn't make those silently.
+
 ### 2.6 RAM: compared by what it decides, never as identity (relay 823 item 4)
 
 Usable RAM is Limine's usable total, and firmware decides it. A firmware update or a graphics-memory setting can
@@ -191,7 +221,7 @@ changed once.**
 | `compare` says | Meaning | This boot runs | Shown to the owner |
 |---|---|---|---|
 | `Same` | No identity fact changed | The choice, if it still fits today's usable RAM (§2.6) | Nothing, unless the fit changed (§2.6) |
-| `Degraded` | Fewer cores admitted than this machine's maximum (§2.5) | The choice; nothing committed | The health notice (§3.3) |
+| `Degraded` | Fewer cores admitted than this machine's maximum (§2.5) | The choice **if** it passes this boot's fit and feature check (§2.5); otherwise Q, with the setting kept. Nothing committed. | The health notice (§3.3); after 3 in a row, the question of §2.5 |
 | `Grew` | More cores, a new feature, a usable GPU | The current choice. Under `auto`, the old proposal if it still holds; a larger tier is proposed but isn't `ready` until it is measured on this machine (§3.2). | "This machine can now run {tier}" once a measurement makes it `ready`. Until then, nothing: there is no proposal to make yet. |
 | `Shrank` | Fewer cores, a lost feature, a GPU no longer usable | Whatever still fits. A choice that no longer fits or lacks a feature falls back to Q **this boot**, before loading. A pin is kept as the setting. | What changed and what runs instead: "The graphics processor is no longer usable; Arthur's larger model needs it, so Arthur is using the quick model. Your choice is kept." |
 | `Mixed` | Both | As `Shrank` for safety | As `Shrank`, naming every changed field |
@@ -269,6 +299,7 @@ nothing. **Revision 2 separates the facts from the notice:**
 | `FactsCpus`, `FactsCpusAdmittedMax`, `FactsFeatures`, `FactsGpuGib` | `Raw32` | The picker, per §2.5 and §3.4 |
 | `MeasuredMsPerToken` | `Raw32`, 0 = not measured | The picker, after a measurement on the current facts |
 | `NoticePending`, `NoticeFrom*` | `Raw32` | The picker creates them; an owner acknowledgment clears them (§3.4) |
+| `DegradedRun` | `Raw32`: consecutive degraded boots, with the B they share | The picker (§2.5) |
 
 **How that is enforced** (relay 823 item 6: the type doesn't do it):
 - **The choice** is enforced by the store's existing write policy, not by the `Choice` type. Every new key is added
@@ -292,6 +323,11 @@ nothing. **Revision 2 separates the facts from the notice:**
   - GPU 0 → 8 GiB (Grew) and back (Shrank);
   - **degraded:** same A, B below the stored maximum, with the late AP's features missing from the intersection:
     `Degraded`, nothing committed (relay 823 item 1's case);
+  - **degraded load check:** a build needing a feature the stored complete features have but this boot's lack runs Q,
+    with the pin kept; a build needing a feature only this boot's (wider) intersection has is refused too (relay 830's
+    case);
+  - **dead core:** 3 degraded boots at the same B raise the question; accepting commits B and the features; declining
+    keeps every boot degraded and asks again after 3 more; a complete boot resets the run;
   - **refined:** same A, B above the stored maximum: committed quietly, speed discarded;
   - **RAM:** usable RAM down 1.5 GiB with the choice still fitting gives no notice; the same with the choice no longer
     fitting falls back with the "usable memory" notice (relay 823 item 4's case).
@@ -362,3 +398,11 @@ to take the recommendation (CLAUDE.md, "Decisions the PM takes on the recommenda
 | 6, who writes | PASS | §4: the check is `client_writable == false` and the WM's only-writer boundary, not the type; the picker runs inside the WM. |
 | 7, decisions | PASS | Decisions 1, 3 and 4 reworded to the above. |
 | 8, prior art | OPEN for the build | §6: the dispatch surveys Microsoft's activation documentation and systemd's `machine-id(5)` at source. Revision 1's "per-component tolerance" claim about Windows is withdrawn. |
+
+## Relay 830, answered (revision 3)
+
+| Item | Verdict | What changed |
+|---|---|---|
+| 1, a core that never comes back | OPEN | §2.5: on a degraded boot, the fit and feature check runs before any load, against the stored complete features AND this boot's (so a missing core can't widen it); if it fails, Q runs and the setting is kept. A dead core: after N = 3 consecutive degraded boots at the same count, the owner is asked whether that count is the machine's normal; accepting commits it, declining keeps every boot degraded and protected. Why 3 is in §2.5. §3.1's `Degraded` row, §4's keys and §5's KATs updated. |
+| 3, 4, 5, 6 | CLOSED | No change. |
+| 8, prior art | With the build dispatch | No change. |
