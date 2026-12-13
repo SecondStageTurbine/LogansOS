@@ -3324,7 +3324,8 @@ pub(crate) fn abi_probe_process_for_test(
     let pmap = crate::mm::pmap::Pmap::new().expect("abi probe: pmap");
     pmap.map_user(
         x86_64::VirtAddr::new(ABI_PROBE_VA),
-        page,
+        // SAFETY: the test fixture's own fresh page, mapped once (OT-131).
+        unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(page) },
         F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE | F::NO_EXECUTE,
     )
     .expect("abi probe: map_user");
@@ -4170,7 +4171,8 @@ pub(crate) fn admission_kill_process_for_test(
     let pmap = crate::mm::pmap::Pmap::new().expect("admission kill: pmap");
     pmap.map_user(
         x86_64::VirtAddr::new(ADMISSION_KILL_VA),
-        page,
+        // SAFETY: the test fixture's own fresh page, mapped once (OT-131).
+        unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(page) },
         F::PRESENT | F::WRITABLE | F::USER_ACCESSIBLE | F::NO_EXECUTE,
     )
     .expect("admission kill: map_user");
@@ -9706,7 +9708,11 @@ fn buffer_map_at(
         Err(e) => return e,
     };
     let pin: alloc::sync::Arc<dyn core::any::Any + Send + Sync> = buffer.clone();
-    match pmap.map_borrowed_region(buffer.frames(), flags, pin) {
+    #[cfg(feature = "frame-tokens")]
+    let frames = buffer.borrowed_frames();
+    #[cfg(not(feature = "frame-tokens"))]
+    let frames = buffer.frames();
+    match pmap.map_borrowed_region(frames, flags, pin) {
         Ok(va) => {
             crate::arch::x86_64::flush_local_tlb();
             // Scenario instrumentation: the compositor-role mapping is the

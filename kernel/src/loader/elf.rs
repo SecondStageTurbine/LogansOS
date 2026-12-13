@@ -15,11 +15,13 @@
 use core::slice;
 
 use x86_64::VirtAddr;
-#[cfg(not(feature = "mem-quota"))]
+#[cfg(all(not(feature = "mem-quota"), not(feature = "frame-tokens")))]
 use x86_64::structures::paging::FrameAllocator;
 use x86_64::structures::paging::{PhysFrame, Size4KiB};
 
-#[cfg(not(feature = "mem-quota"))]
+#[cfg(all(not(feature = "mem-quota"), feature = "frame-tokens"))]
+use crate::mm::pmap::UserFrameToken;
+#[cfg(all(not(feature = "mem-quota"), not(feature = "frame-tokens")))]
 use crate::mm::with_frame_alloc;
 use crate::mm::{
     phys_to_virt,
@@ -201,9 +203,15 @@ impl<'a> Elf<'a> {
             // For each page in the segment: allocate a frame, copy/zero
             // the appropriate slice of file bytes, install mapping.
             for page_idx in 0..pages {
-                #[cfg(not(feature = "mem-quota"))]
+                #[cfg(all(not(feature = "mem-quota"), not(feature = "frame-tokens")))]
                 let frame: PhysFrame<Size4KiB> =
                     with_frame_alloc(|fa| fa.allocate_frame()).ok_or(ElfError::OutOfFrames)?;
+                // OT-131: with `frame-tokens`, a token from the allocator is
+                // the only right to map the frame.
+                #[cfg(all(not(feature = "mem-quota"), feature = "frame-tokens"))]
+                let page = UserFrameToken::alloc().ok_or(ElfError::OutOfFrames)?;
+                #[cfg(all(not(feature = "mem-quota"), feature = "frame-tokens"))]
+                let frame: PhysFrame<Size4KiB> = page.frame();
                 // OT-61 C2.2: charged to the process before it is allocated.
                 // #143: `page` frees and releases it on any return before
                 // the map below succeeds.
@@ -242,10 +250,17 @@ impl<'a> Elf<'a> {
                         .copy_from_slice(&self.bytes[src_off..src_off + copy_len]);
                 }
 
+                #[cfg(not(feature = "frame-tokens"))]
                 pmap.map_user(VirtAddr::new(page_va), frame, flags)
                     .map_err(|_| ElfError::PmapMapFailed)?;
-                #[cfg(feature = "mem-quota")]
+                #[cfg(all(feature = "mem-quota", not(feature = "frame-tokens")))]
                 page.mapped();
+                #[cfg(all(not(feature = "mem-quota"), feature = "frame-tokens"))]
+                pmap.map_user(VirtAddr::new(page_va), page, flags)
+                    .map_err(|_| ElfError::PmapMapFailed)?;
+                #[cfg(all(feature = "mem-quota", feature = "frame-tokens"))]
+                page.map_into(VirtAddr::new(page_va), flags)
+                    .map_err(|_| ElfError::PmapMapFailed)?;
             }
 
             // Entry can validly fall in the .bss tail of a segment (memsz >
@@ -284,9 +299,13 @@ pub fn allocate_user_stack(pmap: &Pmap, top: VirtAddr, size: usize) -> Result<Vi
     let pages = size / 0x1000;
     let flags = pmap_flags::USER_DATA_RW;
     for i in 0..pages {
-        #[cfg(not(feature = "mem-quota"))]
+        #[cfg(all(not(feature = "mem-quota"), not(feature = "frame-tokens")))]
         let frame: PhysFrame<Size4KiB> =
             with_frame_alloc(|fa| fa.allocate_frame()).ok_or(ElfError::OutOfFrames)?;
+        #[cfg(all(not(feature = "mem-quota"), feature = "frame-tokens"))]
+        let page = UserFrameToken::alloc().ok_or(ElfError::OutOfFrames)?;
+        #[cfg(all(not(feature = "mem-quota"), feature = "frame-tokens"))]
+        let frame: PhysFrame<Size4KiB> = page.frame();
         // OT-61 C2.2: charged to the process before it is allocated.
         // #143: freed and released if the map below fails.
         #[cfg(feature = "mem-quota")]
@@ -300,10 +319,17 @@ pub fn allocate_user_stack(pmap: &Pmap, top: VirtAddr, size: usize) -> Result<Vi
             core::ptr::write_bytes(dst, 0, 0x1000);
         }
         let page_va = VirtAddr::new(bottom.as_u64() + (i as u64) * 0x1000);
+        #[cfg(not(feature = "frame-tokens"))]
         pmap.map_user(page_va, frame, flags)
             .map_err(|_| ElfError::PmapMapFailed)?;
-        #[cfg(feature = "mem-quota")]
+        #[cfg(all(feature = "mem-quota", not(feature = "frame-tokens")))]
         page.mapped();
+        #[cfg(all(not(feature = "mem-quota"), feature = "frame-tokens"))]
+        pmap.map_user(page_va, page, flags)
+            .map_err(|_| ElfError::PmapMapFailed)?;
+        #[cfg(all(feature = "mem-quota", feature = "frame-tokens"))]
+        page.map_into(page_va, flags)
+            .map_err(|_| ElfError::PmapMapFailed)?;
     }
     Ok(bottom)
 }

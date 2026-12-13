@@ -527,7 +527,12 @@ usb-hid-mouse = ["usb-hid"]
 
 # Phase 1.5c BUILD-1 QEMU integration-test harness. `neo-test` enables
 # the common harness; exactly one scenario feature is selected by xtask.
-neo-test = []
+# OT-131 secret pages (§3.4): the move-only frame-ownership tokens
+# (`UserFrameToken`, `BorrowedFrames`). On with `secret-pages` and in every
+# test build; off, the installers take raw frames exactly as on main, so a
+# build without it (image A) is unchanged byte for byte.
+frame-tokens = []
+neo-test = ["frame-tokens"]
 neo-test-instrumentation = []
 neo-test-ipc-smoke = ["neo-test"]
 # OT-61 browser C0.5: spawn the real-std-linked smoke ELF (built with

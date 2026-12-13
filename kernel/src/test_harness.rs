@@ -8304,19 +8304,22 @@ thread_entry_probe_end:
                 crate::mm::pmap::Pmap::new().unwrap_or_else(|_| fail("reason=pmap_new_failed"));
             pmap.map_user(
                 VirtAddr::new(CODE_VA),
-                code,
+                // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+                unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(code) },
                 crate::mm::pmap::flags::USER_CODE,
             )
             .unwrap_or_else(|_| fail("reason=map_probe_code_failed"));
             pmap.map_user(
                 VirtAddr::new(DATA_VA),
-                data,
+                // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+                unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(data) },
                 crate::mm::pmap::flags::USER_DATA_RW,
             )
             .unwrap_or_else(|_| fail("reason=map_probe_data_failed"));
             pmap.map_user(
                 VirtAddr::new(STACK_VA),
-                stack,
+                // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+                unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(stack) },
                 crate::mm::pmap::flags::USER_DATA_RW,
             )
             .unwrap_or_else(|_| fail("reason=map_probe_stack_failed"));
@@ -11189,19 +11192,22 @@ syscall_return_probe_end:
         let pmap = crate::mm::pmap::Pmap::new().unwrap_or_else(|_| fail("reason=pmap_new_failed"));
         pmap.map_user(
             VirtAddr::new(CODE_VA),
-            code,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(code) },
             crate::mm::pmap::flags::USER_CODE,
         )
         .unwrap_or_else(|_| fail("reason=map_probe_code_failed"));
         pmap.map_user(
             VirtAddr::new(DATA_VA),
-            data,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(data) },
             crate::mm::pmap::flags::USER_DATA_RW,
         )
         .unwrap_or_else(|_| fail("reason=map_probe_data_failed"));
         pmap.map_user(
             VirtAddr::new(STACK_VA),
-            stack,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(stack) },
             crate::mm::pmap::flags::USER_DATA_RW,
         )
         .unwrap_or_else(|_| fail("reason=map_probe_stack_failed"));
@@ -11414,8 +11420,13 @@ mod syscall_msr_probe {
             (STACK_VA, stack, crate::mm::pmap::flags::USER_DATA_RW),
         ];
         for (va, frame, flags) in maps {
-            pmap.map_user(VirtAddr::new(va), frame, flags)
-                .unwrap_or_else(|_| fail("reason=map_probe_failed"));
+            pmap.map_user(
+                VirtAddr::new(va),
+                // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+                unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(frame) },
+                flags,
+            )
+            .unwrap_or_else(|_| fail("reason=map_probe_failed"));
         }
         let proc = crate::sched::process::register(Process::new_user(name, pmap));
         let pid = proc.pid;
@@ -12218,19 +12229,22 @@ syscall_exit_irq_probe_end:
         let pmap = crate::mm::pmap::Pmap::new().unwrap_or_else(|_| fail("reason=pmap_new_failed"));
         pmap.map_user(
             VirtAddr::new(CODE_VA),
-            code,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(code) },
             crate::mm::pmap::flags::USER_CODE,
         )
         .unwrap_or_else(|_| fail("reason=map_probe_code_failed"));
         pmap.map_user(
             VirtAddr::new(DATA_VA),
-            data,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(data) },
             crate::mm::pmap::flags::USER_DATA_RW,
         )
         .unwrap_or_else(|_| fail("reason=map_probe_data_failed"));
         pmap.map_user(
             VirtAddr::new(STACK_VA),
-            stack,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(stack) },
             crate::mm::pmap::flags::USER_DATA_RW,
         )
         .unwrap_or_else(|_| fail("reason=map_probe_stack_failed"));
@@ -13715,7 +13729,8 @@ fn setup_q7c_munmap_fixture(name: &'static str, va: u64, marker: u8) -> Q7cMunma
     let pmap = Pmap::new().unwrap_or_else(|_| fail("reason=pmap_new_failed"));
     pmap.map_user(
         VirtAddr::new(va),
-        frame,
+        // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+        unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(frame) },
         PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | PageTableFlags::USER_ACCESSIBLE
@@ -13960,7 +13975,8 @@ fn setup_q7c_process_exit_fixture() -> crate::sched::process::ProcessId {
     let pmap = Pmap::new().unwrap_or_else(|_| fail("reason=pmap_new_failed"));
     pmap.map_user(
         VirtAddr::new(Q7C_EXIT_VA),
-        frame,
+        // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+        unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(frame) },
         PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | PageTableFlags::USER_ACCESSIBLE
@@ -14926,8 +14942,13 @@ fn user_code_page(user_va: u64) -> (Pmap, PhysFrame<Size4KiB>) {
     }
 
     let pmap = Pmap::new().unwrap_or_else(|_| fail("reason=pmap_new_failed"));
-    pmap.map_user(VirtAddr::new(user_va), frame, pmap_flags::USER_CODE)
-        .unwrap_or_else(|_| fail("reason=map_user_code_failed"));
+    pmap.map_user(
+        VirtAddr::new(user_va),
+        // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+        unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(frame) },
+        pmap_flags::USER_CODE,
+    )
+    .unwrap_or_else(|_| fail("reason=map_user_code_failed"));
     (pmap, frame)
 }
 
@@ -14945,7 +14966,8 @@ fn user_data_page(user_va: u64) -> (Pmap, PhysFrame<Size4KiB>) {
     let pmap = Pmap::new().unwrap_or_else(|_| fail("reason=pmap_new_failed"));
     pmap.map_user(
         VirtAddr::new(user_va),
-        frame,
+        // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+        unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(frame) },
         PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::NO_EXECUTE,
     )
     .unwrap_or_else(|_| fail("reason=map_user_data_failed"));
@@ -30895,7 +30917,8 @@ fn run_ipc_try_send() -> ! {
     f.receiver_pmap
         .map_user(
             x86_64::VirtAddr::new(RO_VA),
-            ro_frame,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(ro_frame) },
             crate::mm::pmap::flags::USER_DATA_RO,
         )
         .unwrap_or_else(|_| fail("reason=try_send_ro_map"));
@@ -33161,14 +33184,16 @@ fn setup_smp_send_recv_fixture() {
     sender_pmap
         .map_user(
             x86_64::VirtAddr::new(SEND_VA),
-            sender_frame,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(sender_frame) },
             crate::mm::pmap::flags::USER_DATA_RW,
         )
         .unwrap_or_else(|_| fail("reason=sender_map_user_failed"));
     receiver_pmap
         .map_user(
             x86_64::VirtAddr::new(RECV_VA),
-            receiver_frame,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(receiver_frame) },
             crate::mm::pmap::flags::USER_DATA_RW,
         )
         .unwrap_or_else(|_| fail("reason=receiver_map_user_failed"));
@@ -33858,14 +33883,16 @@ fn create_rendezvous_fixture() -> SmpRendezvousFixture {
     sender_pmap
         .map_user(
             x86_64::VirtAddr::new(SEND_VA),
-            sender_frame,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(sender_frame) },
             crate::mm::pmap::flags::USER_DATA_RW,
         )
         .unwrap_or_else(|_| fail("reason=sender_map_user_failed"));
     receiver_pmap
         .map_user(
             x86_64::VirtAddr::new(RECV_VA),
-            receiver_frame,
+            // SAFETY (OT-131): this fixture's own fresh frame, mapped once.
+            unsafe { crate::mm::pmap::UserFrameToken::forge_for_test(receiver_frame) },
             crate::mm::pmap::flags::USER_DATA_RW,
         )
         .unwrap_or_else(|_| fail("reason=receiver_map_user_failed"));
@@ -51172,9 +51199,8 @@ fn mem_quota_failed_map_leg() -> Result<(), &'static str> {
         let va = VirtAddr::new(0x50_0000);
         for _ in 0..2 {
             let page = pmap.alloc_user_frame().map_err(|_| "replace_alloc")?;
-            pmap.map_user(va, page.frame(), flags::USER_DATA_RW)
+            page.map_into(va, flags::USER_DATA_RW)
                 .map_err(|_| "replace_map")?;
-            page.mapped();
         }
         // The PML4, three tables and the one leaf mapped.
         if account.used() != 5 {

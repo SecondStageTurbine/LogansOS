@@ -253,6 +253,13 @@ impl SharedPixelBuffer {
         &self.frames
     }
 
+    /// OT-131 (secret pages §3.4): the right to map this buffer's frames as
+    /// borrowed leaves. Only the buffer that owns the frames can mint it.
+    #[cfg(feature = "frame-tokens")]
+    pub fn borrowed_frames(&self) -> BorrowedFrames<'_> {
+        BorrowedFrames(&self.frames)
+    }
+
     /// Return a shared contiguous compositor-owned pixel view.  Only internally
     /// allocated arena/GPU surfaces have one; externally created legacy buffers
     /// remain frame-vector-backed and must first be captured with
@@ -788,4 +795,27 @@ fn free_frames(frames: &[PhysFrame<Size4KiB>]) {
             fa.free(*f);
         }
     });
+}
+
+/// OT-131 (secret pages §3.4): the frames of one shared buffer, as the right
+/// to map them borrowed ([`crate::mm::pmap::Pmap::map_borrowed_region`]).
+/// Minted only by the buffer that owns them ([`SharedPixelBuffer::borrowed_frames`]).
+#[cfg(feature = "frame-tokens")]
+pub struct BorrowedFrames<'a>(&'a [PhysFrame<Size4KiB>]);
+
+#[cfg(feature = "frame-tokens")]
+impl<'a> BorrowedFrames<'a> {
+    pub fn as_slice(&self) -> &'a [PhysFrame<Size4KiB>] {
+        self.0
+    }
+
+    /// Test only: borrowed frames from a raw slice, to test the second guard.
+    ///
+    /// # Safety
+    /// The caller asserts the frames are owned by an object that outlives the
+    /// mapping, or is deliberately forging them.
+    #[cfg(feature = "neo-test")]
+    pub unsafe fn forge_for_test(frames: &'a [PhysFrame<Size4KiB>]) -> Self {
+        Self(frames)
+    }
 }

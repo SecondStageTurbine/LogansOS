@@ -364,6 +364,53 @@ mod lock_watch {
     }
 }
 
+/// OT-131 secret pages (`docs/DESIGN-2026-12-13-secret-pages.md` §3.4): the
+/// right to install one frame at a user leaf. Move-only (not `Clone`/`Copy`),
+/// minted only by the frame allocator ([`UserFrameToken::alloc`],
+/// [`Pmap::alloc_user_frame`]) or handed back by a user-leaf removal
+/// ([`Pmap::unmap_user`]); [`Pmap::map_user`] consumes it. No safe
+/// constructor takes a raw frame, so an installer can't hold a token for a
+/// frame someone else owns: a live secret frame, a queued one, or a free one.
+/// `repr(transparent)` and no `Drop`: it compiles to the frame it wraps.
+///
+/// Compiled under `frame-tokens` (on with `secret-pages` and in every test
+/// build); without it this is the raw frame, as on main.
+#[cfg(feature = "frame-tokens")]
+#[repr(transparent)]
+#[must_use = "a token is the only right to this frame"]
+pub struct UserFrameToken(PhysFrame<Size4KiB>);
+
+#[cfg(not(feature = "frame-tokens"))]
+pub type UserFrameToken = PhysFrame<Size4KiB>;
+
+#[cfg(feature = "frame-tokens")]
+impl UserFrameToken {
+    /// Mint a token for a freshly allocated frame (its contents are whatever
+    /// the frame last held: zero it before mapping it). `None` if the
+    /// allocator is empty.
+    #[inline(always)]
+    pub fn alloc() -> Option<Self> {
+        with_frame_alloc(|fa| fa.allocate_frame()).map(Self)
+    }
+
+    /// The frame this token stands for, to fill it before mapping.
+    #[inline(always)]
+    pub fn frame(&self) -> PhysFrame<Size4KiB> {
+        self.0
+    }
+
+    /// Test only: a token for a frame the test did not get from the
+    /// allocator.
+    ///
+    /// # Safety
+    /// The caller asserts the frame is not owned by anyone else, or is
+    /// deliberately forging one to test the second guard.
+    #[cfg(feature = "neo-test")]
+    pub unsafe fn forge_for_test(frame: PhysFrame<Size4KiB>) -> Self {
+        Self(frame)
+    }
+}
+
 #[derive(Debug)]
 pub enum PmapError {
     OutOfFrames,
@@ -542,9 +589,11 @@ impl Pmap {
     pub fn map_user(
         &self,
         va: VirtAddr,
-        frame: PhysFrame<Size4KiB>,
+        frame: UserFrameToken,
         flags: PageTableFlags,
     ) -> Result<(), PmapError> {
+        #[cfg(feature = "frame-tokens")]
+        let frame = frame.0;
         if va.as_u64() >= 0xffff_8000_0000_0000 {
             return Err(PmapError::UserHalfOverlapsKernel);
         }
@@ -707,7 +756,7 @@ impl Pmap {
 
     /// Remove a user-half 4 KiB leaf mapping, returning the frame that was
     /// mapped there. Missing mappings are not an error.
-    pub fn unmap_user(&self, va: VirtAddr) -> Result<Option<PhysFrame<Size4KiB>>, PmapError> {
+    pub fn unmap_user(&self, va: VirtAddr) -> Result<Option<UserFrameToken>, PmapError> {
         if va.as_u64() >= 0xffff_8000_0000_0000 {
             return Err(PmapError::UserHalfOverlapsKernel);
         }
@@ -733,6 +782,8 @@ impl Pmap {
             );
             self.release_frames(1);
         }
+        #[cfg(feature = "frame-tokens")]
+        let frame = frame.map(UserFrameToken);
         Ok(frame)
     }
 
@@ -1200,10 +1251,13 @@ impl Pmap {
     #[cfg(feature = "atrium-compositor-g1")]
     pub fn map_borrowed_region(
         &self,
-        frames: &[PhysFrame<Size4KiB>],
+        #[cfg(feature = "frame-tokens")] frames: crate::atrium::buffer::BorrowedFrames<'_>,
+        #[cfg(not(feature = "frame-tokens"))] frames: &[PhysFrame<Size4KiB>],
         flags: PageTableFlags,
         pin: alloc::sync::Arc<dyn core::any::Any + Send + Sync>,
     ) -> Result<u64, PmapError> {
+        #[cfg(feature = "frame-tokens")]
+        let frames = frames.as_slice();
         debug_assert!(!frames.is_empty(), "map_borrowed_region: empty frame list");
         check_user_flags(flags)?;
 
@@ -1496,6 +1550,16 @@ impl UnmappedFrame<'_> {
     /// The frame is in the page tables now, which own it.
     pub fn mapped(mut self) {
         self.armed = false;
+    }
+
+    /// OT-131: map this frame at `va` through [`Pmap::map_user`]. On success
+    /// the page tables own it; on failure it is freed and its charge
+    /// released, as when dropped.
+    #[cfg(feature = "frame-tokens")]
+    pub fn map_into(self, va: VirtAddr, flags: PageTableFlags) -> Result<(), PmapError> {
+        self.pmap.map_user(va, UserFrameToken(self.frame), flags)?;
+        self.mapped();
+        Ok(())
     }
 }
 
