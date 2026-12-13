@@ -207,6 +207,10 @@ pub mod pointer_grab;
 pub mod power;
 pub mod scene;
 pub mod shape;
+// OT-127 I4a: interruptible springs. Also in the test build, as the
+// Workfield, so the default workspace run carries its KATs.
+#[cfg(any(test, feature = "spring"))]
+pub mod spring;
 pub mod wide;
 // OT-127 I0: also in the test build, so the default workspace run carries
 // its KATs (a feature-only test step would put the PR on the full tier).
@@ -219,6 +223,8 @@ pub mod windows;
 
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
+#[cfg(test)]
+mod spring_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
