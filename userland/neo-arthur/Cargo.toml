@@ -164,6 +164,10 @@ arthur-boot-time = ["desktop-session"]
 # Arthur sends a valid OP_BUSY, one past the surface's right edge and one on
 # the wrong channel, and logs the WM's reply statuses.
 arthur-busy-refusal-test = ["arthur-busy-emblem", "desktop-session-boot-test"]
+# OT-127 I3b-1 (`desktop_presence_rate_boot`, relay 890 (7)): after each
+# generation, Arthur holds the answer 3 s before showing it, so the decode
+# counter stops while the emblem still turns.
+arthur-presence-hold-test = ["arthur-busy-emblem", "desktop-session-boot-test"]
 # OT-66 L2 (`lock_session`): Arthur draws a full-surface picture and sends
 # OP_BUSY after its handshake, and, from the first key typed to it, every
 # 300 ms forever without reading another key (a client that holds the focus

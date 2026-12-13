@@ -11383,15 +11383,23 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-stall-probe",
         ],
         // A9-D: Home's Arthur, answering from the boot model, the emblem on.
-        Some("desktop-busy-boot-test")
-        | Some("desktop-presence-boot-test")
-        | Some("desktop-presence-rate-boot-test") => vec![
+        Some("desktop-busy-boot-test") | Some("desktop-presence-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "arthur-boot-model-kat",
             "arthur-busy-emblem",
             // Janus #96: the refused OP_BUSY probe before the first emblem.
             "arthur-busy-refusal-test",
+        ],
+        // OT-127 I3b-1 (relay 890 (7)): the same, with Arthur holding each
+        // finished answer 3 s, so the counter stops while he still works.
+        Some("desktop-presence-rate-boot-test") => vec![
+            "desktop-session-boot-test",
+            "desktop-home",
+            "arthur-boot-model-kat",
+            "arthur-busy-emblem",
+            "arthur-busy-refusal-test",
+            "arthur-presence-hold-test",
         ],
         // A9-C: Home's Arthur with its scrollback and seed lines (A9-C2:
         // the wheel session's too).
@@ -17622,64 +17630,174 @@ fn check_presence_light(serial: &str) -> Result<(), String> {
 
 /// OT-127 I3b-1: the rate fields of every frame line: `(working, level,
 /// decoded, per_s)`.
-fn presence_rate_events(serial: &str) -> Vec<(bool, u64, u64, u64)> {
-    serial
-        .lines()
-        .filter_map(|line| {
-            let rest = line.split("PRESENCE frame turn=").nth(1)?;
-            let field = |key: &str| -> Option<u64> {
-                rest.split_whitespace()
-                    .find_map(|w| w.strip_prefix(key))?
-                    .parse()
-                    .ok()
-            };
-            Some((
-                field("working=")? == 1,
-                field("level=")?,
-                field("decoded=")?,
-                field("per_s=")?,
-            ))
-        })
-        .collect()
+/// One WM frame line of the rate scenarios (relay 890 (7)), and whether it
+/// fell inside one of Arthur's test holds (`arthur-presence-hold-test`: the
+/// generation over, the answer not yet shown), numbered from 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PresenceRateEvent {
+    turn: u64,
+    working: bool,
+    level: u64,
+    v2_ok: bool,
+    decoded: u64,
+    phase: u64,
+    tail0: bool,
+    v1eq: bool,
+    per_s: u64,
+    hold: Option<u64>,
 }
 
-/// OT-127 I3b-1 (THINK-2026-12-13 §4 items 1 and 3). With the kernel's
-/// counter on (`counter`): it grew while Arthur worked and never went back,
-/// and the light went above its waiting level (63) only with a measured
-/// rate. Off: every read was zero and the light never left I3b-0's levels.
+fn presence_rate_events(serial: &str) -> Vec<PresenceRateEvent> {
+    let mut hold = None;
+    let mut holds = 0;
+    let mut events = Vec::new();
+    for line in serial.lines() {
+        if line.contains("DESKTOP arthur presence hold over") {
+            hold = None;
+            continue;
+        }
+        if line.contains("DESKTOP arthur presence hold") {
+            holds += 1;
+            hold = Some(holds);
+            continue;
+        }
+        let Some(rest) = line.split("PRESENCE frame turn=").nth(1) else {
+            continue;
+        };
+        let word = |key: &str| rest.split_whitespace().find_map(|w| w.strip_prefix(key));
+        let field = |key: &str| -> Option<u64> { word(key)?.parse().ok() };
+        let Some(turn) = rest.split_whitespace().next().and_then(|t| t.parse().ok()) else {
+            continue;
+        };
+        let (Some(working), Some(level), Some(per_s)) =
+            (field("working="), field("level="), field("per_s="))
+        else {
+            continue;
+        };
+        events.push(PresenceRateEvent {
+            turn,
+            working: working == 1,
+            level,
+            v2_ok: word("v2=") == Some("ok"),
+            decoded: field("decoded=").unwrap_or(0),
+            phase: field("phase=").unwrap_or(0),
+            tail0: field("tail0=") == Some(1),
+            v1eq: field("v1eq=") == Some(1),
+            per_s,
+            hold,
+        });
+    }
+    events
+}
+
+/// OT-127 I3b-1 (THINK-2026-12-13 §4 items 1 and 3; relay 890 (7)). Each
+/// requirement fails on its own.
+///
+/// With the kernel's counter on (`counter`):
+/// - every read succeeded and its v1 part equals a v1 read; the counter
+///   never went back;
+/// - the light went above waiting (63) only with a measured rate, and it did
+///   go above waiting with a positive rate while Arthur worked;
+/// - in every answer the counter grew between the answer's frame lines;
+/// - the kernel's phase was seen in progress (1 or 2) while Arthur worked;
+/// - inside each of Arthur's holds (the counter stopped, the emblem still
+///   turning) the light settled to waiting: a working line at level 63 with
+///   rate 0 and phase 0.
+///
+/// Off (a kernel without the counter): every v2 read succeeded with a zero
+/// tail and phase 0, its v1 part equal to a v1 read, and the light never
+/// left I3b-0's levels.
 fn check_presence_rate(serial: &str, counter: bool) -> Result<(), String> {
     let events = presence_rate_events(serial);
     if events.is_empty() {
         return Err("no frame line carries the rate fields".into());
     }
+    if let Some((i, e)) = events.iter().enumerate().find(|(_, e)| !e.v2_ok) {
+        return Err(format!("event {i}: the v2 read failed: {e:?}"));
+    }
+    if let Some((i, e)) = events.iter().enumerate().find(|(_, e)| !e.v1eq) {
+        return Err(format!(
+            "event {i}: v2's v1 part differs from a v1 read: {e:?}"
+        ));
+    }
+    if !counter {
+        return match events.iter().enumerate().find(|(_, e)| {
+            !e.tail0 || e.phase != 0 || e.decoded != 0 || e.per_s != 0 || e.level > 63
+        }) {
+            Some((i, e)) => Err(format!(
+                "event {i}: on a kernel without the counter the v2 tail must be zero and the light I3b-0's: {e:?}"
+            )),
+            None => Ok(()),
+        };
+    }
     let mut last = 0u64;
     let mut last_level = 0u64;
-    for (i, &(_, level, decoded, per_s)) in events.iter().enumerate() {
-        if decoded < last {
+    for (i, e) in events.iter().enumerate() {
+        if e.decoded < last {
             return Err(format!(
-                "event {i}: the counter went back, {last} to {decoded}"
+                "event {i}: the counter went back, {last} to {}",
+                e.decoded
             ));
         }
-        last = decoded;
+        last = e.decoded;
         // Rising above the waiting level takes a measured rate (decaying
         // down from above it after the work stops does not).
-        if level > 63 && level > last_level && per_s == 0 {
+        if e.level > 63 && e.level > last_level && e.per_s == 0 {
             return Err(format!(
-                "event {i}: rose to {level}, above waiting, with no measured rate"
+                "event {i}: rose to {}, above waiting, with no measured rate",
+                e.level
             ));
         }
-        last_level = level;
-        // Off, I3b-0's light never goes above its waiting level.
-        if !counter && (decoded != 0 || per_s != 0 || level > 63) {
+        last_level = e.level;
+    }
+    if !events
+        .iter()
+        .any(|e| e.working && e.per_s > 0 && e.level > 63)
+    {
+        return Err(format!(
+            "the light never went above waiting with a measured rate while Arthur worked: {events:?}"
+        ));
+    }
+    let mut turns: Vec<u64> = events
+        .iter()
+        .filter(|e| e.working)
+        .map(|e| e.turn)
+        .collect();
+    turns.dedup();
+    if turns.is_empty() {
+        return Err("no frame line while Arthur worked".into());
+    }
+    for turn in turns {
+        let seen = events
+            .iter()
+            .filter(|e| e.working && e.turn == turn)
+            .map(|e| e.decoded);
+        let (lo, hi) = seen.fold((u64::MAX, 0), |(lo, hi), d| (lo.min(d), hi.max(d)));
+        if hi <= lo {
             return Err(format!(
-                "event {i}: decoded={decoded} per_s={per_s} level={level} on a kernel without the counter"
+                "answer {turn}: the counter did not grow between its frame lines ({lo}..{hi})"
             ));
         }
     }
-    if counter && !events.iter().any(|&(w, _, d, _)| w && d > 0) {
-        return Err(format!(
-            "the counter never grew while Arthur worked: {events:?}"
-        ));
+    if !events
+        .iter()
+        .any(|e| e.working && (e.phase == 1 || e.phase == 2))
+    {
+        return Err("the kernel's phase was never seen in progress while Arthur worked".into());
+    }
+    let holds = events.iter().filter_map(|e| e.hold).max().unwrap_or(0);
+    if holds == 0 {
+        return Err("no frame line inside one of Arthur's holds (the counter stopped)".into());
+    }
+    for h in 1..=holds {
+        if !events.iter().any(|e| {
+            e.hold == Some(h) && e.working && e.level == 63 && e.per_s == 0 && e.phase == 0
+        }) {
+            let inside: Vec<_> = events.iter().filter(|e| e.hold == Some(h)).collect();
+            return Err(format!(
+                "hold {h}: the counter stopped but the light never settled to waiting (level 63, rate 0, phase 0): {inside:?}"
+            ));
+        }
     }
     Ok(())
 }
@@ -24725,6 +24843,8 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             .map_err(|e| format!("`{}` presence light: {e}", scenario.name))?;
         check_presence_rate(&serial, scenario.name == "desktop_presence_rate_boot")
             .map_err(|e| format!("`{}` presence rate: {e}", scenario.name))?;
+        check_presence_frame_pace(&serial)
+            .map_err(|e| format!("`{}` presence frames: {e}", scenario.name))?;
     }
     // OT-127 I3b-0: the presence light followed only the WM's own state.
     if scenario.name == "desktop_presence_boot" {
@@ -32963,34 +33083,117 @@ mod tests {
         assert!(check_presence_light(&early).is_err());
     }
 
-    /// OT-127 I3b-1: the rate check passes a counter that grows and a light
-    /// that brightens only with a rate, and fails the reverse.
+    /// OT-127 I3b-1 (relay 890 (7)): the rate check passes a full on-leg and
+    /// a full off-leg, and each requirement, broken alone, fails it.
     #[test]
     fn presence_rate_follows_only_the_kernel_counter() {
-        let frame = |w: u8, level: u64, d: u64, r: u64| {
+        #[allow(clippy::too_many_arguments)]
+        fn frame(
+            turn: u64,
+            w: u8,
+            level: u64,
+            v2: &str,
+            d: u64,
+            phase: u64,
+            tail0: u8,
+            v1eq: u8,
+            r: u64,
+        ) -> String {
             format!(
-                "PRESENCE frame turn=0 working={w} level={level} lit_px=9 decoded={d} per_s={r}\n"
+                "PRESENCE frame turn={turn} working={w} level={level} lit_px=9 v2={v2} decoded={d} phase={phase} tail0={tail0} v1eq={v1eq} per_s={r}\n"
+            )
+        }
+        const HOLD: &str = "DESKTOP arthur presence hold\n";
+        const OVER: &str = "DESKTOP arthur presence hold over\n";
+        // One answer: waiting, a rate lights above waiting, the hold, the
+        // light back at waiting, then done.
+        let answer = |turn: u64, d0: u64| {
+            format!(
+                "{}{}{HOLD}{}{}{OVER}{}",
+                frame(turn, 1, 63, "ok", d0, 1, 0, 1, 0),
+                frame(turn, 1, 78, "ok", d0 + 6, 2, 0, 1, 3),
+                frame(turn, 1, 78, "ok", d0 + 8, 0, 0, 1, 3),
+                frame(turn, 1, 63, "ok", d0 + 8, 0, 0, 1, 0),
+                frame(turn, 0, 55, "ok", d0 + 8, 0, 0, 1, 0),
             )
         };
-        let on = format!(
-            "{}{}{}",
-            frame(1, 63, 0, 0),
-            frame(1, 90, 40, 12),
-            frame(0, 82, 52, 0)
-        );
+        let on = format!("{}{}", answer(0, 0), answer(1, 8));
         assert_eq!(check_presence_rate(&on, true), Ok(()));
-        // The counter never grew.
-        assert!(check_presence_rate(&frame(1, 63, 0, 0), true).is_err());
-        // It went back.
-        let back = format!("{}{}", frame(1, 63, 40, 0), frame(1, 63, 39, 0));
-        assert!(check_presence_rate(&back, true).is_err());
+        let fails = |s: &str, why: &str| {
+            assert!(check_presence_rate(s, true).is_err(), "{why} must fail");
+        };
+        fails(&on.replacen("v2=ok", "v2=err", 1), "a failed read");
+        fails(&on.replacen("v1eq=1", "v1eq=0", 1), "v1 drift");
+        // The counter went back.
+        fails(
+            &format!("{on}{}", frame(2, 1, 63, "ok", 3, 0, 0, 1, 0)),
+            "a counter going back",
+        );
         // Above waiting with no rate.
-        let unmeasured = format!("{}{}", frame(1, 63, 4, 0), frame(1, 90, 5, 0));
-        assert!(check_presence_rate(&unmeasured, true).is_err());
-        // Off: all zero passes, anything else fails.
-        let off = format!("{}{}", frame(1, 32, 0, 0), frame(1, 63, 0, 0));
+        fails(
+            &on.replace(
+                "level=78 lit_px=9 v2=ok decoded=6 phase=2 tail0=0 v1eq=1 per_s=3",
+                "level=78 lit_px=9 v2=ok decoded=6 phase=2 tail0=0 v1eq=1 per_s=0",
+            ),
+            "a rise with no rate",
+        );
+        // Never above waiting (no positive rate shown).
+        fails(
+            &on.replace("level=78", "level=63"),
+            "no light above waiting",
+        );
+        // An answer whose counter did not move.
+        let flat = format!(
+            "{}{}",
+            answer(0, 0),
+            answer(1, 8)
+                .replace("decoded=14", "decoded=8")
+                .replace("decoded=16", "decoded=8")
+        );
+        fails(&flat, "a flat answer");
+        // The phase never seen in progress.
+        fails(
+            &on.replace("phase=1", "phase=0")
+                .replace("phase=2", "phase=0"),
+            "no phase",
+        );
+        // No hold at all.
+        fails(&on.replace(HOLD, "").replace(OVER, ""), "no hold");
+        // The light held above waiting after the counter stopped (r1's
+        // stuck hold, relay 890 (6)).
+        let stuck = format!(
+            "{}{}{HOLD}{}{OVER}{}",
+            frame(0, 1, 63, "ok", 0, 1, 0, 1, 0),
+            frame(0, 1, 78, "ok", 6, 2, 0, 1, 3),
+            frame(0, 1, 78, "ok", 8, 0, 0, 1, 0),
+            frame(0, 0, 70, "ok", 8, 0, 0, 1, 0),
+        );
+        fails(&stuck, "a light stuck above waiting");
+
+        // Off: every read ok, a zero tail, phase 0, v1 equal, I3b-0's light.
+        let off = format!(
+            "{}{}",
+            frame(0, 1, 32, "ok", 0, 0, 1, 1, 0),
+            frame(0, 1, 63, "ok", 0, 0, 1, 1, 0)
+        );
         assert_eq!(check_presence_rate(&off, false), Ok(()));
-        assert!(check_presence_rate(&on, false).is_err());
+        let off_fails = |s: &str, why: &str| {
+            assert!(
+                check_presence_rate(s, false).is_err(),
+                "off: {why} must fail"
+            );
+        };
+        off_fails(&on, "the on-leg");
+        off_fails(&off.replacen("v2=ok", "v2=err", 1), "a failed read");
+        off_fails(&off.replacen("tail0=1", "tail0=0", 1), "a non-zero tail");
+        off_fails(&off.replacen("phase=0", "phase=2", 1), "a phase");
+        off_fails(&off.replacen("v1eq=1", "v1eq=0", 1), "v1 drift");
+        off_fails(&off.replacen("level=63", "level=78", 1), "above waiting");
+        // No v2 fields at all (a WM that never read).
+        off_fails(
+            "PRESENCE frame turn=0 working=1 level=63 lit_px=9 v2=none per_s=0\n",
+            "no read",
+        );
     }
 
     /// The product image turns the busy emblem on in both halves, or in

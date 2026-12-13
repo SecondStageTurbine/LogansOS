@@ -167,6 +167,12 @@ use tokenizer_logic::{BpeMergeEntry, BpeTokenizer, BpeVocabEntry};
 use vocab_sidecar::{QwenTemplate, RealVocab};
 
 #[cfg(any(not(feature = "console-interactive"), feature = "arthur-grants"))]
+/// OT-127 I3b-1 boot test: how long Arthur holds a finished answer before
+/// he shows it: three times the WM's stale rule (1 s), so the light has
+/// time to settle to waiting inside the hold.
+#[cfg(feature = "arthur-presence-hold-test")]
+const PRESENCE_HOLD_NS: u64 = 3_000_000_000;
+
 const CONVERSATION: Handle = Handle(0);
 #[cfg(any(not(feature = "agentic-actions"), feature = "arthur-real-vocab"))]
 const INHERITED_MODEL: ModelHandle = ModelHandle(2);
@@ -1478,14 +1484,32 @@ fn run_desktop_session(
                             return 54;
                         }
                     }
-                    match respond_to_input(
+                    let answered = respond_to_input(
                         &input[..input_len],
                         reply,
                         state,
                         backend,
                         #[cfg(feature = "arthur-memory")]
                         memory,
-                    ) {
+                    );
+                    // OT-127 I3b-1 boot test (relay 890 (7)): the generation
+                    // is over but the answer is not yet shown: the decode
+                    // counter stops while the emblem still turns, and the
+                    // WM's light must settle back to waiting.
+                    #[cfg(feature = "arthur-presence-hold-test")]
+                    {
+                        stage_b_log_line(b"DESKTOP arthur presence hold");
+                        let until = libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC)
+                            .unwrap_or(0)
+                            .saturating_add(PRESENCE_HOLD_NS);
+                        while libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX)
+                            < until
+                        {
+                            libneo::sys_sched_yield();
+                        }
+                        stage_b_log_line(b"DESKTOP arthur presence hold over");
+                    }
+                    match answered {
                         Ok(()) => {
                             #[cfg(not(feature = "arthur-busy-emblem"))]
                             for _ in 0..b"Thinking...".len() {

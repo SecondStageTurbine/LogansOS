@@ -551,7 +551,7 @@ fn presence_progress_off_is_i3b0() {
             Presence::default(),
             Presence::default(),
         );
-        let mut held = 0;
+        let mut held = Hold::default();
         let mut meter = RateMeter::default();
         for f in 0..8 {
             let inputs = WmInputs {
@@ -559,10 +559,11 @@ fn presence_progress_off_is_i3b0() {
                 home: bits >> (3 * f + 1) & 1 == 1,
                 reduce_motion: bits >> (3 * f + 2) & 1 == 1,
             };
-            let per_s = meter.observe(0, f as u64 * 33_333_333);
+            let now = f as u64 * 33_333_333;
+            let per_s = meter.observe(0, now);
             assert_eq!(per_s, 0);
             // The WM's own path: the held target, then a step to it.
-            let goal = hold_target(&mut held, wm_target(inputs, per_s));
+            let goal = hold_target(&mut held, wm_target(inputs, per_s), per_s, now);
             assert_eq!(
                 advance_to(&mut a, inputs, goal),
                 advance(&mut b, inputs),
@@ -610,14 +611,21 @@ fn the_meter_measures_with_the_observers_clock() {
     assert_eq!(m.observe(102, RATE_WINDOW_NS / 2), 0);
     // 8 tokens over 0.5 s: 16 a second.
     assert_eq!(m.observe(108, 2 * RATE_WINDOW_NS), 16);
-    // The counter stops: the rate holds until it is stale, then 0.
+    // Relay 890 (6): a whole window with no token is jitter, not a rate of
+    // 0: the rate holds while the counter is quiet for less than stale.
     let t = 2 * RATE_WINDOW_NS;
     assert_eq!(
         m.observe(108, t + RATE_WINDOW_NS),
-        0,
-        "no tokens in a whole window"
+        16,
+        "a quiet window holds"
     );
-    assert_eq!(m.observe(108, t + RATE_STALE_NS), 0);
+    assert_eq!(m.observe(108, t + RATE_STALE_NS - 1), 16);
+    // Quiet for RATE_STALE_NS: activity lost, 0.
+    assert_eq!(m.observe(108, t + RATE_STALE_NS), 0, "stale is 0");
+    // Tokens resume much later: the idle time does not dilute the rate.
+    let r = t + 10 * RATE_STALE_NS;
+    assert_eq!(m.observe(108, r), 0);
+    assert_eq!(m.observe(112, r + RATE_WINDOW_NS), 16);
     // Backwards: start over.
     let mut m = RateMeter::default();
     m.observe(500, 0);
@@ -625,17 +633,109 @@ fn the_meter_measures_with_the_observers_clock() {
     assert_eq!(m.observe(14, 2 * RATE_WINDOW_NS), 16);
 }
 
-use crate::presence::{HOLD_STEP, hold_target};
+#[test]
+fn a_slow_rate_is_a_steady_rate_not_a_flapping_one() {
+    // One token every 400 ms (2.5 a second), observed every 33 ms frame: an
+    // r1 meter read most windows as 0 and flapped; this one never reads 0
+    // after its first measurement.
+    let mut m = RateMeter::default();
+    let mut seen = alloc::vec::Vec::new();
+    for f in 0..120u64 {
+        let now = f * 33_333_333;
+        let decoded = now / 400_000_000;
+        seen.push(m.observe(decoded, now));
+    }
+    let first = seen
+        .iter()
+        .position(|&r| r > 0)
+        .expect("a rate is measured");
+    assert!(
+        seen[first..].iter().all(|&r| (1..=4).contains(&r)),
+        "{seen:?}"
+    );
+}
+
+use crate::presence::{HOLD_NS, Hold, hold_target};
 
 #[test]
 fn the_held_target_ignores_a_flapping_rate_and_follows_real_change() {
-    let mut held = 0;
-    assert_eq!(hold_target(&mut held, 63), 63, "coming on is at once");
-    for t in [78, 63, 70, 78, 63, 78] {
-        assert_eq!(hold_target(&mut held, t), 63, "flapping by {t}");
+    let mut h = Hold::default();
+    assert_eq!(hold_target(&mut h, 63, 0, 0), 63, "coming on is at once");
+    // Within HOLD_NS a changing rate does not move the target.
+    for (i, t) in [78, 63, 90, 78].into_iter().enumerate() {
+        let now = (i as u64 + 1) * (HOLD_NS / 8);
+        assert_eq!(hold_target(&mut h, t, 3, now), 63, "held against {t}");
     }
-    assert_eq!(hold_target(&mut held, 63 + HOLD_STEP), 63 + HOLD_STEP);
-    assert_eq!(hold_target(&mut held, 127), 127);
-    assert_eq!(hold_target(&mut held, 0), 0, "going out is at once");
-    assert_eq!(hold_target(&mut held, 30), 30);
+    // After HOLD_NS the change is followed, small or large.
+    assert_eq!(hold_target(&mut h, 78, 3, HOLD_NS), 78);
+    assert_eq!(hold_target(&mut h, 127, 8, HOLD_NS + 1), 78, "held again");
+    assert_eq!(hold_target(&mut h, 127, 8, 2 * HOLD_NS), 127);
+    assert_eq!(
+        hold_target(&mut h, 0, 8, 2 * HOLD_NS + 1),
+        0,
+        "going out is at once"
+    );
+    assert_eq!(hold_target(&mut h, 30, 1, 2 * HOLD_NS + 2), 30, "coming on");
+}
+
+/// Relay 890 (6), Chad's sequence: rates 0, 8, 3, 0 while Arthur works. Once
+/// the measured rate is 0 the light settles at the waiting level, even
+/// inside the hold (lost activity is never held).
+#[test]
+fn a_lost_rate_is_never_held_above_waiting() {
+    let working = WmInputs {
+        working: true,
+        ..WmInputs::default()
+    };
+    let mut h = Hold::default();
+    let mut light = Presence::default();
+    let mut now = 0;
+    for (per_s, frames) in [(0, 30), (8, 60), (3, 15), (0, 3)] {
+        for _ in 0..frames {
+            now += 33_333_333;
+            let goal = hold_target(&mut h, wm_target(working, per_s), per_s, now);
+            advance_to(&mut light, working, goal);
+        }
+    }
+    // Three frames after the rate went to 0: the target is the waiting
+    // level, and the light, stepping down by DECAY, gets there.
+    assert_eq!(h.target, 63);
+    for _ in 0..16 {
+        now += 33_333_333;
+        let goal = hold_target(&mut h, wm_target(working, 0), 0, now);
+        advance_to(&mut light, working, goal);
+    }
+    assert_eq!(light.level, 63);
+}
+
+/// Relay 890 (6), end to end: a counter that rises at 3 a second lights the
+/// room above waiting; when it stops, within RATE_STALE_NS plus the decay,
+/// the light is back at waiting while Arthur still works.
+#[test]
+fn a_stopped_counter_settles_the_light_to_waiting() {
+    let working = WmInputs {
+        working: true,
+        ..WmInputs::default()
+    };
+    let (mut m, mut h, mut light) = (RateMeter::default(), Hold::default(), Presence::default());
+    let frame = 33_333_333u64;
+    let mut max_level = 0;
+    let mut stop_at = 0;
+    for f in 0..300u64 {
+        let now = f * frame;
+        // 3 a second for 5 s, then the counter stops.
+        let decoded = now.min(5_000_000_000) * 3 / 1_000_000_000;
+        if stop_at == 0 && now >= 5_000_000_000 {
+            stop_at = now;
+        }
+        let per_s = m.observe(decoded, now);
+        let goal = hold_target(&mut h, wm_target(working, per_s), per_s, now);
+        let level = advance_to(&mut light, working, goal);
+        if stop_at == 0 {
+            max_level = max_level.max(level);
+        }
+    }
+    assert!(max_level > 63, "the rate lit above waiting: {max_level}");
+    assert_eq!(light.level, 63, "back at waiting after the counter stopped");
+    assert_eq!(m.per_s(), 0);
 }

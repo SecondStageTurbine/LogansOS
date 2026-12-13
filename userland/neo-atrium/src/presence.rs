@@ -407,17 +407,28 @@ pub fn advance_to(light: &mut Presence, inputs: WmInputs, t: u32) -> u32 {
     light.level
 }
 
-/// How long the meter waits between rate measurements.
+/// How long the meter waits between rate measurements. Provisional: to be
+/// tuned against the Zenbook's measured rate (relay 890 (8)).
 pub const RATE_WINDOW_NS: u64 = 250_000_000;
-/// With no new token for this long, the rate is 0.
+/// With no new token for this long, the rate is 0: Arthur's activity is
+/// lost, not jittering. Provisional: to be tuned against the Zenbook's
+/// measured rate (relay 890 (8)).
 pub const RATE_STALE_NS: u64 = 1_000_000_000;
 
 /// OT-127 I3b-1: tokens per second, measured by the WM from the kernel's
 /// decode counter and its own clock: a count difference over the observer's
 /// time, never a rate anyone reports.
+///
+/// Relay 890 (6): a window with no new token is jitter, not a rate of 0.
+/// At a few tokens a second a 250 ms window often holds none, and a meter
+/// that read those as 0 flapped the light between two levels. So a
+/// measurement is taken only once the counter has moved and a whole window
+/// has passed; until then the last rate holds. The rate is 0 only when the
+/// counter has not moved for [`RATE_STALE_NS`] (activity lost) or before the
+/// first measurement.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RateMeter {
-    /// The counter and the instant of the last measurement.
+    /// The counter and the instant the current measurement started from.
     last: Option<(u64, u64)>,
     /// The instant the counter last moved.
     moved_ns: u64,
@@ -438,12 +449,16 @@ impl RateMeter {
             *self = Self::default();
             return self.observe(decoded, now_ns);
         }
-        if decoded > d0 {
-            self.moved_ns = now_ns;
+        if decoded == d0 {
+            if now_ns.saturating_sub(self.moved_ns) >= RATE_STALE_NS {
+                // Lost: 0, and the next measurement starts from now, so
+                // the idle time never dilutes the rate when tokens resume.
+                self.per_s = 0;
+                self.last = Some((decoded, now_ns));
+            }
+            return self.per_s;
         }
-        if now_ns.saturating_sub(self.moved_ns) >= RATE_STALE_NS {
-            self.per_s = 0;
-        }
+        self.moved_ns = now_ns;
         let dt = now_ns - t0;
         if dt >= RATE_WINDOW_NS {
             let per_s = (decoded - d0).saturating_mul(1_000_000_000) / dt;
@@ -458,19 +473,38 @@ impl RateMeter {
     }
 }
 
-/// How far the rate's target must move before the light follows it.
-pub const HOLD_STEP: u32 = 24;
+/// How long the light keeps a target before it follows a changed rate.
+/// Provisional: to be tuned against the Zenbook's measured rate (relay 890
+/// (8)). It replaces r1's level step (`HOLD_STEP`, 24), which could keep the
+/// light one rate step above waiting for good (relay 890 (6)).
+pub const HOLD_NS: u64 = 1_000_000_000;
 
-/// OT-127 I3b-1: the target the light steps toward, held against small
-/// changes of the measured rate. A rate that flaps by a token a second
-/// would otherwise move the level, and repaint the whole pool, every few
-/// frames while Arthur generates (`desktop_presence_rate_boot`'s first run:
-/// the busy emblem starved to 70 presents of 359 due). Going out (0) and
-/// coming on (from 0) follow at once; any other change follows only when it
-/// is at least [`HOLD_STEP`].
-pub fn hold_target(held: &mut u32, target: u32) -> u32 {
-    if target == 0 || *held == 0 || target.abs_diff(*held) >= HOLD_STEP {
-        *held = target;
+/// The light's held target ([`hold_target`]).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Hold {
+    pub target: u32,
+    /// When `target` was adopted.
+    pub since_ns: u64,
+}
+
+/// OT-127 I3b-1: the target the light steps toward, held against a rate
+/// that changes faster than a person can read. A level change repaints the
+/// whole pool, and a target that moved every few frames starved the busy
+/// emblem (`desktop_presence_rate_boot`'s first run: 70 presents of 359
+/// due). So a changed rate is followed at most once per [`HOLD_NS`].
+///
+/// Three changes follow at once, never held: going out (`target` 0), coming
+/// on (from 0), and lost activity (`per_s` 0, the meter's stale rule), so
+/// the light is never left above waiting once the measured rate is 0
+/// (relay 890 (6)).
+pub fn hold_target(held: &mut Hold, target: u32, per_s: u32, now_ns: u64) -> u32 {
+    let at_once = target == 0 || held.target == 0 || per_s == 0;
+    let due = now_ns.saturating_sub(held.since_ns) >= HOLD_NS;
+    if target != held.target && (at_once || due) {
+        *held = Hold {
+            target,
+            since_ns: now_ns,
+        };
     }
-    *held
+    held.target
 }

@@ -5582,7 +5582,7 @@ fn sys_generate_masked_impl(
     if context.iter().any(|&token| token > i32::MAX as u32) {
         return EINVAL;
     }
-        // OT-127 I3b-1 (relay 890 (3)): one masked step is a decode.
+    // OT-127 I3b-1 (relay 890 (3)): one masked step is a decode.
     #[cfg(feature = "inference-progress")]
     crate::ai::progress::phase(crate::ai::progress::DECODE);
     let logits = match on_inference_stack(Err(crate::errno::ECANCELED), || {

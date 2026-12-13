@@ -51,12 +51,13 @@ pub struct State {
     /// OT-127 I3b-1: his token rate, measured with the WM's clock.
     #[cfg(feature = "desktop-presence-rate")]
     meter: light::RateMeter,
-    /// The counter at the last read (for the log).
+    /// The last v2 read, for the log: `None` before one, `Some(Err)` for a
+    /// failed read. The boot test reads these (relay 890 (7)).
     #[cfg(feature = "desktop-presence-rate")]
-    decoded: u64,
-    /// The target the light steps toward, held against a flapping rate
-    /// (`presence::hold_target`).
-    held: u32,
+    read: Option<Result<libneo::ProcessSnapshotV2, i64>>,
+    /// The target the light steps toward, held against a rate that changes
+    /// faster than a person can read (`presence::hold_target`).
+    held: light::Hold,
     /// The last frame's instant, whether the level was still moving after
     /// it, and the longest gap between two frames of a moving level since
     /// the last rest (the boot test's frame-pace witness, CP-14).
@@ -82,6 +83,7 @@ impl Scene {
     pub(super) fn presence_watch(&mut self, arthur: Option<libneo::ProcessHandle>) {
         self.presence.arthur = arthur;
         self.presence.meter = light::RateMeter::default();
+        self.presence.read = None;
     }
 
     /// OT-127 I3b-1: Arthur's token rate now, read from the kernel's counter
@@ -90,19 +92,41 @@ impl Scene {
     #[cfg(feature = "desktop-presence-rate")]
     fn presence_rate(&mut self, working: bool, now: u64) -> u32 {
         let read = match (working, self.presence.arthur) {
-            (true, Some(h)) => libneo::sys_inspect_v2(h).ok(),
+            (true, Some(h)) => Some(libneo::sys_inspect_v2(h)),
             _ => None,
         };
+        if read.is_some() {
+            self.presence.read = read;
+        }
         match read {
-            Some(snap) => {
-                self.presence.decoded = snap.decoded;
-                self.presence.meter.observe(snap.decoded, now)
-            }
-            None => {
+            Some(Ok(snap)) => self.presence.meter.observe(snap.decoded, now),
+            _ => {
                 self.presence.meter = light::RateMeter::default();
                 0
             }
         }
+    }
+
+    /// OT-127 I3b-1 (relay 890 (7)): the last v2 read, for the frame line:
+    /// whether it succeeded, the counter and phase, whether the v2 tail
+    /// (`decoded`, `infer_phase` and the padding) was all zero, and whether
+    /// its v1 part equals a v1 read of the same process (`version` aside).
+    #[cfg(feature = "desktop-presence-rate")]
+    fn presence_read_witness(&self) -> Option<(bool, u64, u32, bool, bool)> {
+        let read = self.presence.read?;
+        let Ok(snap) = read else {
+            return Some((false, 0, 0, false, false));
+        };
+        let tail0 =
+            snap._align == 0 && snap.decoded == 0 && snap.infer_phase == 0 && snap._pad == 0;
+        let v1eq = self.presence.arthur.is_some_and(|h| {
+            libneo::sys_inspect(h).is_ok_and(|v1| {
+                let mut v2_part = snap.v1;
+                v2_part.version = v1.version;
+                snap.v1.version == 2 && v1.version == 1 && v2_part == v1
+            })
+        });
+        Some((true, snap.decoded, snap.infer_phase, tail0, v1eq))
     }
 
     /// This frame's inputs, from the WM's own state.
@@ -219,7 +243,12 @@ impl Scene {
         let per_s = self.presence_rate(inputs.working, now);
         #[cfg(not(feature = "desktop-presence-rate"))]
         let per_s = 0;
-        let goal = light::hold_target(&mut self.presence.held, light::wm_target(inputs, per_s));
+        let goal = light::hold_target(
+            &mut self.presence.held,
+            light::wm_target(inputs, per_s),
+            per_s,
+            now,
+        );
         let level = light::advance_to(&mut self.presence.light, inputs, goal);
         let bounds = if level == 0 { Rect::default() } else { laid };
         let damage = if level == before && bounds == self.presence.bounds {
@@ -276,11 +305,21 @@ impl Scene {
                 .s(b" lit_px=")
                 .n(self.presence_lit_px());
             #[cfg(feature = "desktop-presence-rate")]
-            let line = line
-                .s(b" decoded=")
-                .n(self.presence.decoded)
-                .s(b" per_s=")
-                .n(u64::from(per_s));
+            let line = match self.presence_read_witness() {
+                Some((ok, decoded, phase, tail0, v1eq)) => line
+                    .s(if ok { b" v2=ok" } else { b" v2=err" })
+                    .s(b" decoded=")
+                    .n(decoded)
+                    .s(b" phase=")
+                    .n(u64::from(phase))
+                    .s(b" tail0=")
+                    .n(u64::from(tail0))
+                    .s(b" v1eq=")
+                    .n(u64::from(v1eq))
+                    .s(b" per_s=")
+                    .n(u64::from(per_s)),
+                None => line.s(b" v2=none per_s=").n(u64::from(per_s)),
+            };
             // The pixel witness: one point of the room the light falls on,
             // its base and its lit value (the boot test reads the same point
             // of the mid-answer capture).
