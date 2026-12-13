@@ -1,14 +1,18 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: the block write guard — looking like our format is not permission to write (r4)
+# THINK: the block write guard — looking like our format is not permission to write (r5)
 
-**Date:** 2026-12-13. **Seat:** Q. **Status:** design only, **revision 4**. No guard code is changed on this branch.
+**Date:** 2026-12-13. **Seat:** Q. **Status:** design only, **revision 5**. No guard code is changed on this branch.
 **r1** (`ab8c9db84`) was failed by relay 900 (`Plans/RETURN-2026-12-13-write-guard-think-jarvis.md`) and **r2**
 (`352aca03d`) by relay 923 (`Plans/RETURN-2026-12-13-write-guard-r2-jarvis.md`); section 2 says what was wrong
 with each. r2's shape stands (relay 923 passed the filter's containment, the two-step arming, rules S, P and M,
 and the residue). r3 changed the witness and narrowed every claim to what the model demonstrates. **r3** (`20f445e3e`) was failed by
 relay 947 (`Plans/RETURN-2026-12-13-write-guard-r3-jarvis.md`) on one real hole and two boundaries; r4 closes
 them and gives every row of the witness's table an explicit answer to "which bytes here are neither hashed nor
-checked zero".
+checked zero". **r4** (`067338f89`) was read by relay 966 (`Plans/RETURN-2026-12-13-write-guard-r4-jarvis.md`):
+the copy-slot hole is closed and the mutation count reproduced (37 of 37); three smaller things stayed open, and
+r5 is those three: the pointer exception is put as the project lead's choice and not as established ownership,
+with a named test; the third reader's results are required by the test, not only that it ran; and the free-map
+claim is qualified for the legacy format. Section 11 is rewritten in plain words for the lead.
 **Why:** relay 892 (`Plans/RETURN-2026-12-13-write-guard-type2-jarvis.md`) failed the type-2 guard change and found
 that the guard on `main` can be armed by less evidence than it should need.
 **Rule this is under:** the guard keeps the kernel off a disk that is not ours (I-17). No guard change of any kind
@@ -62,7 +66,7 @@ primary. Relay 900's point is that none of that is evidence that a volume of our
 |---|---|---|
 | The mask hid whole "live" blocks | A file's hash covers only its length. A recognised signature just past the end of a one-byte file sat in a hidden block, under no hash | The witness vouches for a block only if **every byte of it is hashed or read as zero** (4.1). A signature past a file's end makes the volume unverified |
 | "What is left must look like an empty disk" read as "holds no one else's data" | The checks establish less than that | The claim is stated as exactly what is checked (4.3, and the box in section 3) |
-| Some tests refused for another reason than the one they named | The host verifier reads all three copy slots before any tree, so stale-tree tests with a missing copy never reached the tree; the copy count had no test of its own | Every test has a control that differs in one rule (section 5), with mutation controls (now 37, with their runner) |
+| Some tests refused for another reason than the one they named | The host verifier reads all three copy slots before any tree, so stale-tree tests with a missing copy never reached the tree; the copy count had no test of its own | Every test has a control that differs in one rule (section 5), with mutation controls (now 39, with their runner) |
 | The witness came from `neofs-mkfs verify` | It is not what a mount does: it accepts a reachable block marked free, and wants all three copies | The model has its own walk, from the format spec, that does what mount does and what 4.1 adds |
 | The list of what the model does not validate | Incomplete | Section 5, completed with the review's items |
 | Three survey details | The ZFS commit's date, libblkid's licence evidence, repart's scope | Section 9 |
@@ -77,6 +81,16 @@ primary. Relay 900's point is that none of that is evidence that a volume of our
 | The walk was looser than mount's parser | It accepted a superblock generation of zero and required a free map | The walk applies the kernel parser's field rules and accepts the legacy format with no map; each rule has a test (section 5) |
 | No independently authored fixture for the walk | (Added after he began: the hand-laid volume, checked by a third reader) | Section 5, first row |
 | The mutation runner was not in the range | He could not reproduce the count | `tools/block-guard-logic-tests/model-mutations.py`, 37 controls |
+
+**And what r4 left open** (relay 966):
+
+| r4 | Why it is not enough | r5 |
+|---|---|---|
+| A pointer slot in use was described as "exempt as a checked pointer" | Structural checks are a defensible reason to allow it; they cannot prove the bytes have no other meaning. That is a policy, and it was written as a fact | 4.1 and decision 7b state it as a choice with both costs. His 64 GiB case is a named test with controls (section 5) |
+| The test of the third reader required that it ran and printed `a.txt` | The reader exits 0 and still lists the file when a hash does not match, and it can pick a native BLAKE3 | The test forces the reader's own BLAKE3 and reads its report line by line; three corrupted volumes must fail that reading (section 5) |
+| "The free map's hash, and the free map agreeing with what the tree reaches" | The walk accepts the legacy format, which has no free map | The box in section 3 says "when the volume has one", and what holds without one |
+| Decision 4 said a GPT-looking block inside the set "is file content" | The set also holds metadata | Decision 4 uses 4.3's categories |
+| 4.1a: "no in-place patching of a tree" for mkfs's variants | One test variant patches a directory's data in place | The row says so; the padding conclusion is unchanged |
 
 ## 3. Two questions, three kinds of evidence
 
@@ -97,11 +111,15 @@ install and at first boot.
 > **What a NeoFS claim under these rules establishes, and nothing more.** (a) A sealed superblock of a known version is at
 > the region's start, with the rest of its block zero, and every other sealed copy names the same volume. (b)
 > One of those copies names a tree that verifies from the root: every inode's checksum, every directory's content
-> hash, the content hash of every file whose blocks the witness names (all files, in the model), the free map's
-> hash, and the free map agreeing with what the tree reaches; and every byte in the witnessed blocks that is not
-> under one of those hashes is zero, except pointer slots in use, which are checked block numbers (4.1). (c) Outside the tree's blocks, none of
-> the offsets the guard probes holds a partition table or a signature it recognises. It does **not** establish
-> that nobody else has data on the disk (section 6).
+> hash, the content hash of every file whose blocks the witness names (all files, in the model); **when the
+> volume has a free map**, the map's hash and its agreement with what the tree reaches (a volume in the legacy
+> format has no map: for it nothing is established about which blocks are free, only that no block the tree
+> reaches is reached twice or is a copy slot); and every byte in the witnessed blocks that is not under one of
+> those hashes is zero, **except pointer slots in use. Those are block numbers that pass structural checks; that
+> they mean nothing to anyone else is not established, and whether to accept them is decision 7b** (4.1). (c)
+> Outside the witnessed set (the tree's blocks, the map's, and the copy slots that verified), none of the offsets
+> the guard probes holds a partition table or a signature it recognises. It does **not** establish that nobody
+> else has data on the disk (section 6).
 
 Three consequences that shape the rules:
 
@@ -123,8 +141,8 @@ What a read-only mount hands the guard for a volume it has verified:
 
 - the 512 bytes of the superblock copy it selected (the newest sealed copy whose tree verifies);
 - the set of blocks its tree accounts for, **with this meaning: every byte of every block in the set is under a
-  hash the tree carries, or was read and is zero, or is a pointer slot in use.** The table answers, row by row,
-  which bytes are neither hashed nor checked zero.
+  hash the tree carries, or was read and is zero, or is a pointer slot in use (the one kind that is neither; a
+  choice, decision 7b).** The table answers, row by row, which bytes are neither hashed nor checked zero.
 
 | Block | Under a hash | Checked to be zero | Neither hashed nor checked zero |
 |---|---|---|---|
@@ -135,14 +153,35 @@ What a read-only mount hands the guard for a volume it has verified:
 | An inode's block | Bytes 0 to 223 under the inode's checksum, bytes 224 to 255 being the checksum; the root's 256 bytes also under the superblock's root hash | Bytes 256 to 4,095. (The inode's own reserved field, bytes 160 to 223, is under the checksum and must also be zero, as the kernel's parser requires) | **None** |
 | A file's data block | The bytes within the file's length, under the inode's content hash | The rest of the last block | **None** |
 | A directory's data block | All of its entries (64 bytes each; the length is exactly entries × 64), under the directory inode's content hash | The rest of the block | **None** |
-| A pointer block | — | The slots not in use | **The slots in use.** Each is a block number: checked to be inside the volume, not a copy slot, named by no one else, and to lead to a block whose content is under a hash. It is not itself hashed: two blocks holding the same data could be swapped without any hash changing. This is the one kind of byte in the set that is neither hashed nor zero, and it is exempt from the probes as a checked pointer, not as content. Consequence stated: on a large volume a valid block number can equal a signature's bytes (ZFS's magic `0c b1 ba 00` is block 12,235,020, valid on volumes over about 46 GiB); in a pointer slot in use at a probed offset that is a pointer, and is read as one |
+| A pointer block | — | The slots not in use | **The slots in use.** Each is a block number: checked to be inside the volume, not a copy slot, named by no one else, and to lead to a block whose content is under a hash. It is not itself hashed: two blocks holding the same data could be swapped without any hash changing. This is the one kind of byte in the set that is neither hashed nor zero. **Whether the probes should be blind to it is a choice, not a finding** (below, and decision 7b) |
 | A free-map block | All of it, under the superblock's free-map hash | — | **None** |
 
-Then the free map is checked against the tree: no reachable block is marked free, and nothing past the
-high-water mark is.
+Then the free map, when the volume has one, is checked against the tree: no reachable block is marked free, and
+nothing past the high-water mark is. The legacy format has no map; the walk accepts it, and then there is no
+such check to make.
+
+**The pointer exception is a policy, with a cost either way** (relay 966). The structural checks are a reason to
+accept a pointer slot in use. They are not proof that its eight bytes mean nothing to another system.
+
+- **Allow** (what the model does): a pointer block that passes the checks is in the witnessed set, so the probes
+  do not see it. On a volume over about 46 GiB a valid block number can spell a signature: block 12,235,020 is
+  `0c b1 ba 00`, the ZFS uberblock magic, and a pointer block at byte 0x20000 of the volume is where the guard
+  looks for it. The cost: if those bytes were in fact another system's, inside a volume of ours that otherwise
+  verifies in full around them, the guard would not notice.
+- **Refuse:** leave pointer slots visible to the probes. The cost: a healthy large volume can become read-only
+  because one of its own block numbers looks like a signature, with nothing wrong on the disk and nothing the
+  owner did. The chance grows with the volume's size and the number of probes.
+- **A third way, not in this change:** put pointer blocks under a hash in a later format version; then there is
+  nothing to except.
+
+The named test `model_pointer_exception_a_block_number_that_spells_a_signature` lays his 64 GiB case out by hand
+and shows both outcomes: armed with the pointer block witnessed, refused with it left visible, in a typed
+partition and on a whole disk (where `main` arms it too: a superblock at byte 0 is judged before any foreign
+signature is looked for). Its controls give no witness at all: a target outside the volume, a target that is a
+copy slot, a target owned twice, and bytes in a slot the file does not use.
 
 **"What is not hashed is zero" is a new rule about the format.** A volume that breaks it is not damaged; it is
-read-only under the guard until rewritten. Decision 7. Whether today's writers already obey it was audited
+read-only under the guard until rewritten. Decision 7a. Whether today's writers already obey it was audited
 (next).
 
 #### 4.1a The audit of every writer (read of `main`, 2026-12-13; nothing was run)
@@ -164,7 +203,7 @@ partial write, truncate and the seed expansion myself; the rest is a read-only s
 | Free map (commit, grow, GC) | `inode.rs:3552-3571`, `:716-755`, `:3342-3358` | Whole blocks from the in-memory map, which starts zero and is extended with zeros; bits at or past the volume's end are never set | Hashed whole |
 | **Superblock copies** | `inode.rs:3605-3628` → `cache.rs:341-416` `write_bytes_at` | **512 bytes merged into the block already on the device** (a read, then an overwrite of the span) | **Keeps whatever is there.** Nothing in the kernel ever zeroes bytes 512 to 4,095 of blocks 0, 256 and 16,384 |
 | mkfs | `tools/neofs-mkfs/src/format.rs:342-1113`, `:2150-2177` | A new all-zero sparse file; every inode, data, directory and pointer block from a zeroed block | **Zero** |
-| mkfs's image variants; xtask's image builders | `format.rs:2201-2479`; `tools/xtask/src/main.rs` | Rewrite superblocks over zero tails, or add blocks built the same way; no in-place patching of a tree | **Zero** |
+| mkfs's image variants; xtask's image builders | `format.rs:2201-2479`; `tools/xtask/src/main.rs` | Rewrite superblocks over zero tails, or add blocks built the same way. One test variant (the reserved-type one, `format.rs:2254-2286`) patches a directory's data in place; it keeps the block's zero padding (relay 966) | **Zero** |
 | The installer's seed | `installer.rs:682-702`; `install_bundle_logic.rs:297-310` `expand_into` | Fills the buffer with zeros, then copies the stored runs: every byte of the seed's span is written, holes included | **Zero** over the seed; beyond it, blocks join the tree only when allocated, and every allocation writes a whole block |
 
 **One finding against the zero rule: the three superblock copy blocks.** The kernel never makes their
@@ -200,7 +239,7 @@ and the free map against a walk of the whole inode tree. Added: every file's con
   witnessed set**. Its blocks are then visible to rule X like any unaccounted block. If a probe finds a signature
   in one, the filesystem hashes that one file (and checks its slack) and the block joins the set; if the
   signature is past the file's end, or the hash fails, the claim is removed. The model implements the first form
-  (it hashes everything); the build chooses, and section 5 lists the second form's tests as owed.
+  (it hashes everything); the choice is decision 7c, and section 5 lists the second form's tests as owed.
 
 ### 4.2 Rule V: a whole-disk NeoFS claim
 
@@ -233,8 +272,9 @@ md places of rule 4.6. The answer must be "no table, nothing recognised". Otherw
 - md 1.2 at 4096, ISO 9660 at 32,769, btrfs at 0x10040, ZFS at 0x20000, md at the end: outside the set →
   removed (T-F, I-F).
 - **Inside the set, a match is our own verified bytes**: a file's content within its hashed length; or metadata
-  under its own hash (an inode, a directory, the free map, a sealed copy); or a pointer slot in use (4.1's one
-  named exception). It is never an unchecked byte: a signature past a file's end is not zero, so the walk
+  under its own hash (an inode, a directory, the free map, a sealed copy); or, if decision 7b allows it, a
+  pointer slot in use (4.1's one named exception, which is checked for structure and is not proof). It is never
+  an unchecked byte: a signature past a file's end is not zero, so the walk
   produces no witness; and a copy slot that is not a sealed copy or all zero is not in the set at all.
 - The sector-0 mimic (a checksum ending `55 aa`) is not read as an MBR, because sector 0 is blanked only when
   rule V has found a valid primary there.
@@ -318,16 +358,17 @@ test crate** (`tools/block-guard-logic-tests/src/guard_model.rs`):
   of a byte layout;
 - volumes are real `neofs-mkfs` images; files that are moved or resized are re-sealed as the format says.
 
-Twenty-one tests, all passing. Each test of the model's rules asserts `main`'s result on the refused disk as well
+Twenty-two tests, all passing. Each test of the model's rules asserts `main`'s result on the refused disk as well
 as the model's, and checks that every claim the model keeps is one of `main`'s. Each rule has a control that
 differs from its refused case in that rule alone; the two rows without one say why. The walk's own tests assert
 the walk.
 
 | Rule or case | Refused disk | Control (arms) | Test |
 |---|---|---|---|
-| **The walk's own byte fixture** | A 64-block volume laid out by hand in the test from the format spec, by neither the walk nor mkfs (superblock, free map, root directory of one entry, one five-byte file); then eleven single bytes displaced in turn, each refused | The walk accepts it and accounts for exactly its six blocks; `tools/neofs-inspect.py --verify`, a third reader with its own pure-Python BLAKE3, accepts the same bytes | `model_the_walk_reads_a_hand_laid_volume` |
+| **The walk's own byte fixture** | A 64-block volume laid out by hand in the test from the format spec, by neither the walk nor mkfs (superblock, free map, root directory of one entry, one five-byte file); then eleven single bytes displaced in turn, each refused | The walk accepts it and accounts for exactly its six blocks. `tools/neofs-inspect.py --verify`, a third reader, verifies the same bytes, **and the test requires its results, not that it ran** (relay 966): it is run with `python3 -S` so it hashes with its own pure-Python BLAKE3, and its report must say so, show the sealed copy, `free_map = MATCHES`, `root_inode_hash = MATCHES` and `inode ok; CONTENT OK` for the file, with nothing reporting a mismatch, an error or a skip. The reader exits 0 on a mismatch, so three volumes with one byte changed and every hash left alone (in the file, the free map, the root inode) must each fail that reading, and do | `model_the_walk_reads_a_hand_laid_volume` |
 | **The walk keeps the kernel parser's field rules** (relay 947, item 8) | Each field, with every hash above it redone so the field's rule is what refuses: superblock generation zero (his layout), a reserved flag byte, an inode size other than 256, a root block of zero or past the end, a high-water mark past the end; an inode's type version, flags, reserved field, generation zero; a directory entry's reserved bytes, bytes after its name's end, a name with no end; the zero-root forgery on an otherwise whole volume. `main` arms each superblock case | The same re-sealing with no edit; **the legacy format with no free map verifies**, with no map block in the set | `model_the_walk_keeps_the_kernel_parsers_field_rules` |
 | **Copy slots** (relay 947, items 3 and 4) | His layout: a volume of 16,386 blocks, valid copies at 0 and 1 MiB, an md 1.0 magic in the 64 MiB slot, which is also md's place at the end of that disk | The same volume with its third copy; the same with other bytes in the slot that are no signature; on the 128 MiB volume a damaged or trailed copy is not in the set and the volume still arms | `model_an_unverified_copy_slot_is_not_witnessed` |
+| **The pointer exception** (relay 966; decision 7b) | A 64 GiB volume laid out by hand: a nine-block file whose pointer block is at byte 0x20000 and whose first slot is block 12,235,020 (`0c b1 ba 00`). Refused when the pointer block is left out of the witness (the probe reads the magic). No witness at all for: a target outside the volume, a target that is a copy slot, a target owned twice, bytes in an unused slot (`main` arms each) | The same volume with the pointer block witnessed: armed, in a typed partition and on a whole disk. **This records what the proposal does. Whether it should is the lead's choice** | `model_pointer_exception_a_block_number_that_spells_a_signature` |
 | The walk agrees with mkfs | — | A fresh volume: verified, exactly mkfs's blocks | `model_the_walk_reads_a_real_mkfs_volume` |
 | The walk's refusals (each a volume that otherwise verifies) | The reachable root marked free with the map's hash updated in all copies (relay 923, item 8); a free bit past the high-water mark; a changed content byte; a non-zero byte in an inode block's padding; a file whose data pointer names a copy slot, and a file made of an unwitnessed slot's own bytes; an inode field changed without re-sealing; a re-sealed root the superblock's hash does not name; a free-map bit changed without the hash | The last case with the hash updated; the newest copy's tree gone and an older copy's whole: the older is taken | `model_the_walk_refuses_what_a_mount_must` |
 | A live volume | The same disk with no witness (a candidate only) | The volume: the same claim as `main` | `model_a_live_volume_arms_exactly_as_main_does` |
@@ -351,13 +392,16 @@ The slack test also shows why the zero rule is in the walk and not in the mask: 
 slack block anyway, the model arms. The model is only as good as its witness.
 
 **Mutation controls, with their runner in the tree.** `tools/block-guard-logic-tests/model-mutations.py` applies
-37 one-line changes in turn (13 to the model's rules, 13 to the walk's hashes, zero rule and structure, 11 to the
-field rules), runs the model's tests after each and restores the file. All 37 are caught. History, so the count
-is not taken on trust: r3 reported 23, of which 5 survived until each got a test; r4's additions first ran as 39,
+39 one-line changes in turn (13 to the model's rules, 13 to the walk's hashes, zero rule and structure, 11 to the
+field rules, 2 to the pointer rules: an unused slot may hold bytes, a block may have two owners), runs the
+model's tests after each and restores the file. Relay 966 ran r4's 37 unchanged: 37 caught. On r5's 39 the first full run caught 38: "a block may have two owners" survived, because the new test's two-owner control was being refused by the content hash and not by the ownership rule. The control was rebuilt so that every hash is right for a block named twice, and that mutation is then caught (run by hand). A second full run, on the corrected model, was still going when this revision was committed; its count is in the commit that follows this one. History, so the
+count is not taken on trust: r3 reported 23, of which 5 survived until each got a test; r4's additions first ran as 39,
 of which 2 survived until each got a test (the root hash, whose old test had become a generation-zero case; and
 "a copy slot may be a tree block", which needed a file made of a slot's own bytes), and 2 were found to change no
 verdict and are listed in the runner as equivalent with the reason (a root block of zero, or past the end, is
-refused anyway when it is taken or read).
+refused anyway when it is taken or read). r5 lists a third: dropping the range check where a block is accounted
+for changes nothing, because a block past the end is refused when it is read. As relay 966 says, a caught
+mutation shows that mutation is detected, not that every parser path or policy has a test of its own.
 
 **What the model does not validate.** It is a model of the decision, not of the kernel:
 
@@ -376,9 +420,12 @@ refused anyway when it is taken or read).
   the root (`hello.txt` and a model file, `mount.rs`'s `validate_children`), so a volume without them gets a
   witness here and would not mount. The lazy form of 4.1 is not modelled.
 - **The walk's fixture** is laid out in the test and its hashes are computed with the same BLAKE3 crate the walk
-  uses; the independence is the third reader's own BLAKE3 agreeing on the same bytes.
-- **Signatures and spans:** a signature that straddles a file's end, or sits in a pointer block's unused slots,
-  is covered by the zero rule in principle and by no test of its own; changed contents of a nested or model file
+  uses; the independence is the third reader's own BLAKE3 agreeing on the same bytes, which the test now
+  requires from the reader's report. The report does not itself print a verdict on the root inode's checksum or
+  the directory's content hash; relay 966 compared all seven digests by hand with that Python implementation
+  and they matched. The large-volume fixture has no third reader.
+- **Signatures and spans:** a signature that straddles a file's end is covered by the zero rule in principle and
+  by no test of its own (bytes in a pointer block's unused slot now have one); changed contents of a nested or model file
   are covered only by the content-hash test on one root file.
 - **Geometry and errors:** 512-byte sectors only; no read errors at any read; no truncated or single-slot
   regions; no volume smaller than its region except the 128 MiB volume on larger disks; exact partition and
@@ -401,6 +448,9 @@ Stated plainly, so it is decided and not discovered:
    leftover; it is their disk and their choice.
 3. **Formats the probes do not list.** The list is finite. Rule X makes an unknown format in free space the same
    case as 1.
+4. **If decision 7b allows it: another system's bytes that are also a valid pointer of ours.** A pointer block
+   that passes every structural check is not looked at by the probes. For that to hide someone else's data, the
+   rest of our volume must verify around it.
 
 Where it is handled:
 
@@ -503,34 +553,94 @@ accounted blocks, removes the claim; and what the probes cannot see is section 6
   the candidate state under the installer's claim; the persistence read-write decision; every scenario of
   section 8.
 
-## 11. Decisions wanted
+## 11. Decisions for the project lead
 
-Each has a recommendation. 1 and 2 answer relay 900's item 9.
+Written to be read without the rest of this note. **The write guard** is the part of the system that decides
+which disks LogansOS may write to. Today a disk can talk it into writing with a few bytes that look like our
+format. These seven decisions say what it must see instead. Nothing here is adopted until you say so, and no
+guard code exists on this branch. Each has the options, what each costs, and my recommendation.
 
-1. **No repair path in the guard** (replaces r1's decision 3). A damaged primary is read-only. Repair is an
-   explicit tool the owner runs against a named device, under the installer's kind of claim, after read-only
-   validation and the same conflict checks. *Recommended.* Cost: `corrupt-primary` volumes stop self-healing.
-2. **Probes always, judged against the witness** (replaces r1's decision 1). No reserved blocks. *Recommended.*
-   Cost: arming waits for the read-only mount, and decision 7.
-3. **Copies:** at least two, every sealed copy agreeing, a conflict arms nothing. *Recommended*, as a redundancy
-   rule, not as ownership evidence.
-4. **An invalid GPT header in space we do not account for** is refused; inside an accounted block it is file
-   content. *Recommended.*
-5. **A first-boot confirmation** before a whole-disk volume this installation has not seen is armed, and the
-   boot configuration naming the installed partition by GUID. *Recommended as a follow-up rung*: it is where the
-   residue of section 6 is closed, and it is installer and boot work, not guard work. Until then the residue
-   stands as stated.
-6. **Scratch outside test images.** The scratch marker has no structure to verify. *Recommended:* keep it as
-   ruled in 4.4 for now, and ask whether a product image should honour it at all; I did not establish which
-   product paths rely on it.
+**1. A damaged volume is not repaired automatically.**
+If the main copy of a volume's header is damaged, the volume can still be read, but the system will not write
+to it. Repair becomes a separate tool that you run on purpose, on a disk you name.
+- *Option A (recommended): read-only until you repair it.* Cost: a volume with a damaged header no longer fixes
+  itself; you run the repair.
+- *Option B: let the system repair it when the backup copies look right.* Cost: the system writes to a disk on
+  the strength of leftover bytes, which is the weakness this change exists to close.
 
-7. **"What is not hashed is zero" as a rule of the format (with pointer slots in use as its one named
-   exception), and every file hashed before a volume is written**
-   (4.1). *Recommended:* adopt the zero rule (it is what closes relay 923's slack case). The audit in 4.1a found
-   every writer already obeys it except one: the superblock copies' blocks are preserved, not zeroed, and are
-   zero today only because mkfs and the installer make them so. The rule does not rely on that (4.1a): a
-   copy block's remainder is checked, never assumed. Take the lazy form of hashing (a file is hashed when a probe hits it) unless the full
-   read at boot is acceptable. The zero rule is a new statement about the format, so it is decided, not assumed.
+**2. Always look for someone else's data, and excuse only what we have verified as ours.**
+Before writing, the system looks over the disk for signs of another system: a partition table, another
+filesystem. It disregards such a sign only where it has checked, byte by byte, that those bytes belong to our own
+files or bookkeeping.
+- *Option A (recommended): as described.* Cost: a volume becomes writable a moment later than today, after it has
+  been opened read-only and checked; and it needs decision 7.
+- *Option B: reserve areas of the disk that we never use, and look only there.* Cost: a change to our disk
+  format, and a stored disk image could still collide with the rest.
+
+**3. Two matching header copies.**
+A volume keeps up to three copies of its header. At least two must be intact and agree. If two intact copies
+disagree, nothing is written. (This protects against damage. It is not proof the disk is ours.)
+- *Option A (recommended): two that agree.* Cost: a volume that has lost two of its three copies is read-only
+  until repaired.
+- *Option B: one is enough, as today.* Cost: one stray sector can pass for a volume.
+- *Option C: all three.* Cost: one damaged copy stops all writing.
+
+**4. A damaged partition table still counts as someone's.**
+If the remains of a partition table, even a broken one, sit in space our volume does not account for, we do not
+write. The same bytes inside something of ours that we have verified (a stored file, for instance) are just our
+data.
+- *Option A (recommended): refuse.* Cost: a disk that had a partition table before our volume was put on it
+  needs the old table removed on purpose when the disk is prepared.
+- *Option B: ignore a table that does not validate.* Cost: we could write over a disk whose table was only
+  damaged.
+
+**5. Ask once before using a volume this computer has never seen.**
+No check of a disk by itself can tell a current LogansOS volume from an old one that someone has since reused,
+if the new owner wrote only where we do not look. The answer is to ask the owner the first time ("use this
+disk?"), and to have an installed system look only at the partition its installer made.
+- *Option A (recommended): build it as the next step after this change.* Cost: until then the gap stays, as
+  section 6 states it. Today nothing of ours is on any disk you own, so nothing is exposed.
+- *Option B: build it into this change.* Cost: a larger change, and the fix above waits for it.
+- *Option C: never.* Cost: the gap is permanent.
+
+**6. The "scratch disk" label in shipped images.**
+Test images mark a disk as scratch with a one-sector label. There is nothing behind the label to verify. The
+proposal honours it only when nothing else on the disk looks like a volume, ours or anyone's.
+- *Option A (recommended): keep it under that rule for now, and decide separately whether a shipped image should
+  honour it at all.* Cost: one question left open.
+- *Option B: remove it from shipped images now.* Cost: I have not established which shipped paths rely on it, so
+  something could break.
+
+**7. What "verified as ours" means. Three linked choices.**
+
+*7a. Unused room must be zero.* Where a block of ours has room left after its real contents, that room must be
+zero. A volume that breaks this is read-only until it is rewritten.
+- *Adopt (recommended).* Cost: a new rule about our format. I read every writer we have and each already follows
+  it (a reading, not yet a test), except the leftover room beside the header copies, which the guard checks for
+  itself instead of trusting. Without the rule, a hole found in review stays open: someone else's data hidden
+  just past the end of a small file.
+- *Do not adopt.* Cost: that hole.
+
+*7b. Block numbers in a large file's index.* A large file keeps a list of the block numbers that hold its data.
+No checksum covers that list. We check each number instead: it must point inside the volume, at a block used
+once, whose data matches the file's checksum. On a large disk (over about 46 GiB) such a number can happen to
+read like another system's signature; the worked example is block 12,235,020, which reads like the start of a
+ZFS label.
+- *Option A (recommended for this change): accept a number that passes those checks.* Cost: if bytes that pass
+  as our list were in fact another system's, in the middle of a volume of ours that verifies in full around
+  them, we would not notice. That is a narrow case, and it is not proof.
+- *Option B: do not accept; let the look-for-others check see these bytes.* Cost: a healthy large volume can
+  become read-only because one of its own block numbers looks like a signature. Nothing is wrong with the disk
+  and nothing the owner did caused it; it gets more likely as disks get larger.
+- *Option C (my recommendation for later, not this change): put the list under a checksum in a future version of
+  the format.* Then nothing needs excusing. Cost: a format change and a way to bring old volumes forward.
+- A test shows A and B side by side on a 64 GiB volume.
+
+*7c. Check every file before the first write, or only when it matters.*
+- *Option A (recommended): check a file's contents only when the look-for-others check finds something inside
+  it.* Cost: more parts, and tests still owed.
+- *Option B: read and check every file at every start before any write.* Cost: every start reads the whole used
+  volume, including a multi-gigabyte model.
 
 ## 12. Build order, once approved
 
