@@ -1,0 +1,101 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# OT-126: the HD Audio service can re-arm before the handler's mask lands
+
+Found while building the deterministic codec-identity check (relay 903; recorded in CP-124). A product defect on
+the audio path, so it gets its own branch, review and PR. This note proposes the smallest fix, its test and its cost.
+Nothing is built yet.
+
+## The defect
+The handler (`hda::handle_interrupt`) counts itself first, then masks:
+1. `IRQS.fetch_add(1)` (entry);
+2. read INTSTS;
+3. `INTCTL = 0` (the mask), then `MASKS.fetch_add(1)`;
+4. acknowledge the stream and RIRB status bits, then add to `PENDING`.
+
+The service (`service_pass`, on another CPU) re-arms on `IRQS`:
+- `delta = IRQS - seen_irqs`;
+- drain;
+- `gate.observe(delta, progress)` returns `Rearm` for any `delta > 0` until the storm limit;
+- on `Rearm`, `INTCTL = intctl` (enable).
+
+The interleaving:
+| CPU A (handler) | CPU B (service) |
+|---|---|
+| `IRQS += 1` | |
+| | reads `IRQS` (delta 1), drains, `Rearm`: `INTCTL = enabled` |
+| `INTCTL = 0` | |
+
+The controller ends masked, and the interrupt that caused it is already counted. The next pass sees `delta = 0` and
+returns `Idle`, so it never re-arms. Interrupts stay off until something else enables INTCTL (a stream START, through
+`hw_start`).
+
+The driver keeps working, because the service polls every tick (it drains the RIRB and reads stream positions
+whether or not an interrupt came). The cost of the defect is:
+- interrupt-driven latency is lost (verb responses and period completions wait for the next tick);
+- the storm gate sees no interrupts, so it measures nothing.
+
+On a controller whose streams all stop, it can stay masked for good.
+
+## The smallest fix: re-arm on a count published after the mask
+1. The service's delta reads `MASKS` instead of `IRQS`: a count the handler bumps only after its mask write.
+2. Before bumping it, the handler reads INTCTL back once. The read is non-posted: it can't complete until the mask
+   write has reached the controller, so a service that sees the new `MASKS` can't have its enable overtaken by a
+   mask still in flight. Without it, a posted mask write from CPU A could still be on its way when CPU B's enable
+   is issued.
+3. `MASKS.fetch_add` uses Release and the service's load uses Acquire. On x86 these compile to the same `lock add`
+   and plain load; they state the order intended.
+
+What doesn't change:
+- `IRQS` keeps counting entries (diagnostics, the storm cell's "pending bounded" check);
+- the gate's arithmetic, `PENDING`, and the order of the handler's mask and acknowledgements;
+- the handler still takes no lock.
+
+An entry that finds `MMIO == 0` (after stop) returns before masking, so it adds no `MASKS`: the service never re-arms
+for it, which is right (nothing to re-arm).
+
+**Why not the other options:**
+- **Move `IRQS += 1` after the mask.** Same idea, but `IRQS` would no longer count entries that return early, which
+  the stop path's diagnostics use. Two counters with one meaning each is clearer.
+- **Make the service re-arm whenever INTCTL reads 0.** That re-arms after a deliberate stop or quarantine mask and
+  turns a masked controller into a storm source. It needs the state check the gate already does, so it's a bigger
+  change.
+- **Take a lock in the handler.** I-14(a) forbids it, and the handler's whole design is lock-free.
+
+## Its test
+**A neo-test seam forces the interleaving.** With `neo-test-audio-hda-rearm-race`, the handler, after its entry
+count and before its mask, waits (bounded, IF=0, test kernels only) for the service to finish one pass that saw it.
+That is the bad order, made certain rather than lucky.
+
+**The cell, `audio_hda_rearm_race`.**
+- It boots the codec-identity path, sends 4 verbs with the seam armed, and after each requires:
+  - the controller re-armed within a bounded number of ticks (`intctl_now == intctl_enabled`);
+  - `MASKS` and the service's count advanced together.
+- It passes only if the service re-arms after every forced interleaving.
+
+**Control.** The same cell built against today's `IRQS` delta (a second feature that keeps the old source) must fail
+with `reason=audio_hda_left_masked`. That shows the seam really produces the race and that the fix is what closes it.
+
+**Existing cells:** codec_identity, its control, storm (whose fruitless-interrupt count must still quarantine),
+recovery, playback, the bring-up and capture cells.
+
+**Host:** the gate's logic is unchanged (`hda_logic::observe` takes a delta either way). A host model like
+`window_model.rs` can walk the handler's and service's steps for both delta sources. With `IRQS` an interleaving
+leaves the controller masked with nothing pending; with `MASKS` none does.
+
+## What it costs
+- **Product handler:** one extra uncached MMIO read per interrupt (the INTCTL read-back), about a microsecond on
+  QEMU, under 1 µs on PCIe silicon. The handler already does one INTSTS read and up to 31 status reads, so this is
+  one more of the same kind.
+- **Product service:** none (it loads a different atomic).
+- **Code:** about ten lines in `hda.rs` (the read, the counter switch, two orderings), a feature and a seam, one cell
+  and its control, and a host model.
+- **Risk:** the re-arm waits for the handler to finish its mask instead of racing it, a shorter window than before;
+  no new wait.
+- **Gate:** kernel-touching, not the SMP core (one driver's own handler and service). Quick tier per PR, and the
+  full tier in its landing batch.
+
+## Order
+It branches from #231's head and lands after the audio stack. It isn't part of #231 (PM, 2026-12-13). The
+codec-identity check's window protocol (CP-124) stays test-only and is independent of this fix. With the fix, the
+read-back the check takes in the handler becomes the product's own flush read in effect, but the check keeps its
+own copy so it still tests the mask on its own.
