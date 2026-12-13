@@ -161,7 +161,7 @@ only as "every byte is in place, or not". The second test shows that directly: w
 replaced by a stale one, and nothing else changed, the copy is refused as torn. It does this for every body block
 of every record in the history and of the largest record there can be.
 
-**Not covered. Each is an obligation on the store, rung 2b.1a:**
+**Not covered. Each is an obligation on the store, rung 2b.1a** (seven; the last two were added after relay 824)**:**
 1. **The real writer's block order.** The model cuts `Record::encode`'s bytes; no storage writer is exercised.
    The store's writer must be run through the same cut model, with the blocks in the order it writes them.
 2. **A block that is itself half written.** The model takes a 512-byte block as atomic. On the copy being
@@ -172,6 +172,15 @@ of every record in the history and of the largest record there can be.
 5. **Selection by someone who can write the store's bytes.** Copying the older record over the newer, or
    resealing it with a higher generation, makes `select` take it. That is the plan's stated limit for whoever has
    the disk (4.6); the format does not prevent it.
+6. **The store's own commit, with the filesystem's metadata** (relay 824, item 4). The model cuts only the two
+   record regions. A real store also has an object mapping, a size, and shared filesystem metadata and
+   superblocks. The case the model cannot reach: power is cut after the inactive copy's data is written and
+   before its mapping or the filesystem's commit is durable. The store's test must recover the real store from
+   that cut and find the previously current record still reachable, by the real mount, the real read, and this
+   module's decode and `select`.
+7. **A first install has no old record.** Before the first durable record both copies can be unreadable. "The
+   old record or the new one" is a guarantee about a write that follows a record; the store's test must not
+   claim it for the first write, whose rule is the install order (plan 4.5).
 
 ## 6. Prior art on rollback counters
 
