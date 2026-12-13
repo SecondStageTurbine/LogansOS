@@ -115,6 +115,7 @@ impl Scratch {
             .env("BOX", &self.root)
             .env("WORKERS", self.root.join("workers"))
             .env("RELAY_RUNNER_LIB", "1")
+            .env("REPO", self.root.join("workers/relay-runner-repo"))
             .env("TMPDIR", self.root.join("tmp"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("HOME", &self.root);
@@ -412,9 +413,9 @@ fn the_free_space_floor() {
     // not spend a try; and it cleans before it releases the coder's lock.
     let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
     let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("`{needle}`"));
-    let floor = at("  if low_on_space; then\n    sleep \"$INTERVAL\"; continue");
+    let floor = at("  if low_on_space; then\n    status_push; sleep \"$INTERVAL\"; continue");
     assert!(floor < at("if git -C \"$REPO\" fetch -q origin main"));
-    assert!(floor < at("echo $((tries + 1)) > \"$STATE/tries-$id\""));
+    assert!(floor < at("      begin_relay \"$id\""));
     assert!(
         at("      clean_after_relay \"$coder\" \"$id\"") < at("      rmdir \"$lock\" 2>/dev/null")
     );
@@ -641,5 +642,286 @@ fn both_switches_off_is_the_old_behaviour() {
         "{log}"
     );
     assert_eq!(log.lines().count(), 1, "{log}");
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+// ── The status branch, and a relay's own bookkeeping ─────────────────────────
+
+impl Scratch {
+    /// The runner's own clone of the remote, as `$REPO`, with `origin/main`.
+    fn with_runner_repo(self) -> Scratch {
+        git(
+            &self.root.join("workers"),
+            &["clone", "-q", "../remote.git", "relay-runner-repo"],
+        );
+        self
+    }
+
+    /// A fresh clone of the remote's status branch: (path of file, content).
+    fn status_branch(&self) -> Vec<(String, String)> {
+        let dir = self.root.join("read-status");
+        let _ = fs::remove_dir_all(&dir);
+        let out = Command::new("git")
+            .args([
+                "clone",
+                "-q",
+                "--branch",
+                "runner/status",
+                "remote.git",
+                "read-status",
+            ])
+            .current_dir(&self.root)
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let mut files = Vec::new();
+        for sub in ["relays", "runners"] {
+            if let Ok(entries) = fs::read_dir(dir.join(sub)) {
+                for e in entries.flatten() {
+                    files.push((
+                        format!("{sub}/{}", e.file_name().to_string_lossy()),
+                        fs::read_to_string(e.path()).unwrap(),
+                    ));
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    fn state(&self, name: &str) -> Option<String> {
+        fs::read_to_string(self.root.join("workers/.relay-runner").join(name))
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+}
+
+/// A marker line: the relay, a state, a count, a class from the fixed list
+/// and a time to the minute. Nothing else can be in it.
+fn is_marker(line: &str) -> bool {
+    let f: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
+    f.len() == 5
+        && f[0].chars().all(|c| c.is_ascii_digit())
+        && ["gave-up", "done", "running"].contains(&f[1])
+        && f[2].chars().all(|c| c.is_ascii_digit())
+        && [
+            "-",
+            "exit-nonzero",
+            "empty-reply",
+            "no-commit-in-reply",
+            "return-not-on-origin",
+            "interrupted",
+            "no-folder",
+            "unverified-done",
+            "unknown",
+        ]
+        .contains(&f[3])
+        && f[4].len() == 17
+        && f[4].ends_with('Z')
+}
+
+/// A give-up becomes a marker on `runner/status`: one file per relay, of the
+/// fixed shape, in a commit with a fixed author and message. Nothing about
+/// the machine, and nothing a CLI printed, is on the branch.
+#[cfg(unix)]
+#[test]
+fn a_give_up_is_pushed_to_the_status_branch() {
+    let b = Scratch::new("status", &["chad"]).with_runner_repo();
+    let (code, log) = b.sh(
+        &[("ONLY", "deepseek")],
+        "status_probe; [ \"$STATUS_PUSH\" = 1 ] || exit 3\n\
+         echo 3 > \"$STATE/tries-800\"; echo exit-nonzero > \"$STATE/relay-800.class\"\n\
+         given_up 800 || exit 4\n\
+         given_up 800 || exit 4\n\
+         given_up 801 && exit 5\n\
+         status_mark 802 running 0 -\n\
+         status_mark 803 gave-up 1 \"$HOME/secret path\"\n\
+         status_mark 804 gave-up 1 'exit-nonzero\tand more'\n\
+         status_push; status_push",
+    );
+    assert_eq!(code, 0, "{log}");
+    let files = b.status_branch();
+    let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        ["relays/800", "relays/802", "runners/deepseek"],
+        "{log}"
+    );
+    assert!(
+        files[0].1.starts_with("800\tgave-up\t3\texit-nonzero\t20"),
+        "{:?}",
+        files[0]
+    );
+    assert!(
+        files[..2].iter().all(|(_, line)| is_marker(line)),
+        "{files:?}"
+    );
+    // The give-up is logged once, and a marker of another shape is refused.
+    assert_eq!(
+        log.matches("relay 800: given up after 3 tries").count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(log.matches("refused a marker").count(), 2, "{log}");
+    // The queue is empty once pushed.
+    assert_eq!(
+        fs::read_dir(b.root.join("workers/.relay-runner/status-queue"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // The commits: fixed author, committer and message; no code from main.
+    let commits = git(
+        &b.root.join("read-status"),
+        &["log", "--format=%an <%ae>|%cn <%ce>|%s"],
+    );
+    for line in commits.lines() {
+        let f: Vec<&str> = line.split('|').collect();
+        assert_eq!(f[0], "relay-runner <runner@invalid>", "{commits}");
+        assert_eq!(f[1], "relay-runner <runner@invalid>", "{commits}");
+        assert!(
+            [
+                "relay 800: gave-up",
+                "relay 802: running",
+                "runner deepseek: alive"
+            ]
+            .contains(&f[2]),
+            "{commits}"
+        );
+    }
+    let tree = git(
+        &b.root.join("read-status"),
+        &["ls-tree", "-r", "--name-only", "HEAD"],
+    );
+    assert_eq!(tree, "relays/800\nrelays/802\nrunners/deepseek");
+    let all = files.iter().map(|(_, c)| c.as_str()).collect::<String>() + &commits;
+    for leak in [
+        "/tmp",
+        "relay-runner-status",
+        "workers",
+        "seat@invalid",
+        "secret",
+    ] {
+        assert!(
+            !all.contains(leak),
+            "`{leak}` is on the status branch: {all}"
+        );
+    }
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+/// Two runners (one per engine) push to the same branch: the second finds
+/// the branch moved, fetches and replays. And a later state of a relay
+/// replaces its file.
+#[cfg(unix)]
+#[test]
+fn two_runners_share_the_status_branch() {
+    let b = Scratch::new("status-two", &["chad"]).with_runner_repo();
+    let (code, log) = b.sh(
+        &[("ONLY", "codex")],
+        "status_probe; status_mark 10 running 0 -; status_push",
+    );
+    assert_eq!(code, 0, "{log}");
+    // The other runner has its own state folder and its own checkout.
+    let other = b.root.join("other-workers");
+    fs::create_dir_all(&other).unwrap();
+    git(
+        &other,
+        &["clone", "-q", "../remote.git", "relay-runner-repo"],
+    );
+    let (code, log) = b.sh(
+        &[("ONLY", "deepseek"), ("WORKERS", other.to_str().unwrap())],
+        "status_probe; status_mark 11 gave-up 3 exit-nonzero; status_push",
+    );
+    assert_eq!(code, 0, "{log}");
+    // The first runner again, behind by one commit: it replays, not forces.
+    let (code, log) = b.sh(
+        &[("ONLY", "codex")],
+        "status_probe; status_mark 10 done 0 -; status_push",
+    );
+    assert_eq!(code, 0, "{log}");
+    let files = b.status_branch();
+    let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "relays/10",
+            "relays/11",
+            "runners/codex",
+            "runners/deepseek"
+        ],
+        "{log}"
+    );
+    assert!(files[0].1.starts_with("10\tdone\t0\t-\t"), "{files:?}");
+    assert!(
+        files[1].1.starts_with("11\tgave-up\t3\texit-nonzero\t"),
+        "{files:?}"
+    );
+    let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
+    assert!(!script.contains("push -f") && !script.contains("push --force"));
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+/// The runner finds out at start whether it can push. If it can't, it logs
+/// once, pushes nothing, keeps the markers queued, and relays run as before.
+/// RUNNER_STATUS=0 writes no markers at all.
+#[cfg(unix)]
+#[test]
+fn a_runner_that_cannot_push_carries_on() {
+    let b = Scratch::new("status-nopush", &["chad"]).with_runner_repo();
+    let repo = b.root.join("workers/relay-runner-repo");
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "/nonexistent/remote.git",
+        ],
+    );
+    let (code, log) = b.sh(
+        &[],
+        "status_probe; [ \"$STATUS_PUSH\" = 0 ] || exit 3\n\
+         echo 3 > \"$STATE/tries-7\"; given_up 7 || exit 4\n\
+         status_push; status_push",
+    );
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(log.matches("a dry-run push failed").count(), 1, "{log}");
+    assert!(b.status_branch().is_empty());
+    let queued = b.state("status-queue/7").expect("the marker stays queued");
+    assert!(
+        is_marker(&queued) && queued.starts_with("7\tgave-up\t3\tunknown\t"),
+        "{queued}"
+    );
+
+    // Once the runner can push (a restart probes again), the queue drains.
+    git(
+        &repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            b.root.join("remote.git").to_str().unwrap(),
+        ],
+    );
+    let (code, log) = b.sh(&[], "status_probe; status_push");
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(b.status_branch()[0].0, "relays/7");
+
+    let (code, _) = b.sh(
+        &[("RUNNER_STATUS", "0")],
+        "status_probe; status_mark 9 gave-up 3 unknown; status_push; [ ! -e \"$STATUS_QUEUE/9\" ]",
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        b.status_branch().len(),
+        2,
+        "relays/7 and the liveness file only"
+    );
     let _ = fs::remove_dir_all(&b.root);
 }
