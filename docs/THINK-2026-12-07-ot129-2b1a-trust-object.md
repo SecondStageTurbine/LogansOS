@@ -442,14 +442,51 @@ behind any feature, because that kernel is the one that has to say it:
 
 For every volume that exists today (type version 1) such a kernel does what it did. So section 12.7's "byte for
 byte" comparison is true of the round's first two commits and **no longer true of the head**: the feature-off
-kernel's code now differs by this diagnosis, on purpose. I have not re-measured how many bytes.
+kernel's code now differs by this diagnosis, on purpose.
 
-**The write guard.** The block write guard decides which devices the kernel may write, and it recognises a NeoFS
-volume by its superblock, type version included (`write_guard_logic::neofs_volume_bytes`). A kernel with
-`trust-store` must be able to write its own type-2 volume, so with the feature the guard also takes type version
-2; without it the guard is unchanged and still takes only 1. That is a change to security-reviewed code (PRs #85
-and #88) and wants its own look. Its host tests cover both builds: type 2 is NeoFS's only with the feature, type
-3 and type 0 never, and a type-2 superblock with a changed byte is damage.
+**Measured at the head** (`71533269d`), the same way as 12.7: dev kernels with `trust-store` off and the same
+build identifier, the kernel from before the rung against this one, loaded sections by size.
+
+| Section | Default features: before, after | With `boot-neofs` (the boot path that prints the message): before, after |
+|---|---|---|
+| `.text` | 3,076,100 to 3,076,356: **+256 bytes** | 3,081,540 to 3,081,860: **+320 bytes** |
+| `.rodata` | 191,705 to 191,705: same size | 192,601 to 192,793: **+192 bytes** (the message) |
+| `.data` | 160,400 to 160,384: 16 bytes smaller | 160,656 to 160,608: 48 bytes smaller |
+| `.bss` | 4,215,280 to 4,215,288: +8 | 4,215,288 to 4,215,296: +8 |
+| `.rela.dyn`, `.got`, `.dynamic` | same size | same size |
+
+Because code was added, what follows it moves, so the sections' contents differ throughout and a byte count of
+differences says nothing; the sizes are the measure. I have not explained the 16 and 48 bytes by which `.data`
+shrank or the 8 by which `.bss` grew, beyond that they are the compiler's layout of the same statics after the
+change. The default build has no boot path for NeoFS, so it gains the parser's branch and the pass-through only.
+
+**The write guard, in commits of its own.** The block write guard decides which devices the kernel may write,
+and it recognises a NeoFS volume by its superblock, type version included
+(`write_guard_logic::neofs_volume_bytes`). A kernel with `trust-store` must be able to write its own type-2
+volume, so with the feature the guard also takes type version 2. It is security-reviewed code (PRs #85 and #88),
+it is out for its own review (relay 892), and it does not land without J.c.'s word. So it is separable:
+
+| Commit | What |
+|---|---|
+| `be469b625` | Takes the guard's part out of the mixed commit. **The tree here is the type version without any guard change** |
+| `32f2e6e92` | Puts the guard's part back, alone, as first written |
+| `71533269d` | Rewrites it so the function's existing lines are untouched: the type-2 case is an early path compiled only with `trust-store`, which checks the checksum and then judges a copy that says type 1 by the same checks |
+
+*Why the third commit.* As first written the change reshaped the one condition both builds share. The answers
+were the same, but a kernel without `trust-store` compiled different instructions for that function, and the
+measurement showed it. Now, **with the feature off, the kernel with the guard commits and the kernel without
+them have identical `.text`, `.rodata`, `.rela.dyn`, `.got` and `.dynamic`**; `.data` differs in 52 words, each
+the line number of a panic location in `write_guard_logic.rs` (resolved through its relocation), moved down by 5
+or 19 lines.
+
+*What each half does alone.* The type version without the guard change (`be469b625`): every kernel reports a
+newer release's volume, and a kernel with `trust-store` mounts and reads a type-2 volume, but the guard does not
+let it write one, so the record cannot be written and the two trust scenarios do not pass there. The guard
+change without the type version would be a guard that accepts a superblock no mount accepts: harmless, and
+pointless.
+
+Its host tests cover both builds: type 2 is NeoFS's only with the feature, type 3 and type 0 never, and a type-2
+superblock with a changed byte is damage.
 
 **What was built and run.**
 

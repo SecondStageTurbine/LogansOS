@@ -253,13 +253,20 @@ inodes. A volume keeps the value it was made with. The rule and the worked bytes
 | The image builder: `--variant kernel-objects`, `--type-version 2`; its reader takes both | `tools/neofs-mkfs` |
 | The trust scenarios' disks are made at type 2 | `tools/xtask` |
 
-**The kill-switch cost.** A kernel without `trust-store` now differs from the one before this rung by the
-`NewerFormat` diagnosis: an error value, a branch in the parser, its pass-through in the mount and the boot probe,
-and a boot message. The note's 12.7 comparison (`.text` identical) holds for the round's first commits and not for
-this head. I did not re-measure.
+**The kill-switch cost, measured** (note 12.4). A kernel without `trust-store` now differs from the one before
+this rung by the `NewerFormat` diagnosis. Dev profile, same build identifier, at `71533269d`: with default
+features `.text` grows by 256 bytes and `.rodata` keeps its size; with `boot-neofs`, which has the boot path that
+prints the message, `.text` grows by 320 bytes and `.rodata` by 192. `.data` is 16 and 48 bytes smaller and `.bss`
+8 bytes larger; `.rela.dyn`, `.got` and `.dynamic` keep their sizes.
 
-**The write guard is security-reviewed code** (PRs #85 and #88). The change is two gated lines: without the
-feature it is as it was. It should still get its own read.
+**The write guard is in commits of its own** (the PM, 2026-12-13: it does not land without J.c.'s word).
+`be469b625` takes it out of the mixed commit, `32f2e6e92` puts it back alone, and `71533269d` rewrites it so the
+function's existing lines are untouched. **A correction to what I said before:** I called the first form "two
+gated lines: without the feature it is as it was". The answers were, the instructions were not: it reshaped the
+condition both builds share, and the feature-off kernel compiled different code for that function. With
+`71533269d` the feature-off kernel has the same `.text` and `.rodata` with the guard commits as without them, and
+`.data` differs in 52 panic line numbers in that file. The reviewer of relay 892 should read the file at
+`71533269d`.
 
 ### What was run
 
