@@ -22,7 +22,8 @@ pub mod gpu_submit_cap_logic;
 #[cfg(any(
     feature = "browser-runtime",
     feature = "cap-rooted-open",
-    feature = "installer"
+    feature = "installer",
+    feature = "neo-test-mount-authority"
 ))]
 pub mod handle_info_logic;
 pub mod kthread;

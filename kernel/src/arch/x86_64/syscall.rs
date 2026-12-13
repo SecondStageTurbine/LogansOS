@@ -196,7 +196,8 @@ pub const SYS_PROCESS_SELF: u64 = 0x50;
 #[cfg(any(
     feature = "browser-runtime",
     feature = "cap-rooted-open",
-    feature = "installer"
+    feature = "installer",
+    feature = "neo-test-mount-authority"
 ))]
 pub const SYS_HANDLE_INFO: u64 = 0x51;
 /// OT-61 C2.2: `SYS_SPAWN_BUDGETED(name, len, handles, n, budget_bytes)`:
@@ -1212,7 +1213,8 @@ extern "C" fn syscall_dispatch(
         #[cfg(any(
             feature = "browser-runtime",
             feature = "cap-rooted-open",
-            feature = "installer"
+            feature = "installer",
+            feature = "neo-test-mount-authority"
         ))]
         SYS_HANDLE_INFO => sys_handle_info_impl(a0, a1, a2 as usize),
         #[cfg(feature = "mem-quota")]
@@ -8909,7 +8911,8 @@ fn sys_process_self_impl() -> i64 {
 #[cfg(any(
     feature = "browser-runtime",
     feature = "cap-rooted-open",
-    feature = "installer"
+    feature = "installer",
+    feature = "neo-test-mount-authority"
 ))]
 fn sys_handle_info_impl(idx: u64, out: u64, len: usize) -> i64 {
     use crate::sched::handle_info_logic::{RECORD_LEN, encode};

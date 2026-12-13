@@ -1227,7 +1227,8 @@ impl Handle {
     #[cfg(any(
         feature = "browser-runtime",
         feature = "cap-rooted-open",
-        feature = "installer"
+        feature = "installer",
+        feature = "neo-test-mount-authority"
     ))]
     pub fn handle_info(&self) -> super::handle_info_logic::HandleInfo {
         use super::handle_info_logic as hi;

@@ -10298,6 +10298,12 @@ mod mount_authority_tests {
     /// leaves no child and no cap (a spawn would add a `Process` handle).
     fn arthur_store_is_enosys() -> Result<(), i32> {
         let before = live_handles();
+        // neo-init holds handles here, so a count of 0 means the census
+        // itself answered nothing (SYS_HANDLE_INFO missing from this kernel)
+        // and the comparison below could not fail.
+        if before == 0 {
+            return Err(42);
+        }
         for (name, len, handles, n) in
             [(1u64, 6u64, 1u64, 1u64), (0, 0, 0, 0), (u64::MAX, 6, 8, 64)]
         {
