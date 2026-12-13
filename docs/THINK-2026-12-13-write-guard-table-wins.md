@@ -82,9 +82,10 @@ install and at first boot.
 
 > **What a NeoFS claim under r3 establishes, and nothing more.** (a) A sealed superblock of a known version is at
 > the region's start, with the rest of its block zero, and every other sealed copy names the same volume. (b)
-> One of those copies names a tree that verifies from root to leaves: every inode's checksum, every file's and
-> directory's content hash, the free map's hash, and the free map agreeing with what the tree reaches; and every
-> byte in the tree's blocks that is not under one of those hashes is zero. (c) Outside the tree's blocks, none of
+> One of those copies names a tree that verifies from the root: every inode's checksum, every directory's content
+> hash, the content hash of every file whose blocks the witness names (all files, in the model), the free map's
+> hash, and the free map agreeing with what the tree reaches; and every byte in the witnessed blocks that is not
+> under one of those hashes is zero. (c) Outside the tree's blocks, none of
 > the offsets the guard probes holds a partition table or a signature it recognises. It does **not** establish
 > that nobody else has data on the disk (section 6).
 
@@ -283,8 +284,8 @@ the walk.
 The slack test also shows why the zero rule is in the walk and not in the mask: handed a witness that names the
 slack block anyway, the model arms. The model is only as good as its witness.
 
-**Mutation controls.** 23 one-line changes: 12 to the model's rules and 11 to the walk. On the first run 18
-failed a test and 5 did not (the witness need not be a counted copy; the witness's blocks may lie outside the
+**Mutation controls.** 23 one-line changes: 13 to the model's rules and 10 to the walk. As the tests were first
+written, 18 failed a test and 5 did not (the witness need not be a counted copy; the witness's blocks may lie outside the
 volume; the inode checksum, the root hash and the free map's hash not checked in the walk). Each of the five got
 a test, and all 23 now fail one.
 
