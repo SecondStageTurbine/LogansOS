@@ -6,10 +6,18 @@ use std::cell::{Cell, RefCell};
 
 use super::neo_test_retry::{
     AttemptFacts, AttemptFailure, GUEST_FAIL_STATUS, GUEST_PASS_STATUS, QemuEnd,
-    RETRY_ONLY_INFRASTRUCTURE, Wording, attempt_facts, begin_attempt, classify, one_line,
-    record_build_failure, record_qemu_end, run_attempts_with, serial_frames, serial_path,
-    take_attempt_record,
+    RETRY_ONLY_INFRASTRUCTURE, Wording, attempt_facts, begin_attempt, behind_host_error, classify,
+    first_failure_text, host_error, host_error_message, one_line, record_build_failure,
+    record_qemu_end, run_attempts_with, serial_frames, serial_path, take_attempt_record,
 };
+
+/// A loopback address that refuses connections. Not a port taken from the
+/// system and released: another test running beside this one can be given
+/// that port and listen on it. Port 1 is privileged and nothing in the
+/// tests binds it.
+fn refusing_addr() -> std::net::SocketAddr {
+    ([127, 0, 0, 1], 1).into()
+}
 
 /// The record is one static: tests that run the loop take turns.
 static LOOP: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -606,11 +614,7 @@ fn the_serial_logs_of_a_retried_pass_are_kept() {
 fn a_refused_monitor_connection_is_a_host_attach_error() {
     use std::time::Instant;
     let _turn = LOOP.lock().unwrap_or_else(|e| e.into_inner());
-    // A loopback port nothing listens on.
-    let addr = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("addr")
-    };
+    let addr = refusing_addr();
     let dir = std::env::temp_dir().join(format!("xtask-retry-hmp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let serial = dir.join("ps2_keyboard.attempt1.serial.log");
@@ -668,10 +672,7 @@ fn a_refused_monitor_connection_is_a_host_attach_error() {
 fn a_guest_fail_frame_wins_over_a_refused_monitor_connection() {
     use std::time::Instant;
     let _turn = LOOP.lock().unwrap_or_else(|e| e.into_inner());
-    let addr = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        listener.local_addr().expect("addr")
-    };
+    let addr = refusing_addr();
     let dir = std::env::temp_dir().join(format!("xtask-retry-hmp-fail-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let serial = dir.join("ps2_keyboard.attempt1.serial.log");
@@ -709,6 +710,94 @@ fn a_guest_fail_frame_wins_over_a_refused_monitor_connection() {
         AttemptFailure::GuestFailStatus
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Relay 1012's input, pinned as accepted behaviour: a host error recorded
+/// in the same attempt as a failed host assertion (one QEMU run, ended with
+/// the guest's PASS status, no FAIL frame). The class is host-attach and,
+/// under the rule, the attempt is retried, though the assertion may be the
+/// scenario's own. What exposes it: the first-failure text names both facts.
+#[test]
+fn a_host_error_with_a_failed_host_assertion_is_retried_and_names_both() {
+    let _turn = LOOP.lock().unwrap_or_else(|e| e.into_inner());
+    let input = AttemptFacts {
+        qemu_runs: 1,
+        last_end: Some(QemuEnd::Code(GUEST_PASS_STATUS)),
+        host_error: true,
+        build_failed: false,
+        serial_begin: true,
+        serial_fail: false,
+    };
+    assert_eq!(classify(input), AttemptFailure::HostAttach);
+    assert!(classify(input).retried(true));
+    assert_eq!(
+        behind_host_error(input),
+        Some(AttemptFailure::HostAssertion)
+    );
+    // Without the host error the same attempt is final.
+    let alone = AttemptFacts {
+        host_error: false,
+        ..input
+    };
+    assert_eq!(classify(alone), AttemptFailure::HostAssertion);
+    assert!(!classify(alone).retried(true));
+    assert_eq!(behind_host_error(alone), None);
+
+    let assertion = "`desktop_boot` serial lacks required line `DESKTOP: ready`";
+    let host = "connect QEMU HMP monitor 127.0.0.1:4444: Connection refused";
+    let text = first_failure_text(input, assertion, Some(host));
+    assert!(text.contains(host), "{text}");
+    assert!(text.contains("without it: host-assertion"), "{text}");
+    assert!(text.contains(assertion), "{text}");
+    // The attempt's error is the host error itself: said once.
+    let text = first_failure_text(input, host, Some(host));
+    assert_eq!(text.matches(host).count(), 1, "{text}");
+    assert!(text.contains("without it: host-assertion"), "{text}");
+    // A host error with a timeout behind it.
+    let timed_out = AttemptFacts {
+        last_end: Some(QemuEnd::Timeout),
+        ..input
+    };
+    assert!(
+        first_failure_text(timed_out, "QEMU timed out", None)
+            .contains("without it: timeout-after-begin")
+    );
+    // No host error, or a guest verdict: the message alone.
+    assert_eq!(first_failure_text(alone, assertion, None), assertion);
+
+    // Through the loop, with the real recorder: attempt 1 has both and is
+    // retried under the rule; attempt 2 has the assertion alone and is final.
+    let mut seen = Vec::new();
+    let result = run_attempts_with(
+        "desktop_boot",
+        4,
+        Wording::QEMU,
+        true,
+        |_| AttemptFacts {
+            host_error: host_error_message().is_some(),
+            ..alone
+        },
+        |n| {
+            begin_attempt();
+            seen.push(n);
+            if n == 1 {
+                let _ = host_error(host.to_string());
+            }
+            Err(assertion.to_string())
+        },
+        |_, _| {},
+    );
+    assert!(result.is_err());
+    assert_eq!(seen, [1, 2], "retried once, then final");
+    let record = take_attempt_record();
+    let (class, text) = record.first_failure.expect("first failure");
+    assert_eq!(class, AttemptFailure::HostAttach);
+    assert!(
+        text.contains(host)
+            && text.contains("without it: host-assertion")
+            && text.contains(assertion),
+        "{text}"
+    );
 }
 
 /// Every place the host starts or attaches to QEMU, or a helper, records a

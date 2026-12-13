@@ -123,6 +123,14 @@ pub(crate) const GUEST_FAIL_STATUS: i32 = ((super::TEST_EXIT_FAILURE << 1) | 1) 
 /// both: keys that were never sent leave the guest waiting, or leave the
 /// output the host checks for unwritten. Those are the host's reading of
 /// what the guest did not do; a FAIL frame is the guest's own statement.
+///
+/// The limit of that rule (relay 1012, accepted by the PM): an attempt with
+/// a recorded host error and a failed host assertion (or a timeout) is
+/// host-attach, and under the rule it is retried. The two may be unrelated,
+/// so this can retry a failure the scenario owns. What exposes it is the
+/// listing of passes that needed a retry: the first failure of such an
+/// attempt names both facts ([`first_failure_text`]). The rule is revisited
+/// before [`RETRY_ONLY_INFRASTRUCTURE`] is ever turned on.
 pub(crate) fn classify(f: AttemptFacts) -> AttemptFailure {
     if f.last_end == Some(QemuEnd::Code(GUEST_FAIL_STATUS)) {
         return AttemptFailure::GuestFailStatus;
@@ -149,6 +157,33 @@ pub(crate) fn classify(f: AttemptFacts) -> AttemptFailure {
     }
 }
 
+/// What the attempt would be without its recorded host error, when that is
+/// a different class: the fact a host-attach class stands in front of.
+pub(crate) fn behind_host_error(f: AttemptFacts) -> Option<AttemptFailure> {
+    if !f.host_error || f.qemu_runs == 0 || classify(f) != AttemptFailure::HostAttach {
+        return None;
+    }
+    Some(classify(AttemptFacts {
+        host_error: false,
+        ..f
+    }))
+}
+
+/// The first-failure text of a failed attempt. For an attempt classed
+/// host-attach in front of another fact, it names both: the host error and
+/// what the attempt was without it, so the listing shows what coincided.
+pub(crate) fn first_failure_text(f: AttemptFacts, err: &str, host_message: Option<&str>) -> String {
+    let Some(behind) = behind_host_error(f) else {
+        return one_line(err);
+    };
+    let host = match host_message {
+        Some(m) if !err.contains(m) => format!("host error: {}; ", bounded(m, 100)),
+        Some(_) => String::new(),
+        None => "a host error was recorded; ".to_string(),
+    };
+    one_line(&format!("[{host}without it: {}] {err}", behind.word()))
+}
+
 // ── Facts, recorded where they arise ─────────────────────────────────────────
 
 const END_NONE: i32 = i32::MIN;
@@ -164,6 +199,8 @@ static QEMU_RUN_COUNT: AtomicU32 = AtomicU32::new(0);
 static HOST_ERROR: AtomicBool = AtomicBool::new(false);
 /// A build of the scenario's artifacts failed.
 static BUILD_FAILED: AtomicBool = AtomicBool::new(false);
+/// The first host error's message in this attempt.
+static HOST_ERROR_MESSAGE: Mutex<Option<String>> = Mutex::new(None);
 
 /// A QEMU run ended. Called beside `record_qemu_run`.
 pub(crate) fn record_qemu_end(end: QemuEnd) {
@@ -186,7 +223,19 @@ pub(crate) fn record_host_error() {
 /// one of QEMU's ports.
 pub(crate) fn host_error(message: String) -> String {
     record_host_error();
+    let mut first = HOST_ERROR_MESSAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if first.is_none() {
+        *first = Some(message.clone());
+    }
     message
+}
+
+/// The first host error message recorded in this attempt.
+pub(crate) fn host_error_message() -> Option<String> {
+    HOST_ERROR_MESSAGE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// A build of the scenario's kernel, userland or image failed.
@@ -198,6 +247,7 @@ pub(crate) fn record_build_failure() {
 pub(crate) fn begin_attempt() -> u32 {
     HOST_ERROR.store(false, Ordering::Relaxed);
     BUILD_FAILED.store(false, Ordering::Relaxed);
+    *HOST_ERROR_MESSAGE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     LAST_END.store(END_NONE, Ordering::Relaxed);
     QEMU_RUN_COUNT.load(Ordering::Relaxed)
 }
@@ -272,13 +322,16 @@ pub(crate) fn take_attempt_record() -> AttemptRecord {
 
 /// A failure message for one table cell: one line, no tabs, bounded.
 pub(crate) fn one_line(message: &str) -> String {
-    const MAX: usize = 240;
+    bounded(message, 240)
+}
+
+fn bounded(message: &str, max: usize) -> String {
     let flat: String = message
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let flat = flat.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(MAX) {
+    match flat.char_indices().nth(max) {
         Some((at, _)) => format!("{}...", &flat[..at]),
         None => flat,
     }
@@ -341,9 +394,12 @@ pub(crate) fn run_attempts_with(
                 break;
             }
             Err(err) => {
-                let class = classify(facts(&err));
+                let attempt_facts = facts(&err);
+                let class = classify(attempt_facts);
                 if record.first_failure.is_none() {
-                    record.first_failure = Some((class, one_line(&err)));
+                    let text =
+                        first_failure_text(attempt_facts, &err, host_error_message().as_deref());
+                    record.first_failure = Some((class, text));
                 }
                 let last = n == attempts || !class.retried(only_infrastructure);
                 // The wording of the first line is what log readers match;
@@ -354,6 +410,13 @@ pub(crate) fn run_attempts_with(
                     class.word(),
                     if last { " (final)" } else { "" }
                 );
+                if let Some(behind) = behind_host_error(attempt_facts) {
+                    eprintln!(
+                        "[xtask] neo-test: `{name}` attempt {n}/{attempts} also: {} \
+                         without its host error",
+                        behind.word()
+                    );
+                }
                 if !last {
                     on_failed(n, &err);
                     eprintln!("[xtask] neo-test: retrying `{name}` {}", wording.retrying);
