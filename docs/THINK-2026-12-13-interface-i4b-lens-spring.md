@@ -127,13 +127,18 @@ A write to the base or glow plane inside the spring's `bounds` invalidates F or 
 | `:11317` | `workfield::sync`, window view | base | **the reviewer's case:** a Workfield member removed mid-spring paints the base and presents directly, bypassing `repaint_chrome` | through the guard: `repaint` cut, then its paint and present |
 | `lock.rs:677, :711` | `lock::show` | base (swapped) | the lock screen | §3.5: the lock cuts first |
 
-**The guard is structural, not a list to keep in sync.**
-- The base and glow planes become reachable only through `Scene::base_mut(rect, R)` and `Scene::glow_mut(rect, R)`.
-  Each cuts a moving spring whose `bounds` meet `rect` (reason `R`) before returning the plane. `repaint_lens`'s
-  spring path is the only caller exempt, as `R = spring`.
-- A host test in neo-init (the `include_str!` pattern of xtask's `product_image_pairs_the_busy_emblem`) scans
-  `desktop_session*.rs`. It fails if `base.slice_mut()`, `glow.slice_mut()` or a `mem::replace` of `base` appears
-  outside those two accessors. A new path can't skip the guard without failing the build's tests.
+**The guard, as built (r5).** The design first called for owning accessors (`Scene::base_mut`, `Scene::glow_mut`);
+the build uses a call instead:
+- `spring_guard!(scene, rect, R)` runs before each base or glow write and each lock swap. It cuts a moving spring
+  whose `bounds` meet `rect` (reason `R`), and compiles to nothing without the feature. `repaint_lens`'s spring path
+  is the one exempt writer (`// spring: own`).
+- An xtask source-scan test (`every_plane_write_is_guarded_for_the_spring`) reads `desktop_session*.rs` and fails
+  when a `base.slice_mut()`, `glow.slice_mut()` or `mem::replace` of `base` has no guard before it in its function.
+- **What the scan does and does not prove (relay 981 item 3).** It proves source order: in each function, some guard
+  precedes every write it can see. It does not prove that the guard's rect covers a later write in the same
+  function: one guard admits every write after it (so the second lock guard, `lock.rs` after the screen-wide one, is
+  redundant and its removal passes). It also can't see a write that doesn't use one of those four spellings.
+  Whether each guard's rect covers the writes after it is left to review.
 
 **A cut** is:
 1. `jump` to the logical target;
@@ -311,6 +316,32 @@ asserts:
 **Open, to settle at build time:** `desktop_lens_boot`'s image may not build the lock (the lock scenarios run on the
 login image). If it doesn't, this leg runs on the lock image with the Lens and the feature on, as its own scenario.
 Its assertions stay the same.
+
+## 6b. Prior art (checked 2026-12-13)
+
+I4b adds no new math: the spring is I4a's, whose survey (I4a note §5) covers the parameterisation. What I4b adds is
+**interrupting an open or close mid-flight by retargeting the spring from its current value and velocity**, and
+drawing DM-1's iris at a continuous weight. The survey is for the first; the second is our own DM-1 with its weight
+made a parameter, so it has no prior art to borrow.
+
+Each last commit below is the default branch's tip, read with `git clone --depth 1` on 2026-12-13.
+
+| Project | How it interrupts a spring | What we take | License | Last commit |
+|---|---|---|---|---|
+| Flutter, `AnimationController.animateWith(SpringSimulation)` (`packages/flutter/lib/src/animation/animation_controller.dart`, `.../physics/spring_simulation.dart`) | The caller builds the new `SpringSimulation` from the controller's current `value` and `velocity` | The rule (retarget from value and velocity, never restart from rest), as design; no code (Dart) | BSD-3-Clause | `13b903daf`, 2026-12-13; very active |
+| AndroidX `dynamicanimation` (`SpringAnimation.java`, `SpringForce.java`) | `animateToFinalPosition` on a running spring moves its target at the next frame (`mPendingPosition`); the running velocity carries over | The same rule, as a cross-check; no code (Java) | Apache-2.0 | `e644fd530`, 2026-12-13; active (monorepo) |
+| react-spring (`pmndrs/react-spring`) | A new target mid-flight keeps the current velocity | Nothing beyond the rule | MIT | `f04909a39`, 2026-12-01; active |
+| Motion (`motiondivision/motion`, formerly Framer Motion) | Interrupting a spring hands its velocity to the next | Nothing beyond the rule | MIT | `e8b778f69`, 2026-12-11; active |
+| niri (`YaLTeR/niri`, `src/animation/spring.rs`), a Rust Wayland compositor with spring window animations | Not read: GPL | Nothing; listed so no seat copies from it | GPL-3.0 | `87b894424`, 2026-12-12; active |
+| SwiftUI `spring(duration:bounce:)` | Retargets by default ("additive" springs) | Nothing beyond I4a's parameterisation | Proprietary | Design only |
+
+**What the survey changes.** All four readable projects agree on one rule: an interruption retargets the running
+spring and keeps its value and velocity, so motion never restarts from rest and never jumps. `Bloom::request` does
+exactly that (`neo-atrium/src/spring.rs`, `Motion::retarget`), and §3.2's request table is that rule applied to
+open, close and a repeat request. No project offers a frame bound for an interrupted spring; ours (§3.2, at most 39
+closing frames after any bloom frame) is our own and is proved by the host test over every interrupt frame.
+**Nothing is vendored**, so no licence obligation arises; the only code-level source remains I4a's port of
+Flutter's closed forms, credited in `spring.rs`.
 
 ## 7. Pitfalls and seams
 
