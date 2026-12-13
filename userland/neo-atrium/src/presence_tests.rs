@@ -633,6 +633,41 @@ fn the_meter_measures_with_the_observers_clock() {
     assert_eq!(m.observe(14, 2 * RATE_WINDOW_NS), 16);
 }
 
+/// Relay 905, the reviewer's sequence: repeats of a count that moved inside
+/// a measurement window are not movement. The counter last moved at 300 ms,
+/// so at 1300 ms (1 s later) the rate is 0.
+#[test]
+fn repeated_reads_of_a_moved_count_are_not_movement() {
+    const MS: u64 = 1_000_000;
+    let mut m = RateMeter::default();
+    let got: alloc::vec::Vec<u32> = [(0, 0), (2, 250), (3, 300), (3, 400), (3, 500), (3, 1300)]
+        .into_iter()
+        .map(|(d, t)| m.observe(d, t * MS))
+        .collect();
+    assert_eq!(got.last(), Some(&0), "{got:?}");
+    assert_eq!(&got[..2], &[0, 8]);
+}
+
+/// Relay 905: the counter stops inside a measurement window (one token at
+/// 100 ms, read every 100 ms after): 0 exactly RATE_STALE_NS after it moved.
+#[test]
+fn a_stop_inside_a_window_is_stale_on_time() {
+    const MS: u64 = 1_000_000;
+    let mut m = RateMeter::default();
+    assert_eq!(m.observe(0, 0), 0);
+    let mut last = 0;
+    for t in (100..1100).step_by(100) {
+        last = m.observe(1, t * MS);
+    }
+    assert!(last > 0, "a rate was measured before the stop: {last}");
+    assert_eq!(m.observe(1, 1100 * MS - 1), last, "not yet stale");
+    assert_eq!(
+        m.observe(1, 1100 * MS),
+        0,
+        "stale 1 s after the last movement"
+    );
+}
+
 #[test]
 fn a_slow_rate_is_a_steady_rate_not_a_flapping_one() {
     // One token every 400 ms (2.5 a second), observed every 33 ms frame: an

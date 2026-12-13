@@ -428,8 +428,13 @@ pub const RATE_STALE_NS: u64 = 1_000_000_000;
 /// first measurement.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RateMeter {
-    /// The counter and the instant the current measurement started from.
+    /// The measurement baseline: the counter and the instant the current
+    /// measurement started from.
     last: Option<(u64, u64)>,
+    /// The counter at the previous read (relay 905): only a read above it
+    /// is movement. Comparing with the baseline instead made every repeat
+    /// of a moved count look like movement, and the rate went to 0 late.
+    seen: u64,
     /// The instant the counter last moved.
     moved_ns: u64,
     per_s: u32,
@@ -442,25 +447,26 @@ impl RateMeter {
     pub fn observe(&mut self, decoded: u64, now_ns: u64) -> u32 {
         let Some((d0, t0)) = self.last else {
             self.last = Some((decoded, now_ns));
+            self.seen = decoded;
             self.moved_ns = now_ns;
             return 0;
         };
-        if decoded < d0 || now_ns < t0 {
+        if decoded < self.seen || now_ns < t0 {
             *self = Self::default();
             return self.observe(decoded, now_ns);
         }
-        if decoded == d0 {
-            if now_ns.saturating_sub(self.moved_ns) >= RATE_STALE_NS {
-                // Lost: 0, and the next measurement starts from now, so
-                // the idle time never dilutes the rate when tokens resume.
-                self.per_s = 0;
-                self.last = Some((decoded, now_ns));
-            }
-            return self.per_s;
+        if decoded > self.seen {
+            self.seen = decoded;
+            self.moved_ns = now_ns;
+        } else if now_ns.saturating_sub(self.moved_ns) >= RATE_STALE_NS {
+            // Lost: 0, and the next measurement starts from now, so the
+            // idle time never dilutes the rate when tokens resume.
+            self.per_s = 0;
+            self.last = Some((decoded, now_ns));
+            return 0;
         }
-        self.moved_ns = now_ns;
         let dt = now_ns - t0;
-        if dt >= RATE_WINDOW_NS {
+        if decoded > d0 && dt >= RATE_WINDOW_NS {
             let per_s = (decoded - d0).saturating_mul(1_000_000_000) / dt;
             self.per_s = per_s.min(u64::from(u32::MAX)) as u32;
             self.last = Some((decoded, now_ns));
