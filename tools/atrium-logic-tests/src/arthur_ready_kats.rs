@@ -19,7 +19,10 @@ fn the_constants_are_the_think_s() {
 #[test]
 fn a_bare_g_is_bounded_as_a_4_gib_model() {
     assert_eq!(ready_bound_ns(None), 1_144_000_000_000);
-    assert_eq!(ready_bound_ns(Some(0)), 120_000_000_000);
+    // Relay 978 item 6: a reported 0 is no size, so the bare G's bound, not
+    // the floor; the smallest real size gets the floor plus one MiB's 0.25 s.
+    assert_eq!(ready_bound_ns(Some(0)), 1_144_000_000_000);
+    assert_eq!(ready_bound_ns(Some(1)), 120_250_000_000);
     assert_eq!(ready_bound_ns(Some(531_000_000)), 246_750_000_000);
 }
 

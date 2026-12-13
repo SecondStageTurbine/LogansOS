@@ -44,10 +44,18 @@ pub const fn load_bound_ns(size: u64) -> u64 {
 }
 
 /// The bound for what a `G` reported ([`decode_ready`]'s answer).
+///
+/// A reported size of 0 is not a model: it is read as no size at all, so it
+/// gets the long bound of a bare `G` (relay 978 item 6). A non-zero size that
+/// is too small (Arthur under-reporting) only shortens the bound on Arthur's
+/// own load: past it the WM declares *Arthur* failed and ends him, serving the
+/// lock throughout. No other client's work depends on that wait, so a wrong
+/// small size can cost the user their Arthur session early, never another
+/// program's; and an Arthur able to lie could as well exit.
 pub const fn ready_bound_ns(reported: Option<u64>) -> u64 {
     load_bound_ns(match reported {
+        Some(0) | None => UNREPORTED_MODEL_BYTES,
         Some(size) => size,
-        None => UNREPORTED_MODEL_BYTES,
     })
 }
 
