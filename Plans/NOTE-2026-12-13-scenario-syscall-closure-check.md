@@ -1,0 +1,151 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# NOTE: a host check that a scenario's programs only call syscalls its kernel compiles
+
+**Status:** design, before the build. Seat P, 2026-12-13, for the PM.
+**Read first:** Seat D's two per-scenario tests, `d124e2ce3` (K1, `claude/k1-dial-socket-lineage`) and `177659586`
+(K0, `backup/k0-netdial-holders`).
+
+## The defect class
+
+A syscall exists in a kernel only if its dispatch arm in `kernel/src/arch/x86_64/syscall.rs` is compiled, and each
+arm is behind a `#[cfg(any(feature = ...))]` list. A scenario's kernel is built with `neo-test` plus the scenario's
+one feature; whether an arm is in it depends on that feature's closure in `kernel/Cargo.toml`. The user programs that
+call the syscall are in other crates, built with other features. Nothing ties the two together.
+
+Twice on 2026-12-13 a PR's first full run failed this way: #215 (a test stage called handle-info on the product
+kernel) and #235 (K1's worker read "no such syscall" as "not a dial capability" and the scenario hung four times).
+Seat D's fix adds a test per scenario that names the syscalls by hand. This note is the general check.
+
+Measured on `main` (`0ac95f9ee`+): 131 syscall constants, 134 dispatch arms, 614 scenarios. 56 syscall numbers are
+compiled in every scenario kernel; the other 75 depend on the scenario. So the exposure is real and wide.
+
+## What the check decides
+
+For every scenario S:
+
+- **K(S)**, the syscall numbers its kernel compiles;
+- **U(S)**, the syscall numbers its user programs may call, as built for S;
+- every number in **U(S) minus K(S)** is a finding, reported as
+  `scenario, program, syscall name and number, where it is called from`, unless the allow-list covers it.
+
+It runs as `cargo xtask syscall-closure` and as a host test in xtask, so it is in the push CI's host job. No kernel
+build, no QEMU.
+
+## K(S): the kernel side (exact)
+
+1. Parse `[features]` in `kernel/Cargo.toml` and take the closure of what the harness really passes for S. Today
+   that is `neo-test`, the scenario's `feature` and the default features; the check calls the same function the
+   harness uses to build that list, so the two cannot drift.
+2. Parse the `pub const SYS_*: u64 = N;` items in `syscall.rs` with their `#[cfg]`.
+3. Parse the arms of `syscall_dispatch`'s `match num { ... }` with their `#[cfg]`.
+4. A number is in K(S) when an arm naming its constant is compiled and the constant is compiled.
+
+This half is exact: it evaluates the same predicates the compiler does, over a syntax that is regular (an attribute,
+then `SYS_A | SYS_B =>`). The parser refuses, loudly, anything in the match it does not recognise, so a new arm shape
+fails the check instead of being skipped.
+
+**The catch-all trap (Seat D).** If a constant is compiled out and an arm that names it is not, `SYS_X => ...` is no
+longer a constant pattern: it is a binding that matches every number, and every syscall below it is unreachable. The
+check reports, for every scenario kernel (and for the default and product feature sets), any arm that is compiled
+while a constant it names is not. It also reports an arm whose pattern is a lower-case name other than `_`. On
+`main` today this finds nothing; it is there so it stays that way.
+
+## U(S): the user side (an over-approximation, on purpose)
+
+"May call" means: after `#[cfg]` is applied for the features S builds the program with, the syscall is reachable in
+the source. It is a superset of what runs. That is the right direction for a gate: a miss is a hung scenario, a
+false alarm is an allow-list line with a reason.
+
+**Which programs, with which features.** The four programs every scenario builds (`neo-init`, `neo-worker`,
+`neo-shell`, `neo-arthur`), with the feature lists `build_user_with_feature` computes from the scenario's
+`user_feature`. That function is a 900-line `match` today; the build moves its four lists into a pure function
+(`user_feature_plan`) that both the build and the check call. Same lists, one source.
+
+**Features across crates.** A program feature can turn on a library's feature (`"libneo/atrium-launch"`), and an
+optional dependency. The check resolves features the way cargo does for these crates: per crate, default features
+unless turned off, `dep/feature`, `dep:name`, and the union over everything that depends on the crate in this build.
+Only path dependencies inside `userland/` are followed; registry crates make no syscalls.
+
+**Applying `#[cfg]` to source.** A small Rust-aware scanner (comments, strings and raw strings skipped; brackets
+matched) finds each `#[cfg(...)]` and `#![cfg(...)]`, evaluates it against the crate's resolved features, and blanks
+what it governs when false: the item, statement, block, match arm or field that follows. `mod x;` under a false cfg
+drops the file. Predicates it cannot evaluate (`target_os`, `debug_assertions`) count as true; `test` is false.
+`cfg!(...)` in an expression is not evaluated: both branches count as reachable.
+
+**Finding the calls.** Through libneo's wrappers, as the PM says:
+
+1. In `libneo` (as cfg-applied for this build), every function is mapped to the `SYS_*` constants it names and the
+   other libneo functions it names. The closure of that gives, per function, the syscalls it can reach.
+2. In the program crate and the other `userland/` libraries it links, every name used in cfg-applied code is looked
+   up: a `SYS_*` constant used directly counts (neo-init has a few of its own), and a libneo function name counts
+   with everything it reaches.
+3. In the program crate itself, all cfg-applied code counts as reachable. (Its dead code is already kept out by
+   `-D warnings` under each feature set.) In library crates only what is reachable by name from the program counts,
+   because a program uses a small part of each library.
+
+Names are matched as identifiers, not resolved as paths or types. Two functions with the same name in two libraries
+are both taken. That can only add findings, never hide one.
+
+**Calls behind a runtime condition.** They count. The #235 failure was exactly that: a call made on one branch. If a
+program calls a syscall only when something at run time says the kernel has it, that is a probe, and it goes on the
+allow-list with its reason.
+
+## What it does not see (stated, so nobody relies on it)
+
+- **Programs with real `std`** (`std-real-smoke` and the browser stack). Their syscalls go through the std overlay
+  and `neo-std-pal`, and the harness already checks their syscall sites in the built ELF
+  (`verify_std_real_syscall_sites`). A second stage of this check can cover them from the same two source files.
+- **The extra staged programs** (`fetch-broker`, `fault-probe`, the terminal, editor and Files apps) in the first
+  version. They are added by listing them with the scenarios that stage them; the machinery is the same.
+- **A syscall whose arm is compiled but whose body returns `ENOSYS`** under some feature. The check is about the
+  dispatch arm, as the two failures were.
+- **Kernel-side tests** that call `syscall_dispatch_for_test` with a number.
+- **A syscall number written as a literal**, or computed. The check reports any `syscallN(` call in user code whose
+  first argument is not a `SYS_*` name, so there are none it silently skips.
+
+## The allow-list
+
+`tools/xtask/data/syscall-probes.tsv`, one line per entry:
+
+```
+<syscall name>	<program, or * for any>	<scenario name, a prefix ending in *, or *>	<reason>
+```
+
+Rules, enforced by a host test:
+
+- The reason is required and must say why the program is correct when the syscall is absent (for example "falls back
+  to the RDTSC seed when SYS_GETRANDOM answers ENOSYS; libneo/src/lib.rs getrandom").
+- **An entry that matches nothing fails the check.** A stale entry cannot linger and hide a later regression.
+- An entry cannot be `* * *`: at least the syscall and one of program or scenario must be named.
+
+libneo already has a handful of deliberate fallbacks (its comments say "ENOSYS without the kernel's `net-info`" and
+the like). Those are the first entries. I expect the first run over `main` to show whether the list stays short. If
+it does not, that is a finding about the design, and I will report it instead of padding the list.
+
+## Keeping false alarms out, so the check is not ignored
+
+- **Report by cause, not by scenario.** One missing syscall can hit hundreds of scenarios. The output groups them:
+  `SYS_X: called by neo-worker via libneo::foo; absent in 212 scenario kernels (first: a, b, c ...)`, with the
+  arm's feature list printed, so the fix (add the scenario's feature to the arm, or drop the call) is one edit.
+- **Name the path.** Every finding prints how the program reaches the syscall (program file and line of the name,
+  then the libneo functions between). A finding that cannot show a path is a bug in the check and is printed as
+  such.
+- **Two self-checks on the check.** (a) A known-answer test: fixture crates with a wrapper behind a feature, a call
+  behind a cfg'd module, a probe, and the catch-all trap, each with the expected finding. (b) The two real failures:
+  with Seat D's fix reverted in a fixture copy of the arm's cfg, the check must report K1's three syscalls for both
+  lineage kernels, by name.
+- **The cfg scanner is checked against the compiler once, by hand, and the result reported.** For a few
+  (program, feature set) pairs I will compare the scanner's surviving function names with
+  `rustc -Zunpretty=expanded`. That comparison needs a target build, so it is a one-off for the report, not part of
+  the host test.
+- **It fails only on what it can prove by its own rule.** Anything it could not parse (an arm, a cfg predicate, a
+  `Cargo.toml` shape) is an error that names the file and line, never a silent pass and never a guess.
+
+## Build order
+
+1. Extract `user_feature_plan` from `build_user_with_feature` (no behaviour change; a test pins a sample of
+   scenarios' lists before and after).
+2. The kernel side and the catch-all trap, with tests.
+3. The cfg scanner and the feature resolver, with tests.
+4. The user side, the allow-list, the grouped report.
+5. Run over `main`; report every hit as a real defect or an allow-list entry with its reason.
