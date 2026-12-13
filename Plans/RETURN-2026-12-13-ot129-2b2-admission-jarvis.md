@@ -171,4 +171,4 @@ The RAG health check was unavailable; direct file reads were used. I did not run
 the stack probe, a target-stack measurement, a close gate, or CI. Temporary test/source edits were confined to
 the detached review worktree and restored; only this RETURN is committed on the RETURN branch from `origin/main`.
 
-Cleanup: pending post-push removal of `.relay909-review`, including its temporary controls, mutation logs and build output; no unrelated files will be removed.
+Cleanup: after the first RETURN push, ran `cargo clean` in `.relay909-review` (545.5 MiB removed), deleted its 22 review-created controls/script/log files, removed that detached worktree, and ran `git worktree prune`; no unrelated files were removed.
