@@ -1355,6 +1355,11 @@ neo-test-desktop-busy-boot = [
 # OT-127 I3b-0: the busy session with Arthur's presence light on in the WM
 # (`desktop-presence`): the same kernel and the same Home end view.
 neo-test-desktop-presence-boot = ["neo-test-desktop-busy-boot"]
+# OT-127 I3b-1: the presence session with the kernel's decode counter on
+# (`inference-progress`), and the same WM on a kernel without it (every
+# `SYS_INSPECT` v2 read zero: the light must be I3b-0's).
+neo-test-desktop-presence-rate-boot = ["neo-test-desktop-presence-boot", "inference-progress"]
+neo-test-desktop-presence-rate-off-boot = ["neo-test-desktop-presence-boot"]
 # A9-C: DS-1's session with Arthur's scrollback: after the first answer the
 # script scrolls the transcript (PgUp, Up, PgDn, PgDn) before going on. Same
 # Home end view and oracle.

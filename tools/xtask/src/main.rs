@@ -229,6 +229,10 @@ const DESKTOP_PRESENCE_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_presenc
 /// OT-127 I3b-0: the frame with Arthur's light risen to its waiting level,
 /// mid-answer (the busy emblem turning), for J.c. to look at.
 const DESKTOP_PRESENCE_BOOT_MID_REL: &str = "target/neo-test/desktop_presence_boot_mid.ppm";
+const DESKTOP_PRESENCE_RATE_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_presence_rate_boot.ppm";
+const DESKTOP_PRESENCE_RATE_OFF_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_presence_rate_off_boot.ppm";
 const DESKTOP_SCROLL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_scroll_boot.ppm";
 const DESKTOP_WHEEL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_wheel_boot.ppm";
 const DESKTOP_LENS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_boot.ppm";
@@ -1772,7 +1776,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 74] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1871,6 +1875,20 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
             b"\n",
         )
     },
+    // OT-127 I3b-1: the light from the kernel's decode counter, and the same
+    // WM on a kernel without it.
+    desktop(
+        "desktop_presence_rate_boot",
+        DESKTOP_HOME_BOOT_HID_STEPS,
+        DESKTOP_PRESENCE_RATE_BOOT_CAPTURE_REL,
+        b"\n",
+    ),
+    desktop(
+        "desktop_presence_rate_off_boot",
+        DESKTOP_HOME_BOOT_HID_STEPS,
+        DESKTOP_PRESENCE_RATE_OFF_BOOT_CAPTURE_REL,
+        b"\n",
+    ),
     // A9-C2: the same, scrolled with the wheel.
     desktop(
         "desktop_wheel_boot",
@@ -3753,7 +3771,10 @@ fn scenario_timeout(name: &str) -> Duration {
         // A9-D: two 64-token KAT generations under TCG; measured 186 s. (420 s
         // moved the shard balance enough to pair arthur_memory_encrypted with
         // arthur_real_brain_boot.)
-        "desktop_busy_boot" | "desktop_presence_boot" => Duration::from_secs(300),
+        "desktop_busy_boot"
+        | "desktop_presence_boot"
+        | "desktop_presence_rate_boot"
+        | "desktop_presence_rate_off_boot" => Duration::from_secs(300),
         "login_kdf_timing" => Duration::from_secs(900),
         // Each boot of the VM-layout sign-in scenarios.
         "login_two_boot"
@@ -5089,6 +5110,26 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_presence_boot",
         feature: "neo-test-desktop-presence-boot",
         user_feature: Some("desktop-presence-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-127 I3b-1: the light follows the kernel's decode counter
+        // (`inference-progress`, read through SYS_INSPECT v2): the counter
+        // grows while Arthur works, and the light goes above its waiting level
+        // only with a measured rate.
+        name: "desktop_presence_rate_boot",
+        feature: "neo-test-desktop-presence-rate-boot",
+        user_feature: Some("desktop-presence-rate-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-127 I3b-1 (relay 846 item 5): the same WM on a kernel without
+        // the counter: every v2 read is zero, and the light is I3b-0's.
+        name: "desktop_presence_rate_off_boot",
+        feature: "neo-test-desktop-presence-rate-off-boot",
+        user_feature: Some("desktop-presence-rate-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10505,7 +10546,10 @@ fn boot_model_stage_for(name: &str) -> Result<Option<BootModelStage>, String> {
         | INSTALL_ATRIUM_BAD_PIN_SCENARIO => (true, false, false, true),
         "real_lm_peak_baremetal" => (true, false, false, false),
         // A9-D: the vocab only; Arthur's model is the KAT inventory LM.
-        "desktop_busy_boot" | "desktop_presence_boot" => (false, false, false, false),
+        "desktop_busy_boot"
+        | "desktop_presence_boot"
+        | "desktop_presence_rate_boot"
+        | "desktop_presence_rate_off_boot" => (false, false, false, false),
         _ => return Ok(None),
     };
     // The fixture unless NEO_STAGE_B_{NEOM,GGUF} names the real model; the
@@ -10569,6 +10613,8 @@ fn build_user_for_scenario(scenario: TestScenario) -> Result<(), String> {
             | "generate_corunner_liveness_control"
             | "desktop_busy_boot"
             | "desktop_presence_boot"
+            | "desktop_presence_rate_boot"
+            | "desktop_presence_rate_off_boot"
     ));
     set_boot_model_stage(boot_model_stage_for(scenario.name)?);
     build_user_with_feature(scenario.user_feature)
@@ -10617,6 +10663,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-busy-boot-test") => vec!["desktop-busy-boot-test", "desktop-home-boot-test"],
         Some("desktop-presence-boot-test") => {
             vec!["desktop-presence-boot-test", "desktop-home-boot-test"]
+        }
+        Some("desktop-presence-rate-boot-test") => {
+            vec!["desktop-presence-rate-boot-test", "desktop-home-boot-test"]
         }
         // F7: the pointer session, with the fix or the control's old damage.
         Some("desktop-drag-perf-boot-test") => vec!["desktop-pointer-boot-test"],
@@ -10893,6 +10942,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("atrium-app-icons-boot-test")
         | Some("desktop-busy-boot-test")
         | Some("desktop-presence-boot-test")
+        | Some("desktop-presence-rate-boot-test")
         // OT-66 L1: sign-in is neo-init's; the worker plays no part.
         | Some("login-boot-test")
         | Some("setup-store-boot-test")
@@ -11333,7 +11383,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-stall-probe",
         ],
         // A9-D: Home's Arthur, answering from the boot model, the emblem on.
-        Some("desktop-busy-boot-test") | Some("desktop-presence-boot-test") => vec![
+        Some("desktop-busy-boot-test")
+        | Some("desktop-presence-boot-test")
+        | Some("desktop-presence-rate-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "arthur-boot-model-kat",
@@ -17568,6 +17620,70 @@ fn check_presence_light(serial: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// OT-127 I3b-1: the rate fields of every frame line: `(working, level,
+/// decoded, per_s)`.
+fn presence_rate_events(serial: &str) -> Vec<(bool, u64, u64, u64)> {
+    serial
+        .lines()
+        .filter_map(|line| {
+            let rest = line.split("PRESENCE frame turn=").nth(1)?;
+            let field = |key: &str| -> Option<u64> {
+                rest.split_whitespace()
+                    .find_map(|w| w.strip_prefix(key))?
+                    .parse()
+                    .ok()
+            };
+            Some((
+                field("working=")? == 1,
+                field("level=")?,
+                field("decoded=")?,
+                field("per_s=")?,
+            ))
+        })
+        .collect()
+}
+
+/// OT-127 I3b-1 (THINK-2026-12-13 §4 items 1 and 3). With the kernel's
+/// counter on (`counter`): it grew while Arthur worked and never went back,
+/// and the light went above its waiting level (63) only with a measured
+/// rate. Off: every read was zero and the light never left I3b-0's levels.
+fn check_presence_rate(serial: &str, counter: bool) -> Result<(), String> {
+    let events = presence_rate_events(serial);
+    if events.is_empty() {
+        return Err("no frame line carries the rate fields".into());
+    }
+    let mut last = 0u64;
+    let mut last_level = 0u64;
+    for (i, &(_, level, decoded, per_s)) in events.iter().enumerate() {
+        if decoded < last {
+            return Err(format!(
+                "event {i}: the counter went back, {last} to {decoded}"
+            ));
+        }
+        last = decoded;
+        // Rising above the waiting level takes a measured rate (decaying
+        // down from above it after the work stops does not).
+        if level > 63 && level > last_level && per_s == 0 {
+            return Err(format!(
+                "event {i}: rose to {level}, above waiting, with no measured rate"
+            ));
+        }
+        last_level = level;
+        // Off, I3b-0's light never goes above its waiting level.
+        if !counter && (decoded != 0 || per_s != 0 || level > 63) {
+            return Err(format!(
+                "event {i}: decoded={decoded} per_s={per_s} level={level} on a kernel without the counter"
+            ));
+        }
+    }
+    if counter && !events.iter().any(|&(w, _, d, _)| w && d > 0) {
+        return Err(format!(
+            "the counter never grew while Arthur worked: {events:?}"
+        ));
+    }
+    Ok(())
+}
+
 /// Two emblems (one per answer), each over a real generation (at least a
 /// second), each presented at no less than half its frame clock: a WM that
 /// froze while Arthur generated presents once, when the emblem appears.
@@ -19232,7 +19348,9 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         | "arthur_compositor_baremetal"
         // A9-D: the desktop's planes beside the real-LM heap tier.
         | "desktop_busy_boot"
-        | "desktop_presence_boot" => "4096M",
+        | "desktop_presence_boot"
+        | "desktop_presence_rate_boot"
+        | "desktop_presence_rate_off_boot" => "4096M",
         "arthur_real_brain_boot_15b" => "6144M",
         // Desktop S1: three full-screen 1080p planes + Arthur's showcase heap.
         name if is_desktop_session_scenario(name) => "2048M",
@@ -24496,7 +24614,13 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     }
     // A9-D: both answers were real generations, and while each ran the WM
     // kept turning the emblem on its own clock.
-    if scenario.name == "desktop_busy_boot" || scenario.name == "desktop_presence_boot" {
+    if matches!(
+        scenario.name,
+        "desktop_busy_boot"
+            | "desktop_presence_boot"
+            | "desktop_presence_rate_boot"
+            | "desktop_presence_rate_off_boot"
+    ) {
         let serial = read_serial(observed)?;
         if serial.contains("DESKTOP arthur model=absent") {
             return Err(format!(
@@ -24512,6 +24636,18 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             &BUSY_REFUSAL_SEQUENCE,
             "Janus #96: a refused OP_BUSY (past the surface's edge, or on the wrong channel) must get a refusal status in its reply while the WM keeps serving, and the emblem must still turn for the valid request after it",
         )?;
+    }
+    // OT-127 I3b-1: the light read the kernel's counter (or, off, read zero
+    // and was I3b-0's).
+    if matches!(
+        scenario.name,
+        "desktop_presence_rate_boot" | "desktop_presence_rate_off_boot"
+    ) {
+        let serial = read_serial(observed)?;
+        check_presence_light(&serial)
+            .map_err(|e| format!("`{}` presence light: {e}", scenario.name))?;
+        check_presence_rate(&serial, scenario.name == "desktop_presence_rate_boot")
+            .map_err(|e| format!("`{}` presence rate: {e}", scenario.name))?;
     }
     // OT-127 I3b-0: the presence light followed only the WM's own state.
     if scenario.name == "desktop_presence_boot" {
@@ -32709,6 +32845,36 @@ mod tests {
         assert!(check_presence_light(&early).is_err());
     }
 
+    /// OT-127 I3b-1: the rate check passes a counter that grows and a light
+    /// that brightens only with a rate, and fails the reverse.
+    #[test]
+    fn presence_rate_follows_only_the_kernel_counter() {
+        let frame = |w: u8, level: u64, d: u64, r: u64| {
+            format!(
+                "PRESENCE frame turn=0 working={w} level={level} lit_px=9 decoded={d} per_s={r}\n"
+            )
+        };
+        let on = format!(
+            "{}{}{}",
+            frame(1, 63, 0, 0),
+            frame(1, 90, 40, 12),
+            frame(0, 82, 52, 0)
+        );
+        assert_eq!(check_presence_rate(&on, true), Ok(()));
+        // The counter never grew.
+        assert!(check_presence_rate(&frame(1, 63, 0, 0), true).is_err());
+        // It went back.
+        let back = format!("{}{}", frame(1, 63, 40, 0), frame(1, 63, 39, 0));
+        assert!(check_presence_rate(&back, true).is_err());
+        // Above waiting with no rate.
+        let unmeasured = format!("{}{}", frame(1, 63, 4, 0), frame(1, 90, 5, 0));
+        assert!(check_presence_rate(&unmeasured, true).is_err());
+        // Off: all zero passes, anything else fails.
+        let off = format!("{}{}", frame(1, 32, 0, 0), frame(1, 63, 0, 0));
+        assert_eq!(check_presence_rate(&off, false), Ok(()));
+        assert!(check_presence_rate(&on, false).is_err());
+    }
+
     /// The product image turns the busy emblem on in both halves, or in
     /// neither: Arthur's OP_BUSY is an error to a WM without `desktop-busy`.
     #[test]
@@ -33323,8 +33489,13 @@ mod tests {
             assert!(scenario_needs_qemu_max(d.name), "{}", d.name);
             // A9-D: the busy scenario carries the real-LM heap tier too, and
             // the Atrium installer an install boot's (the model modules).
-            let want = if matches!(d.name, "desktop_busy_boot" | "desktop_presence_boot")
-                || d.name.starts_with("install_atrium")
+            let want = if matches!(
+                d.name,
+                "desktop_busy_boot"
+                    | "desktop_presence_boot"
+                    | "desktop_presence_rate_boot"
+                    | "desktop_presence_rate_off_boot"
+            ) || d.name.starts_with("install_atrium")
             {
                 "4096M"
             } else {

@@ -592,8 +592,18 @@ const SCENARIO: &str = "login_arthur_contained_mailbox";
 ))]
 const SCENARIO: &str = "desktop_busy_boot";
 /// OT-127 I3b-0: the busy session with Arthur's presence light on.
-#[cfg(feature = "neo-test-desktop-presence-boot")]
+#[cfg(all(
+    feature = "neo-test-desktop-presence-boot",
+    not(feature = "neo-test-desktop-presence-rate-boot"),
+    not(feature = "neo-test-desktop-presence-rate-off-boot")
+))]
 const SCENARIO: &str = "desktop_presence_boot";
+/// OT-127 I3b-1: the light from the kernel's decode counter.
+#[cfg(feature = "neo-test-desktop-presence-rate-boot")]
+const SCENARIO: &str = "desktop_presence_rate_boot";
+/// OT-127 I3b-1: the same WM on a kernel without the counter.
+#[cfg(feature = "neo-test-desktop-presence-rate-off-boot")]
+const SCENARIO: &str = "desktop_presence_rate_off_boot";
 /// A9-C: DS-1's session with the transcript scrolled back and forth.
 #[cfg(feature = "neo-test-desktop-scroll-boot")]
 const SCENARIO: &str = "desktop_scroll_boot";
@@ -727,7 +737,15 @@ const SCENARIO: &str = "desktop_workfield_boot";
 #[cfg(feature = "neo-test-desktop-workfield-death-boot")]
 const SCENARIO: &str = "desktop_workfield_death_boot";
 /// The S3 / DS-1 desktop scenarios' pass lines (one per scenario feature).
-#[cfg(feature = "neo-test-desktop-presence-boot")]
+#[cfg(feature = "neo-test-desktop-presence-rate-boot")]
+const DESKTOP_PASS: &str = "desktop_presence_rate_boot=ok view=home scene=independent_oracle_digest labels=ink answer=real_generation presence=kernel_decode_counter";
+#[cfg(feature = "neo-test-desktop-presence-rate-off-boot")]
+const DESKTOP_PASS: &str = "desktop_presence_rate_off_boot=ok view=home scene=independent_oracle_digest labels=ink answer=real_generation presence=counter_off_is_i3b0";
+#[cfg(all(
+    feature = "neo-test-desktop-presence-boot",
+    not(feature = "neo-test-desktop-presence-rate-boot"),
+    not(feature = "neo-test-desktop-presence-rate-off-boot")
+))]
 const DESKTOP_PASS: &str = "desktop_presence_boot=ok view=home scene=independent_oracle_digest labels=ink answer=real_generation presence=wm_measured";
 #[cfg(all(
     feature = "neo-test-desktop-busy-boot",
