@@ -82,13 +82,36 @@ recovery, playback, the bring-up and capture cells.
 `window_model.rs` can walk the handler's and service's steps for both delta sources. With `IRQS` an interleaving
 leaves the controller masked with nothing pending; with `MASKS` none does.
 
+## The off mode (PM, 2026-12-13)
+The fix ships behind a feature, `audio-hda-rearm-after-mask`, on by default in every image that builds
+`audio-hda`. Its off state is today's code, bit for bit:
+- the service's delta reads `IRQS`;
+- the handler has no read-back flush and bumps `MASKS` Relaxed.
+
+How the old behaviour stays provable:
+- **Off is the previous layer.** With the feature off, the non-test HDA kernels (default+audio-hda,
+  default+audio-bringup-capture) must disassemble identically to the base commit, with addresses and anonymous
+  symbol names masked. This is the same check as for the codec-identity change.
+- **The control proves the old path fails as it does today.** The control cell (`audio_hda_rearm_race_off`) is
+  `audio_hda_rearm_race` built with the feature off. With the seam forcing the interleaving, it must fail with
+  `reason=audio_hda_left_masked`. If it ever passes, the seam no longer reproduces the race, and the fix's test
+  proves nothing.
+- **On must fix it.** `audio_hda_rearm_race`, with the feature on, must re-arm after every forced interleaving.
+
+Why keep an off mode for a defect fix at all: the kill-switch rule asks that a change be switchable back to the
+previous layer, and this one changes when interrupts are re-enabled on a live device. If the read-back flush or the
+new count source misbehaves on some controller (a read that stalls, or a count that never moves on a chip that
+interrupts differently), turning the feature off restores today's polling-backed behaviour without a revert. Once
+the fix has run on the Lenovo and the Zenbook, the off mode can be retired with a note, the way other kill-switches
+are.
+
 ## What it costs
 - **Product handler:** one extra uncached MMIO read per interrupt (the INTCTL read-back), about a microsecond on
   QEMU, under 1 µs on PCIe silicon. The handler already does one INTSTS read and up to 31 status reads, so this is
   one more of the same kind.
 - **Product service:** none (it loads a different atomic).
-- **Code:** about ten lines in `hda.rs` (the read, the counter switch, two orderings), a feature and a seam, one cell
-  and its control, and a host model.
+- **Code:** about ten lines in `hda.rs` (the read, the counter switch, two orderings) behind the feature, a seam,
+  one cell and its control, and a host model.
 - **Risk:** the re-arm waits for the handler to finish its mask instead of racing it, a shorter window than before;
   no new wait.
 - **Gate:** kernel-touching, not the SMP core (one driver's own handler and service). Quick tier per PR, and the
