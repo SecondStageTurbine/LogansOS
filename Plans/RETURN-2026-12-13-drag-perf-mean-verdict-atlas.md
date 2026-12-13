@@ -1,0 +1,14 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# RETURN 1001 — drag performance mean verdict
+
+Reviewed `claude/drag-perf-mean-verdict` at exactly `1fbd27834` (`1fbd27834` is one commit off `origin/main`); the seat did not run QEMU. This was a host-only verdict review.
+
+1. **PASS — measured spread supports the selected bounds.** The commit message records 51 passing CI logs: mean frame time 22.5–66.9 ms, worst frames 40 ms in 26 runs, 60 ms in 22, 80 ms in 2, and 130 ms once, with the WM clock stepping in 10 ms increments. The 90 ms mean bound is 1.35x the observed 66.9 ms maximum and remains below the 122 ms pre-fix mean; the 250 ms worst-frame bound is about 2x the observed 130 ms maximum. The selected constants are at `tools/xtask/src/main.rs:24247-24249`, with their enforcing comparison at `tools/xtask/src/main.rs:24255-24257` in the reviewed commit.
+
+2. **PASS, with a stated coverage gap — known regressions still fail.** The verdict rejects a pre-fix 122 ms mean and the no-fix control's 251 ms mean because `mean > 90000` at `tools/xtask/src/main.rs:24255`. It also rejects a worst frame over 250 ms through the adjacent `worst > FRAME_US_WORST_MAX` comparison at `tools/xtask/src/main.rs:24256`. A real regression can hide between the bounds: for example, a run with mean 89 ms and one 249 ms frame passes. A 150 ms or 200 ms worst-frame bound would still accept the observed 130 ms shared-runner outlier; 200 ms leaves safer noise margin, while 150 ms leaves only 20 ms. The evidence supports either as safe for the observed noise, but cannot prove either safe for all future shared-runner noise. The 250 ms choice deliberately permits more one-frame noise while the mean catches the broad regression.
+
+3. **PASS — scenario witnesses are unchanged.** The same `DESKTOP_DRAG_PERF_BOOT_HID_STEPS` script and capture wiring remain at `tools/xtask/src/main.rs:731-745` and `1896-1907`. The frame-count non-vacuity check (`frames >= 4`) remains at `tools/xtask/src/main.rs:24223-24230`; the fixed-path pixel oracle is still called at `tools/xtask/src/main.rs:24232` and requires `outside_px == 0` in `require_drag_outside` at `tools/xtask/src/main.rs:27647-27672`; the existing stale/residue checks remain untouched. The release bound is still `RELEASE_MOVE_US_MAX = 6_000_000` at `tools/xtask/src/main.rs:24249` and is enforced with the other bounds at `tools/xtask/src/main.rs:24255-24257`.
+
+4. **PASS — required weakening statement present.** The commit message explicitly states: “the single-frame bound rises from 100000 to 250000 us” and gives the shared-runner single-frame-stall reason, while noting that a pre-fix build remains caught by the mean. This is the required weakened line in commit `1fbd27834`.
+
+No QEMU, build, or CI run was performed by this relay; checks were by commit diff, source inspection, and the stated measurements in the commit message. No throwaway checkout or build output was created; nothing was removed.

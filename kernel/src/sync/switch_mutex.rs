@@ -101,6 +101,15 @@ mod lockdep {
         key
     }
 
+    /// The ordered levels the current thread holds (0: none, or untracked).
+    pub fn held_mask() -> u32 {
+        let key = thread_key();
+        HELD.iter()
+            .map(|slot| slot.load(Ordering::Acquire))
+            .find(|cur| *cur != 0 && (cur & 0xffff_ffff_0000_0000) == key)
+            .map_or(0, |cur| cur as u32)
+    }
+
     /// Clear `level` for the thread identified by `key` (the value `acquire`
     /// returned - NOT the current thread, which may already be the switched-to
     /// thread on the context-switch release path). Idempotent, so it is safe
@@ -117,6 +126,13 @@ mod lockdep {
             }
         }
     }
+}
+
+/// OT-101 F2: the ordered spinning locks the current thread holds, as a level
+/// bitmask (the lockdep's view; unordered locks are not tracked).
+#[cfg(debug_assertions)]
+pub(super) fn ordered_levels_held() -> u32 {
+    lockdep::held_mask()
 }
 
 pub struct SwitchMutex<T> {
