@@ -3,8 +3,11 @@
 
 **Status:** design only, for a core-memory design read before any build. **Seat:** R. **Date:** 2026-12-13.
 **Base:** `main` at `6c6004ba4`. **Asked by:** the PM (2026-12-13), taking `MAP_SECRET` rather than narrowing the
-guarantee in the dongle note (`docs/DESIGN-2026-12-13-mt7601u-lenovo-lease.md` r2, §2.2-2.3, branch
-`claude/ot131-mt7601u-lenovo-lease`). Wanted by the Wi-Fi Join card first; the vault (ADR-075) and the lock screen
+guarantee in the dongle note (`docs/DESIGN-2026-12-13-mt7601u-lenovo-lease.md`, revision 3 at `ed0e587eb`, §2.2-2.3,
+branch `claude/ot131-mt7601u-lenovo-lease`). What that note needs from this rung is exactly its guarantee 3 for key
+inventory item K1 (the PBKDF2 output) and the `SecretLine` buffer: those bytes, in this page, read zero once the
+page's frames are freed, whichever way the WM exits. Its other copies (K2-K7, kernel-side) are that note's own
+wipes, not this rung's. Wanted by the Wi-Fi Join card first; the vault (ADR-075) and the lock screen
 (`userland/neo-init/src/desktop_session/lock.rs`) can use it too.
 **Class:** memory-manager core (the unmap path, the address-space teardown, the frame allocator's free list). The
 concurrency pitfall bank applies (§6); the AAG takes a cross-family lens.
