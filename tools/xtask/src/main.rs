@@ -11136,6 +11136,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // OT-133: G carries the model's size, for the WM's
             // `arthur-contained`.
             "arthur-ready-size",
+            // OT-133 (a): for his pinned boot module, the pinned size.
+            "arthur-pinned-size",
         ],
         Some("desktop-session-boot-test")
         | Some("desktop-glass-boot-test")

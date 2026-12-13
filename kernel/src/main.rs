@@ -66,8 +66,9 @@ mod boot_modules;
 #[cfg(feature = "boot-time")]
 #[allow(dead_code)]
 mod boot_time_logic;
-// One of its two pin tables is live per build (test or product).
-#[cfg(feature = "model-boot-module")]
+// One of its two pin tables is live per build (test or product). Compiled in
+// every kernel (pure, allocation-free consts and functions): the heap tier
+// reads the pinned 0.5B's size from it (OT-133 (a)).
 #[allow(dead_code)]
 mod boot_model_logic;
 #[allow(dead_code)] // driver probe/debug APIs are forward-declared across hardware phases

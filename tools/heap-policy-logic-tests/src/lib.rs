@@ -13,6 +13,9 @@
 
 #[path = "../../../kernel/src/mm/heap_policy.rs"]
 mod heap_policy;
+// heap_policy derives the 0.5B tier from the pinned model's size.
+#[path = "../../../kernel/src/boot_model_logic.rs"]
+mod boot_model_logic;
 
 #[cfg(test)]
 mod tests {
