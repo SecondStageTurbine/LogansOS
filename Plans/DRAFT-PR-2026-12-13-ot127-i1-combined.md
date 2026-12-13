@@ -64,10 +64,10 @@ A revert of this PR takes all of it: the two host panels, Super+G's latch, the s
 - **Host:** everything the parts carried (the panel KATs, the 4.5:1 KATs, the park rule's pinned list,
   `neo_init_sak_latch_reads_only_in_sak_latch`, the spring KATs and oracle, DM-1 weighted equality, the spring
   source scans).
-- **Local QEMU, on this branch:** (filled in when the runs finish) `login_grants_owed`, `login_spring_lock`,
-  `desktop_spring_lens_boot`, `desktop_spring_esc_boot`, `desktop_spring_rm_boot`, `desktop_pointer_boot`,
-  `desktop_motion_boot`, `desktop_full_boot`.
-- **Close-gate:** (filled in).
+- **Local QEMU, on this branch (`7b0238e85`; the later commit is a merge of main):** all PASS: `login_grants_owed`,
+  `login_spring_lock`, `desktop_spring_lens_boot`, `desktop_spring_esc_boot`, `desktop_spring_rm_boot`,
+  `desktop_pointer_boot`, `desktop_motion_boot`, `desktop_full_boot`.
+- **Close-gate:** SATISFIED at `fe61d97c3` against main `c3d761c27`.
 
 ## Weakened
 
