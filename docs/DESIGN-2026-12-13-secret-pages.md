@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# DESIGN: secret pages — user memory the kernel zeroes on every way out
+# DESIGN: secret pages — user memory the kernel zeroes before any reuse
 
 **Status:** design only, for a core-memory design read before any build. **Revision 7** (2026-12-13), after relay
 995 (`Plans/RETURN-2026-12-13-secret-pages-design-r6-chad.md`), on the PM's ruling: the mechanism is unchanged (the
@@ -9,8 +9,8 @@ already zeroed, that the worker holds between its locked decrement and the alloc
 
 Revision 6, after relay
 987 (`Plans/RETURN-2026-12-13-secret-pages-design-r5-chad.md`), for its one open point and two placement notes:
-- **the real-free boundary is one linearised step:** `zeroed`−1 and `total`−1 happen under the queue's leaf lock
-  **before** the allocator's free, never after it, so no snapshot can count a frame the allocator already owns
+- **the slot-return boundary:** `zeroed`−1 and `total`−1 happen in one step under the queue's leaf lock
+  **before** the allocator's free (which is a separate step), never after it, so no snapshot can count a frame the allocator already owns
   (§3.2, §3.2b);
 - `retiring` is raised only after preflight, and a teardown raises it for its collected batch before page-table
   storage is freed;
@@ -204,8 +204,8 @@ kernel thread zeroes it with interrupts on → returns its slot and secret count
 charge.
 - **The queue,** `SECRET_ZERO_QUEUE`, a fixed ring of `SECRET_PAGES_MAX` (1024) entries in static storage, with no
   allocation. It holds entries `{frame token, charge token, Arc<SecretCount>}`:
-  - **Capacity is reserved at creation.** `SYS_MAP_SECRET` reserves one system-wide slot per page (the 1024 cap,
-    mapped plus queued) before allocating, and refuses with `ENOMEM` when none is free. So a push never finds the
+  - **Capacity is reserved at creation.** `SYS_MAP_SECRET` reserves one system-wide slot per page (the 1024 cap;
+    a slot is held from reservation until the worker returns it after the zero) before allocating, and refuses with `ENOMEM` when none is free. So a push never finds the
     ring full: backpressure happens at allocation, never at an unmap or an exit, which can't be refused.
   - **The charge transfers out of the `Pmap`'s ledger** into the entry's charge token when the frame is queued, so
     `release_all` (`pmap.rs:1589`) and `ChargeLedger::drop` (`mem_account_logic.rs:328`, `:338`) don't release it
@@ -260,8 +260,9 @@ charge.
     critical sections per process.
   - The 256 KiB of zeroing runs on `secret-zero`, interrupts on, one page between lock acquisitions. There are no
     back-to-back IF=0 sections (CP-73): the zeroing between pops is the window.
-  - Frames come back later than they would today. Memory retained this way is bounded by the 1024-page system
-    cap and stays charged to its account. **No erasure deadline is promised:** if `secret-zero` doesn't run, the
+  - Frames come back later than they would today. Memory retained this way is bounded by the 1024-slot system
+    cap plus at most one already-zeroed frame the worker holds between its slot return and its free (up to 1025
+    backing frames, §3.2), and all of it stays charged to its account. **No erasure deadline is promised:** if `secret-zero` doesn't run, the
     frames stay owned, marked and charged, and are never reused (§3.2b).
 
 ### 3.2b The window between unmap and zero (asked for relay 961)
@@ -332,8 +333,10 @@ Revision 1's "zeroed when unmapped" is not the promise.
      - **What the counts are:** occupied slots, by class, at the cutoff. They exclude at most one frame, already
        zeroed, held by the worker between its locked decrement and the allocator's return (§3.2). That frame is
        outside every field and doesn't affect `complete`, which is about the zero.
-  - **When the worker doesn't answer, or K1 left survivors:** the step reports `complete=no` (or `live>0`) and goes
-    on. It never assumes a timed-out holder gave up its frame, and never takes one. (`live` here means `mapped`.) A producer paused between
+  - **When the worker doesn't answer, or K1 left survivors:** if any slot is left in the `retiring`, `queued` or
+    `worker` class, the step reports `complete=no`; survivors show as `mapped>0`; either way it goes
+    on. A worker that halts after its slot-return decrement (§3.2 step 4) leaves no slot in those classes, so the
+    line can still say `complete=yes`: that frame is already zeroed, and the counts exclude it. It never assumes a timed-out holder gave up its frame, and never takes one. A producer paused between
     shootdown and push is counted in `retiring`, so it can't produce a false `complete=yes` (relay 980's schedule).
   - **When the outer shutdown deadline abandons the clean thread** (`shutdown.rs:151`, `:156`, `:176`): no line
     may be printed. Nothing is lost by that: no step wrote a frame, and no retired frame was freed without its
@@ -351,7 +354,8 @@ Revision 1's "zeroed when unmapped" is not the promise.
 
 ### 3.2a Nothing writes the frame after the zero: three guards
 
-The zero happens on `secret-zero`, after the frame left every address space and after the shootdown completed. Each
+The zero happens on `secret-zero`, after the frame left every user address space (the kernel's HHDM alias remains, §7) and after the shootdown
+completed. Each
 kind of writer is excluded by its own guard (relay 953 item 3):
 1. **A writer at a user address** (a sibling in user mode, or a kernel `rep movsb` copy through the user address,
    `user_copy.rs:34`, `:92`, with the fault fixup at `syscall.rs:1759`):
@@ -449,8 +453,8 @@ The build writes that note in the same commit as the code. Nothing in the ledger
 **Where my answer could be wrong, and how to tell.** The test that would prove it wrong is one path, on `main` or
 in a later build, that removes a user leaf without going through the token-returning removal. Examples: a direct
 `set_unused` on a user leaf outside `pmap.rs`, or a second removal function. Any such path is a way to break (d)
-by omission, and then (d) does need a row. The §3.0 search finds every page-table writer: re-run it, and every
-user-leaf hit must be inside `pmap.rs`'s removal and release paths. The build's AAG checklist carries this as an
+by omission, and then (d) does need a row. The §3.0 searches find the page-table writer functions (the assignment search adds
+their stores): re-run all three, read each hit's function, and every user-leaf store must be inside `pmap.rs`'s removal and release paths. The build's AAG checklist carries this as an
 item.
 
 #### If J.c. wants the promise on the one page anyway
@@ -588,7 +592,8 @@ rung, as the compression was, and this note does not do it.
 - **Host tests:** the size and cap checks, the reservation and partial-failure accounting, and the queue order as a
   pure model: a frame is zeroed only after its shootdown generation completed, and freed only after its zero. The
   model also checks the class table: every move is one step, no **slot** is ever in two classes or none, and the
-  cutoff predicate is false whenever any frame is retiring, queued or with the worker. The worker's tail is modelled
+  cutoff predicate is false whenever any slot is in the `retiring`, `queued` or `worker` class (the class, not
+  physical possession: in the pre-free leg below F is still with the worker and the predicate is true). The worker's tail is modelled
   as **three separate steps** (the locked decrement, the allocator's return, the charge release), and a cutoff is
   taken at each boundary:
   - **after the decrement, before the allocator's return (relay 995's schedule):** F is the only secret frame. The
