@@ -11732,6 +11732,7 @@ mod audio_capture_tests {
     const EBUSY: i64 = -16;
     const ENODEV: i64 = -19;
     const EINVAL: i64 = -22;
+    const EPIPE: i64 = -32;
     /// Yields without a read before a stall fails (seconds, not minutes, so
     /// a stalled device is a coded failure with the kernel's report).
     const LIMIT: u64 = 2_000_000;
@@ -11958,6 +11959,40 @@ mod audio_capture_tests {
                     }
                 }
             }
+            // Relay 802: an overrun is reported. Stop reading until the
+            // stream overruns (XRUN), drain what was staged before the gap,
+            // then exactly one EPIPE, then EAGAIN; START resumes.
+            let mut spins = 0u64;
+            while state(mic.stream()) != abi::State::Xrun as i64 {
+                spins += 1;
+                check(77, spins < LIMIT)?;
+                libneo::sys_sched_yield();
+            }
+            let mut drained = 0usize;
+            let gap = loop {
+                match mic.read(&mut out) {
+                    Ok(n) => drained += n,
+                    Err(e) => break e,
+                }
+                check(78, drained <= 2_000)?;
+            };
+            expect(79, gap, EPIPE)?;
+            check(80, drained > 0 && mic.overruns() == 1)?;
+            expect(81, mic.read(&mut out).err().unwrap_or(0), EAGAIN)?;
+            expect(82, mic.start(), 0)?;
+            let mut spins = 0u64;
+            loop {
+                match mic.read(&mut out) {
+                    Ok(n) if n > 0 => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        expect(83, e, EAGAIN)?;
+                        spins += 1;
+                        check(84, spins < LIMIT)?;
+                        libneo::sys_sched_yield();
+                    }
+                }
+            }
         }
         // Dropped: the slot is free again.
         let again = sys_audio_open(cap, &config(abi::DIRECTION_CAPTURE));
@@ -12051,7 +12086,7 @@ mod audio_capture_tests {
                 say(if privacy {
                     "audio-capture-fixture: privacy refused=ok stays_here=ok stop=ok revoke=ok\n"
                 } else {
-                    "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok client16k=8000\n"
+                    "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok client16k=8000 client_overrun=reported\n"
                 });
                 0
             }
