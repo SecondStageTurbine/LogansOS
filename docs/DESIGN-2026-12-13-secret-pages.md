@@ -146,6 +146,35 @@ secret count.
   - Frames come back later than they would today. Memory isn't lost: it's bounded by 64 pages per process, and
     the queue drains continuously.
 
+### 3.2b The window between unmap and zero (asked for relay 961)
+
+With the queue, a secret frame spends a while unmapped but not yet zeroed. The promise is worded for that: **a secret
+frame is zeroed before it can be reused, and it is never readable through any mapping while it holds secret bytes.**
+Revision 1's "zeroed when unmapped" is not the promise.
+- **What can read it in that window:**
+  - **No user mapping:** its PTEs are cleared and shot down.
+  - **No new mapping:** its `SECRET_FRAMES` bit stays set until after the zero, and every install path refuses it
+    (§3.4).
+  - **No kernel copy:** IPC and `write_user_bytes` need a leaf to translate, and there is none.
+  - The test probes exist only in test builds.
+  - What remains is a kernel read through the HHDM: the same stated limit as for a mapped secret page (§7).
+- **The queue is bounded.** A system-wide cap, `SECRET_PAGES_MAX = 1024` (4 MiB), counts every secret frame, mapped
+  or queued. `SYS_MAP_SECRET` refuses with `ENOMEM` at the cap, so the queue never holds more than 1024 frames. With
+  the per-process cap of 64, at most 16 processes can be at their limit at once.
+- **Clean power-off and restart** (`SYS_POWER`, the shutdown sequence in `kernel/src/acpi/shutdown.rs`). A new
+  bounded step runs right after K1, which terminates and reaps every user process but the caller's, so their secret
+  frames are now queued:
+  1. drain the queue;
+  2. scan `SECRET_FRAMES` and zero every marked frame not mapped in the kept caller;
+  3. log `secret-pages: zeroed=N remaining=M`.
+  - The caller's own secret pages stay its responsibility. The Join card holds none at rest: K1 is wiped after each
+    call, and `SecretLine` on close.
+  - Like every shutdown step, it has a bound (1024 pages) and never hangs the sequence.
+- **A kernel panic** runs no shutdown. Queued and still-mapped secret frames keep their bytes in RAM until power is
+  lost or the frames are reused after a reboot, and the next boot hands a user frame out only after zeroing it
+  (allocation-site policy, §1). A reader of RAM across a panic or a warm reboot is a physical capture: outside the
+  threat boundary (§7, ADR-075).
+
 ### 3.2a Nothing writes the frame after the zero: three guards
 
 The zero happens on `secret-zero`, after the frame left every address space and after the shootdown completed. Each
@@ -211,7 +240,8 @@ kind of writer is excluded by its own guard (relay 953 item 3):
 
 **The row (proposed I-19):**
 > A frame that backs a secret page is never installed at a second mapping, never moved, swapped or dumped, and is
-> zeroed after its last translation is gone and before it returns to the allocator. Byte transfers the owning
+> zeroed before it can be reused, is never readable through any mapping while it holds secret bytes, and is
+> drained by a clean shutdown. Byte transfers the owning
 > process requests are outside this row, and are governed by their own destinations.
 
 **Its guards:** the incoming-alias refusal, the queue order, and the tests in §4.
