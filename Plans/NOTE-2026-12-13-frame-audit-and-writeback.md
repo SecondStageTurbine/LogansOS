@@ -52,7 +52,7 @@ the 3 and 2), and behaviour on a device other than virtio-blk.
 **What changed.** Under `neo-test`, the audit in `kernel/src/main.rs` no longer reads the frame count once. It
 calls `frames_after_block_idle`, which reads the count only at a moment when:
 - no frame-backed DMA buffer is being allocated or freed, and
-- no more of them are live than before neo-init started.
+- **no frame-backed DMA buffer allocated since the baseline is still live** (by identity: see "After relay 853").
 
 `drivers::block::dma::debug_frames_when_quiet` gives that read. Each allocation and free of a frame-backed buffer
 raises a "running" count and a "started" count before it touches a frame; the reader takes the frame count between
@@ -76,9 +76,8 @@ dirty at exit, a request with 3 DMA buffers in flight, idle after 501 and 568 pa
 clean at baseline 1032.
 
 **The control, run by hand** (`NEO_TEST_EXTRA_FEATURES=neo-test-frame-audit-dirty-exit-control`): the audit reads
-once, at once, as it did before. Sixteen attempts over four runs: every one panicked `frame leak`, with delta +3
-(seven times) or +4 (nine times). I did not record the live-buffer count in the control, so the fourth frame is
-not attributed.
+once, at once, as it did before. Sixteen attempts over four runs of the first version: every one panicked `frame
+leak`, with delta +3 (seven times) or +4 (nine times). The fourth frame is attributed below.
 
 **Kill-switch: why none applies.** This changes when a test-only audit reads its number, not what any product
 path does. Every added line is under `#[cfg(feature = "neo-test")]` or one of the scenario's two features, so a
@@ -98,3 +97,97 @@ The wait reads the DMA layer, not a driver, so it covers all of them. Only virti
 
 **Not covered.** A kernel thread that holds frames by some means other than a DMA buffer while neo-init is gone
 would still read as a leak. I know of none.
+
+## After relay 853 (Janus): items 1, 4 and 8, and the fourth frame
+
+### Item 1: a count stood in for identity
+
+The first version waited until no more frame-backed buffers were live than at the baseline. The reviewer's case:
+a buffer that was live at the baseline is freed, and a new one is allocated and never released. The live count is
+back where it was, the freed frame makes room for the kept one, and the frame comparison passes. The wait had
+hidden a leaked DMA buffer.
+
+**Now by identity.** Each frame-backed buffer gets a serial number when it is allocated. The baseline sets a mark
+at the newest serial. The audit reads its frame count only when the number of buffers **allocated after the
+mark** and still live is zero (allocations since the mark, minus frees of buffers whose serial is above the mark).
+- A new buffer that is kept: that number never reaches zero. The wait runs out and the kernel panics `block layer
+  not idle: N frame-backed DMA buffers allocated since the baseline are still live ...`. It is named, and it is
+  not hidden.
+- A buffer from before the mark that is freed: it does not count toward that number, so nothing cancels. The
+  frame count comes back below the baseline and the equality fails.
+- The reviewer's case is both at once: the kept buffer alone stops the wait from ending.
+
+The mark is set while no buffer is changing (the same check the read uses), so a free racing the mark cannot be
+counted on the wrong side of it.
+
+**Not tested by a scenario:** the replacement case itself. No code path leaks a DMA buffer to make one from, and I
+did not add a hook that leaks one on purpose. The rule is in the arithmetic above.
+
+### Item 4: the scenario now proves the audit waited
+
+The first version returned to the audit "as soon as a request is in flight". On more than one CPU that request
+could complete before the audit's first read, and the scenario accepted zero passes.
+
+**Now the request is held.** Before it releases writeback the scenario holds virtio-blk's completions (the
+existing `debug_set_completion_hold`). The request it then sees in flight cannot complete, on one CPU or several.
+The audit's first read therefore finds the block layer busy every time; on that first busy pass the audit calls
+back, the hold is released and the completion is taken. **The scenario fails if the audit reports zero passes.**
+Measured, two runs: 579 blocks dirty, a request in flight, idle after 672 passes (85 ticks) and after 1 pass (2
+ticks), audit clean at 1032 both times. The short one found a moment between two requests: the read is exact
+whenever no buffer allocated since the baseline is live, and writeback need not have finished.
+
+### The fourth frame
+
+With the request held, the control's read is of a still system, and it now prints what it finds:
+`4 frames above the baseline; 4 frame-backed DMA buffers allocated since it are live (a quiet read: every extra
+frame is one of those buffers)`. **All four are DMA buffers; the wait covers all four.**
+
+A temporary probe (run once, not committed) recorded where each live buffer was allocated:
+
+| Buffer | Allocated at | What it is |
+|---|---|---|
+| 1 | `kernel/src/fs/neofs/inode.rs`, the sector write | NeoFS's data buffer for the block it is writing |
+| 2 | `kernel/src/drivers/block/mod.rs`, `GuardedDevice`'s read | The block write guard's read buffer: before the first write to a device it reads the device to judge it |
+| 3, 4 | `kernel/src/drivers/block/virtio_blk.rs`, the request's header and status | virtio-blk's own two buffers for the guard's read |
+
+So the request in flight at that moment is the write guard's judging read (three buffers), with NeoFS's write
+waiting behind it holding its own data buffer (one). That is the +4. The +3 of the other runs is an ordinary
+write in flight after the guard has judged: NeoFS's data buffer and virtio-blk's header and status.
+
+### Item 8: the prior-art sections
+
+**Concurrency pitfall bank** (`docs/concurrency-pitfalls.md`). The change adds atomic counters on the DMA
+allocation and free paths, read from another thread, and a wait loop.
+
+| Class | Introduce, guard or not applicable | Discriminator |
+|---|---|---|
+| CP-13, a torn multi-word read | **Guarded.** The audit needs the frame count and the buffer count from one moment. The read takes "changes started" and "changes running" before and after the frame count and discards the pair if either moved or any change was running | `frame_audit_dirty_exit` passes with a request in flight on entry; its control reads without the check and fails |
+| CP-12, ABA on a reused slot (here: a count that returns to its old value) | **Guarded since relay 853.** Buffers are counted by serial against a mark, not as a total | The arithmetic in item 1. Not exercised by a scenario |
+| CP-9 and CP-11, store-to-load reordering and a wrong `Ordering` | **Guarded.** Every counter update is an atomic read-modify-write and every load is `SeqCst`. A writer raises "running" and "started" before it touches a frame, so a reader that sees neither move read no partial change | By reading: `dma.rs`, `BufferChange` and `debug_frames_when_quiet` |
+| CP-3 and CP-37, a lock held across a wait, or taken at both `IF=0` and `IF=1` | **Not applicable.** No lock is added. `DmaBuffer`'s drop can run in any context, and it now does two more atomic operations | By reading |
+| CP-80, a wait counted in spins | **Guarded.** The bound is 3,000 timer ticks | The bound is printed on every run |
+| CP-69, trusting a tick that never arrives | **Guarded.** The wait also ends after 2,000,000,000 passes | By reading |
+| CP-59 and CP-81, a hidden spinner | **Introduced, bounded, test-only.** The wait yields in a loop. It runs once, after neo-init has exited, in `neo-test` kernels only | The pass count is printed |
+| CP-18, a single in-flight device request | **Used, not changed.** The scenario holds completions with the driver's existing test hook and takes the held completion with `handle_interrupt`, as `phase3_virtio_blk_abandoned_io_no_leak` does | The scenario |
+| CP-32, a leak hidden by a whole-process audit | **This is the audit.** Item 1 is the case where the wait could have hidden one | Item 1 |
+
+**Open-source survey for the read** (a value read consistently while writers run). Read at the raw file host on
+2026-12-13; commit dates are not obtainable from that host in this session, so each row gives the file's SHA-256
+prefix as read.
+
+| Project, file | Licence | What it does | What we take |
+|---|---|---|---|
+| Linux, `include/linux/seqlock.h` (`c7892b55297870f7`) | GPL-2.0 (principle only, nothing copied) | A sequence counter: the writer makes it odd, writes, makes it even; a reader retries if it was odd or changed | The retry-if-changed read |
+| crossbeam-utils, `src/atomic/seq_lock.rs` (`ae0369d9d120bd13`) | MIT OR Apache-2.0 | The same for `AtomicCell`: `optimistic_read` returns a stamp, `validate_read` checks it; one writer at a time, by a lock bit in the stamp | The shape of the read |
+| Amanieu's `seqlock`, `src/lib.rs` (`214cd96f9c204607`; version 0.2.0) | Apache-2.0 OR MIT | A sequence lock around a `Copy` value, writers serialised by a mutex | Nothing |
+
+**Why none is used as it is.** A sequence lock has one writer at a time. Here any number of threads allocate and
+free buffers at once, and serialising them would put a lock on the DMA paths for the sake of a test-only audit. So
+there are two counters where a sequence lock has one: "running" (how many changes are in progress, which stands
+for the odd state with many writers) and "started" (which stands for the sequence). It is twenty lines of
+atomics, under `neo-test`, and nothing is vendored.
+
+### What was run in this round
+
+`frame_audit_dirty_exit`: pass, twice (672 passes and 85 ticks; 1 pass and 2 ticks). Its control: four attempts, each `frame leak ... +4`, with
+the attribution line above. Kernel clippy `-D warnings`: clean. `mount_authority`: pass, "idle after 0 passes".
