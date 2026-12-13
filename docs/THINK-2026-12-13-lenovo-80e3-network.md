@@ -24,7 +24,8 @@ Monday."* The first powered run is Monday, and he wants the machine on the netwo
 
 ### 1.1 Wi-Fi: QCNFA335 = AR9565 (`168c:0036`)
 
-- **The card:** QCNFA335, from the base label (J.c., 2026-12-13, relayed in `Plans/PM-STATE.md`). The serial number in
+- **The card:** QCNFA335, from the base label (J.c., 2026-12-13, relayed by the PM): "Contains Transmitter Module:
+  FCC ID: PPD-QCNFA335, IC: 4104A-QCNFA335". The serial number in
   that photo is not recorded anywhere. QCNFA335 is Qualcomm Atheros's half-size mini-PCIe **WB335** module.
 - **The PCI ids, read raw from Linux** (`torvalds/linux` at `09a36f3815fa`, committer date 2026-12-12T18:30:45-08:00):
   - `drivers/net/wireless/ath/ath9k/hw.h:57`: `#define AR9300_DEVID_AR9565 0x0036`.
@@ -64,6 +65,62 @@ Nothing needs J.c. to open the machine for this.
 | RTL8111/8168 (`10ec:8168`) | the same | NIC | Several `rtl_nic/rtl8168*.fw` by revision, same licence | As above, gigabit |
 | MT7601U (J.c.'s USB dongle) | ours, `kernel/src/drivers/usb/mt7601u/` | SoftMAC (USB) | `mediatek/mt7601u.bin`, "Licence: Redistributable. See LICENCE.ralink-a-mediatek-company-firmware" (`WHENCE:1774-1781`) | Built (see §3) |
 | AX88179 (J.c.'s USB Ethernet) | ours, `cdc_ecm.rs` and `boot_eth0.rs` | NIC (USB, CDC-ECM) | none | Built (see §3) |
+
+### 2.1 The licence, file by file (AR9565)
+
+Each file's header was read raw at `torvalds/linux` `09a36f3815fa` (2026-12-12).
+
+**ISC** (the "Permission to use, copy, modify, and/or distribute…" notice), every file we would read or borrow from:
+- `ath9k/`: `hw.c`, `mac.c`, `calib.c`, `eeprom.c`, `init.c`, `main.c`, `recv.c`, `xmit.c`, `beacon.c`, `pci.c`,
+  `gpio.c`, `btcoex.c`;
+- `ath9k/` AR9003: `ar9003_hw.c`, `ar9003_mac.c`, `ar9003_phy.c`, `ar9003_calib.c`, `ar9003_eeprom.c`,
+  `ar9003_paprd.c`, `ar9003_rtt.c`, `ar9003_mci.c` (Bluetooth coexistence, 1,583 lines), `ar9003_aic.c` (antenna
+  isolation, 598 lines);
+- `ath9k/` headers and tables: `ar9003_mac.h`, `ar9003_phy.h`, `reg.h`, `ar9565_1p0_initvals.h`,
+  `ar9565_1p1_initvals.h`;
+- the shared `ath/`: `hw.c`, `key.c`, `main.c`, `ath.h`, `regd.c` and `regd_common.h` (the regulatory tables).
+
+**Not ISC:** **`net/mac80211/` is `GPL-2.0-only`** (`mlme.c`'s SPDX line). `ath9k` leans on mac80211 for the 802.11
+state machine, rate-control framework, aggregation sessions and power save. None of that can be copied; we supply our
+own (§2.2).
+
+So under the survey rule (ISC is on the vendoring list) the `ath9k` hardware layer may be read closely and ported,
+keeping the copyright and notice and recording the upstream URL and commit under `third_party/`. Whether to port or
+rewrite is the build THINK's decision.
+
+### 2.2 What `main` has for the 802.11 side, and what's missing
+
+From the MT7601U lane (W0, W0b, W2, CB-5a). `iwl` is the BE211's identity probe only, with no 802.11.
+
+**What `main` has:**
+- **Frames and the STA state machine:** `kernel/src/net/wifi/mlme_logic.rs` (566 lines, pure). It covers the
+  management header, open and SAE authentication, the WPA2-PSK and WPA3-SAE RSN elements, the association request
+  and response, EAPOL-in-data, data frames, and `mlme_next`, the STA state machine.
+- **WPA3-SAE connect:** `sae_connect.rs` drives the whole sequence over an abstract `ConnectSeam` (management/EAPOL
+  TX and RX, key install, CSPRNG). A new radio implements the seam, not the protocol.
+- **Crypto,** all RustCrypto-backed and tested against published vectors (I-12), never round-trip:
+  - `kdf.rs` (PRF, PTK, PMK);
+  - `eapol.rs` (EAPOL-Key parse and MIC; vectors from IWD `unit/test-eapol.c`);
+  - `keywrap.rs` (the GTK unwrap);
+  - `ccmp.rs` (CCMP, which can run in software);
+  - `bip.rs` (802.11w BIP in software);
+  - `sae.rs` and `sae_sm.rs` (SAE H2E over P-256).
+- **Tests:** these modules are mounted into `tools/ai-ops-tests` (`lib.rs:119-161`) and run against hand-laid frame
+  fixtures. That crate has 267 tests, the WPA and MLME KATs among them.
+- **Proven on silicon:** WPA2 association with the MT7601U (OT-27). Not yet a cold `wlan0` lease (OT-39).
+
+**Missing for the AR9565** (each is our own code, since mac80211 is GPL):
+- **A chip-independent scan and BSS layer.** Beacon and probe-response parsing, channel dwell and BSS selection live
+  inside the MT7601U driver today (`mt7601u/mod.rs:3180`). They need lifting into `net/wifi` so a second radio can
+  share them.
+- **HT (802.11n).** `AssocReqParams` carries SSID, rates, capability, listen interval and the RSN element, but no HT
+  Capabilities element. Without it the AR9565 associates at legacy 802.11g rates. HT is a later rung; legacy rates are
+  enough for a first lease.
+- **Rate control:** none (mac80211 has minstrel). A fixed rate with a simple fallback is enough for rung 1.
+- **Aggregation (A-MPDU, Block Ack), power save, beacon-loss detection and roaming:** none. All optional for a first
+  lease, and all left out of rung 1.
+- **The regulatory domain:** the AR9565's EEPROM carries a regulatory domain code. The channel and power limits come
+  from the ISC `ath/regd.c` tables. Rung 1 scans the 2.4 GHz channels 1 to 11 only, which every domain allows.
 
 ### Prior-art survey (the 2026-10-27 rule)
 
@@ -169,6 +226,8 @@ own re-check):
 | N11 | The USB adapter is plugged in after boot and never brought up | `boot_eth0.rs` (runs once) | `eth0: no device …` on screen; the runbook says plug in before power-on |
 | N12 | Adapter behind a hub on silicon, or on this AMD xHCI, behaves differently from QEMU | §3.2 | The `cdc-ecm:` and `eth0:` lines; `eth0: dhcp discover attempt=N/4` with no `link up` points at the wire or the router, `no device` at enumeration |
 | N13 | The AX88179 in a USB 2.0 (EHCI) socket | §3.2 (never exercised) | Use the USB 3.0 socket and hub. If tried on EHCI, the `ehci:` lines show whether it enumerated |
+| N14 | **Bluetooth coexistence:** the AR9565 shares its radio with the card's Bluetooth through MCI and antenna-isolation calibration (`ar9003_mci.c`, `ar9003_aic.c`, `btcoex.c`). If MCI is set up wrongly, or left in the firmware's state, Wi-Fi TX can be blocked or garbled while Bluetooth is idle | `ath9k` MCI/AIC (ISC) | Rung 1 leaves Bluetooth unpowered (no BT driver) and logs the MCI configuration bits read at reset. "TX completes but no ACKs on a clean channel" with MCI enabled points here |
+| N15 | **No IOMMU:** nothing stops the card's DMA from reaching any physical page except our own discipline | PL rule 2026-12-04; `dma: isolation=no-iommu` on this machine | Every ring and buffer from the fenced arena, every address a `FencedDmaAddr`; log `fence_refusals=` (must be 0), as `rtl8125` and the USB path do |
 
 ## 6. Fault containment (I-14) for the drivers to build
 
