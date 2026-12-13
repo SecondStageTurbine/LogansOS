@@ -106,15 +106,17 @@ static FORCED_MARKED: AtomicBool = AtomicBool::new(false);
 fn cpu_apic_id() -> u32 {
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     let max_leaf = __cpuid(0).eax;
-    let leaf_b = if max_leaf >= 0xb {
-        __cpuid_count(0xb, 0)
+    // Leaf 0xB only when it exists; otherwise `panic_cpu_id` ignores these.
+    let (leaf_b_ebx, leaf_b_edx) = if max_leaf >= 0xb {
+        let leaf_b = __cpuid_count(0xb, 0);
+        (leaf_b.ebx, leaf_b.edx)
     } else {
-        __cpuid(0)
+        (0, 0)
     };
     crate::drivers::fb::progress_logic::panic_cpu_id(
         max_leaf,
-        leaf_b.ebx,
-        leaf_b.edx,
+        leaf_b_ebx,
+        leaf_b_edx,
         __cpuid(1).ebx,
     )
 }
