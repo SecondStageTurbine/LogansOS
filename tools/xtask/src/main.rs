@@ -9728,6 +9728,7 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
 /// files. CI's product build runs it, so CI compiles what ships.
 fn cmd_image_kernel_build(args: &[String]) -> Result<(), String> {
     parse_image_flags(args, "image-kernel-build")?;
+    refuse_unless_dongle_firmware()?;
     build_product_image_kernel()
 }
 
@@ -9837,6 +9838,7 @@ impl ImageASizes {
 /// Build (unless `build` is false) and measure image A: the product kernel
 /// with `extra` kernel features, and the model-less ISO.
 fn measure_image_a(build: bool, extra: &[String]) -> Result<ImageASizes, String> {
+    refuse_unless_dongle_firmware()?;
     let root = workspace_root();
     if build {
         // The shipped userland and kernel, exactly as the product image builds
@@ -13525,6 +13527,7 @@ fn check_pinned_digest(path: &Path, expected: &[u8; 32]) -> Result<(), String> {
 /// its boot module, the model and vocab staged as modules, and the licences.
 fn cmd_iso_with_model(neom: &Path, rest: &[String]) -> Result<(), String> {
     parse_image_flags(rest, "iso --with-model")?;
+    refuse_unless_dongle_firmware()?;
     let vocab = neom.with_extension("vocab");
     check_product_model_files(neom, &vocab)?;
     set_stage_std_real_smoke(&[]);
@@ -31306,7 +31309,8 @@ fn arthur_path() -> PathBuf {
 /// OT-131: which firmware modules an image stages.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum FirmwareStage {
-    /// The vendor blob (and its licence) if present on disk, as before.
+    /// The vendor blob if present on disk, as before (no licence module), and
+    /// never under CI.
     IfPresent,
     /// The synthetic test blob as `/mt7601u-fw`, a long variant whose first
     /// 45,412 bytes carry one flipped byte (the kernel cell cuts its short and
@@ -31400,6 +31404,61 @@ fn dongle_firmware_at(blob_path: &Path, licence_path: &Path) -> Result<(Vec<u8>,
     Ok((blob.unwrap_or_default(), licence.unwrap_or_default()))
 }
 
+/// Whether this build runs under CI: the `CI` environment variable is set to
+/// anything but empty, `0` or `false` (GitHub Actions sets `CI=true`).
+fn running_under_ci() -> bool {
+    ci_value_means_ci(env::var("CI").ok().as_deref())
+}
+
+fn ci_value_means_ci(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+    })
+}
+
+/// The unflagged (if-present) path: exactly what it staged before OT-131,
+/// the blob found on disk as `mt7601u-fw` and nothing else (no licence
+/// module), so an unflagged image is unchanged. **Under CI it stages
+/// nothing:** the vendor blob reaches a CI-built image only through an
+/// explicit `--wifi-dongle`, which no workflow passes until J.c. answers the
+/// firmware-in-CI question.
+fn if_present_modules(
+    blob_path: &Path,
+    under_ci: bool,
+) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    let Ok(blob) = fs::read(blob_path) else {
+        return Ok(Vec::new());
+    };
+    if under_ci {
+        eprintln!(
+            "[xtask] NOTE: an MT7601U blob is on disk at {}, but this build runs under CI \
+             without --wifi-dongle, so it is not staged",
+            blob_path.display()
+        );
+        return Ok(Vec::new());
+    }
+    let check = fw_check_logic::check(Some(&blob), &fw_check_logic::PRODUCT_PIN, sha256_digest);
+    if !check.driver_enabled() {
+        eprintln!(
+            "[xtask] WARNING: the MT7601U blob at {} is {} against the pin; the kernel's \
+             boot check will leave the driver disabled",
+            blob_path.display(),
+            check.word()
+        );
+    }
+    Ok(vec![("mt7601u-fw", blob)])
+}
+
+/// `--wifi-dongle`'s refusal, run first by every command that takes the flag,
+/// before anything is compiled.
+fn refuse_unless_dongle_firmware() -> Result<(), String> {
+    if wifi_dongle_image() {
+        dongle_firmware_on_disk()?;
+    }
+    Ok(())
+}
+
 /// The firmware modules this image stages, by name under `/modules/`, with
 /// their bytes. `mt7601u-fw` is the one the driver loads.
 fn firmware_modules() -> Result<Vec<(&'static str, Vec<u8>)>, String> {
@@ -31423,26 +31482,7 @@ fn firmware_modules() -> Result<Vec<(&'static str, Vec<u8>)>, String> {
                 (FIRMWARE_LICENCE_MODULE, TEST_FIRMWARE_LICENCE.to_vec()),
             ])
         }
-        FirmwareStage::IfPresent => {
-            let mut modules = Vec::new();
-            if let Ok(blob) = fs::read(firmware_blob_path()) {
-                let check =
-                    fw_check_logic::check(Some(&blob), &fw_check_logic::PRODUCT_PIN, sha256_digest);
-                if !check.driver_enabled() {
-                    eprintln!(
-                        "[xtask] WARNING: the MT7601U blob at {} is {} against the pin; the kernel's \
-                         boot check will leave the driver disabled",
-                        firmware_blob_path().display(),
-                        check.word()
-                    );
-                }
-                modules.push(("mt7601u-fw", blob));
-                if let Ok(licence) = fs::read(firmware_licence_path()) {
-                    modules.push((FIRMWARE_LICENCE_MODULE, licence));
-                }
-            }
-            Ok(modules)
-        }
+        FirmwareStage::IfPresent => if_present_modules(&firmware_blob_path(), running_under_ci()),
     }
 }
 
@@ -32868,6 +32908,41 @@ mod tests {
             err.contains("firmware short") && err.contains("licence short"),
             "{err}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// OT-131 (relay 979 b): under CI the unflagged path stages nothing, even
+    /// with a blob on disk; outside CI it stages exactly the blob, with no
+    /// licence module, as before OT-131.
+    #[test]
+    fn if_present_refuses_the_blob_under_ci() {
+        let dir = env::temp_dir().join(format!("xtask-ot131-ci-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let blob = dir.join("mt7601u.bin");
+        fs::write(&blob, test_firmware_blob()).unwrap();
+        fs::write(dir.join("LICENCE.ralink-a-mediatek-company-firmware"), b"x").unwrap();
+        assert!(if_present_modules(&blob, true).unwrap().is_empty());
+        let staged = if_present_modules(&blob, false).unwrap();
+        let names: Vec<&str> = staged.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["mt7601u-fw"]);
+        assert_eq!(staged[0].1, test_firmware_blob());
+        assert!(
+            if_present_modules(&dir.join("missing.bin"), false)
+                .unwrap()
+                .is_empty()
+        );
+        for (value, ci) in [
+            (None, false),
+            (Some(""), false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("FALSE"), false),
+            (Some("true"), true),
+            (Some("1"), true),
+        ] {
+            assert_eq!(ci_value_means_ci(value), ci, "{value:?}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

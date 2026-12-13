@@ -5477,14 +5477,15 @@ pub fn init() {
         FwCheck::Ok => 5,
     };
     FIRMWARE_CHECK.store(code, Ordering::Release);
-    crate::serial_println!("mt7601u: firmware module {}", result.word());
+    // One verdict line either way (relay 979 c).
     let Some(firmware) = validated else {
         crate::serial_println!(
-            "mt7601u: driver disabled for this boot (firmware module {})",
+            "mt7601u: firmware module {}; driver disabled for this boot",
             result.word()
         );
         return;
     };
+    crate::serial_println!("mt7601u: firmware module ok");
     VALIDATED_FIRMWARE.call_once(|| firmware);
     super::register_class_driver(Arc::new(Mt7601uDriver));
 }
