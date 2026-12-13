@@ -9,7 +9,16 @@ On #231's head. Follow-up 2 from #231's "Found on the way": capture START held t
   panic handler's first print, before audio's flush runs. That is the kernel's panic serial path, the same for
   every print in such a build, not new here. So the guarantee is narrowed: the panic-path claims hold where the
   kernel has its panic serial mode (`fb-progress-console`), which every audio bring-up image has (`audio-bringup`
-  pulls it in). A nonblocking panic serial path for builds without it is a kernel-wide change, reported to the PM
+  pulls it in; so do the ten `audio_hda_bringup*` test kernels, and bare-metal test bundles add it).
+  **Kernels without it, where the narrowed guarantee does not hold** (relay 948):
+  - plain `audio-hda` and the playback and capture roots;
+  - the QEMU test kernels `audio_hda_codec_identity`, `_log_order`, `_log_panic`, `_no_iommu`, `_no_vtd`,
+    `_amd_iommu`, `_admit_fail`, `_dma_fault` and its control, `_storm`, `_playback`, `_recovery`,
+    `_playback_arena`, `_revoke`, `_capture`, `_capture_empty`, `_capture_privacy`, `_capture_stopfail` and
+    `_capture_scrub_revoke`/`_kill`.
+  None of those cells holds the serial lock when it panics, so their passes don't speak to that case either
+  (`audio_hda_log_order` panics holding the queue lock, not the serial lock).
+  A nonblocking panic serial path for builds without it is a kernel-wide change, reported to the PM
   separately.
 - **Item 3: the storm witness proves its order.**
   - The service thread acknowledges its exit (test only) just before `sched::exit`.
@@ -20,7 +29,8 @@ On #231's head. Follow-up 2 from #231's "Found on the way": capture START held t
   - The cell requires the exit acknowledgement, then the witness, and a print that preceded the exit doesn't count.
 - **Item 9: every mismatch is counted.** `report_mismatch` counts each one itself, so a mismatch reported before a
   later read in the batch fails is counted (Chad's pin-control case). This also counts capture's read-back
-  mismatches, which were never counted before.
+  mismatches in a batch that later fails; a capture batch that succeeded was already counted (relay 948
+  corrected an earlier claim here that they were never counted).
   - Host test `a_mismatch_before_a_failed_read_is_still_reported`: pin control answers 0, a later read fails, the
     batch returns `Err`, and the callback has counted one mismatch, pin-control@0x17 got 0 want 0x40.
   - A source check: exactly one `READBACK_MISMATCHES.fetch_add` in the driver, and it is in `report_mismatch`.

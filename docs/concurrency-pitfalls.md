@@ -5064,9 +5064,12 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     - Lines print directly only from the boot probe, which holds no driver lock.
   - A stream's STOP flushes too, after the driver lock is released.
   - The panic handler flushes without ever waiting for the queue lock or printing with it held, before the bounded
-    log-sink flush. This holds where the kernel has its panic serial mode (`fb-progress-console`, in every audio
-    bring-up image). Without it, a panic on a CPU that holds the serial lock spins in the handler's first print, for
-    any print, not only audio's.
+    log-sink flush. This holds where the kernel has its panic serial mode (`fb-progress-console`): every audio
+    bring-up image and `audio_hda_bringup*` test kernel, and every bare-metal test bundle. Plain `audio-hda`, the
+    playback and capture roots, and the other `audio_hda_*` QEMU test kernels (codec identity, the log cells, the
+    IOMMU and admission cells, DMA fault, storm, playback, recovery, revoke, and the capture cells other than
+    `capture_console`) don't have it: there, a panic on a CPU that holds the serial lock spins in the handler's first
+    print, for any print, not only audio's (the kernel's panic serial path, handled in Seat J's serial phase B).
   - When the queue is full, lines are dropped and counted. The count is in the driver's report (`QUERY_LOG_DROPPED`)
     and on neo-init's per-leg verdict line, beside the counters a verdict needs: laps lost, restarts, overruns, the
     quarantine reason, and read-back mismatches with the last one.
