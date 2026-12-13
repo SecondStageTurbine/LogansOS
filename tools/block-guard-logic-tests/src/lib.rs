@@ -1294,4 +1294,32 @@ mod tests {
         assert_eq!(arming.claims.len(), 1);
         assert!(arming.allows(4096, 8192));
     }
+
+    /// Found while reading mdadm and libblkid for the THINK's survey. The
+    /// whole-disk probes look only at the start of a disk. An md 0.90 or
+    /// 1.0 member keeps its superblock at the end and writes nothing at
+    /// the start, so a member whose first 1 MiB is zero passes the
+    /// blank-start rule, and a sealed log header on it arms the sink today.
+    #[test]
+    fn today_an_md_member_with_its_superblock_at_the_end_lets_a_sink_arm() {
+        let cap = 288 * MIB;
+        // md 1.0: `(size & !0xfff) - 0x2000`, magic a92b4efc little-endian.
+        let v1_0 = (cap & !0xfff) - 0x2000;
+        // md 0.90: `(size & !0xffff) - 0x10000`, either byte order.
+        let v0_90 = (cap & !0xffff) - 0x1_0000;
+        assert_eq!((v1_0, v0_90), (301_981_696, 301_924_352));
+        for (at, magic) in [
+            (v1_0, [0xfc, 0x4e, 0x2b, 0xa9]),
+            (v0_90, [0xfc, 0x4e, 0x2b, 0xa9]),
+            (v0_90, [0xa9, 0x2b, 0x4e, 0xfc]),
+        ] {
+            let mut img = Image::new(cap, 512);
+            img.put(LOG_REGION_OFFSET, &provisioning_log_header(SINK));
+            img.put(at, &magic);
+            let arming = judge(&img);
+            assert_eq!(arming.table, "none");
+            assert_eq!(arming.claims.len(), 1, "{arming:?}");
+            assert!(arming.allows(LOG_REGION_OFFSET, LOG_REGION_OFFSET + 512));
+        }
+    }
 }

@@ -12,8 +12,8 @@ no provisioned disk has the shapes below. The weakness must be fixed before the 
 
 ## 1. What is real today
 
-Six host tests on this branch (`9fdad5966`, `tools/block-guard-logic-tests`, names starting `today_`) assert what
-`judge` and `judge_with_partitions` do on `main`, at superblock type version 1. All six pass. A passing `today_`
+Seven host tests on this branch (`9fdad5966` and the commit that adds input E, `tools/block-guard-logic-tests`, names starting `today_`) assert what
+`judge` and `judge_with_partitions` do on `main`, at superblock type version 1. All seven pass. A passing `today_`
 test records a weakness; it does not say the guard is right. `SB(n)` is a sealed superblock claiming `n` blocks.
 
 | Input | Disk | What the guard does today | Test |
@@ -23,6 +23,7 @@ test records a weakness; it does not say the guard is right. `SB(n)` is a sealed
 | C | 512 MiB of zeros; `SB(1000)` at 0; sealed log header at 256 MiB | Sink `[256 MiB, 272 MiB)` arms, 252 MiB past the volume's end. With text at 0 instead of the superblock it does not | `today_c_…` |
 | C′ | Input B's disk with a sealed scratch sector in the last 512 bytes | Without the superblock the GPT removes the claim. With it the whole device arms | `today_a_primary_superblock_lets_a_scratch_marker_…` |
 | D | The partition oracle disk; the LogansOS-typed partition holds only `SB(1000)` at its start | The whole partition `[537,919,488, 4,293,918,720)` arms, including the sector at 542,015,488 just past the volume | `today_d_…` |
+| E | 288 MiB of zeros; sealed log header at 256 MiB; an md 1.0 or 0.90 superblock magic at its place near the end | Sink arms: the probes never look at the end of a disk | `today_an_md_member_…` |
 | mimic | 8 GiB; one superblock whose checksum ends `55 aa`; nothing else | `read_table` alone calls the disk opaque (a damaged MBR). `judge` arms it, because it never asks | `today_a_superblock_whose_checksum_ends_55aa_…` |
 
 The causes, in `kernel/src/drivers/block/write_guard_logic.rs`:
@@ -140,6 +141,28 @@ Section 8, question 1.
 - **Scratch.** No new rule: it was only ever wrong because the superblock hid the table. Under rule T, C′ is
   refused by the GPT.
 
+### 3.3a Rule M: an md member is someone's disk
+
+Added to scope by the PM (2026-12-13): the same guard, the same class of hole, fixed in the same change.
+
+On a disk with no table, the whole-disk probes also read the two places an md superblock sits at the end of a
+device (offsets from `mdadm`'s `super1.c` and `libblkid`'s `linux_raid.c`, section 7):
+
+| Format | Offset of the superblock | Magic at its first 4 bytes |
+|---|---|---|
+| md 1.0 | `(capacity & !0xfff) - 0x2000` | `fc 4e 2b a9` |
+| md 0.90 | `(capacity & !0xffff) - 0x10000` | `fc 4e 2b a9` or `a9 2b 4e fc` (it is written in the host's byte order) |
+
+A match is `opaque-filesystem`: nothing arms. The magic alone is enough; `libblkid` also checks version fields,
+and we are stricter. A read error there is `opaque-unreadable`, as for the other probes.
+
+- It applies where the other probes at 4096 and beyond apply: not when LBA 0 is our superblock (section 2: the end
+  of a whole-disk volume is file data). That case stays in question 1.
+- It does not apply inside a claimed sink's own region. xtask's sink disk is 288 MiB with the sink at
+  `[256, 272)` MiB, so both offsets (301,981,696 and 301,924,352) are outside it. A probe offset that fell inside
+  a sink's region would be reading our own log bytes; such a disk (272 MiB to 272 MiB + 64 KiB) is refused rather
+  than special-cased, and none is provisioned.
+
 ### 3.4 Rule P: inside a typed partition
 
 Keep the five conditions, and replace condition 4 ("the first block is a valid superblock") with rule N applied
@@ -179,6 +202,7 @@ a stated block whose hash the copies carry. The superblock bytes are the hand-la
 | N3 | Three copies, root block zeroed; root block number ≥ total blocks | Newest copy's root bogus (the rotation scenario's shape), another copy's root live |
 | N4 | A write at `[small, large)` when copies name 1,000 and 2,000 blocks | A write below 1,000 blocks on that disk |
 | S, sink | C: live volume at 0 + sealed header at 256 MiB → NeoFS claim only | 288 MiB zeros + header (today's sink disk); header beyond our ISO's GPT |
+| M | E: the 288 MiB sink disk with `fc 4e 2b a9` at 301,981,696; with it at 301,924,352; with `a9 2b 4e fc` at 301,924,352 | The sink disk without them; the same four bytes 4,096 lower (301,977,600), which is no superblock's place |
 | S, scratch | C′ | 16 MiB seed disk with the scratch sector (today's default disk) |
 | P | D; three copies in the partition with the root zeroed; `[512, 4096)` of the partition non-zero | The oracle partition holding a live volume: the whole span |
 | Type 2, feature off | Live type-2 volume | Live type-1 volume |
@@ -189,7 +213,7 @@ a stated block whose hash the copies carry. The superblock bytes are the hand-la
 The guard's kill-switch is the differential oracle: `main`'s `judge` frozen in the test crate. The build keeps
 today's function there and proves, over the corpus and the mutation sweep (about 2,000 mutants), that **every
 range the new guard allows, the old guard allowed**. Two named exceptions, each its own test: a type-2 volume
-with `trust-store`, and nothing else. The six `today_` tests are flipped on purpose in the same change, each to
+with `trust-store`, and nothing else. The seven `today_` tests are flipped on purpose in the same change, each to
 "refused".
 
 ## 6. Every image and scenario whose behaviour would change
@@ -207,7 +231,7 @@ From a sweep of `tools/xtask`, the kernel's writers and the runbooks.
 - Everything already refused stays refused (rule: section 5).
 
 **Changes:**
-- Host tests: the six `today_` tests; `neofs_claims_its_volume` and `r1_p5_neofs_primary_alone_sets_the_extent`
+- Host tests: the seven `today_` tests; `neofs_claims_its_volume` and `r1_p5_neofs_primary_alone_sets_the_extent`
   (lone-primary disks, need a live volume); the differential corpus's "whole-disk neofs" entry and the Windows
   disks with sealed copies (become named, one-way divergences); xtask's build-time checks that include the logic
   file.
@@ -244,9 +268,6 @@ device registration, none on the write path.
   | e2fsprogs (`tytso/e2fsprogs`) | `76b5934a82da`, 2026-11-26 | GPL-2.0 (mke2fs) | `misc/mke2fs.c` | Sectors 2 to 7 are wiped; sectors 0 and 1 only under `ZAP_BOOTBLOCK`, which is not the default |
 
   All seven are active (latest commit within three weeks of this note).
-- **Found on the way, in today's guard, not part of this design:** the whole-disk probes do not look for an md
-  0.90 or 1.0 superblock at the end of the device. A blank-start disk that is such an md member would let a sealed
-  log header arm today. It belongs in the build as one more probe for the no-table case.
 - **Concurrency pitfalls / I-14:** not touched. The logic is pure, runs once at registration under the locks it
   runs under today, and adds no lock, interrupt path or DMA.
 - **Byte oracle:** section 4's disks are the oracle; the root inode's bytes are laid by hand in the test, not by
@@ -271,7 +292,7 @@ device registration, none on the write path.
 
 ## 9. Build order, once approved
 
-One PR, `full-alone` (it changes the guard), no other content: the validator and rules T, N, S, P; the flipped
+One PR, `full-alone` (it changes the guard), no other content: the validator and rules T, N, S, M, P; the flipped
 `today_` tests and section 4's disks; the one-way differential; the feature-off kernel measured against `main`;
 `block_write_guard`, the persistence and install scenarios re-run; a security read from another model family.
 The type-2 line (3.5) rides in it, and rung 2b.1a lands after it.
