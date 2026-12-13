@@ -49,7 +49,8 @@ mod drivers {
     }
 }
 
-// OT-126 R3 (relay 762): the freeze watchdog's raster.
+// OT-126 R3 (relay 762): the freeze watchdog's raster. Only the tests call it.
+#[allow(dead_code)]
 #[path = "../../../kernel/src/watchdog_paint_logic.rs"]
 mod watchdog_paint_logic;
 
