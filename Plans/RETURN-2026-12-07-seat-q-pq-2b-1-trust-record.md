@@ -237,9 +237,11 @@ stored root with a lower epoch than the one before it.
 run and reverted: the verifier taking "at least the root's" (1 test fails), `good` storing the manifest's epoch
 (2), rule 8 as "not below" (1), `first` taking "at least" (1).
 
-**Not tested:** rule 3's new clause (a stored root with a lower epoch than the one before). Making one needs a
-rotation that `advance` refuses to be signed and placed in a record by hand; the verifier's refusal of it is rung
-2a's test. **Not run:** close-gate, QEMU.
+**Rule 3's new clause is tested since relay 884** (item 4, the reviewer's record):
+`a_chain_whose_epoch_goes_down_is_not_a_record`. Base root 11 at epoch 2, one rotation signed by both pairs to
+root 12 at epoch 1, floor 1, one good slot under root 11, checksum resealed: `Inconsistent`. The same bytes with
+the fixture's own rotation to root 12 (epoch 2) are a record. Control, run and reverted: with the clause deleted
+from `Record::versions` that test fails and the other 59 pass. **Not run:** close-gate, QEMU.
 
 **After relay 878, item 7** (the reviewer's conditions for the epoch rule). Each was already in the commit; one
 test now says so for the cut model:
