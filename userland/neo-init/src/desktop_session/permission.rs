@@ -887,15 +887,15 @@ pub fn end(session: &mut Session) {
 
 /// Boot test: the session's Arthur, ended when the test is (the product's
 /// Arthur never exits by itself).
-#[cfg(feature = "arthur-actions-test")]
+#[cfg(any(feature = "arthur-actions-test", feature = "grants-owed-test"))]
 static CLIENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
 
-#[cfg(feature = "arthur-actions-test")]
+#[cfg(any(feature = "arthur-actions-test", feature = "grants-owed-test"))]
 pub fn note_client(process: libneo::ProcessHandle) {
     CLIENT.store(process.0, core::sync::atomic::Ordering::Release);
 }
 
-#[cfg(feature = "arthur-actions-test")]
+#[cfg(any(feature = "arthur-actions-test", feature = "grants-owed-test"))]
 pub fn end_client() {
     let handle = CLIENT.load(core::sync::atomic::Ordering::Acquire);
     if handle != u32::MAX {
