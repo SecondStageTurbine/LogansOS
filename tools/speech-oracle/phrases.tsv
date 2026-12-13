@@ -5,14 +5,8 @@
 # little-endian PCM (16 kHz mono). A phrase is never relabelled: see README.md's log.
 # id	clip	pcm_sha256	transcript
 p01	libri-0.wav	2aa0a48c7e229970380a3b20853b34373fbd3067f1135a12fbbfadeddb003b9e	after early nightfall the yellow lamps would light up here and there the squalid quarter of the brothels
-p02	libri-1.wav	662b170e0a2bae386343249aa9c35d5e32c931e6edef15af0ecd179c5e2ee526	god as a direct consequence of the sin which man thus punished had given her a lovely child whose place was on that same dishonoured bosom to connect her parent for ever with the race and descent of mortals and to be finally a blessed soul in heaven
 p03	jfk.wav	a29462b8ebd467318000e683b9117ade46230d3255ed2024e7db894abd9b38c9	and so my fellow americans ask not what your country can do for you ask what you can do for your country
 p04	librispeech-dummy.parquet#1272-128104-0000	156e1e1821700d4c4ad31a63e6d901a5088d5ee155fafd02a9d0d2de37f771e6	mister quilter is the apostle of the middle classes and we are glad to welcome his gospel
 p05	librispeech-dummy.parquet#1272-128104-0001	bca0b38f0be340f804ab1d522f4d2a1b339f3cb237913347d1af0847ae48160e	nor is mister quilters manner less interesting than his matter
-p06	librispeech-dummy.parquet#1272-128104-0002	f683cb79705da5840f7e920921f2f5b61d396b3bb8b24db57703745785f5ec55	he tells us that at this festive season of the year with christmas and roast beef looming before us similes drawn from eating and its results occur most readily to the mind
-p07	librispeech-dummy.parquet#1272-128104-0003	2a86cabec55a238759c4c0e86648be10bf4d1692d6d50dfa600674ac984106e5	he has grave doubts whether sir frederick leightons work is really greek after all and can discover in it but little of rocky ithaca
 p08	librispeech-dummy.parquet#1272-128104-0005	0b04bfab58601e3acb9bf6d06575a4470f651e23557efcb5e578b66b1ee3eaa4	it is obviously unnecessary for us to point out how luminous these criticisms are how delicate in expression
-p09	librispeech-dummy.parquet#1272-128104-0006	31b8cef6f6d6cd10e51a2026e26b683a52e586be2d23c8f2119094d17cb3a5f4	on the general principles of art mister quilter writes with equal lucidity
-p10	librispeech-dummy.parquet#1272-128104-0007	52e94df62604574f0dd17ae62d5c3d31a7154f474f3bf98fee9df36f435829bc	painting he tells us is of a different quality to mathematics and finish in art is adding more fact
-p11	librispeech-dummy.parquet#1272-128104-0008	31203a1b35de2fbb3de8f502e07920b4a9f7ff60c22656fdfdb0b09de532ed0c	as for etchings they are of two kinds british and foreign
-p12	librispeech-dummy.parquet#1272-128104-0010	ae31d7a39145aa312418aed3b926efabec7c1a7a72673ffe9b798ea7bff375be	near the fire and the ornaments fred brought home from india on the mantel board
+

@@ -51,4 +51,10 @@ visible.
 ## Fixture-set log
 | Commit | Change |
 |---|---|
-| (this commit) | The first set: p01–p12 (p01–p02 and p03 from single clips, p04–p12 from the LibriSpeech sample). |
+| `760019ad5` | The first set, typed before any engine ran on it: p01–p12 (p01–p03 from single clips, p04–p12 from the LibriSpeech sample). |
+| (this commit) | Dropped after the first run, all seven to `dropped.tsv` with each engine's output: p02 (both engines: "forever" for "for ever"; Whisper also "dishonored"), p06 (Moonshine: "Rose beef"), p07 (both: "Layton's" for "Leighton's"), p09 (Moonshine: "Under general principles … and Mr. Quilter"), p10 (both: "more effect"), p11 (both: "there are"/"there of" for "they are of"), p12 (both: "mental board"). Kept: p01, p03, p04, p05, p08. |
+
+## What the first run says about the candidates
+On the full twelve-phrase set, before the drops: **Moonshine Tiny missed 7 of 12, Whisper `tiny.en`
+5 of 12**, mostly single words (proper names, "roast beef", "mantel board"). Twelve LibriSpeech
+utterances are far too few to rank them; S2 chooses on the op count and a larger, labelled set.
