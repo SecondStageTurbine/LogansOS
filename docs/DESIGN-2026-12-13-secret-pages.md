@@ -1,7 +1,16 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # DESIGN: secret pages — user memory the kernel zeroes on every way out
 
-**Status:** design only, for a core-memory design read before any build. **Revision 5** (2026-12-13), after relay
+**Status:** design only, for a core-memory design read before any build. **Revision 6** (2026-12-13), after relay
+987 (`Plans/RETURN-2026-12-13-secret-pages-design-r5-chad.md`), for its one open point and two placement notes:
+- **the real-free boundary is one linearised step:** `zeroed`−1 and `total`−1 happen under the queue's leaf lock
+  **before** the allocator's free, never after it, so no snapshot can count a frame the allocator already owns
+  (§3.2, §3.2b);
+- `retiring` is raised only after preflight, and a teardown raises it for its collected batch before page-table
+  storage is freed;
+- the host model has the allocator return as its own step, with a cutoff test at each boundary.
+
+Revision 5, after relay
 980 (`Plans/RETURN-2026-12-13-secret-pages-design-r4-chad.md`), for its two open items, on the PM's ruling:
 - **completion accounting (§3.2b):** every secret frame is in exactly one counted class at every moment, all
   changed under the queue's lock, including the new `retiring` class (removal to push). The shutdown line is a
@@ -162,7 +171,7 @@ limit. No user page-table clone or fork helper exists.
   - On top of that, a per-process **secret count**, capped at 64. It lives in a small shared object
     (`Arc<SecretCount>`) owned by the `Pmap`.
   - The count is reserved for the whole request under `inner` before any page is allocated. It is released **only
-    when a frame is actually freed** after its zero (§3.2), so a sibling can't refill the allowance while pages
+    after a frame's zero**, in the locked step just before its free (§3.2 step 4), so a sibling can't refill the allowance while pages
     still wait to be zeroed. Queue entries hold the `Arc`, so the count outlives the `Pmap` if it must.
 - **A failure part-way** (an allocation failing after some pages are published, the shape `pmap.rs:899`, `:914`
   allows):
@@ -184,8 +193,9 @@ Revision 1 zeroed inside unmap and teardown. Relay 953 showed why that is wrong:
 Bounding the bytes didn't bound the ACK delay. So the paths that run with interrupts off now do no zeroing at all.
 
 **The rule:** clear the PTE → drop `inner` → shoot down → **queue the frame, still owned and still charged** → a
-kernel thread zeroes it with interrupts on → frees it with `free_secret`, which clears its `SECRET_FRAMES` bit and
-inserts it in one `FRAME_ALLOC` section → releases its charge and its secret count.
+kernel thread zeroes it with interrupts on → returns its slot and secret count (under the queue lock) → frees it with
+`free_secret`, which clears its `SECRET_FRAMES` bit and inserts it in one `FRAME_ALLOC` section → releases its
+charge.
 - **The queue,** `SECRET_ZERO_QUEUE`, a fixed ring of `SECRET_PAGES_MAX` (1024) entries in static storage, with no
   allocation. It holds entries `{frame token, charge token, Arc<SecretCount>}`:
   - **Capacity is reserved at creation.** `SYS_MAP_SECRET` reserves one system-wide slot per page (the 1024 cap,
@@ -202,10 +212,24 @@ inserts it in one `FRAME_ALLOC` section → releases its charge and its secret c
   1. pops it under the queue lock;
   2. releases the lock; interrupts are on again;
   3. zeroes 4 KiB through the frame's HHDM address (`write_bytes`, then `compiler_fence(SeqCst)`);
-  4. frees it with `free_secret(frame token)`: the bit is cleared and the frame inserted in one `FRAME_ALLOC`
+  4. **under the queue lock, in one section:** `zeroed`−1, `total`−1 (the system-wide slot) and the process's
+     secret count −1; then releases the lock;
+  5. frees it with `free_secret(frame token)`: the bit is cleared and the frame inserted in one `FRAME_ALLOC`
      section;
-  5. releases the charge (the CP-89 discipline: a charge travels with its frame);
-  6. decrements the secret count and returns the system-wide slot.
+  6. releases the charge (the CP-89 discipline: a charge travels with its frame, and main frees before it
+     uncharges, `pmap.rs:985`/`:989`, `:1579`/`:1589`).
+  - **Why step 4 comes before the free** (relay 987): if the decrement came after `free_secret`, a cutoff read in
+    between would count as `zeroed` a frame the allocator already owns. Doing it first, under the queue lock, makes
+    the count exact at every instant. Taking `FRAME_ALLOC` under the queue lock instead is not allowed: that lock
+    is a leaf.
+  - **Between steps 4 and 5 the frame is in no class, and nothing can observe it:** it is already zeroed; its only
+    token is a local of `secret-zero`; it has no leaf and is in no queue; its `SECRET_FRAMES` bit is still set, so
+    no install can take it (§3.4); and its charge is still held, so the account can't over-allocate. The slot
+    returned early lets one new secret page be reserved before this frame is back in the allocator: at most one
+    extra frame (one worker, one frame at a time), and the ring never sees it, so its reserved capacity still
+    holds.
+  - The per-process count is returned at step 4, after the zero, so the rule that "a sibling can't refill the
+    allowance while pages still wait to be zeroed" still holds.
   - Its entry precondition is asserted: interrupts are on (`secret-zero` is created with IF=1; a guard drop
     restores the caller's IF, which is never assumed).
   It parks on a wake token when the queue is empty (the CP-81 discipline: no spinning idle).
@@ -256,15 +280,20 @@ Revision 1's "zeroed when unmapped" is not the promise.
      | `retiring` | the unmapping thread (removal record) | **before** its leaf is cleared | `queued`, at the push |
      | `queued` | its queue entry | the push | `worker`, at the pop |
      | `worker` | `secret-zero`, unzeroed | the pop | `zeroed`, after the zero |
-     | `zeroed` | `secret-zero` (or, in a test build, the quarantine) | after the zero | gone, at the slot return |
+     | `zeroed` | `secret-zero` (or, in a test build, the quarantine) | after the zero | no class, at step 4 (slot return, before the allocator's free) |
      - The counters are `retiring`, `ring_len`, `worker`, `zeroed` and `total` (slots in use, which is the
        system-wide secret count). `mapped` is `total` less the other four, read in the same locked section, so a
-       snapshot is consistent and no frame is ever in no class.
-     - **Each move is one locked section:** the slot reservation (`total`+1); retiring+n before an unmap or a
-       teardown clears n secret leaves (a teardown raises it once for its batch, before its first clear); at the
+       snapshot is consistent. The one moment a frame is in no class is between step 4 and its free (§3.2): zeroed,
+       held only by the worker's local, unobservable, and not counted anywhere a snapshot could misreport.
+     - **Each move is one locked section:** the slot reservation (`total`+1); retiring+n before an unmap clears n
+       secret leaves, and **only after its preflight** (the range checks under `inner`, `pmap.rs:943`, `:948`-`:953`;
+       nothing fallible follows the raise, so `retiring` can't be stranded); a teardown, which collects its
+       mappings read-only (`pmap.rs:1539`, `:1702`), raises it once for the collected secret batch **before
+       page-table storage is freed** (`:1577`) and moves the batch to `queued` after its shootdown (`:1573`); at the
        push, `retiring`−1 and `ring_len`+1 together; at the pop, `ring_len`−1 and `worker`+1; after the zero,
-       `worker`−1 and `zeroed`+1; after `free_secret` and the charge release, `zeroed`−1 and `total`−1 together
-       (the slot return and the secret-count decrement are the same step). Taking the leaf lock under `inner` is
+       `worker`−1 and `zeroed`+1; then, **before** the allocator's free, `zeroed`−1 and `total`−1 together
+       (§3.2 step 4: the slot return and the secret-count decrement are the same step). Lock order: the queue's leaf
+       lock is released before `FRAME_ALLOC` is taken, and `FRAME_ALLOC` before the charge release. Taking the leaf lock under `inner` is
        allowed: it is a leaf, nothing is taken under it.
      - "Not yet zeroed" and "not yet freed" are now different classes: `worker` is the first, `zeroed` the second
        (relay 980's reconciliation). Completion is about the zero, so `zeroed` counts as done.
@@ -540,8 +569,12 @@ rung, as the compression was, and this note does not do it.
   - `secret-zero`'s own interrupts-off windows are measured too: each must be one push or pop, under 1 µs.
 - **Host tests:** the size and cap checks, the reservation and partial-failure accounting, and the queue order as a
   pure model: a frame is zeroed only after its shootdown generation completed, and freed only after its zero. The
-  model also checks the class table: every move is one step, no frame is ever in no class or two, and the cutoff
-  predicate is false whenever any frame is retiring, queued or with the worker.
+  model also checks the class table: every move is one step, no frame is ever in two classes, and the cutoff
+  predicate is false whenever any frame is retiring, queued or with the worker. The worker's tail is modelled as
+  **three separate steps** (the locked decrement, the allocator's return, the charge release), and a cutoff is
+  taken at each boundary. At every one, no frame the allocator owns is counted in any class, `zeroed` counts only
+  frames not yet returned, the "no class" frame is only ever the worker's current one, and its charge is still held
+  until the last step. A control model that decrements after the allocator's return must fail the cutoff check.
 
 ## 5. Cost, in our units
 
