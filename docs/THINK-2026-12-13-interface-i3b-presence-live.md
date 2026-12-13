@@ -227,7 +227,7 @@ ours already (`SYS_INSPECT`). So this survey is about the look and the measureme
 | Linux `/proc/<pid>/stat` counters | Per-process kernel counters read by an observer | GPL-2.0 | The principle only (never copied, per the GPL rule): monotone per-process counters, read without stopping the process. |
 
 **Dates (relay 846 item 6).** Checked 2026-12-13 by web search, not at a commit:
-- **Apple's glow:** a shipped product, no repository. It is in Apple's current releases; nothing to date.
+- **Apple's glow:** a shipped product with no repository, so there is no commit to date it by. **Undated at a SHA.**
 - **llama.cpp:** the newest *dated* release found is build b9537, 2026-06-06 04:34 UTC, from a release-feed mirror.
   A release index lists builds up to b10816 with no date. So it is active, but **undated at a SHA**.
 - **Linux:** active. The 6.18 series is current; this session's own host runs 6.18.44. **Undated at a SHA.**
