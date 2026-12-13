@@ -1,7 +1,13 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # DESIGN: secret pages — user memory the kernel zeroes on every way out
 
-**Status:** design only, for a core-memory design read before any build. **Revision 6** (2026-12-13), after relay
+**Status:** design only, for a core-memory design read before any build. **Revision 7** (2026-12-13), after relay
+995 (`Plans/RETURN-2026-12-13-secret-pages-design-r6-chad.md`), on the PM's ruling: the mechanism is unchanged (the
+locked decrement, then the free, then the uncharge); **the contract now says what it counts: slots, not frames.**
+The two locks can't be one transition, so no count is claimed exact. The line's counts exclude at most one frame,
+already zeroed, that the worker holds between its locked decrement and the allocator's return (§3.2, §3.2b).
+
+Revision 6, after relay
 987 (`Plans/RETURN-2026-12-13-secret-pages-design-r5-chad.md`), for its one open point and two placement notes:
 - **the real-free boundary is one linearised step:** `zeroed`−1 and `total`−1 happen under the queue's leaf lock
   **before** the allocator's free, never after it, so no snapshot can count a frame the allocator already owns
@@ -12,8 +18,8 @@
 
 Revision 5, after relay
 980 (`Plans/RETURN-2026-12-13-secret-pages-design-r4-chad.md`), for its two open items, on the PM's ruling:
-- **completion accounting (§3.2b):** every secret frame is in exactly one counted class at every moment, all
-  changed under the queue's lock, including the new `retiring` class (removal to push). The shutdown line is a
+- **completion accounting (§3.2b):** every occupied slot is in exactly one counted class (slots, not frames: see
+  revision 7), all changed under the queue's lock, including the new `retiring` class (removal to push). The shutdown line is a
   **snapshot at a named cutoff**: it promises only that everything retired before the cutoff was zeroed, and it
   names mapped, retiring, queued, worker and zeroed counts separately. Later retirement is not chased;
 - **the shutdown test (§4):** a test-only zeroed-and-quarantined state counts as zeroed, charges and slots stay
@@ -219,15 +225,21 @@ charge.
   6. releases the charge (the CP-89 discipline: a charge travels with its frame, and main frees before it
      uncharges, `pmap.rs:985`/`:989`, `:1579`/`:1589`).
   - **Why step 4 comes before the free** (relay 987): if the decrement came after `free_secret`, a cutoff read in
-    between would count as `zeroed` a frame the allocator already owns. Doing it first, under the queue lock, makes
-    the count exact at every instant. Taking `FRAME_ALLOC` under the queue lock instead is not allowed: that lock
-    is a leaf.
-  - **Between steps 4 and 5 the frame is in no class, and nothing can observe it:** it is already zeroed; its only
-    token is a local of `secret-zero`; it has no leaf and is in no queue; its `SECRET_FRAMES` bit is still set, so
-    no install can take it (§3.4); and its charge is still held, so the account can't over-allocate. The slot
-    returned early lets one new secret page be reserved before this frame is back in the allocator: at most one
-    extra frame (one worker, one frame at a time), and the ring never sees it, so its reserved capacity still
-    holds.
+    between would count as `zeroed` a frame the allocator already owns. Doing it first, under the queue lock, moves
+    the gap to the other side, where the frame it misses is already zeroed. The two locks can't be made one
+    transition: taking `FRAME_ALLOC` under the queue lock is not allowed, since that lock is a leaf. So the counts
+    are of **slots**, and they are not exact for frames (§3.2b).
+  - **Between steps 4 and 5 the frame holds no slot, and no user access or reuse can reach it:** it is already
+    zeroed; its only token is a local of `secret-zero`; it has no leaf and is in no queue; its `SECRET_FRAMES` bit
+    is still set, so no install can take it (§3.4); and its charge is still held, so the account can't
+    over-allocate. It still exists physically: the allocator hasn't got it back, its charge is held, and the HHDM
+    can address it (the stated exception, §7).
+  - **Retained memory:** up to **1025** backing frames can exist at once, transiently: at most 1024 holding slots,
+    plus the one the worker holds between steps 4 and 5. The ring never sees that one, so its reserved capacity
+    still holds.
+  - **If the worker stops in that gap:** a temporary deschedule only delays the free. A worker that halts
+    permanently there strands one zeroed frame and its charge, with no unsafe reuse; the shutdown line doesn't
+    report it, and reclaiming it before power-off is not promised.
   - The per-process count is returned at step 4, after the zero, so the rule that "a sibling can't refill the
     allowance while pages still wait to be zeroed" still holds.
   - Its entry precondition is asserted: interrupts are on (`secret-zero` is created with IF=1; a guard drop
@@ -265,26 +277,28 @@ Revision 1's "zeroed when unmapped" is not the promise.
   - **No kernel copy:** IPC and `write_user_bytes` need a leaf to translate, and there is none.
   - The test probes exist only in test builds.
   - What remains is a kernel read through the HHDM: the same stated limit as for a mapped secret page (§7).
-- **The queue is bounded.** A system-wide cap, `SECRET_PAGES_MAX = 1024` (4 MiB), counts every secret frame, mapped
-  or queued. `SYS_MAP_SECRET` refuses with `ENOMEM` at the cap, so the queue never holds more than 1024 frames. With
+- **The queue is bounded.** A system-wide cap, `SECRET_PAGES_MAX = 1024` (4 MiB), counts every slot, mapped
+  or retired, until the worker returns it after the zero. `SYS_MAP_SECRET` refuses with `ENOMEM` at the cap, so the
+  queue never holds more than 1024 frames, and at most 1025 backing frames exist at once (§3.2: the 1025th is the
+  one, already zeroed, between the worker's slot return and its free). With
   the per-process cap of 64, at most 16 processes can be at their limit at once.
 - **Clean power-off and restart** (`SYS_POWER`, the shutdown sequence in `kernel/src/acpi/shutdown.rs`). Revision 3
   had a fallback that scanned `SECRET_FRAMES` and zeroed marked frames itself. Relay 972 showed two ways it could
   write a frame it didn't own: the worker had popped and was about to free it, or a survivor of K1 still had it
   mapped. **That fallback is removed. Shutdown never writes a secret frame; only its owner does.** The step:
-  1. **Every secret frame is in exactly one class, and every class change is made under the queue's leaf lock**
-     (relay 980). The classes, with who owns the frame in each:
+  1. **Every occupied slot is in exactly one class, and every class change is made under the queue's leaf lock**
+     (relay 980; slots, not frames, since relay 995). The classes, with who owns the slot's frame in each:
      | Class | Owner | Enters | Leaves |
      |---|---|---|---|
      | `mapped` | its leaf (or `SYS_MAP_SECRET`, between reserving the slot and publishing) | slot reserved | `retiring` |
      | `retiring` | the unmapping thread (removal record) | **before** its leaf is cleared | `queued`, at the push |
      | `queued` | its queue entry | the push | `worker`, at the pop |
      | `worker` | `secret-zero`, unzeroed | the pop | `zeroed`, after the zero |
-     | `zeroed` | `secret-zero` (or, in a test build, the quarantine) | after the zero | no class, at step 4 (slot return, before the allocator's free) |
+     | `zeroed` | `secret-zero` (or, in a test build, the quarantine) | after the zero | the slot is returned at step 4, before the allocator's free |
      - The counters are `retiring`, `ring_len`, `worker`, `zeroed` and `total` (slots in use, which is the
        system-wide secret count). `mapped` is `total` less the other four, read in the same locked section, so a
-       snapshot is consistent. The one moment a frame is in no class is between step 4 and its free (§3.2): zeroed,
-       held only by the worker's local, unobservable, and not counted anywhere a snapshot could misreport.
+       snapshot of **slots** is consistent. A frame between step 4 and its free (§3.2) holds no slot, so it is in no
+       class: at most one such frame, already zeroed, held only by the worker's local.
      - **Each move is one locked section:** the slot reservation (`total`+1); retiring+n before an unmap clears n
        secret leaves, and **only after its preflight** (the range checks under `inner`, `pmap.rs:943`, `:948`-`:953`;
        nothing fallible follows the raise, so `retiring` can't be stranded); a teardown, which collects its
@@ -313,9 +327,13 @@ Revision 1's "zeroed when unmapped" is not the promise.
      - `mapped` counts frames still mapped at the cutoff (the kept caller's, a survivor's). Shutdown never erases
        them. A frame retired **after** the cutoff (a survivor exiting later) is outside the line's promise, and the
        step does not chase it.
-     - `zeroed` counts frames zeroed but not yet returned to the allocator: already safe.
+     - `zeroed` counts **slots** whose frame is zeroed and whose slot is not yet returned. It does not count the
+       (at most one) zeroed frame the worker holds after returning its slot and before the allocator's free.
+     - **What the counts are:** occupied slots, by class, at the cutoff. They exclude at most one frame, already
+       zeroed, held by the worker between its locked decrement and the allocator's return (§3.2). That frame is
+       outside every field and doesn't affect `complete`, which is about the zero.
   - **When the worker doesn't answer, or K1 left survivors:** the step reports `complete=no` (or `live>0`) and goes
-    on. It never assumes a timed-out holder gave up its frame, and never takes one. A producer paused between
+    on. It never assumes a timed-out holder gave up its frame, and never takes one. (`live` here means `mapped`.) A producer paused between
     shootdown and push is counted in `retiring`, so it can't produce a false `complete=yes` (relay 980's schedule).
   - **When the outer shutdown deadline abandons the clean thread** (`shutdown.rs:151`, `:156`, `:176`): no line
     may be printed. Nothing is lost by that: no step wrote a frame, and no retired frame was freed without its
@@ -569,12 +587,20 @@ rung, as the compression was, and this note does not do it.
   - `secret-zero`'s own interrupts-off windows are measured too: each must be one push or pop, under 1 µs.
 - **Host tests:** the size and cap checks, the reservation and partial-failure accounting, and the queue order as a
   pure model: a frame is zeroed only after its shootdown generation completed, and freed only after its zero. The
-  model also checks the class table: every move is one step, no frame is ever in two classes, and the cutoff
-  predicate is false whenever any frame is retiring, queued or with the worker. The worker's tail is modelled as
-  **three separate steps** (the locked decrement, the allocator's return, the charge release), and a cutoff is
-  taken at each boundary. At every one, no frame the allocator owns is counted in any class, `zeroed` counts only
-  frames not yet returned, the "no class" frame is only ever the worker's current one, and its charge is still held
-  until the last step. A control model that decrements after the allocator's return must fail the cutoff check.
+  model also checks the class table: every move is one step, no **slot** is ever in two classes or none, and the
+  cutoff predicate is false whenever any frame is retiring, queued or with the worker. The worker's tail is modelled
+  as **three separate steps** (the locked decrement, the allocator's return, the charge release), and a cutoff is
+  taken at each boundary:
+  - **after the decrement, before the allocator's return (relay 995's schedule):** F is the only secret frame. The
+    expected line is `mapped=0 retiring=0 queued=0 worker=0 zeroed=0 complete=yes`, which the contract defines as
+    correct: F holds no slot and is excluded. The model also checks that F is zeroed, still allocated, still marked
+    and still charged, and that the frames outside every class number at most one;
+  - **after the allocator's return, before the uncharge:** the same line; F is the allocator's, its charge still
+    held;
+  - **after the uncharge:** the same line, and the account at its baseline;
+  - at every boundary, no frame the allocator owns is counted in any class.
+  A control model that decrements after the allocator's return must fail the cutoff check (it counts an
+  allocator-owned frame as `zeroed`).
 
 ## 5. Cost, in our units
 
