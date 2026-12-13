@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: K1, network objects belong to the dial capability that made them
 
-Status: design note, revision 3. By Seat D. K1 is the first of N2's kernel items; the PM put it first as its own
+Status: design note, revision 4. By Seat D. K1 is the first of N2's kernel items; the PM put it first as its own
 kernel change.
 
 **Revisions:**
@@ -21,12 +21,17 @@ kernel change.
   - the stale-index probes (§6).
 
   r2 also took the PM's item 4 (2026-12-07, 04:22): a wildcard dial capability must not be able to listen.
+- **r4** (this one) answers relay 810 (Chad's second re-read, `Plans/RETURN-2026-12-07-k1-think-reread2-chad.md`).
+  Everything else closed there. Open:
+  - how a contended `tx` waits with interrupts off, and why that can't deadlock or starve against a revoke (§3a,
+    "Taking `tx`"; §8; the one-CPU scenario in §6);
+  - accept between a revoke's graph removal and the listener's deferred close (§3a, the accept table; leg T11i).
 
-**About the code on this branch.** Code built from r1 is on this branch below this note (`6df203af`, `7e028821`, rebased
-from `22ae7508`, `f3fa629f`). The next commits replace it with r3's build, and the PM gets one range for the code
-review.
+**About the code on this branch.** r3's build is on this branch (`9925d8b5`, `1b8b8183`, rebased to current main in
+this revision). r4's changes are in the same range: the build is brought in line with this note, and the PM gets one
+range.
 
-Source references are to `origin/main` @ `18800bcc`, the baseline Chad read.
+Source references are to `origin/main` @ `18800bcc`, the baseline Chad read (r4's new references: `3ff30fcaf`).
 
 ## 1. The defect
 
@@ -132,6 +137,40 @@ peer rejects. r3 settles each operation, on one CPU and on two.
   takes `OUTBOUND` alone and releases it before delivering, `net/tcp.rs` 1096-1125). So the order is `tx` → `inner`,
   and `tx` → `OUTBOUND`. Nothing takes them the other way.
 
+**Taking `tx` (810 §1).** Every syscall path runs with interrupts off, so an ordinary spinning acquisition could wait
+forever on one CPU for an owner that can't run. So:
+- **Every acquisition of `tx` is `try_lock`, and on contention it calls `yield_now` and retries.** That applies to
+  every taker: a send, a shutdown's FIN, a close, a revoke's or refusal's reset, and a listener close resetting its
+  queued connections. There is no plain `lock()` of `tx` anywhere.
+- **A taker yields holding nothing the owner needs:** no `inner`, no `OUTBOUND`, no `CAP_GRAPH`, no handle table, no
+  `CONNECTIONS` or `LISTENERS`. Every path takes `tx` first, before any of those. The revoke's reset runs after the
+  `CAP_GRAPH` section, from the released handles.
+- **`yield_now` works with interrupts off.** It switches directly to the next ready thread (`sched/scheduler.rs`
+  1411, 1422-1432), not on a timer.
+- **The owner never waits while holding `tx`,** except at T13's test seam, and that seam waits only for the revoke's
+  walk. The walk doesn't take `tx`. Outside the seam, a `tx` holder runs a bounded prepare-and-queue (one attempt,
+  no park) and releases it.
+
+**Why the yield loop can't deadlock:** a waiter holds no lock, so there is no cycle. The owner is runnable, or is
+spinning at T13's seam for a flag that the walk sets without `tx`.
+
+**Why it can't starve against a revoke:**
+- After a revoke's walk, no process holds the socket's handle. So the only `tx` contenders are the syscalls already
+  pinned before the walk, each making one attempt.
+- That is a finite set. Each one releases `tx` in bounded work, and a send that finds `Closed` returns at once.
+- So the reset takes `tx` after at most that many releases. A late taker can't arrive, because no handle remains.
+
+This isn't a fair lock in general, and it doesn't need to be.
+
+**On one CPU,** the pair in T13 goes:
+1. W holds `tx` at the seam and yields.
+2. Init's walk sets the flag, then its release yields in `lock_tx`.
+3. W runs, sees the flag, queues, and releases `tx`.
+4. Init takes `tx` and queues the RST.
+
+The scenario runs once at `-smp 1` (`net_socket_lineage_up`, §6) so this order is exercised exactly as written, as
+well as at the gate's `-smp 4`.
+
 **The close.** An explicit close, or a revoke's release:
 1. takes `tx`;
 2. under `inner`, samples `snd_nxt` and `rcv_nxt`, sets `Closed`, and takes out `rx_queue`, `unacked` and `tls`;
@@ -165,12 +204,27 @@ There is no third order, on one CPU or two. A send makes one attempt and never p
 **Accept** (795 §2). Accept makes one attempt, `EAGAIN` when the queue is empty (`syscall.rs` 6014-6037,
 `net/tcp.rs` 622-626), and never parks. A revoke of the listener's capability lands at one of four points:
 
-| The revoke lands | Accept returns | The dequeued connection |
+**When a revoke "lands" (810 §2).** A revoke has two phases:
+- **graph removal,** under `CAP_GRAPH`: the handles and edges go;
+- **object release,** after the lock: here a listener's `close_listener` retires it, under its accept-queue lock,
+  and resets what is queued.
+
+So an accept that already holds the listener can run between the two. The table names each interval:
+
+| Where the accept is when the revoke runs | Accept returns | The connection |
 |---|---|---|
 | before the listener lookup | `EBADF` | none taken |
-| after the lookup, before the dequeue | `ENOTCONN`: the listener's close (`close_listener`) marks it closed under its own lock, and the dequeue checks it | none taken; the queued connections were reset by the close (below) |
-| after the dequeue, before the child's install | `EACCES`: the install names the listener's cap id as parent and gets `ParentGone` | reset (RST) |
+| after the lookup, graph removal done, the listener not yet retired | `EAGAIN` if the queue is empty, which means "try again", and the next call returns `EBADF`. If a connection is queued, it is dequeued and the install refuses it: `EACCES` (`ParentGone`) | a dequeued one is reset (RST); the rest are reset by the close |
+| after the lookup, the listener's close retired it before the dequeue (the queue lock orders them) | `ENOTCONN` | none taken; the close reset the queued ones |
+| after the dequeue, before the child's install | `EACCES` (`ParentGone`) | reset (RST) |
 | after the install | the accepted socket is the listener's child, so the revoke removes it too | reset by the revoke's release |
+
+- **Authority never escapes in any row,** because every install names the listener's cap id and is checked under
+  `CAP_GRAPH`. The rows differ only in the errno, and in whether the caller is told "again" (`EAGAIN`) or "gone".
+- **The middle interval is unsynchronised on purpose.** Closing the listener inside the graph section would do
+  network work under `CAP_GRAPH`, which §3 forbids.
+- **Leg T11i** parks an accept after its lookup until the revoke's graph removal, then lets it run against the
+  release. It requires a refusal (`EAGAIN`, `EACCES` or `ENOTCONN`), a RST at the peer, and no handle installed.
 
 - **Another install refusal** (`RecipientGone`, `Quota`) resets the dequeued connection and keeps today's `EINVAL`.
 - **A closed, empty listener** returns `ENOTCONN`, not `EAGAIN`.
@@ -262,6 +316,7 @@ report identifies the old connection on its own.
 | T11 listener and accepted rights and transfer | L1 = a child of the root with `GRANT` and `LISTEN`. L = a child of L1 with `LISTEN` and without `GRANT`. Listen with L on 4441; the peer dials in; accept. Then: the listener's and the accepted socket's meta; `SYS_TRY_GRANT` of each to the receiver | both without `GRANT`; both offers `EPERM` | both with `GRANT`; both `ok` |
 | T11r accept lineage | Revoke L1; then at once accept again and read the accepted socket | `EBADF` for both | both survive |
 | T11a revoke during accept | The peer dials 4442 at a listener made from L'. Accept, with an inline seam between the dequeue and the install that revokes the listener's own handle | `EACCES`, the dequeued connection gets a RST | `installed` |
+| T11i accept between removal and close (810 §2) | A worker A gets a GRANT-less, LISTEN-bearing child of x7 by grant, and listens on 4444. The peer dials in. A accepts, and the seam parks A after its listener lookup until the revoke's **walk**. Init revokes x7 | A is refused (`EAGAIN`, `EACCES` or `ENOTCONN`); no handle; the peer sees a RST | `installed`; the peer's connection is open |
 | T12 read in flight | A worker R holds a GRANT-less dial capability granted from x5 (without `GRANT`), dials 4438, and reads. The peer has staged a byte. The read seam parks R after its socket lookup, before `inner`. Init revokes x5. The seam releases R when that revoke's **release** has run | `ENOTCONN`, zero bytes copied | the byte is copied |
 | T13 write in flight | Worker W, as R, on 4439, sends 4 bytes. The seam parks W **holding `tx`**, after the prepare, before the queue. Init revokes x6. The seam releases W when the revoke's **walk** has removed the handles. The revoke's release then waits for `tx` | the peer reports the 4 bytes, then `rst`, in that order | the 4 bytes, and no `rst` |
 | T14 write before prepare | As T13 on 4440. The seam parks W before it takes `tx`, and releases it after the revoke's **release** | `ENOTCONN`, and nothing arrives | the 4 bytes arrive |
@@ -278,7 +333,12 @@ report identifies the old connection on its own.
   after the handles are removed, and "release done" after `Detached` drops. Each seam is armed by the destination
   port, has a bounded spin, and logs `reached` and `released`. A timeout fails the run.
 - **T13's seam doesn't deadlock.** The revoke's walk never takes `tx`, so it completes while W holds `tx`. W then
-  queues and releases `tx`, and only the release, which comes after the walk, takes `tx` for the RST.
+  queues and releases `tx`, and only the release, which comes after the walk, takes `tx` for the RST. It takes it
+  through §3a's yield loop.
+- **`net_socket_lineage_up`** is the on-scenario again, with the same kernel, userland and required lines, run at
+  `-smp 1` (xtask's per-scenario CPU count). On one CPU every overlap goes through `yield_now`. So a `tx` taker that
+  spun instead of yielding would hang T13, and the run would time out. That is the one-CPU discriminator 810 §1
+  asks for.
 
 **Mutations each leg catches (776 §5.5):**
 - rights stripped, but no parent link → T6/T8 (the socket survives);
@@ -289,7 +349,9 @@ report identifies the old connection on its own.
 - no `LISTEN` check → T10;
 - the listener's or accepted socket's `GRANT` not stripped → T11 (they survive as `GRANT`-bearing);
 - listener lineage missing → T11r;
-- the accept install not parented → T11a.
+- the accept install not parented → T11a;
+- an accept that installs between graph removal and the listener's close → T11i;
+- a `tx` taker that spins instead of yielding → T13 in `net_socket_lineage_up` (a hang).
 
 **Kernel TLS (776 §5.5).** T6t enables kernel TLS (`SYS_NET_TCP_ENABLE_TLS` takes any key material of
 `KEY_MATERIAL_LEN`), so `inner.tls` is populated when the revoke's close takes it out. That the TLS state is dropped
@@ -320,7 +382,7 @@ outside `inner` is a structural check of the close, in review (§8, CP-111). No 
 | CP-87, revoke walk vs concurrent install | Touches it: dial and listen install naming a parent | T7, T7b; `cap_graph_revoke`'s legs unchanged |
 | CP-12, slot reuse (ABA) | Touches it: the snapshot is by cap id, never by slot | T7b |
 | CP-88, laundering by close or exit | Touches it: a socket below a closed capability must re-parent, not escape | T9; `cap_graph_revoke`'s close, exit and kill legs |
-| CP-1, lock order (the new `tx` lock) | Touches it. `tx` → `inner`, and `tx` → `OUTBOUND`; never under `CAP_GRAPH` or `inner`, never by the pump; taken with interrupts off. Nothing takes them the other way | Review against this list; T13 runs the overlap |
+| CP-1, lock order and progress (the new `tx` lock) | Touches it. `tx` → `inner`, and `tx` → `OUTBOUND`; never under `CAP_GRAPH` or `inner`, never by the pump. Every acquisition is `try_lock` plus `yield_now`, holding no other lock; no plain `lock()` of `tx` exists. A holder never waits, except T13's seam, which waits for a flag set without `tx`. After a revoke's walk the contenders are a finite, already-pinned set (§3a) | Review: one acquisition function (`lock_tx`) and a source check that nothing else locks `tx`. T13 at `-smp 4` and in `net_socket_lineage_up` at `-smp 1` |
 | CP-1, lock order (the rest) | Guards it. The dial snapshot takes only the handle lock. The install takes `CAP_GRAPH` → handles. The release takes `inner`, then `CONNECTIONS`, `LISTENERS` and the egress queue, each after `CAP_GRAPH`. The existing grant order, `Channel.state` → `CAP_GRAPH`, is unchanged, and nothing takes `CAP_GRAPH` under a TCP lock | Review against this list; `release_net`'s `!cap_graph_held_here()` assertion (2236) |
 | CP-111, a last reference dropped under a global lock | Touches it: the close drops queues and TLS state | Dropped after `inner` and after `CAP_GRAPH`; the same assertion |
 | CP-92, the `Detached` release pattern | Touches it: revoke-marked removals release after the lock | T6, T8 and the table check |
