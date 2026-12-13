@@ -20,6 +20,17 @@
 #      checked. "Mentions" is the number as a whole number anywhere in the
 #      file, so a number inside a longer one (a date, a SHA) does not count.
 #
+#   6. a RELAY line that has been in the queue for more than --stale-hours
+#      (default 12) with no RETURNED and no WITHDRAWN note: an overdue relay.
+#      The runner gives up on a relay after three tries and only its own log
+#      on the box says so; five relays (800, 801, 803, 806, 812) sat like
+#      that for days. The queue line carries no time, so the age is taken
+#      from the commit on the ref that last changed the line (`git blame`):
+#      for a line with no note, that is normally the commit that queued it.
+#      Editing an open relay's line restarts its clock. In a shallow clone a
+#      line can look younger than it is, never older. NOTE lines are not
+#      checked: the runner does not run them.
+#
 # A relay line is one that starts `RELAY <id> |`, `NOTE <id> |` or
 # `WITHDRAWN ... RELAY <id> |`. Its dispatch path is the first `|` field that
 # is a bare `.md` path. Its RETURN file is the path its text names as
@@ -36,13 +47,20 @@
 #
 # Usage:
 #   scripts/relay-queue-lint.sh [--ref REF] [--from ID] [--queue FILE]
+#                               [--stale-hours N] [--now EPOCH] [--overdue]
 #
 #   --ref REF     the ref that stands for main (default: origin/main)
 #   --from ID     only report relays numbered ID or higher. Lines older than
 #                 the RETURNED-note convention (before about 414) have banked
 #                 RETURNs and no note; duplicates are reported for every id.
 #   --queue FILE  read this file as the queue instead of REF's
-#                 Plans/RELAY-QUEUE.md (files are still looked up in REF)
+#                 Plans/RELAY-QUEUE.md (files are still looked up in REF).
+#                 A file has no history, so check 6 is not made.
+#   --stale-hours N  the age, in hours, past which an open relay is overdue
+#                 (default 12; 0 turns check 6 off)
+#   --now EPOCH   the time to measure ages against, in seconds since 1970
+#                 (default: now)
+#   --overdue     print only check 6's findings (scripts/overdue-relays.sh)
 #
 # Output (stdout): one line per finding, `relay <id>: <reason>`, in queue
 # order, then a count on stderr.
@@ -57,16 +75,35 @@ set -euo pipefail
 ref="origin/main"
 from=0
 queue=""
+stale_hours=12
+now="$(date +%s)"
+only_overdue=0
+usage() {
+  echo "usage: scripts/relay-queue-lint.sh [--ref REF] [--from ID] [--queue FILE] [--stale-hours N] [--now EPOCH] [--overdue]" >&2
+  exit 2
+}
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --ref) ref="${2:?--ref needs a ref}"; shift 2 ;;
-    --from) from="${2:?--from needs a relay number}"; shift 2 ;;
-    --queue) queue="${2:?--queue needs a file}"; shift 2 ;;
-    *) echo "usage: scripts/relay-queue-lint.sh [--ref REF] [--from ID] [--queue FILE]" >&2; exit 2 ;;
+    --ref | --from | --queue | --stale-hours | --now)
+      [[ $# -ge 2 && -n "$2" ]] || usage
+      case "$1" in
+        --ref) ref="$2" ;;
+        --from) from="$2" ;;
+        --queue) queue="$2" ;;
+        --stale-hours) stale_hours="$2" ;;
+        --now) now="$2" ;;
+      esac
+      shift 2 ;;
+    --overdue) only_overdue=1; shift ;;
+    *) usage ;;
   esac
 done
 if ! grep -qx '[0-9]\+' <<<"$from"; then
   echo "relay-queue-lint: --from takes a relay number" >&2
+  exit 2
+fi
+if ! grep -qx '[0-9]\+' <<<"$stale_hours" || ! grep -qx '[0-9]\+' <<<"$now"; then
+  echo "relay-queue-lint: --stale-hours and --now take whole numbers" >&2
   exit 2
 fi
 if ! git rev-parse --verify --quiet "${ref}^{commit}" >/dev/null; then
@@ -109,9 +146,26 @@ done < <(awk -v first="$STANDING_FROM" '
       if (f[i] ~ /^[A-Za-z0-9_.\/-]+\.md$/) { print id "\t" f[i]; break }
   }' "$tmp/queue")
 
+# 6. When each RELAY line last changed on the ref: `id<TAB>seconds<TAB>commit`.
+# Only for the ref's own queue: a file given with --queue has no history.
+: >"$tmp/ages"
+if [[ -z "$queue" && "$stale_hours" -gt 0 ]]; then
+  if ! git blame --line-porcelain "$ref" -- Plans/RELAY-QUEUE.md 2>/dev/null | awk '
+      /^[0-9a-f]+ [0-9]+ [0-9]+/ && length($1) >= 40 { commit = $1 }
+      /^committer-time / { t = $2 }
+      /^\tRELAY [0-9]+ \|/ { print $2 "\t" t "\t" substr(commit, 1, 9) }' >"$tmp/ages"; then
+    echo "relay-queue-lint: can not read the history of ${ref}:Plans/RELAY-QUEUE.md" >&2
+    exit 2
+  fi
+fi
+
 status=0
-awk -v from="$from" -v unrelated_file="$tmp/unrelated" '
+awk -v from="$from" -v unrelated_file="$tmp/unrelated" -v ages_file="$tmp/ages" \
+    -v now="$now" -v stale_hours="$stale_hours" '
   BEGIN {
+    while ((getline line < ages_file) > 0) {
+      split(line, a, "\t"); queued_at[a[1]] = a[2]; queued_by[a[1]] = a[3]
+    }
     while ((getline line < unrelated_file) > 0) {
       split(line, u, "\t"); unrelated[u[1] "\t" u[2]] = 1
     }
@@ -163,6 +217,15 @@ awk -v from="$from" -v unrelated_file="$tmp/unrelated" '
     # 4. Marked RETURNED, but its RETURN file is not there.
     if (returned && named > 0 && present == 0)
       found[id] = found[id] "relay " id ": RETURNED note, but its RETURN file is not on main: " missing "\n"
+    # 6. Overdue: a RELAY line the runner should have finished long ago.
+    withdrawn = ($0 ~ /^WITHDRAWN/ || $0 ~ /\*\*WITHDRAWN/)
+    if (head ~ /^RELAY / && !returned && !withdrawn && (id in queued_at)) {
+      hours = int((now - queued_at[id]) / 3600)
+      if (hours > stale_hours + 0) {
+        coder = f[2]
+        found[id] = found[id] "relay " id ": overdue, queued " hours " hours ago (" coder ", commit " queued_by[id] ") with no RETURNED or WITHDRAWN note\n"
+      }
+    }
   }
   END {
     for (k = 1; k <= n; k++) {
@@ -176,6 +239,10 @@ awk -v from="$from" -v unrelated_file="$tmp/unrelated" '
   }
 ' "$tmp/files" "$tmp/queue" >"$tmp/out"
 
+if [[ "$only_overdue" -eq 1 ]]; then
+  grep ': overdue, queued ' "$tmp/out" >"$tmp/overdue" || true
+  mv "$tmp/overdue" "$tmp/out"
+fi
 cat "$tmp/out"
 count="$(wc -l <"$tmp/out" | tr -d ' ')"
 if [[ "$count" -gt 0 ]]; then

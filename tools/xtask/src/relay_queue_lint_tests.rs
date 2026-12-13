@@ -230,3 +230,150 @@ fn it_is_read_only_and_refuses_what_it_cannot_read() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Commits everything in `dir` with the committer date `epoch` (seconds).
+fn commit_at(dir: &Path, epoch: u64) {
+    git(dir, &["add", "-A"]);
+    let date = format!("@{epoch} +0000");
+    let out = Command::new("git")
+        .args(["commit", "-q", "-m", "queue"])
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "seat")
+        .env("GIT_AUTHOR_EMAIL", "seat@invalid")
+        .env("GIT_COMMITTER_NAME", "seat")
+        .env("GIT_COMMITTER_EMAIL", "seat@invalid")
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .output()
+        .expect("git commit");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Check 6: a RELAY line that has been queued for more than `--stale-hours`
+/// with no RETURNED and no WITHDRAWN note is overdue (relays 800, 801, 803,
+/// 806 and 812 never returned and nothing said so). The age is the age of
+/// the commit that last changed the line. NOTE lines, returned relays and
+/// withdrawn relays are never overdue.
+#[cfg(unix)]
+#[test]
+fn an_open_relay_queued_long_ago_is_overdue() {
+    const T0: u64 = 1_800_000_000;
+    const HOUR: u64 = 3600;
+    let first = format!(
+        "RELAY 1 | chad | GPT | high | {D} | still open\n\
+         RELAY 2 | janus | GPT | high | {D} | done **RETURNED 2026-12-06:** PASS\n\
+         RELAY 3 | dexter | DeepSeek | high | {D} | **WITHDRAWN 2026-12-13:** never returned; re-queued as 5\n\
+         WITHDRAWN 2026-12-04 (never ran) RELAY 4 | prometheus | Qwen | - | {D} | Section 4\n\
+         NOTE 6 | prometheus | local | {D} | by hand, not the runner's\n"
+    );
+    let dir = std::env::temp_dir().join(format!("relay-lint-overdue-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("Plans")).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    fs::write(dir.join(D), "").unwrap();
+    fs::write(dir.join("Plans/RELAY-QUEUE.md"), &first).unwrap();
+    commit_at(&dir, T0);
+    // Relay 5 is queued twenty hours later; the earlier lines are untouched.
+    fs::write(
+        dir.join("Plans/RELAY-QUEUE.md"),
+        format!("{first}RELAY 5 | atlas | GPT | high | {D} | queued later\n"),
+    )
+    .unwrap();
+    commit_at(&dir, T0 + 20 * HOUR);
+    let at = |hours: u64| (T0 + hours * HOUR).to_string();
+    let run = |args: &[&str]| lint(&dir, args);
+
+    // 21 hours after the first commit: relay 1 is 21 hours old, relay 5 one.
+    let (code, out, err) = run(&["--now", &at(21)]);
+    assert_eq!(code, 1, "{err}");
+    let short = {
+        let out = Command::new("git")
+            .args(["rev-list", "--max-parents=0", "HEAD"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)[..9].to_string()
+    };
+    assert_eq!(
+        out,
+        format!(
+            "relay 1: overdue, queued 21 hours ago (chad, commit {short}) with no RETURNED or WITHDRAWN note\n"
+        ),
+        "{err}"
+    );
+    // Exactly at the limit is not over it; one hour more is.
+    let (code, out, _) = run(&["--now", &at(12)]);
+    assert_eq!((code, out.as_str()), (0, ""));
+    let (code, _, _) = run(&["--now", &at(13)]);
+    assert_eq!(code, 1);
+    // 40 hours on, both open relays are overdue, in queue order.
+    let (_, out, _) = run(&["--now", &at(40)]);
+    assert_eq!(out.lines().count(), 2, "{out}");
+    assert!(
+        out.contains("relay 5: overdue, queued 20 hours ago (atlas,"),
+        "{out}"
+    );
+    // The limit is --stale-hours; 0 turns the check off; --from applies.
+    let (code, out, _) = run(&["--now", &at(40), "--stale-hours", "30"]);
+    assert_eq!(code, 1);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    let (code, out, _) = run(&["--now", &at(40), "--stale-hours", "0"]);
+    assert_eq!((code, out.as_str()), (0, ""));
+    let (_, out, _) = run(&["--now", &at(40), "--from", "5"]);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    // A queue given as a file has no history: the check is not made.
+    let queue = dir.join("Plans/RELAY-QUEUE.md");
+    let (code, out, _) = run(&["--now", &at(40), "--queue", queue.to_str().unwrap()]);
+    assert_eq!((code, out.as_str()), (0, ""));
+    for args in [
+        &["--stale-hours", "x"][..],
+        &["--now", "soon"],
+        &["--stale-hours"],
+    ] {
+        let (code, out, _) = run(args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+    }
+
+    // scripts/overdue-relays.sh prints the same lines under a heading, and
+    // nothing at all when no relay is overdue.
+    let overdue = |now: &str| {
+        let out = Command::new("bash")
+            .arg(workspace_root().join("scripts/overdue-relays.sh"))
+            .args(["--ref", "HEAD", "--now", now])
+            .current_dir(&dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &dir)
+            .output()
+            .expect("run overdue-relays");
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+        )
+    };
+    let (code, out) = overdue(&at(40));
+    assert_eq!(code, 1);
+    assert!(
+        out.starts_with("overdue relays:\nrelay 1: overdue, queued 40 hours ago"),
+        "{out}"
+    );
+    assert_eq!(out.lines().count(), 3, "{out}");
+    assert_eq!(overdue(&at(2)), (0, String::new()));
+    // Another finding (a dispatch path that is not on main) is not its business.
+    fs::write(
+        dir.join("Plans/RELAY-QUEUE.md"),
+        "RELAY 9 | chad | GPT | high | Plans/DISPATCH-gone.md | open, and a bad path\n",
+    )
+    .unwrap();
+    commit_at(&dir, T0 + 50 * HOUR);
+    assert_eq!(overdue(&at(51)), (0, String::new()));
+    let (code, out) = overdue(&at(70));
+    assert_eq!(code, 1);
+    assert_eq!(out.lines().count(), 2, "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
