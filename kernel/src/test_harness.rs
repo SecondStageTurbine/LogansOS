@@ -968,6 +968,8 @@ const SCENARIO: &str = "audio_hda_storm";
 const SCENARIO: &str = "audio_hda_off";
 #[cfg(feature = "neo-test-iwl-be211-absent")]
 const SCENARIO: &str = "iwl_be211_absent";
+#[cfg(feature = "neo-test-xe3-probe")]
+const SCENARIO: &str = "xe3_probe";
 #[cfg(feature = "neo-test-i2c-hid-absent")]
 const SCENARIO: &str = "i2c_hid_absent";
 #[cfg(feature = "neo-test-input-queue-flood")]
@@ -1800,6 +1802,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-storm",
     feature = "neo-test-audio-hda-off",
     feature = "neo-test-iwl-be211-absent",
+    feature = "neo-test-xe3-probe",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
@@ -5840,6 +5843,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_audio_hda_off();
     #[cfg(feature = "neo-test-iwl-be211-absent")]
     run_iwl_be211_absent();
+
+    #[cfg(feature = "neo-test-xe3-probe")]
+    run_xe3_probe();
     #[cfg(feature = "neo-test-i2c-hid-absent")]
     run_i2c_hid_absent();
 
@@ -31375,6 +31381,97 @@ fn rtl8125_stand_in() -> crate::drivers::pci::Device {
 /// found, bus mastering clear, and no DMA admitted. Control
 /// (`neo-test-iwl-be211-absent-control`): the restore is skipped and this
 /// must FAIL `command_not_restored`.
+// OT-128 G1: the Xe3 probe (config space only) on a stand-in display
+// function that xtask places at 00:02.0. Every config write and BAR mapping
+// is counted at the PCI boundary while the probe runs.
+// 1. The boot probe found the stand-in and ran every step to `done`.
+// 2. Run again with COMMAND read before and after: COMMAND unchanged, then
+//    zero config writes (a same-value write counts) and zero BAR mappings.
+// 3. Decode off (set by the scenario, outside the window): the probe reports
+//    `decode=off` and still makes no write and no mapping.
+// Controls: `neo-test-xe3-probe-control` flips bus mastering and must FAIL
+// `command_changed`; `neo-test-xe3-probe-control-same` rewrites COMMAND with
+// its own value and must FAIL `config_write`.
+#[cfg(feature = "neo-test-xe3-probe")]
+fn run_xe3_probe() -> ! {
+    use crate::drivers::pci;
+    use crate::drivers::xe3::{identity_probe, kept_lines};
+    let has = |needle: &str| kept_lines().iter().any(|l| l.starts_with(needle));
+    // The boot run's own counts, before any rerun resets the window
+    // (relay 745 item 4): no config write, no mapping.
+    let (boot_writes, boot_maps) = pci::xe3_probe_counts();
+    if boot_writes != 0 || boot_maps != 0 {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=boot_config_write writes={} maps={}",
+            SCENARIO,
+            boot_writes,
+            boot_maps
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    for needle in [
+        "xe: begin step=discovery",
+        "xe: end step=discovery",
+        "xe: begin step=header",
+        "xe: pci 00:02.0",
+        "xe: end step=header",
+        "xe: begin step=capabilities",
+        // The stand-in has no PM capability: exactly the unknown outcome.
+        "xe: pm=none state=unknown ",
+        "xe: end step=capabilities",
+        "xe: done outcome=identified_other",
+    ] {
+        if !has(needle) {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=xe3_boot_missing_line needle={:?}",
+                SCENARIO,
+                needle
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+    }
+    let Some(dev) = pci::enumerate_all()
+        .into_iter()
+        .find(|d| d.bdf() == (0, 2, 0))
+    else {
+        fail("reason=xe3_no_stand_in");
+    };
+    let before = pci::config_read16(dev, 0x04);
+    crate::drivers::xe3::arm_rerun_for_test();
+    identity_probe();
+    let after = pci::config_read16(dev, 0x04);
+    let (writes, maps) = pci::xe3_probe_counts();
+    serial_println!(
+        "xe3_probe command_before={:#06x} command_after={:#06x} config_writes={} bar_maps={}",
+        before,
+        after,
+        writes,
+        maps
+    );
+    if after != before {
+        fail("reason=command_changed");
+    }
+    if writes != 0 {
+        fail("reason=config_write");
+    }
+    if maps != 0 {
+        fail("reason=bar_mapped");
+    }
+
+    // Decode off, by the scenario (outside the window), then restored.
+    pci::config_write32(dev, 0x04, u32::from(before & !0x2));
+    identity_probe();
+    let (writes, maps) = pci::xe3_probe_counts();
+    let decode_off = kept_lines()
+        .iter()
+        .any(|l| l.starts_with("xe: command=") && l.contains("decode=off"));
+    pci::config_write32(dev, 0x04, u32::from(before));
+    if !decode_off || writes != 0 || maps != 0 {
+        fail("reason=xe3_decode_off_leg");
+    }
+    pass("xe3_probe=ok steps=all config_writes=0 bar_maps=0 command=unchanged decode_off=reported");
+}
+
 #[cfg(feature = "neo-test-iwl-be211-absent")]
 fn run_iwl_be211_absent() -> ! {
     use crate::drivers::net::iwl::{self, ProbeStatus};

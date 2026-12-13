@@ -8551,6 +8551,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     },
     // L7.1: the boot-time stamps, QEMU's no-FPDT path, the record, and
     // SYS_BOOT_TIMES's checks.
+    // OT-128 G1: the Xe3 identity probe (config space only) on a stand-in at
+    // 00:02.0: zero config writes and zero BAR mappings, counted at the PCI
+    // boundary. Controls: NEO_TEST_EXTRA_FEATURES=neo-test-xe3-probe-control
+    // must FAIL `command_changed`; =neo-test-xe3-probe-control-same must FAIL
+    // `config_write`.
+    TestScenario {
+        name: "xe3_probe",
+        feature: "neo-test-xe3-probe",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "boot_time",
         feature: "neo-test-boot-time",
@@ -18772,6 +18784,14 @@ fn run_qemu_test_invocation(
             "-device",
             "hda-duplex,bus=hda0.0,audiodev=audio0",
         ]);
+    }
+
+    if scenario.name == "xe3_probe" {
+        // OT-128 G1's stand-in: a display function at the probe's own slot,
+        // 00:02.0 (the boot VGA stays at 00:01.0). The probe reads only its
+        // config space; the scenario counts writes and mappings.
+        // q35's default NIC (an e1000e) takes 00:02.0, so this scenario has none.
+        qemu.args(["-nic", "none", "-device", "secondary-vga,addr=02.0"]);
     }
 
     if scenario.name == "rtl8125_absent"

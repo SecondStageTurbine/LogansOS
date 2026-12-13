@@ -58,3 +58,7 @@ pub mod quiesce;
 /// (the kill-switch); `usb-host` turns it on.
 #[cfg(feature = "usb-host")]
 pub mod usb;
+/// OT-128 G1: the Xe3 GPU's read-only identity probe. No driver binds.
+/// Off ⇒ not compiled.
+#[cfg(feature = "xe3-probe")]
+pub mod xe3;
