@@ -896,6 +896,8 @@ Each step refuses with its own reason; nothing is written by this function.
    - the running slot is not a caller's word. It is a `Running` value, which only `BootRoot::running` makes,
      and only from a `boot_root` result and the `verify_bootable` result whose manifest hash it names. In a
      kernel that is: the slot the boot step loaded from, after its boot check passed;
+   - what `BootRoot::running` trusts (the slot and the manifest hash in the `boot_root` result) is private and
+     read-only, so it cannot be changed between `boot_root` and `running` (relay 924);
    - the record, **as it is now**, must hold that slot as `good`, with the same manifest hash the boot check
      matched → else admission is off (`Off::RunningNotGood`). A release that is `placed` or on `trial` admits
      nothing, whatever its anchor;
