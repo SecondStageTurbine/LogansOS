@@ -127,13 +127,18 @@ A write to the base or glow plane inside the spring's `bounds` invalidates F or 
 | `:11317` | `workfield::sync`, window view | base | **the reviewer's case:** a Workfield member removed mid-spring paints the base and presents directly, bypassing `repaint_chrome` | through the guard: `repaint` cut, then its paint and present |
 | `lock.rs:677, :711` | `lock::show` | base (swapped) | the lock screen | §3.5: the lock cuts first |
 
-**The guard is structural, not a list to keep in sync.**
-- The base and glow planes become reachable only through `Scene::base_mut(rect, R)` and `Scene::glow_mut(rect, R)`.
-  Each cuts a moving spring whose `bounds` meet `rect` (reason `R`) before returning the plane. `repaint_lens`'s
-  spring path is the only caller exempt, as `R = spring`.
-- A host test in neo-init (the `include_str!` pattern of xtask's `product_image_pairs_the_busy_emblem`) scans
-  `desktop_session*.rs`. It fails if `base.slice_mut()`, `glow.slice_mut()` or a `mem::replace` of `base` appears
-  outside those two accessors. A new path can't skip the guard without failing the build's tests.
+**The guard, as built (r5).** The design first called for owning accessors (`Scene::base_mut`, `Scene::glow_mut`);
+the build uses a call instead:
+- `spring_guard!(scene, rect, R)` runs before each base or glow write and each lock swap. It cuts a moving spring
+  whose `bounds` meet `rect` (reason `R`), and compiles to nothing without the feature. `repaint_lens`'s spring path
+  is the one exempt writer (`// spring: own`).
+- An xtask source-scan test (`every_plane_write_is_guarded_for_the_spring`) reads `desktop_session*.rs` and fails
+  when a `base.slice_mut()`, `glow.slice_mut()` or `mem::replace` of `base` has no guard before it in its function.
+- **What the scan does and does not prove (relay 981 item 3).** It proves source order: in each function, some guard
+  precedes every write it can see. It does not prove that the guard's rect covers a later write in the same
+  function: one guard admits every write after it (so the second lock guard, `lock.rs` after the screen-wide one, is
+  redundant and its removal passes). It also can't see a write that doesn't use one of those four spellings.
+  Coverage of the rect is held by the guards using the whole screen or the write's own rect, which review checks.
 
 **A cut** is:
 1. `jump` to the logical target;
