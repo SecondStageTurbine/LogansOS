@@ -322,12 +322,16 @@ pub fn probe(surface: &mut ArthurSurface, line: &str, reply: &mut Vec<u8>) -> Op
         // `R` (`lateready`), until the script's key, which it types once the
         // WM has given the lend up. Arthur must hear "given up" (status 36),
         // and his next request must work.
-        "lateoffer" | "lateready" => {
-            use crate::showcase_surface::{HOLD_KEY, HOLD_KEY_OFFER, HOLD_KEY_READY};
-            let (at, leg): (u8, &[u8]) = if line == "lateoffer" {
-                (HOLD_KEY_OFFER, b"offer")
-            } else {
-                (HOLD_KEY_READY, b"ready")
+        // Janus 820: `lategrant` holds after `G`, before the grant receive,
+        // past the WM's fast release phase; the slow phase must release him.
+        "lateoffer" | "lateready" | "lategrant" => {
+            use crate::showcase_surface::{
+                HOLD_KEY, HOLD_KEY_GRANT, HOLD_KEY_OFFER, HOLD_KEY_READY,
+            };
+            let (at, leg): (u8, &[u8]) = match line {
+                "lateoffer" => (HOLD_KEY_OFFER, b"offer"),
+                "lateready" => (HOLD_KEY_READY, b"ready"),
+                _ => (HOLD_KEY_GRANT, b"grant"),
             };
             HOLD_KEY.store(at, core::sync::atomic::Ordering::Relaxed);
             let read = DesktopAction::Read {

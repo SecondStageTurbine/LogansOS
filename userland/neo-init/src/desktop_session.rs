@@ -1843,12 +1843,17 @@ mod arthur_reply {
     /// When the tail was owed (monotonic ns).
     static TAIL_SINCE: AtomicU64 = AtomicU64::new(0);
 
-    /// Janus 811 item 6: a released grant ends at Arthur's next message,
-    /// which may never come (he heard "given up" and waits for the owner).
-    /// Past this, the WM stops retrying it and says so. To still be owed it,
-    /// Arthur must have taken `G` and not reached his grant receive for the
-    /// WM's 5 s grant bound plus this: he is hung, a failure of his own.
-    const RELEASE_GRANT_NS: u64 = 30_000_000_000;
+    /// Janus 811 item 6 / 820: a released grant ends only at Arthur's next
+    /// message (or his session's end), because he may park in his grant
+    /// receive at any time after `G` and the kernel tells the WM nothing of
+    /// it: an obligation that expired could leave him there for good. It is
+    /// retried every tick for this long, then once per [`RELEASE_SLOW_NS`]:
+    /// one failed try-grant a second, and only after he stalled more than
+    /// the WM's 5 s grant bound between `G` and his receive.
+    const RELEASE_FAST_NS: u64 = 30_000_000_000;
+    const RELEASE_SLOW_NS: u64 = 1_000_000_000;
+    /// The last slow-phase try (monotonic ns; 0: still fast).
+    static RELEASE_LAST: AtomicU64 = AtomicU64::new(0);
 
     fn set_tail(tail: Option<Tail>) {
         LEND_TAIL.store(
@@ -1910,6 +1915,7 @@ mod arthur_reply {
             }
             Owe::Tail(tail) => {
                 TAIL_SINCE.store(monotonic_ns(), Ordering::Relaxed);
+                RELEASE_LAST.store(0, Ordering::Relaxed);
                 set_tail(Some(tail));
                 super::Line::new()
                     .s(b"PERMISSION given up owes=")
@@ -1931,11 +1937,20 @@ mod arthur_reply {
         }
     }
 
-    /// Whether the loop must retry something owed to Arthur every tick (his
-    /// receive fires no wait): an owed reply, or any lend tail.
+    /// How soon the loop must retry something owed to Arthur (his receive
+    /// fires no wait): every tick for an owed reply or a lend tail, once a
+    /// second for a released grant past its fast phase; `None`: nothing owed.
     #[cfg(all(feature = "desktop-park", not(feature = "atrium-apps")))]
-    pub fn retrying() -> bool {
-        owed() || tail().is_some()
+    pub fn retry_in(tick_ns: u64) -> Option<u64> {
+        if owed() {
+            return Some(tick_ns);
+        }
+        match tail()? {
+            Tail::ReleaseGrant if RELEASE_LAST.load(Ordering::Relaxed) != 0 => {
+                Some(RELEASE_SLOW_NS)
+            }
+            _ => Some(tick_ns),
+        }
     }
 
     struct TailChan(Handle);
@@ -1976,14 +1991,22 @@ mod arthur_reply {
         let Some(owed) = tail() else {
             return;
         };
-        if owed == Tail::ReleaseGrant
-            && monotonic_ns().saturating_sub(TAIL_SINCE.load(Ordering::Relaxed)) >= RELEASE_GRANT_NS
-        {
-            set_tail(None);
-            super::Line::new()
-                .s(b"PERMISSION given up expired after=release-grant\n")
-                .emit();
-            return;
+        if owed == Tail::ReleaseGrant {
+            let now = monotonic_ns();
+            let last = RELEASE_LAST.load(Ordering::Relaxed);
+            if last == 0 {
+                if now.saturating_sub(TAIL_SINCE.load(Ordering::Relaxed)) >= RELEASE_FAST_NS {
+                    // The fast phase is over; the obligation stands.
+                    RELEASE_LAST.store(now.max(1), Ordering::Relaxed);
+                    super::Line::new()
+                        .s(b"PERMISSION given up slow after=release-grant\n")
+                        .emit();
+                }
+            } else if now.saturating_sub(last) < RELEASE_SLOW_NS {
+                return;
+            } else {
+                RELEASE_LAST.store(now.max(1), Ordering::Relaxed);
+            }
         }
         let surface = Handle(ARTHUR_SURFACE.load(Ordering::Relaxed));
         let next = libneo::atrium_lend::drive(owed, &mut TailChan(surface));
@@ -3128,10 +3151,9 @@ fn arthur_session_turns(
                 // Image A: a reply owed to Arthur is retried every tick (his
                 // receive fires no wait), as the client table's is.
                 #[cfg(not(feature = "atrium-apps"))]
-                let deadline = if arthur_reply::retrying() {
-                    deadline.min(monotonic_ns().saturating_add(ARTHUR_REPLY_TICK_NS))
-                } else {
-                    deadline
+                let deadline = match arthur_reply::retry_in(ARTHUR_REPLY_TICK_NS) {
+                    Some(ns) => deadline.min(monotonic_ns().saturating_add(ns)),
+                    None => deadline,
                 };
                 // A3p, #197: Super+Tab, a Spine chip click (A2) or a window
                 // click (A1b), latched by the pointer tick just before this

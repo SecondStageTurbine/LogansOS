@@ -1223,6 +1223,9 @@ pub static HOLD_KEY: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8
 pub const HOLD_KEY_OFFER: u8 = 1;
 #[cfg(feature = "desktop-actions-probe")]
 pub const HOLD_KEY_READY: u8 = 2;
+/// After `G`, before the grant receive (Janus 820).
+#[cfg(feature = "desktop-actions-probe")]
+pub const HOLD_KEY_GRANT: u8 = 3;
 /// #138 re-check 4 (Dexter 515): the next yield or destroy waits this long
 /// after its request before taking the WM's reply (the reply is owed
 /// meanwhile, and the WM must deliver it before it leaves the session loop),
@@ -1401,6 +1404,10 @@ impl ArthurSurface {
             }
             libneo::atrium_lend::LEND_ABANDONED => return given_up,
             _ => return Err(47),
+        }
+        #[cfg(feature = "desktop-actions-probe")]
+        if HOLD_KEY.load(core::sync::atomic::Ordering::Relaxed) == HOLD_KEY_GRANT {
+            self.hold_for_key(b"grant");
         }
         let cap = match libneo::sys_recv_grant(self.surface, rights) {
             Ok(cap) => cap,

@@ -200,9 +200,14 @@ meanwhile. What is owed, by the step given up:
 | the path | one byte `X` (0x58, `LEND_ABANDONED`) as the path message (no path is one byte) |
 | the offer, or the decision byte | `X` where the offer or the decision goes |
 | `R` | the client's late `R`, taken, then `X` |
-| the grant, after `G` | the client's grant receive failed (`EPIPE`), by a try-grant from a handle no table holds, until its next message or 30 s (then the WM stops, and logs it expired) |
+| the grant, after `G` | the client's grant receive failed (`EPIPE`), by a try-grant from a handle no table holds, until its next message or its session ends: every tick for 30 s, then once a second |
 | `A` | the client's late `A`, taken |
 
 The client takes `X`, `EPIPE` from the grant receive, or status 36 as "given up": no cap, its session goes on. Status
 36 is the client's reading only; the WM sends it only in an owed reply. The control bytes are taken only as the owed
 step's expected byte, by position in the lend, never by discarding whatever arrives.
+
+A released grant never expires while the client can still park in its grant receive: the kernel doesn't tell the WM
+when it does, and a release tried while it isn't parked is a no-op, so an expiry could leave it waiting for good
+(Janus 820). The cost of the slow phase is one failed try-grant a second, and only after the client stalled more
+than the WM's 5 s grant bound between `G` and its receive.
