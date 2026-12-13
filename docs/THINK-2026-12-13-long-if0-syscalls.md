@@ -6,7 +6,12 @@ per-thread lock accounting that the context-switch path must keep right, and rew
 cross-family review before any build. The inventory it starts from is `docs/SURVEY-2026-12-07-if-off-syscalls.md` (on
 `claude/tick-gap-witness`, `2540e3359`). Source references are to main `5b7db29a0` unless marked.
 
-**r2** answers Janus's relay 910 (FAIL), `Plans/RETURN-2026-12-13-long-if0-syscalls-think-janus.md`. §12 maps each of
+**r3** answers relay 935 (§13): MAP_REGION leaves "built now" for its own design read; the console write goes
+forward with the primitive, with its measurement and window made exact; the shared service contract is stated as
+rejecting no-window builds only, and the safety of a window is left to per-site tests; and the primitive gets its own
+equivalence acceptance.
+
+**r2** answered Janus's relay 910 (FAIL), `Plans/RETURN-2026-12-13-long-if0-syscalls-think-janus.md`. §12 maps each of
 its items to where it is answered. In short:
 - a window needs a resumable boundary, not just "no lock" (§3);
 - the held-lock count covers every spin primitive, or the type is forbidden (§5);
@@ -142,18 +147,34 @@ fails it. "Never a deadlock" in r1 overstated this: it means no *new* window-und
 
 ## 6. Per syscall (relay 910 items 5 and 10)
 
-**Built under this design (the review passed their falsifier shapes):**
+**Built under this design: the primitive (§5, with §8's equivalence acceptance), then the console write.**
 
 | Syscall | The boundary | Falsifier (fails on today's code) | Review class |
 |---|---|---|---|
-| `SYS_MAP_REGION` / `SYS_VM_MAP` (`pmap.rs`, `allocate_user_region[_guarded]`, ≤ 16 MiB) | The whole VA range is reserved **once**, under the pmap lock (the cursor is monotonic, so no other call returns that range). Then, per batch of 64 pages: allocate and zero the frames **privately** (owned by the call, under the quota guards, no lock held), take the pmap lock, re-walk and map the complete, zeroed batch, drop the lock, and open a window. On failure the mapped batches are unmapped and their frames, and the frames still private, are freed; the reservation isn't returned, as today. A sibling that touches the range before the call returns finds it unmapped or fully zeroed, never uninitialized. A sibling unmap of an address it was never given finds nothing; the safety of that case is stated, not left to luck | Pin to the BSP. A body-entry marker signals CPU 1, which sends shootdowns **spread across the body** (one per batch interval, counted against actual IPI targets). Pass: every one ACKed, with targets nonempty; the **largest service gap** inside the body (TSC between the body markers and each ACK or tick) under a bound; BSP ticks inside the interval; the region all zero; the cursor and quota as before; an injected OOM halfway frees exactly what it took. Today: a single IF-off loop, so the gap is the whole body | **core memory** (pmap), not contained |
-| `SYS_WRITE` to the console (`serial.rs`'s `write_bytes`, 256-byte chunks) | Between chunks: each chunk's user copy is closed, its output written under SERIAL and the fb CONSOLE lock, and both released. The position in the user buffer is private | A 1 MiB write to the real console with the durable log sink off (so no sink I/O can park). A futex waiter is armed before it, with a deadline inside the write. Its lateness is measured on the **independent clock** (TSC through `refclock`), not on ticks, which stop with the defect. Pass: woken within the bound. Today: woken only after the write | contained (one body, the primitive already reviewed) |
+| `SYS_WRITE` to the console (`serial.rs`'s `write_bytes`, 256-byte chunks) | Between chunks: each chunk's user copy is closed, its output written under SERIAL and the fb CONSOLE lock, and both released (`syscall.rs`'s chunk loop; `serial.rs`, `drivers/fb/console.rs` guards). The position in the user buffer is private | A 1 MiB write to the real console with the durable log sink off, so no sink I/O can park. Before the body, a futex waiter is armed, and its deadline is recorded on **calibrated, ordered TSC** reads (the waiter's resumption is read the same way). The deadline must fall between the body markers; a late wake can't move it. Pass: lateness (resumption minus deadline) ≤ the bound, fixed here before any build compares: **two ticks plus 2 ms** (the futex expires on ticks, so its granularity is part of the bound). The off build runs the same workload against the same bound and must fail it. Today: woken only after the write, so lateness is the rest of the body | contained, once the primitive has passed its own acceptance (relay 935 item 10) |
+
+**`SYS_MAP_REGION` / `SYS_VM_MAP` is out of "built now"** (relay 935 item 5). r2's batch design reserved the range
+and zeroed privately, but it did not publish whole. After the first batch is mapped and the lock dropped:
+- a sibling thread sharing the address space can see the mapped prefix;
+- it can unmap that prefix with `SYS_VM_UNMAP`, which has no ownership check, so A returns a range with a hole;
+- an OOM rollback then has to tell frames the sibling already freed from frames A still owns.
+
+Its own design read must choose one of these:
+- **whole-range invisibility:** the population is unreachable until a commit, for example built in tables not yet
+  linked, with the range refused by unmap and protect until then;
+- **incremental publication:** publication by batch, stated, with reservation-aware unmap and protect, and a rollback
+  that owns exactly what it mapped.
+
+It also needs these tests: forced prefix-unmap and prefix-protect schedules, a successful return, OOM, frame
+identities, quota, and cursor and guard-page behaviour. A hardware walker never sees many leaf stores at once, even
+today, so "atomic visibility" is not claimed as an existing property. Its review class stays core memory.
 
 **Each with its own design read before any build** (the review found their r1 falsifiers incomplete). The falsifier
 each must carry:
 
 | Syscall | What its design must settle | Its falsifier (must fail on today's code) |
 |---|---|---|
+| `SYS_MAP_REGION` / `SYS_VM_MAP` | the publication unit and the visibility allowed (above), unmap and protect against a reservation still being populated, and rollback ownership | the service contract (§7) **plus** the per-site safety tests above, including a sibling's prefix unmap during the call and a retained-translation oracle (§7) |
 | `SYS_SPAWN` | today it is quiesced (`LocalShootdownQuiesce`) through the ELF build, so remote shootdowns already succeed by excluding it; windows need the quiesce narrowed to the page-table install (B5) | BSP tick and co-runner progress **inside the ELF-copy interval** (markers); readiness evidence during the copy; the child's image and zero tail byte-identical |
 | `SYS_TENSOR_CREATE`, `SYS_TENSOR_WRITE` | two legs: CREATE allocates, zeroes and copies; WRITE copies; both copy from user first (B4 per chunk) | each leg separately: valid mutable handles, actual bytes copied, body markers, a co-runner and the largest gap inside the copy, a data oracle and the partial-fault result |
 | `SYS_BUFFER_CREATE`, `SYS_GPU_COMPUTE_SUBMIT_BLUR` | a dedicated zero-fill boundary; the blur's CPU path and its driver-present fallback are separate, and the fallback holds `COMPUTE_IO_GATE` over its row loops today (CP-18: serialization must stay) | a zero-fill leg with valid dimensions; both blur paths with pixel equality against today's output; the gate's scope proven unchanged or redesigned |
@@ -164,17 +185,33 @@ each must carry:
 
 `SYS_INFER_RUN` and `SYS_GENERATE` already run their long parts IF-on.
 
-## 7. The falsifier contract every row meets (relay 910 item 6)
+## 7. The falsifier contract every row meets (relay 910 item 6, relay 935 item 6)
+
+**What this contract proves, and what it doesn't.** The shared contract below rejects a build with **no** window, or
+with a window too rare: an IF-off body can't take a tick pending inside its markers, and an early window followed by
+a long tail fails the largest-gap bound. It does **not** prove that a window is **safe**. A window that publishes half a
+range, or frees a frame before its remote invalidation completes, can service every shootdown on time. So every row
+also carries per-site safety tests for the classes it introduces (§10). For any row that frees or remaps, that
+includes a **retained-translation oracle**: a sibling keeps a translation into the page while its ACK is held back,
+and the frame must not be reused before the ACK. That oracle comes with a deliberately wrong-order control, which
+frees first and must fail.
 
 - **Markers:** a body-start and a body-end marker in test builds; all evidence is taken inside that interval.
-- **Shootdowns:** spread across the body, counted against actual targeted IPIs and their ACKs, with the largest
-  service gap reported and bounded. Zero timeouts alone isn't the pass: an early window can ACK while a later
+- **Shootdowns:** spread across the body, counted against actual targeted IPIs and their ACKs. **The body's CPU must
+  itself be in the target set**: an empty or other-CPU target set is no evidence of its service. The largest service
+  gap includes body-start → first service and last service → body-end, and **its numeric bound is fixed in the row's
+  design before any build is compared**. Zero timeouts alone isn't the pass: an early window can ACK while a later
   unchanged stretch still runs 60 ms.
-- **Independent clock:** deadlines and co-runner progress are judged on the TSC (`refclock`), never on ticks alone.
+- **Independent clock:** deadlines and co-runner progress are judged on calibrated, ordered TSC reads (`rdtscp`, or
+  `lfence; rdtsc`), calibrated once at boot. `refclock` calibrates counter deltas against reference hardware; it is
+  not itself the deadline clock. Each row names which counter it reads. Never on ticks alone.
 - **Quiesced bodies** (spawn): the control can't time out, because readiness is withdrawn, so the discriminator is
   tick progress and readiness inside the interval. No fabricated timeout.
-- **Short bodies** (under 50 ms on TCG): a test hook leaves a tick pending and asserts it is taken at a verified
-  window. Random arrival can miss a brief call.
+- **Short bodies** (under 50 ms on TCG): a test hook leaves a tick pending inside the markers and asserts it is taken
+  at a verified window. The hook doesn't enable IF itself, and a tick taken after the end marker isn't credited.
+  Random arrival can miss a brief call.
+- **The window itself takes interrupts:** `irq_window()` is `sti`, at least one instruction past STI's
+  interrupt shadow (a `nop`), then `cli`. A bare `sti; cli` would take nothing.
 - **Zero skips** in every leg.
 - **Host KAT on the production bookkeeping** (not a model of it):
   - nested acquisitions of each primitive;
@@ -197,8 +234,22 @@ The feature is `syscall-irq-windows`.
   turn interrupts on. The existing `with_interrupts_enabled` is unchanged in both builds. The caller's IF is restored
   in every case, nested uses included.
 - **Each row's restructuring is behind the same feature.** MAP's reserve-then-batch loop has a `cfg` twin: the
-  current single-guard loop, verbatim, is the off build. So off runs today's body, not today's helper around a new
-  body.
+  current single-guard loop, verbatim, is the off build (when MAP's own design comes). So off runs today's body,
+  failure behaviour included, not today's helper around a new body.
+- **The primitive's own acceptance (relay 935 item 7, before either row lands).** The count and the lock, `Once` and
+  `Lazy` migration are in both builds, so on/off row results can't isolate a regression common to both. So the
+  primitive build proves its functional equivalence with main's locks on its own, using the production KAT plus the
+  guest timer, switch, kill and steal tests. It covers:
+  - mutual exclusion, and acquire and release ordering;
+  - a failed `try_lock`, which restores IF as `IrqSafeMutex::try_lock` does today;
+  - IRQ-state restoration;
+  - `Once` and `Lazy` initialization, completion and poison behaviour;
+  - the switch token's release order;
+  - thread-key and boot lifetime;
+  - the allocator exception.
+
+  It also audits the public guard traits and every explicit-unlock or forgotten-guard call site. Binary and timing
+  equality are not claimed.
 - **What off does not equal:** the held-lock count, and the migration of raw spin locks to counted ones, stay in
   both builds. They are the primitive's own change, and its tests cover them. The control therefore shows the row's
   behaviour with the windows and the restructuring off; it isn't binary-identical to main, and the PR says so. If a
@@ -222,11 +273,11 @@ upstream is the model for A's lock classification, which §4 leaves to its own d
 | CP-64 (long `IF=0` while shootdown-ready) | **guarded**, per row | §7's shootdown leg with the largest-gap bound |
 | CP-2, CP-37, CP-56 (a spin wait that needs this CPU's interrupt; a lock taken both preemptibly and at `IF=0`; IF discipline at one lock only) | **introduced** by any window, **guarded** by B1 and §5's complete count | the KAT's interrupt-handler attribution, and a guest test that forces a window holding a counted lock: debug asserts, release skips and counts (control: count disabled, which must deadlock or time out) |
 | CP-49 (SMAP across a switch), CP-99 (user copy fault recovery) | **introduced** by copy-loop windows, **guarded** by B4 | a guest test that unmaps the user source during the window between chunks: the copy reports the good prefix, no frame is reused under a pointer |
-| publication and refcount (B2) | **introduced**, **guarded** per site | MAP's sibling-reads-during-populate leg: never non-zero bytes |
-| invalidation order (B3) | **relied on**, unchanged | MAP's injected-OOM unwind leg |
+| publication and refcount (B2) | **introduced** by any row that publishes across a window; **not** by the console write (it publishes nothing) | per row, in its own design read: MAP's forced prefix-unmap and prefix-protect schedules and its visibility rule (a zero-bytes check alone passes a half-published range, relay 935 item 8); for tensor create, the close and kill interleaving against its pin-before-install order |
+| invalidation order (B3) | **relied on**, unchanged by the console write; **introduced** by any row that frees or remaps across a window | the retained-translation oracle with a delayed ACK and a wrong-order control (§7), per such row |
 | CPU-local state across migration (B5) | **introduced**, **guarded** | the guest steal-across-a-window test |
 | the count's own bookkeeping (owner, token) | **introduced** | the host KAT (§7) |
-| CP-18 (single-in-flight device) | **relied on**, if the blur's gate scope changes | the blur's own design read |
+| CP-18 (single-in-flight device) | **introduced** as well as relied on, if the blur's gate scope changes | the blur's own design read must name a runnable discriminator: submit, wait and complete serialized across the changed scope |
 | SIMD state across the window path | **relied on** (timer stubs save it) | a guest test with live vector registers across `irq_window()` |
 | CP-95 (kill of a thread Ready in a syscall) | **relied on** | the existing kill control, plus §7's kill-in-window test |
 | CP-93 (the return decided at `IF=0`) | **relied on**: every window closes before `leave_syscall` | code reading at each site |
@@ -238,9 +289,9 @@ upstream is the model for A's lock classification, which §4 leaves to its own d
 1. **Build order.**
    - The primitive first (§5), SMP-core, with a cross-family lens: the count, the migration of raw spin locks with
      the lint, and the host KAT and guest tests of §7.
-   - Then MAP_REGION, in the core-memory review class.
+   - The primitive's own equivalence acceptance (§8) passes before any row lands.
    - Then the console write, contained.
-   - Every other row of §6 gets its own design read first.
+   - Every other row of §6, MAP_REGION now among them, gets its own design read first.
 2. **Option A** (interrupts on at entry) is its own OT row, with its own design and audit.
 3. **The channel copy cap** is the IPC owner's decision, before its row.
 4. **The exact IF=0 measurement** stays parked (relays 726, 737). §7's markers and gap bound are per row and don't
@@ -251,7 +302,7 @@ upstream is the model for A's lock classification, which §4 leaves to its own d
 | Item | Verdict | Where answered |
 |---|---|---|
 | 1 | PASS | §2, with its qualifications: a window permits a switch, the BSP tick may be the LAPIC's, a killed thread is left to unwind, and `IrqSafeMutex` is an intended rule, not a guarantee |
-| 2 (resumable boundary; publication, invalidation, user access, CPU-local, kill) | FAIL → | §3, rules B1–B6 with the sequence each excludes; MAP's boundary in §6 |
+| 2 (resumable boundary; publication, invalidation, user access, CPU-local, kill) | FAIL → | §3, rules B1–B6 with the sequence each excludes (MAP has since moved to its own design read, §13) |
 | 3 (every spin primitive; owner; exactly once; interrupts; the skip's meaning) | FAIL → | §5.1 (every primitive counted or forbidden by lint), §5.2, §5.3 |
 | 4 (the count is not A's audit) | FAIL → | §4: A as its own design, with what it needs |
 | 5 (a falsifier per row) | FAIL → | §6: two rows built with passed falsifiers, sharpened; the others with the falsifier each must carry, behind their own design reads |
@@ -260,3 +311,12 @@ upstream is the model for A's lock classification, which §4 leaves to its own d
 | 8 (introduced classes) | FAIL → | §10 |
 | 9 (licences and pins) | FAIL → | §9, with relay 910's pins and the corrected licences |
 | 10 (routing) | FAIL → | §6's review class column: MAP is core memory, and IPC is likely SMP-core; §11 |
+
+## 13. Relay 935, item by item
+
+| Item | Verdict | Where answered |
+|---|---|---|
+| 1, 2, 3, 4, 7, 9, 10 | CLOSED | unchanged; item 7's "(f)" equivalence proof is now the primitive's acceptance (§8), and item 10's admission order is in §11 |
+| 5 (MAP doesn't publish whole; a sibling can unmap the prefix; rollback ownership) | OPEN → | §6: MAP moved to its own design read, with the choice it must make and the schedules it must test. The console row's measurement is now exact: calibrated, ordered TSC; the deadline recorded before the body and inside the markers; a bound fixed in advance; the same bound for the off control |
+| 6 (the contract rejects no-window builds but not unsafe windows) | OPEN → | §7: what the contract proves, stated; the gap's ends, the target-set rule, the bound fixed in advance; the window's interrupt-shadow instruction; per-site safety tests with the retained-translation oracle and its wrong-order control |
+| 8 (discriminators that don't prove their class) | OPEN → | §10: B2 and B3 marked per row (not introduced by the console write); MAP's visibility schedules and the tensor pin interleaving required in their own design reads; CP-18 marked introduced with a runnable discriminator required |
