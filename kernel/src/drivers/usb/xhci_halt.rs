@@ -227,7 +227,10 @@ impl hl::XhciSteps for Steps<'_> {
             .control_no_data_bound(0x02, 0x01, 0x0000, ep_addr, self.bound)
         {
             Ok(()) => ClearResult::Ok,
-            Err("control stalled") => ClearResult::Ep0Stalled,
+            Err("control stalled") => {
+                super::super::halt::CLEAR_STALLED.fetch_add(1, Ordering::Relaxed);
+                ClearResult::Ep0Stalled
+            }
             Err(_) => ClearResult::Failed,
         }
     }

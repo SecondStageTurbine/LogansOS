@@ -1828,7 +1828,10 @@ pub(crate) mod halt {
                 Some(self.deadline),
             ) {
                 Ok(_) => ClearResult::Ok,
-                Err("control transfer halted") => ClearResult::Ep0Stalled,
+                Err("control transfer halted") => {
+                    super::super::halt::CLEAR_STALLED.fetch_add(1, Ordering::Relaxed);
+                    ClearResult::Ep0Stalled
+                }
                 Err(_) => ClearResult::Failed,
             }
         }

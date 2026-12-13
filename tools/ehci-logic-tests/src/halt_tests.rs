@@ -648,24 +648,34 @@ fn unreadable_route_is_a_failed_stage_not_gone() {
 }
 
 #[test]
-fn h10_ep0_stall_repairs_then_fails_or_dies() {
+fn h10_ep0_stall_repairs_then_continues_or_dies() {
     use EpState::*;
+    // The device STALLs the clear: EP0 is repaired, and the clear counts as
+    // done (Linux usbnet's -EPIPE rule), so the attempt goes on to the TT.
     let mut f = FakeXhci::healthy(&[Halted, Stopped]);
     f.clear = Some(ClearResult::Ep0Stalled);
     let mut s = false;
-    assert_eq!(
-        run_xhci(&mut f, &d0(), &mut s, false),
-        Outcome::Failed(Stage::DeviceClear)
-    );
-    assert_eq!(f.log.last(), Some(&"repair"));
+    assert_eq!(run_xhci(&mut f, &d0(), &mut s, true), Outcome::Recovered);
+    assert_eq!(f.log[f.log.len() - 2..], ["repair", "tt"]);
+    // The repair fails: Dead at once, nothing more through a halted EP0.
     let mut g = FakeXhci::healthy(&[Halted, Stopped]);
     g.clear = Some(ClearResult::Ep0Stalled);
     g.repair = false;
     let mut s = false;
     assert_eq!(
-        run_xhci(&mut g, &d0(), &mut s, false),
+        run_xhci(&mut g, &d0(), &mut s, true),
         Outcome::Dead(Stage::Ep0Repair)
     );
+    assert!(!g.log.contains(&"tt"));
+    // Any other clear failure: a failed stage, no repair.
+    let mut h = FakeXhci::healthy(&[Halted, Stopped]);
+    h.clear = Some(ClearResult::Failed);
+    let mut s = false;
+    assert_eq!(
+        run_xhci(&mut h, &d0(), &mut s, false),
+        Outcome::Failed(Stage::DeviceClear)
+    );
+    assert!(!h.log.contains(&"repair"));
 }
 
 #[test]
@@ -793,8 +803,11 @@ fn ehci_sequence() {
     );
     let mut c = ehci_ok();
     c.clear = Some(ClearResult::Ep0Stalled);
+    assert_eq!(run_ehci(&mut c, &d0(), false), Outcome::Recovered);
+    let mut cf = ehci_ok();
+    cf.clear = Some(ClearResult::Failed);
     assert_eq!(
-        run_ehci(&mut c, &d0(), false),
+        run_ehci(&mut cf, &d0(), false),
         Outcome::Failed(Stage::DeviceClear)
     );
     let mut t = ehci_ok();
