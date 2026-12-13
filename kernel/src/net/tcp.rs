@@ -1344,6 +1344,12 @@ pub fn time_wait_count() -> usize {
     TIME_WAITS.lock().len()
 }
 
+/// Whether `tuple` is in TIME-WAIT (test-only reader).
+#[cfg(feature = "neo-test")]
+pub fn in_time_wait(tuple: FourTuple) -> bool {
+    TIME_WAITS.lock().contains_key(&tuple)
+}
+
 pub fn inject_segment(src: SocketAddr, dst: SocketAddr, packet: &[u8]) -> Result<(), TcpError> {
     if src.family != dst.family || src.port == 0 || dst.port == 0 {
         return Err(TcpError::Invalid);

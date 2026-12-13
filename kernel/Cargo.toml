@@ -2350,6 +2350,11 @@ neo-test-net-dial-cap-kill-switch = ["neo-test"]
 # K1: the lineage legs (rights, the three transfer paths, revoke cascades and
 # a revoke during the dial), with K1 on, and its control with K1 off.
 # ipc-try-send: the T3 leg uses SYS_TRY_GRANT, and the peer SYS_TRY_RECV.
+# tcp-close-fin (docs/THINK-2026-12-07-tcp-close-fin.md §5): legs C1-C11
+# against an injected peer; the control is the same kernel without the
+# feature (K1 and the tick kept).
+neo-test-tcp-close-fin = ["neo-test", "tcp-close-fin"]
+neo-test-tcp-close-fin-off = ["neo-test", "net-socket-lineage", "net-tick"]
 neo-test-net-socket-lineage = ["neo-test", "net-socket-lineage", "ipc-try-send"]
 neo-test-net-socket-lineage-off = ["neo-test", "net-dial-cap", "ipc-try-send"]
 neo-test-tensor-create-query-drop = ["neo-test"]

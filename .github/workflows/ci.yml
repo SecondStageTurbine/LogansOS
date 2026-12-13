@@ -1581,6 +1581,7 @@ jobs:
     #   rng-seed:     rng-jitter-seed                   -> OT-122/OT-123: the jitter seed path
     #                 (misc keeps kernel-rng alone, the kill-switch path)
     #   rng-witness:  rng-fail-closed-witness           -> the CI fail-closed witness
+    #   tcp-close-fin: tcp-close-fin                    -> a close that tells the peer (with net-tick, K1)
     #   boot-eth0:    boot-eth0,net-info                -> usb-host, interface-identity, and
     #                 SYS_NET_IF_STATUS over the identity registry (misc has it without)
     #   desktop:      desktop                           -> the shipped desktop set: product +
@@ -1618,6 +1619,7 @@ jobs:
             "misc|browser-runtime,net-dial-cap,net-dial-public-only,net-socket-lineage,virtio-accel,framebuffer-console,kernel-rng,model-boot-module,net-info"
             "rng-seed|rng-jitter-seed"
             "rng-witness|rng-fail-closed-witness"
+            "tcp-close-fin|tcp-close-fin"
             "boot-eth0|boot-eth0,net-info"
             "desktop|desktop"
             "product-real-lm|desktop,atrium-pointer-forward,real-lm,model-boot-module,fb-progress-console,lapic-timer,boot-model-preload,freeze-watchdog,i2c-hid-touchpad,i2c-hid-bar-assign,key-autorepeat,rtl8125,rtl8125-dma-without-iommu,prefill-perf,matmul-steal-grace-time,tick-sleep,hwp-performance,net-tick"

@@ -375,6 +375,10 @@ const SCENARIO: &str = "obj_quota";
 const SCENARIO: &str = "user_copy_bounds";
 #[cfg(feature = "neo-test-socket-teardown")]
 const SCENARIO: &str = "socket_teardown";
+#[cfg(feature = "neo-test-tcp-close-fin")]
+const SCENARIO: &str = "tcp_close_fin";
+#[cfg(feature = "neo-test-tcp-close-fin-off")]
+const SCENARIO: &str = "tcp_close_fin_off";
 #[cfg(feature = "neo-test-wire-rx-demux")]
 const SCENARIO: &str = "wire_rx_demux";
 #[cfg(feature = "neo-test-net-tick-retransmit")]
@@ -1715,6 +1719,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-obj-quota",
     feature = "neo-test-user-copy-bounds",
     feature = "neo-test-socket-teardown",
+    feature = "neo-test-tcp-close-fin",
+    feature = "neo-test-tcp-close-fin-off",
     feature = "neo-test-wire-rx-demux",
     feature = "neo-test-net-tick-retransmit",
     feature = "neo-test-tcp-listen-bounds",
@@ -5926,6 +5932,11 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-tcp-listen-bounds")]
     run_tcp_listen_bounds();
+    #[cfg(any(
+        feature = "neo-test-tcp-close-fin",
+        feature = "neo-test-tcp-close-fin-off"
+    ))]
+    run_tcp_close_fin();
 
     #[cfg(feature = "neo-test-interface-identity-select")]
     run_interface_identity_select();
@@ -44489,6 +44500,8 @@ fn run_phase4_tcp_connect_stream_close() -> ! {
     feature = "neo-test-socket-teardown",
     feature = "neo-test-net-tick-retransmit",
     feature = "neo-test-tcp-listen-bounds",
+    feature = "neo-test-tcp-close-fin",
+    feature = "neo-test-tcp-close-fin-off",
     feature = "neo-test-obj-quota"
 ))]
 fn phase4_tcp_v4_addr(port: u16, addr: [u8; 4]) -> crate::net::socket::SocketAddr {
@@ -44515,6 +44528,8 @@ fn phase4_tcp_v6_addr(port: u16, addr: [u8; 16]) -> crate::net::socket::SocketAd
     feature = "neo-test-socket-teardown",
     feature = "neo-test-wire-rx-demux",
     feature = "neo-test-tcp-listen-bounds",
+    feature = "neo-test-tcp-close-fin",
+    feature = "neo-test-tcp-close-fin-off",
     feature = "neo-test-obj-quota"
 ))]
 fn phase4_tcp_peer_segment(
@@ -51482,4 +51497,403 @@ fn run_dma_isolation() -> ! {
     }
     serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
     debug_exit(EXIT_SUCCESS);
+}
+
+/// tcp-close-fin (docs/THINK-2026-12-07-tcp-close-fin.md §5): legs C1-C11
+/// against an injected peer, on the kernel with `tcp-close-fin` and on its
+/// control without it. A close is the last handle going: a `HandleTable`
+/// holding the socket is drained, which is what close, exit and kill run.
+/// One summary line; xtask requires it whole, per kernel.
+#[cfg(any(
+    feature = "neo-test-tcp-close-fin",
+    feature = "neo-test-tcp-close-fin-off"
+))]
+fn run_tcp_close_fin() -> ! {
+    // The legs tick TCP themselves and read every segment it queues.
+    crate::net::periodic::pause_for_test(true);
+    match tcp_close_fin::legs() {
+        Ok(line) => {
+            serial_println!("[ kernel ] tcp_close_fin {}", line);
+            pass("tcp_close_fin=ran tables=baseline orphans=0")
+        }
+        Err(reason) => fail(reason),
+    }
+}
+
+#[cfg(any(
+    feature = "neo-test-tcp-close-fin",
+    feature = "neo-test-tcp-close-fin-off"
+))]
+mod tcp_close_fin {
+    use super::{phase4_tcp_peer_segment, phase4_tcp_v4_addr};
+    use crate::net::socket::SocketAddr;
+    use crate::net::tcp::{self, FourTuple, TcpFlags, TcpOutboundSegment, TcpSocket, TcpState};
+    use crate::sched::process::{self, Handle, HandleTable, ProcessId};
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+
+    type R<T> = Result<T, &'static str>;
+
+    const PEER_ISS: u32 = 7000;
+    /// More than an orphan's 60-tick deadline, in both kernels.
+    const PAST_DEADLINE: u32 = 65;
+
+    fn lo(port: u16) -> SocketAddr {
+        phase4_tcp_v4_addr(port, [127, 0, 0, 1])
+    }
+
+    fn orphans() -> usize {
+        #[cfg(feature = "tcp-close-fin")]
+        {
+            tcp::orphan_count()
+        }
+        #[cfg(not(feature = "tcp-close-fin"))]
+        {
+            0
+        }
+    }
+
+    /// The peer sends a segment; its result is not the leg's (a refused one
+    /// shows in what comes back).
+    fn peer(src: SocketAddr, dst: SocketAddr, seq: u32, ack: u32, flags: TcpFlags, data: &[u8]) {
+        let packet = phase4_tcp_peer_segment(src, dst, seq, ack, flags, data);
+        let _ = tcp::inject_segment(src, dst, &packet);
+    }
+
+    fn drain() -> Vec<TcpOutboundSegment> {
+        let mut out = Vec::new();
+        while let Some(seg) = tcp::drain_outbound() {
+            out.push(seg);
+        }
+        out
+    }
+
+    fn kind(seg: &TcpOutboundSegment) -> &'static str {
+        let f = seg.flags;
+        if f.contains(TcpFlags::RST) {
+            "rst"
+        } else if f.contains(TcpFlags::FIN) {
+            "fin"
+        } else if f.contains(TcpFlags::SYN) {
+            "synack"
+        } else if f.contains(TcpFlags::PSH) {
+            "data"
+        } else {
+            "ack"
+        }
+    }
+
+    /// What went out, as `kind+kind`, or `none`.
+    fn words(out: &[TcpOutboundSegment]) -> String {
+        if out.is_empty() {
+            return String::from("none");
+        }
+        out.iter().map(kind).collect::<Vec<_>>().join("+")
+    }
+
+    struct Conn {
+        socket: Arc<TcpSocket>,
+        table: HandleTable,
+        local: SocketAddr,
+        remote: SocketAddr,
+        /// Our next sequence number, and the peer's.
+        snd: u32,
+        rcv: u32,
+    }
+
+    /// An established connection (active open, the peer answering), held by
+    /// one handle.
+    fn open(port: u16) -> R<Conn> {
+        let (local, remote) = (lo(port), lo(port + 10000));
+        let tuple = FourTuple::new(local, remote).map_err(|_| "reason=tuple")?;
+        let socket = Arc::new(TcpSocket::new(ProcessId(0), tuple, TcpState::SynSent));
+        tcp::insert_connection(socket.clone()).map_err(|_| "reason=insert")?;
+        socket.start_active_open().map_err(|_| "reason=syn")?;
+        let syn = tcp::drain_outbound().ok_or("reason=syn_missing")?;
+        let snd = syn.sequence.wrapping_add(1);
+        peer(
+            remote,
+            local,
+            PEER_ISS,
+            snd,
+            TcpFlags::SYN.union(TcpFlags::ACK),
+            &[],
+        );
+        drain();
+        if socket.state() != TcpState::Established {
+            return Err("reason=not_established");
+        }
+        let mut table = HandleTable::new();
+        table.install(Handle::TcpSocket {
+            socket: socket.clone(),
+            cap_id: process::alloc_cap_id(),
+            rights: process::full_tcp_socket_rights(),
+        });
+        Ok(Conn {
+            socket,
+            table,
+            local,
+            remote,
+            snd,
+            rcv: PEER_ISS.wrapping_add(1),
+        })
+    }
+
+    /// The last handle goes (close, exit and kill all drain the table).
+    fn close(table: &mut HandleTable) {
+        drop(table.drain());
+    }
+
+    fn tuple(c: &Conn) -> R<FourTuple> {
+        FourTuple::new(c.local, c.remote).map_err(|_| "reason=tuple")
+    }
+
+    fn tw(c: &Conn) -> R<&'static str> {
+        Ok(if tcp::in_time_wait(tuple(c)?) {
+            "tw"
+        } else {
+            "no_tw"
+        })
+    }
+
+    /// The peer ACKs our FIN at `fin_seq` and sends its own FIN.
+    fn finish(c: &Conn, fin_seq: u32) {
+        peer(
+            c.remote,
+            c.local,
+            c.rcv,
+            fin_seq.wrapping_add(1),
+            TcpFlags::FIN.union(TcpFlags::ACK),
+            &[],
+        );
+    }
+
+    fn fin_seq(out: &[TcpOutboundSegment]) -> Option<u32> {
+        out.iter().find(|s| kind(s) == "fin").map(|s| s.sequence)
+    }
+
+    pub fn legs() -> R<String> {
+        drain();
+        let conns = tcp::connection_count();
+
+        // C1: close with nothing unread: a FIN and an orphan; the peer's
+        // FIN takes it to TIME-WAIT, and it leaves the table.
+        let mut c = open(41001)?;
+        close(&mut c.table);
+        let out = drain();
+        let held = orphans();
+        if let Some(seq) = fin_seq(&out)
+            && seq != c.snd
+        {
+            return Err("reason=c1_fin_seq");
+        }
+        finish(&c, c.snd);
+        let back = drain();
+        let c1 = format!(
+            "{}:{held}/{}:{}/{}",
+            words(&out),
+            words(&back),
+            orphans(),
+            tw(&c)?
+        );
+
+        // C2: close with unread data: a RST, deleted.
+        let mut c = open(41002)?;
+        peer(
+            c.remote,
+            c.local,
+            c.rcv,
+            c.snd,
+            TcpFlags::PSH.union(TcpFlags::ACK),
+            b"x",
+        );
+        drain();
+        close(&mut c.table);
+        let c2 = words(&drain());
+
+        // C3: data, then close: the FIN follows the data, numbered after it.
+        let mut c = open(41003)?;
+        c.socket.send_stream(b"abc").map_err(|_| "reason=c3_send")?;
+        let data = words(&drain());
+        close(&mut c.table);
+        let out = drain();
+        let after = match fin_seq(&out) {
+            Some(seq) if seq == c.snd.wrapping_add(3) => "fin_after_data",
+            Some(_) => "fin_misnumbered",
+            None => "none",
+        };
+        if let Some(seq) = fin_seq(&out) {
+            finish(&c, seq);
+            drain();
+        }
+        let c3 = format!("{data}/{after}");
+
+        // C4: exit or kill drains a whole table: a clean connection gets its
+        // FIN, one with unread data a RST.
+        let mut clean = open(41004)?;
+        let mut unread = open(41005)?;
+        peer(
+            unread.remote,
+            unread.local,
+            unread.rcv,
+            unread.snd,
+            TcpFlags::PSH.union(TcpFlags::ACK),
+            b"y",
+        );
+        drain();
+        let mut table = HandleTable::new();
+        for s in [&clean.socket, &unread.socket] {
+            table.install(Handle::TcpSocket {
+                socket: s.clone(),
+                cap_id: process::alloc_cap_id(),
+                rights: process::full_tcp_socket_rights(),
+            });
+        }
+        // Their first handles go (each still has the table's), then the
+        // table is drained whole.
+        close(&mut clean.table);
+        close(&mut unread.table);
+        if !drain().is_empty() {
+            return Err("reason=c4_closed_early");
+        }
+        close(&mut table);
+        let out = drain();
+        if fin_seq(&out).is_some() {
+            finish(&clean, clean.snd);
+            drain();
+        }
+        let c4 = words(&out);
+
+        // C6: a silent peer. At the deadline: a RST, the slot released, and
+        // the tuple held in TIME-WAIT.
+        let mut c = open(41006)?;
+        close(&mut c.table);
+        let mut seen = drain();
+        for _ in 0..PAST_DEADLINE {
+            tcp::tick();
+            seen.extend(drain());
+        }
+        let first = seen.first().map_or("none", kind);
+        let last = seen.last().map_or("none", kind);
+        let c6 = format!("{first}/{last}:{}/{}", orphans(), tw(&c)?);
+
+        // C7: the cap. 64 silent orphans, then a 65th close resets; the
+        // deadline ends the 64.
+        let mut held = Vec::new();
+        for i in 0..65u16 {
+            held.push(open(42000 + i)?);
+        }
+        let (mut fins, mut rsts) = (0, 0);
+        for c in held.iter_mut() {
+            close(&mut c.table);
+            for seg in drain() {
+                match kind(&seg) {
+                    "fin" => fins += 1,
+                    "rst" => rsts += 1,
+                    _ => {}
+                }
+            }
+        }
+        let at_cap = orphans();
+        for _ in 0..PAST_DEADLINE {
+            tcp::tick();
+            drain();
+        }
+        let c7 = format!("{fins}fin+{rsts}rst:{at_cap}/expired:{}", orphans());
+        drop(held);
+
+        // C8: a revoke (K1's reset) stays a RST.
+        let mut c = open(41008)?;
+        tcp::reset_close(&c.socket);
+        let c8 = words(&drain());
+        close(&mut c.table);
+        drain();
+
+        // C9: data reaching an orphan: a RST, deleted.
+        let mut c = open(41009)?;
+        close(&mut c.table);
+        let out = drain();
+        peer(
+            c.remote,
+            c.local,
+            c.rcv,
+            c.snd,
+            TcpFlags::PSH.union(TcpFlags::ACK),
+            b"z",
+        );
+        let back = drain();
+        let c9 = format!("{}/{}:{}", words(&out), words(&back), orphans());
+
+        // C10: the TIME-WAIT input rule, on an accepted connection: a
+        // retransmitted FIN is ACKed again, a SYN for the tuple refused.
+        let (lp, rp) = (lo(41010), lo(51010));
+        let listener = Arc::new(
+            tcp::TcpListener::new(ProcessId(0), lp, 4).map_err(|_| "reason=c10_listener")?,
+        );
+        tcp::insert_listener(listener.clone()).map_err(|_| "reason=c10_insert")?;
+        peer(rp, lp, 8000, 0, TcpFlags::SYN, &[]);
+        let synack = drain()
+            .into_iter()
+            .find(|s| kind(s) == "synack")
+            .ok_or("reason=c10_synack")?;
+        let ours = synack.sequence.wrapping_add(1);
+        peer(rp, lp, 8001, ours, TcpFlags::ACK, &[]);
+        drain();
+        let accepted = listener.dequeue_accept().map_err(|_| "reason=c10_accept")?;
+        let mut table = HandleTable::new();
+        table.install(Handle::TcpSocket {
+            socket: accepted,
+            cap_id: process::alloc_cap_id(),
+            rights: process::full_tcp_socket_rights(),
+        });
+        close(&mut table);
+        let closed = words(&drain());
+        let fin = TcpFlags::FIN.union(TcpFlags::ACK);
+        peer(rp, lp, 8001, ours.wrapping_add(1), fin, &[]);
+        let exchange = words(&drain());
+        peer(rp, lp, 8001, ours.wrapping_add(1), fin, &[]);
+        let refin = words(&drain());
+        peer(rp, lp, 9000, 0, TcpFlags::SYN, &[]);
+        let syn = words(&drain());
+        tcp::close_listener(&listener);
+        drain();
+        let c10 = format!("{closed}/{exchange}/{refin}/{syn}");
+
+        // C11: a simultaneous close: CLOSING, then TIME-WAIT, and gone.
+        let mut c = open(41011)?;
+        close(&mut c.table);
+        let w1 = words(&drain());
+        peer(
+            c.remote,
+            c.local,
+            c.rcv,
+            c.snd,
+            TcpFlags::FIN.union(TcpFlags::ACK),
+            &[],
+        );
+        let w2 = words(&drain());
+        let mid = c.socket.state();
+        peer(
+            c.remote,
+            c.local,
+            c.rcv.wrapping_add(1),
+            c.snd.wrapping_add(1),
+            TcpFlags::ACK,
+            &[],
+        );
+        let w3 = words(&drain());
+        let c11 = format!("{w1}/{w2}/{mid:?}/{w3}/{:?}", c.socket.state());
+
+        if tcp::connection_count() != conns {
+            return Err("reason=connections_left");
+        }
+        if orphans() != 0 {
+            return Err("reason=orphans_left");
+        }
+        Ok(format!(
+            "c1={c1} c2={c2} c3={c3} c4={c4} c6={c6} c7={c7} c8={c8} c9={c9} c10={c10} c11={c11}"
+        ))
+    }
 }

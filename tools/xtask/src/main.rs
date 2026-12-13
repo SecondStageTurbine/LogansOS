@@ -7199,6 +7199,23 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // docs/THINK-2026-12-07-tcp-close-fin.md §5: a close tells the peer
+        // (legs C1-C11 against an injected peer). Kernel-only.
+        name: "tcp_close_fin",
+        feature: "neo-test-tcp-close-fin",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Its control: the same legs without `tcp-close-fin`.
+        name: "tcp_close_fin_off",
+        feature: "neo-test-tcp-close-fin-off",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "tensor_create_query_drop",
         feature: "neo-test-tensor-create-query-drop",
         user_feature: Some("tensor-create-query-drop"),
@@ -27268,6 +27285,20 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "every request scope revoke must succeed (REVOKE kept on the request root)",
         )?;
     }
+    if matches!(scenario.name, "tcp_close_fin" | "tcp_close_fin_off") {
+        let (line, why) = if scenario.name == "tcp_close_fin" {
+            (
+                TCP_CLOSE_FIN_ON,
+                "a close sends a FIN (or a RST with unread data), the orphan ends by its exchange or its deadline, at most 64 orphans, and the TIME-WAIT input rule holds",
+            )
+        } else {
+            (
+                TCP_CLOSE_FIN_OFF,
+                "without the feature a close is silent (the control)",
+            )
+        };
+        require_serial_line(scenario, observed, line, why)?;
+    }
     // K1: every leg's result, exactly; the kernel's refusal lines (on only);
     // and every seam's lines (both kernels).
     if matches!(
@@ -27526,6 +27557,10 @@ fn require_observed_terminal_pass(
 }
 
 /// K1's summary line, K1 on (neo-init's `socket_lineage_tests::WANT_ON`).
+/// tcp-close-fin's summary lines (the kernel's), per kernel.
+const TCP_CLOSE_FIN_ON: &str = "[ kernel ] tcp_close_fin c1=fin:1/ack:0/tw c2=rst c3=data/fin_after_data c4=fin+rst c6=fin/rst:0/tw c7=64fin+1rst:64/expired:0 c8=rst c9=fin/rst:0 c10=fin/ack/ack/rst c11=fin/ack/Closing/none/TimeWait";
+const TCP_CLOSE_FIN_OFF: &str = "[ kernel ] tcp_close_fin c1=none:0/rst:0/no_tw c2=none c3=data/none c4=none c6=none/none:0/no_tw c7=0fin+0rst:0/expired:0 c8=rst c9=none/rst:0 c10=none/rst/rst/synack c11=none/rst/Closed/rst/Closed";
+
 const NET_SOCKET_LINEAGE_ON: &str = "[ neo-init ] net_socket_lineage rights=USE|DERIVE|REVOKE;CLOSE|READ|WRITE grant=EPERM/err try_grant=EPERM/err spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM/err accepted=no_grant/EPERM/err accept_lineage=closed/closed mid_accept=parent_gone/rst:0 mid_accept_lookup=refused/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
 /// K1's summary line, K1 off (the control; neo-init's `WANT_OFF`).
 const NET_SOCKET_LINEAGE_OFF: &str = "[ neo-init ] net_socket_lineage rights=USE|DERIVE|GRANT|REVOKE;CLOSE|READ|WRITE grant=ok/got:tcp try_grant=ok/got:tcp spawn=ok/got:tcp root=grant revoke=open/open:0 tls_revoke=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok/got:listener accepted=grant/ok/got:tcp accept_lineage=open/open mid_accept=EINVAL/open:0 mid_accept_lookup=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
