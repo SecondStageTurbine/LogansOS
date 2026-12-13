@@ -537,9 +537,12 @@ pub struct Process {
     /// `SYS_INSPECT` v2; nothing in userland can write it.
     #[cfg(feature = "inference-progress")]
     pub(crate) decoded: core::sync::atomic::AtomicU64,
-    /// OT-127 I3b-1: `ai::progress::{IDLE, PREFILL, DECODE}`.
+    /// OT-127 I3b-1: the generation's phase and the thread that set it, one
+    /// word so the two never tear: `owner_tid << 8 | phase`, phase one of
+    /// `ai::progress::{IDLE, PREFILL, DECODE}`. Only the owner clears it
+    /// (`ai::progress::clear`).
     #[cfg(feature = "inference-progress")]
-    pub(crate) infer_phase: AtomicU8,
+    pub(crate) infer_state: AtomicU64,
     /// OT-61 C1.1 (blocker C): a ring-3 #PF fault-killed this process. Set from
     /// the exception frame (`fault_kill_current_user`), which does only the
     /// minimum there. The heavy sibling drain (IPC-parked + process-wait-parked
@@ -781,7 +784,7 @@ impl Process {
             #[cfg(feature = "inference-progress")]
             decoded: core::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "inference-progress")]
-            infer_phase: AtomicU8::new(0),
+            infer_state: AtomicU64::new(0),
             #[cfg(feature = "browser-runtime")]
             fault_killing: AtomicBool::new(false),
             force_killed: AtomicBool::new(false),
@@ -817,7 +820,7 @@ impl Process {
             #[cfg(feature = "inference-progress")]
             decoded: core::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "inference-progress")]
-            infer_phase: AtomicU8::new(0),
+            infer_state: AtomicU64::new(0),
             #[cfg(feature = "browser-runtime")]
             fault_killing: AtomicBool::new(false),
             force_killed: AtomicBool::new(false),
@@ -4505,7 +4508,7 @@ pub fn inference_progress(target_pid: ProcessId) -> (u64, u32) {
     if let Some(proc) = get(target_pid) {
         return (
             proc.decoded.load(Ordering::Relaxed),
-            u32::from(proc.infer_phase.load(Ordering::Relaxed)),
+            crate::ai::progress::phase_of(proc.infer_state.load(Ordering::Relaxed)),
         );
     }
     let _ = target_pid;

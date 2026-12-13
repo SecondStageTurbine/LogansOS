@@ -1681,10 +1681,15 @@ pub(crate) fn inference_syscall(arm: impl FnOnce() -> i64) -> i64 {
         ))]
         INFERENCE_MARKED_ENTRIES.fetch_add(1, Ordering::AcqRel);
         let ret = arm();
-        // OT-127 I3b-1: whatever the arm returned (an early error included),
-        // no generation is in progress any more.
+        // OT-127 I3b-1 (relay 890 (3)): whatever the arm returned (a result,
+        // an early error, a cancel), this thread's generation is over. The
+        // clear goes through the `Arc` taken at entry, so a killed caller
+        // (gone from `process::get`) still leaves no phase behind, and it
+        // clears only a phase this thread owns.
         #[cfg(feature = "inference-progress")]
-        crate::ai::progress::phase(crate::ai::progress::IDLE);
+        if let Some(proc) = &proc {
+            crate::ai::progress::clear(proc);
+        }
         let torn_down = process::torn_down(pid);
         crate::sched::scheduler::set_current_inference_lifecycle(false);
         if let Some(proc) = &proc {
@@ -5370,6 +5375,9 @@ fn constrained_loop(
     ceiling: usize,
     candidate_sequences: &[&[u32]],
 ) -> Result<alloc::vec::Vec<u32>, i64> {
+    // OT-127 I3b-1 (relay 890 (3)): a constrained generation is a decode.
+    #[cfg(feature = "inference-progress")]
+    crate::ai::progress::phase(crate::ai::progress::DECODE);
     use crate::ai::generate::constrained_argmax_token;
 
     let mut generated = alloc::vec::Vec::new();
@@ -5574,6 +5582,9 @@ fn sys_generate_masked_impl(
     if context.iter().any(|&token| token > i32::MAX as u32) {
         return EINVAL;
     }
+        // OT-127 I3b-1 (relay 890 (3)): one masked step is a decode.
+    #[cfg(feature = "inference-progress")]
+    crate::ai::progress::phase(crate::ai::progress::DECODE);
     let logits = match on_inference_stack(Err(crate::errno::ECANCELED), || {
         // B1c re-check #2 (C1): no forward for a torn-down caller.
         if inference_cancelled() {
