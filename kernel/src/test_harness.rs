@@ -862,6 +862,8 @@ const SCENARIO: &str = "buddy_split_coalesce";
 const SCENARIO: &str = "buddy_max_order";
 #[cfg(feature = "neo-test-boot-module-reclaim")]
 const SCENARIO: &str = "boot_module_reclaim";
+#[cfg(feature = "neo-test-spawn-exact-lookup")]
+const SCENARIO: &str = "spawn_exact_lookup";
 #[cfg(feature = "neo-test-real-lm-generate")]
 const SCENARIO: &str = "real_lm_generate_boot";
 #[cfg(feature = "neo-test-real-lm-generate-guard")]
@@ -1756,6 +1758,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-buddy-split-coalesce",
     feature = "neo-test-buddy-max-order",
     feature = "neo-test-boot-module-reclaim",
+    feature = "neo-test-spawn-exact-lookup",
     feature = "neo-test-real-lm-generate",
     feature = "neo-test-real-lm-generate-guard",
     feature = "neo-test-real-lm-peak",
@@ -2170,6 +2173,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-buddy-split-coalesce",
         feature = "neo-test-buddy-max-order",
         feature = "neo-test-boot-module-reclaim",
+        feature = "neo-test-spawn-exact-lookup",
         feature = "neo-test-real-lm-generate",
         feature = "neo-test-real-lm-generate-guard",
         feature = "neo-test-real-lm-peak",
@@ -5717,6 +5721,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-boot-module-reclaim")]
     run_boot_module_reclaim();
+
+    #[cfg(feature = "neo-test-spawn-exact-lookup")]
+    run_spawn_exact_lookup();
 
     #[cfg(feature = "neo-test-real-lm-generate")]
     run_real_lm_generate_boot();
@@ -14585,6 +14592,38 @@ fn run_buddy_split_coalesce() -> ! {
         seed_order,
         allocated_addr,
         pre_used
+    );
+    debug_exit(EXIT_SUCCESS);
+}
+
+/// The image stages a decoy `/modules/x/neo-worker` before the real
+/// `/modules/neo-worker` (xtask, this scenario only). The old suffix lookup
+/// (`find_module_by_path_suffix("/neo-worker")`, what a spawn used before)
+/// finds the decoy; the spawn lookup (`find_spawn_module("worker")`) must
+/// find `/modules/neo-worker`. Both answers are printed, so the line shows
+/// the old and the new selection differ on this image.
+#[cfg(feature = "neo-test-spawn-exact-lookup")]
+fn run_spawn_exact_lookup() -> ! {
+    let path =
+        |bytes: Option<&'static [u8]>| bytes.and_then(crate::module_path_of).unwrap_or("none");
+    let suffix = path(crate::find_module_by_path_suffix("/neo-worker"));
+    let exact = path(crate::find_spawn_module("worker"));
+    let init = path(crate::find_spawn_module("init"));
+    serial_println!(
+        "[ kernel ] spawn_exact_lookup suffix={} exact={} init={}",
+        suffix,
+        exact,
+        init
+    );
+    if suffix != "/modules/x/neo-worker" {
+        fail("reason=decoy_not_first (the image must put the decoy before the real module)");
+    }
+    if exact != "/modules/neo-worker" || init != "/modules/neo-init" {
+        fail("reason=spawn_lookup_not_exact");
+    }
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} exact=ok decoy=skipped",
+        SCENARIO
     );
     debug_exit(EXIT_SUCCESS);
 }

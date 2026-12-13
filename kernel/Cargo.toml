@@ -746,6 +746,10 @@ neo-test-hhdm-force-unmap = []
 # planned pages, allocate/write/free/reallocate from the admitted zone, and
 # prove the tombstone (no lookup after take) and the forged-plan refusal.
 neo-test-boot-module-reclaim = ["neo-test", "model-boot-module"]
+# Exact spawn lookup (PM-STATE 2026-12-13, relay 837 item 3): the image
+# stages a decoy `/modules/x/neo-worker` before `/modules/neo-worker`; the
+# old suffix lookup finds the decoy, the spawn lookup must find the real one.
+neo-test-spawn-exact-lookup = ["neo-test"]
 neo-test-expect-pass-but-fail = ["neo-test"]
 neo-test-lock-owner-consistent = ["neo-test"]
 neo-test-irqsafe-mutex-if-restore = ["neo-test"]

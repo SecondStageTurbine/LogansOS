@@ -6609,6 +6609,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // The exact spawn lookup (PM-STATE 2026-12-13; relay 837 item 3): the
+        // image stages a decoy /modules/x/neo-worker FIRST. The old suffix
+        // lookup takes the decoy; the spawn lookup must take
+        // /modules/neo-worker. Kernel-only.
+        name: "spawn_exact_lookup",
+        feature: "neo-test-spawn-exact-lookup",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "buddy_max_order",
         feature: "neo-test-buddy-max-order",
         user_feature: None,
@@ -10275,7 +10286,54 @@ fn module_paths_in(conf: &str) -> Vec<String> {
 /// `write_limine_conf` runs it on every image it writes; the host test runs
 /// it on the product image and every scenario's.
 fn check_spawn_modules(conf: &str, base_conf: &str, scenario: Option<&str>) -> Result<(), String> {
-    let paths = module_paths_in(conf);
+    let decoy = spawn_module_decoy(scenario);
+    let mut entries = 0;
+    for entry in boot_entries(conf) {
+        entries += 1;
+        let paths: Vec<String> = module_paths_in(entry)
+            .into_iter()
+            .filter(|p| Some(p.as_str()) != decoy)
+            .collect();
+        check_entry_spawn_modules(&paths, base_conf, scenario)
+            .map_err(|e| format!("spawn modules: {e}"))?;
+        if let Some(d) = decoy {
+            let first = module_paths_in(entry).into_iter().next();
+            if first.as_deref() != Some(d) {
+                return Err(format!(
+                    "spawn modules: the decoy {d} must be the entry's first module"
+                ));
+            }
+        }
+    }
+    if entries == 0 {
+        return Err("spawn modules: limine.conf has no boot entry".to_string());
+    }
+    Ok(())
+}
+
+/// The boot entries of a limine.conf (each from its `/Name` line to the
+/// next).
+fn boot_entries(conf: &str) -> Vec<&str> {
+    let mut starts: Vec<usize> = Vec::new();
+    let mut at = 0;
+    for line in conf.split_inclusive('\n') {
+        if line.starts_with('/') {
+            starts.push(at);
+        }
+        at += line.len();
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| &conf[s..starts.get(i + 1).copied().unwrap_or(conf.len())])
+        .collect()
+}
+
+fn check_entry_spawn_modules(
+    paths: &[String],
+    base_conf: &str,
+    scenario: Option<&str>,
+) -> Result<(), String> {
     let neo: Vec<&String> = paths.iter().filter(|p| p.contains("/neo-")).collect();
     for p in &neo {
         let exact = p
@@ -10311,13 +10369,50 @@ fn check_spawn_modules(conf: &str, base_conf: &str, scenario: Option<&str>) -> R
     Ok(())
 }
 
-/// Add the scenario's extra spawnable module lines to `conf`.
+/// `spawn_exact_lookup`'s decoy (relay 837 item 3): a module that only a
+/// suffix lookup for `worker` could take, staged FIRST so the old resolver
+/// (first suffix match) would load it. The one named exception to
+/// `check_spawn_modules`' collision rule, and only in that scenario's image.
+const SPAWN_EXACT_LOOKUP_SCENARIO: &str = "spawn_exact_lookup";
+const SPAWN_DECOY_PATH: &str = "/modules/x/neo-worker";
+
+fn spawn_module_decoy(scenario: Option<&str>) -> Option<&'static str> {
+    (scenario == Some(SPAWN_EXACT_LOOKUP_SCENARIO)).then_some(SPAWN_DECOY_PATH)
+}
+
+/// Add the scenario's extra spawnable module lines to `conf` (and, for
+/// `spawn_exact_lookup`, its decoy before every other module).
 fn with_spawn_modules(conf: &str, scenario: Option<&str>) -> Result<String, String> {
     let mut conf = conf.to_string();
     for path in spawn_module_extras(scenario) {
         conf = inject_module_line(&conf, &path)?;
     }
+    if let Some(decoy) = spawn_module_decoy(scenario) {
+        conf = inject_first_module_line(&conf, decoy)?;
+    }
     Ok(conf)
+}
+
+/// Inject `module_path: boot():<path>` before the entry's first
+/// `module_path:` line.
+fn inject_first_module_line(conf: &str, path: &str) -> Result<String, String> {
+    let first_idx = conf
+        .lines()
+        .position(|l| l.trim_start().starts_with("module_path:"))
+        .ok_or_else(|| format!("limine.conf has no module_path: line to anchor {path}"))?;
+    let mut out = String::new();
+    for (i, line) in conf.lines().enumerate() {
+        if i == first_idx {
+            let indent_len = line.len() - line.trim_start().len();
+            out.push_str(&line[..indent_len]);
+            out.push_str("module_path: boot():");
+            out.push_str(path);
+            out.push('\n');
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// Desktop S1: the framebuffer mode pinned into the staged limine.conf
@@ -13629,6 +13724,13 @@ fn assemble_iso_with_limine_kaslr(kaslr_override: Option<bool>) -> Result<(), St
     if STAGE_LOGIN_CUT.load(std::sync::atomic::Ordering::SeqCst) {
         let path = staging_modules.join("login-cut");
         fs::write(&path, LOGIN_CUT_MODULE).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    // `spawn_exact_lookup`'s decoy (a copy of neo-worker at
+    // /modules/x/neo-worker; write_limine_conf lists it first).
+    if spawn_module_decoy(staged_scenario()).is_some() {
+        let dir = staging_modules.join("x");
+        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        copy_user_elf_into(&worker_path(), &dir.join("neo-worker"))?;
     }
     // OT-83: stage the scenario's ring-3 fault probe and the second-process probe
     // (their module lines are injected by write_limine_conf under the same stage).
@@ -26355,6 +26457,17 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "a plain write must be refused while an install claim holds the device",
         )?;
     }
+    // The exact spawn lookup: on an image whose decoy comes first, the old
+    // suffix lookup takes the decoy and the spawn lookup takes the real
+    // module (relay 837 item 3: the leg must tell the two apart).
+    if scenario.name == "spawn_exact_lookup" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "[ kernel ] spawn_exact_lookup suffix=/modules/x/neo-worker exact=/modules/neo-worker init=/modules/neo-init",
+            "the old suffix lookup must find the decoy, and the spawn lookup the exact module",
+        )?;
+    }
     if scenario.name == "boot_module_reclaim" {
         // B1c (F4): the probe's guaranteed order (1,535-1,536 pages -> 9).
         require_serial_contains(
@@ -30250,6 +30363,49 @@ fn copy_into(src: &Path, dst: &Path) -> Result<(), String> {
         .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))
 }
 
+/// Everything a staged limine.conf depends on besides the source file
+/// (relay 837 item 2): `render_limine_conf` writes every module line from
+/// these and nothing else, so the host test can enumerate them.
+#[derive(Clone, Debug, Default)]
+struct LimineInputs {
+    kaslr_override: Option<bool>,
+    firmware_module: bool,
+    scenario: Option<&'static str>,
+    login_cut: bool,
+    model_modules: Vec<String>,
+    install_bundle: bool,
+    vocab: Option<&'static str>,
+    resolution: Option<(u32, u32)>,
+    persist: bool,
+    persist_try_default: bool,
+}
+
+/// The inputs this build's flags give.
+fn current_limine_inputs(
+    kaslr_override: Option<bool>,
+    firmware_module: bool,
+    model_modules: &[&str],
+) -> LimineInputs {
+    LimineInputs {
+        kaslr_override,
+        firmware_module,
+        scenario: staged_scenario(),
+        login_cut: STAGE_LOGIN_CUT.load(std::sync::atomic::Ordering::SeqCst),
+        model_modules: model_modules.iter().map(|m| m.to_string()).collect(),
+        install_bundle: install_pin().is_some() && install_medium() != InstallMedium::NoBundle,
+        vocab: boot_model_stage().map(|stage| {
+            if stage.binary_vocab {
+                BOOT_MODEL_VOCB
+            } else {
+                BOOT_MODEL_VOCAB
+            }
+        }),
+        resolution: desktop_resolution(),
+        persist: iso_persist_mib().is_some(),
+        persist_try_default: ISO_PERSIST_TRY_DEFAULT.load(std::sync::atomic::Ordering::SeqCst),
+    }
+}
+
 fn write_limine_conf(
     src: &Path,
     dst: &Path,
@@ -30257,11 +30413,44 @@ fn write_limine_conf(
     firmware_module: bool,
     model_modules: &[&str],
 ) -> Result<(), String> {
-    let mut conf = fs::read_to_string(src).map_err(|e| format!("read {}: {e}", src.display()))?;
-    if let Some(enabled) = kaslr_override {
+    let base = fs::read_to_string(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+    let inputs = current_limine_inputs(kaslr_override, firmware_module, model_modules);
+    let conf = render_limine_conf(&base, &inputs)?;
+    fs::write(dst, conf).map_err(|e| format!("write {}: {e}", dst.display()))
+}
+
+/// The staged limine.conf: `render_limine_conf_unchecked`, then the module
+/// count and the spawn-module check over the final text, every boot entry.
+fn render_limine_conf(base: &str, inputs: &LimineInputs) -> Result<String, String> {
+    let conf = render_limine_conf_unchecked(base, inputs)?;
+    check_boot_module_count(first_entry(&conf))?;
+    check_spawn_modules(&conf, base, inputs.scenario)?;
+    Ok(conf)
+}
+
+/// The text up to the second boot entry (the module count is per entry; a
+/// persist image's "try" entry repeats the first one's modules).
+fn first_entry(conf: &str) -> &str {
+    let mut seen = 0;
+    let mut at = 0;
+    for line in conf.split_inclusive('\n') {
+        if line.starts_with('/') {
+            seen += 1;
+            if seen == 2 {
+                return &conf[..at];
+            }
+        }
+        at += line.len();
+    }
+    conf
+}
+
+fn render_limine_conf_unchecked(base: &str, inputs: &LimineInputs) -> Result<String, String> {
+    let mut conf = base.to_string();
+    if let Some(enabled) = inputs.kaslr_override {
         conf = override_limine_kaslr(&conf, enabled)?;
     }
-    if firmware_module {
+    if inputs.firmware_module {
         conf = inject_firmware_module(&conf)?;
     }
     // Every scenario-only spawnable module (the real-std ELFs, the fetch
@@ -30269,42 +30458,34 @@ fn write_limine_conf(
     // source `spawn_module_extras`. They stay out of the source
     // boot/limine.conf, so a default or product ISO never lists a module it
     // doesn't stage.
-    let base = conf.clone();
-    conf = with_spawn_modules(&conf, staged_scenario())?;
-    check_spawn_modules(&conf, &base, staged_scenario())?;
-    if STAGE_LOGIN_CUT.load(std::sync::atomic::Ordering::SeqCst) {
+    conf = with_spawn_modules(&conf, inputs.scenario)?;
+    if inputs.login_cut {
         conf = inject_module_line(&conf, "/modules/login-cut")?;
     }
-    for name in model_modules {
+    for name in &inputs.model_modules {
         conf = inject_module_line(&conf, &format!("/models/{name}"))?;
     }
     // OT-87 R4.3: the installer's bundle, when the kernel was built with its
     // pin.
-    if install_pin().is_some() && install_medium() != InstallMedium::NoBundle {
+    if inputs.install_bundle {
         conf = inject_module_line(&conf, &format!("/{}", install_bundle::MODULE_REL))?;
     }
     // B1b: the vocab is an ordinary module (it stays resident; Arthur reads it
     // through the kernel's read-only /boot).
-    if let Some(stage) = boot_model_stage() {
-        let vocab = if stage.binary_vocab {
-            BOOT_MODEL_VOCB
-        } else {
-            BOOT_MODEL_VOCAB
-        };
+    if let Some(vocab) = inputs.vocab {
         conf = inject_module_line(&conf, &format!("/vocab/{vocab}"))?;
     }
-    check_boot_module_count(&conf)?;
-    if let Some((width, height)) = desktop_resolution() {
+    if let Some((width, height)) = inputs.resolution {
         conf = inject_limine_resolution(&conf, width, height)?;
     }
     // OT-100 R3: last, so the "try" entry copies every module line above.
-    if iso_persist_mib().is_some() {
+    if inputs.persist {
         conf = persist_limine_conf(&conf)?;
-        if ISO_PERSIST_TRY_DEFAULT.load(std::sync::atomic::Ordering::SeqCst) {
+        if inputs.persist_try_default {
             conf = conf.replacen("default_entry: 1", "default_entry: 2", 1);
         }
     }
-    fs::write(dst, conf).map_err(|e| format!("write {}: {e}", dst.display()))
+    Ok(conf)
 }
 
 /// B1: the consumable `/models/` modules this image stages.
@@ -33610,14 +33791,75 @@ mod tests {
     ///   image fits the kernel's module capacity.
     #[test]
     fn every_staged_image_has_exact_spawn_modules() {
+        // Relay 837 item 2: every image, with every input the writer takes,
+        // through the writer itself (`render_limine_conf`), checked on the
+        // final text, every boot entry.
         let base = fs::read_to_string(workspace_root().join("boot/limine.conf")).expect("conf");
-        let images = std::iter::once(None).chain(TEST_SCENARIOS.iter().map(|s| Some(s.name)));
-        for scenario in images {
-            let label = scenario.unwrap_or("product");
-            let conf = with_spawn_modules(&base, scenario).expect("inject");
-            check_spawn_modules(&conf, &base, scenario).unwrap_or_else(|e| panic!("{label}: {e}"));
-            check_boot_module_count(&conf).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let scenarios = std::iter::once(None).chain(TEST_SCENARIOS.iter().map(|s| Some(s.name)));
+        let mut rendered = 0;
+        for scenario in scenarios {
+            for bits in 0u8..32 {
+                let on = |b: u8| bits & (1 << b) != 0;
+                let inputs = LimineInputs {
+                    kaslr_override: on(0).then_some(true),
+                    firmware_module: on(1),
+                    scenario,
+                    login_cut: on(2),
+                    model_modules: if on(3) {
+                        vec![BOOT_MODEL_NEOM.to_string()]
+                    } else {
+                        Vec::new()
+                    },
+                    install_bundle: on(3),
+                    vocab: on(3).then_some(BOOT_MODEL_VOCAB),
+                    resolution: on(4).then_some((1920, 1080)),
+                    persist: on(4),
+                    persist_try_default: on(4),
+                };
+                let label = format!("{} {inputs:?}", scenario.unwrap_or("product"));
+                let conf = render_limine_conf_unchecked(&base, &inputs)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                check_spawn_modules(&conf, &base, scenario)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                rendered += 1;
+            }
+            // The image as the scenario actually builds it also passes the
+            // module count.
+            let plain = LimineInputs {
+                scenario,
+                ..LimineInputs::default()
+            };
+            render_limine_conf(&base, &plain)
+                .unwrap_or_else(|e| panic!("{}: {e}", scenario.unwrap_or("product")));
         }
+        assert!(rendered > TEST_SCENARIOS.len());
+    }
+
+    /// Relay 837 item 3: `spawn_exact_lookup`'s image puts the decoy first,
+    /// so the old resolver (first path ending in `/neo-worker`) and the
+    /// exact one select different modules.
+    #[test]
+    fn the_decoy_image_tells_suffix_from_exact() {
+        let base = fs::read_to_string(workspace_root().join("boot/limine.conf")).expect("conf");
+        let inputs = LimineInputs {
+            scenario: Some(SPAWN_EXACT_LOOKUP_SCENARIO),
+            ..LimineInputs::default()
+        };
+        let conf = render_limine_conf(&base, &inputs).expect("render");
+        let paths = module_paths_in(&conf);
+        let suffix = paths
+            .iter()
+            .find(|p| p.ends_with("/neo-worker"))
+            .expect("suffix");
+        let exact = paths
+            .iter()
+            .find(|p| p.strip_prefix(SPAWN_MODULE_PREFIX) == Some("worker"))
+            .expect("exact");
+        assert_eq!(suffix, SPAWN_DECOY_PATH);
+        assert_eq!(exact, "/modules/neo-worker");
+        // Anywhere else, a decoy-shaped path is refused.
+        let other = inject_first_module_line(&base, SPAWN_DECOY_PATH).unwrap();
+        assert!(check_spawn_modules(&other, &base, None).is_err());
     }
 
     /// OT-61 C0.5 (AAG bounce, Finding 2), kept from the old injector's test:
@@ -33674,8 +33916,14 @@ mod tests {
         let start = src.find("fn write_limine_conf(").unwrap();
         let end = start + src[start..].find("\n}\n").unwrap();
         let body = &src[start..end];
-        assert!(body.contains("with_spawn_modules(&conf, staged_scenario())"));
-        assert!(body.contains("check_spawn_modules(&conf, &base, staged_scenario())?"));
+        assert!(body.contains("render_limine_conf(&base, &inputs)"));
+        let start = src.find("fn render_limine_conf(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        assert!(src[start..end].contains("check_spawn_modules(&conf, base, inputs.scenario)?"));
+        let start = src.find("fn render_limine_conf_unchecked(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        assert!(body.contains("with_spawn_modules(&conf, inputs.scenario)"));
         assert!(
             !body.contains("/modules/neo-"),
             "a literal spawn module in write_limine_conf"

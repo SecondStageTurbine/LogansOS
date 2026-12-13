@@ -347,6 +347,18 @@ pub fn find_spawn_module(name: &str) -> Option<&'static [u8]> {
     }
 }
 
+/// The path of the Limine module whose data is `bytes` (test-only: the
+/// `spawn_exact_lookup` scenario names which module each lookup found).
+#[cfg(feature = "neo-test-spawn-exact-lookup")]
+pub fn module_path_of(bytes: &[u8]) -> Option<&'static str> {
+    MODULE_REQUEST
+        .response()?
+        .modules()
+        .iter()
+        .find(|m| m.data().as_ptr() == bytes.as_ptr())
+        .map(|m| m.path())
+}
+
 /// OT-61 browser C0.5: spawn the **real-`std`-linked** smoke ELF (built for
 /// `x86_64-unknown-neoplutarch` with `-Z build-std=std` against the rust-src
 /// overlay, staged as `/neo-std-real-smoke`) through the SAME ELF-loader /
