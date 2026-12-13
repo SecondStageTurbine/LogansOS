@@ -56,9 +56,11 @@ enum Kind {
     TwoSticks,
     FlipUser,
     FlipFailure,
+    /// `FlipFailure` with dirty throttling on and armed (OT-101).
+    FlipThrottle,
 }
 
-const KINDS: [(&str, Kind); 10] = [
+const KINDS: [(&str, Kind); 11] = [
     ("usb_persist_two_boot", Kind::TwoBoot),
     ("usb_persist_never_internal", Kind::NeverInternal),
     ("usb_persist_unplug_midwrite", Kind::Unplug),
@@ -69,6 +71,7 @@ const KINDS: [(&str, Kind); 10] = [
     ("usb_persist_two_sticks", Kind::TwoSticks),
     ("usb_persist_flip_race_user", Kind::FlipUser),
     ("usb_persist_flip_race_failure", Kind::FlipFailure),
+    ("usb_persist_flip_race_throttle", Kind::FlipThrottle),
 ];
 
 fn kind(name: &str) -> Option<Kind> {
@@ -84,7 +87,7 @@ pub fn is_persist_scenario(name: &str) -> bool {
 pub fn scenario_smp(name: &str) -> Option<&'static str> {
     matches!(
         kind(name),
-        Some(Kind::Unplug | Kind::FlipUser | Kind::FlipFailure)
+        Some(Kind::Unplug | Kind::FlipUser | Kind::FlipFailure | Kind::FlipThrottle)
     )
     .then_some("4")
 }
@@ -430,7 +433,7 @@ pub fn run(scenario: TestScenario, attempt: usize) -> Result<(), String> {
                 ));
             }
         }
-        Kind::FlipUser | Kind::FlipFailure => {
+        Kind::FlipUser | Kind::FlipFailure | Kind::FlipThrottle => {
             // #110 review F1-F3, on a healthy stick: two mutations held past
             // their admission check, the flip, then zero device writes.
             let observed = boot(1)?;
@@ -447,6 +450,23 @@ pub fn run(scenario: TestScenario, attempt: usize) -> Result<(), String> {
                 "writes_after_flip=0 sync_after=refused",
                 "no write reaches the device after the flip, and fsync refuses",
             )?;
+            if kind == Kind::FlipThrottle {
+                // The kernel fails the boot unless the cache was over the
+                // threshold at the flip and a held writer throttled after
+                // it; this holds the report itself to being there.
+                require_serial_contains(
+                    scenario,
+                    &observed,
+                    "USB_PERSIST flip-race throttle dirty_at_flip=",
+                    "the throttle leg's report",
+                )?;
+                if serial_count(&observed, "throttle_drains_after_flip=0")? != 0 {
+                    return Err(format!(
+                        "`{}`: no writer throttled after the flip",
+                        scenario.name
+                    ));
+                }
+            }
             let lost = serial_count(&observed, "persist: volume lost (")?;
             if lost != 1 {
                 return Err(format!(
