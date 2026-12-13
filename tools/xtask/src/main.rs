@@ -27558,8 +27558,8 @@ fn require_observed_terminal_pass(
 
 /// K1's summary line, K1 on (neo-init's `socket_lineage_tests::WANT_ON`).
 /// tcp-close-fin's summary lines (the kernel's), per kernel.
-const TCP_CLOSE_FIN_ON: &str = "[ kernel ] tcp_close_fin c1=fin:1/0:tw c1b=fin:1/none:1/0 c2=rst c3=data/fin_after_data c4=fin/early c5=fin/early c6=fin/fins:20/rst_at:60:0/tw/after:0 c7=16fin+4rst:16/expired:0 c7g=64fin+4rst:64/expired:0 c8=rst c9=fin/rst:0 c9b=fin/FinWait2/rst:0 c9c=fin/none:0/gone c10=fin/ack/ack_saved/tw/none/rst_ack c11=fin/ack/Closing/none/TimeWait c12=tw/no_tw/Established c13=cap:1024/skip:1/no_tw c14=60 c15=win:1/kept:whole c15b=rst:0 c16=TimeWait/gone/tw/none c17=busy/tw/gone/0 c18=busy/tw/gone/0 c19=busy/tw/gone/0";
-const TCP_CLOSE_FIN_OFF: &str = "[ kernel ] tcp_close_fin c1=none:0/0:no_tw c1b=none:0/none:0/0 c2=none c3=data/none c4=none/early c5=none/early c6=none/fins:0/rst_at:none:0/no_tw/after:0 c7=0fin+0rst:0/expired:0 c7g=0fin+0rst:0/expired:0 c8=rst c9=none/rst:0 c9b=none/Closed/rst:0 c9c=none/none:0/gone c10=none/rst/rst/no_tw/rst/synack c11=none/rst/Closed/rst/Closed c12=no_tw/no_tw/Established c13=n/a c14=n/a c15=n/a c15b=n/a c16=n/a c17=n/a c18=n/a c19=n/a";
+const TCP_CLOSE_FIN_ON: &str = "[ kernel ] tcp_close_fin c1=fin:1/0:tw c1b=fin:1/none:1/0 c2=rst c3=data/fin_after_data c4=fin/early c5=fin/early c6=fin/fins:20/rst_at:60:0/tw/after:0 c7=16fin+4rst:16/expired:0 c7g=64fin+4rst:64/expired:0 c8=rst c9=fin/rst:0 c9b=fin/FinWait2/rst:0 c9c=fin/none:0/gone c10=fin/ack/ack_saved/tw/none/rst_ack c11=fin/ack/Closing/none/TimeWait c12=tw/no_tw/Established c13=cap:1024/skip:1/no_tw c14=60 c15=win:1/kept:whole c15b=rst:0 c16=TimeWait/gone/tw/none c17=busy/tw/gone/0 c18=busy/tw/gone/0 c19=busy/tw/gone/0 c20=kept/1/gone";
+const TCP_CLOSE_FIN_OFF: &str = "[ kernel ] tcp_close_fin c1=none:0/0:no_tw c1b=none:0/none:0/0 c2=none c3=data/none c4=none/early c5=none/early c6=none/fins:0/rst_at:none:0/no_tw/after:0 c7=0fin+0rst:0/expired:0 c7g=0fin+0rst:0/expired:0 c8=rst c9=none/rst:0 c9b=none/Closed/rst:0 c9c=none/none:0/gone c10=none/rst/rst/no_tw/rst/synack c11=none/rst/Closed/rst/Closed c12=no_tw/no_tw/Established c13=n/a c14=n/a c15=n/a c15b=n/a c16=n/a c17=n/a c18=n/a c19=n/a c20=n/a";
 
 const NET_SOCKET_LINEAGE_ON: &str = "[ neo-init ] net_socket_lineage rights=USE|DERIVE|REVOKE;CLOSE|READ|WRITE grant=EPERM/err try_grant=EPERM/err spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM/err accepted=no_grant/EPERM/err accept_lineage=closed/closed mid_accept=parent_gone/rst:0 mid_accept_lookup=refused/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
 /// K1's summary line, K1 off (the control; neo-init's `WANT_OFF`).
@@ -34784,24 +34784,65 @@ mod net_socket_lineage_line_tests {
             "/../../kernel/src/net/tcp.rs"
         ))
         .expect("tcp.rs");
-        let tcp = match tcp.find("#[cfg(test)]\nmod tests") {
+        assert_eq!(one_remover_violations(&tcp), Vec::<String>::new());
+        // The check itself (the PM's 896 read, item 3): a direct removal added
+        // anywhere else, in either form, is caught.
+        let site = "    fn release_orphan(&self) {\n";
+        let planted = tcp.replacen(
+            site,
+            "    fn release_orphan(&self) {\n        CONNECTIONS.lock().remove(&self.tuple);\n",
+            1,
+        );
+        assert_ne!(planted, tcp, "plant site");
+        assert_eq!(one_remover_violations(&planted), ["release_orphan"]);
+        let split = tcp.replacen(
+            site,
+            "    fn release_orphan(&self) {\n        let _gone = CONNECTIONS\n            .lock()\n            .remove(&self.tuple);\n",
+            1,
+        );
+        assert_eq!(one_remover_violations(&split), ["release_orphan"]);
+    }
+
+    /// Functions compiled with tcp-close-fin, other than `retire` and
+    /// `insert_connection`, with a statement that mutates `CONNECTIONS`: a
+    /// mutable binding of its guard, or a mutating call on it.
+    fn one_remover_violations(tcp: &str) -> Vec<String> {
+        let code = match tcp.find("#[cfg(test)]\nmod tests") {
             Some(end) => &tcp[..end],
-            None => &tcp[..],
+            None => tcp,
         };
-        let lines: Vec<&str> = tcp.lines().collect();
-        let mutates = |l: &str| {
-            l.contains("CONNECTIONS.lock().remove(")
-                || l.contains("CONNECTIONS.lock().insert(")
-                || l.contains("CONNECTIONS.lock().retain(")
-                || l.contains("CONNECTIONS.lock().clear(")
-                || (l.contains("let mut ") && l.contains("= CONNECTIONS.lock()"))
-        };
-        let mut seen = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            if !mutates(line) {
+        let lines: Vec<&str> = code.lines().collect();
+        let line_of = |at: usize| code[..at].matches('\n').count();
+        let mutating = [
+            ".remove(",
+            ".insert(",
+            ".retain(",
+            ".clear(",
+            ".entry(",
+            ".get_mut(",
+            ".extend(",
+            ".append(",
+            ".pop_first(",
+            ".pop_last(",
+            ".split_off(",
+            ".values_mut(",
+            ".iter_mut(",
+        ];
+        let mut found: Vec<String> = Vec::new();
+        for (at, _) in code.match_indices("CONNECTIONS") {
+            let line = lines[line_of(at)].trim_start();
+            if line.starts_with("//") || line.contains("static CONNECTIONS") {
                 continue;
             }
-            let f = (0..i)
+            let start = code[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+            // The statement ends at its `;`, or where a block opens or
+            // closes first (a tail expression).
+            let end = at + code[at..].find([';', '{', '}']).unwrap_or(code.len() - at);
+            let stmt = &code[start..end];
+            if !(stmt.contains("let mut ") || mutating.iter().any(|m| stmt.contains(m))) {
+                continue;
+            }
+            let f = (0..=line_of(at))
                 .rev()
                 .find(|&j| {
                     let t = lines[j].trim_start();
@@ -34832,16 +34873,11 @@ mod net_socket_lineage_line_tests {
                 .join("\n");
             let off = attrs.contains("not(feature = \"tcp-close-fin\")")
                 || attrs.contains("not(feature = \"net-socket-lineage\")");
-            assert!(
-                name == "retire" || name == "insert_connection" || off,
-                "`{name}` mutates CONNECTIONS with tcp-close-fin on; only `retire` may remove"
-            );
-            seen.push(name);
+            if !(name == "retire" || name == "insert_connection" || off || found.contains(&name)) {
+                found.push(name);
+            }
         }
-        assert!(
-            seen.iter().any(|n| n == "retire"),
-            "no `retire` found: {seen:?}"
-        );
+        found
     }
 
     /// 842 F8: the one-CPU scenario's frames carry the on-kernel's name, and

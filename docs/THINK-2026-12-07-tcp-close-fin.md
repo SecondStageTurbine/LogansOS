@@ -419,8 +419,34 @@ of removers stops mattering.
    after the record, and its later `Acquire` load of the kind sees it. Removal and the TIME-WAIT insert are one step
    under the lock `insert_connection` holds while it checks both tables. So a passive open on the tuple finds either
    the old connection (`Busy`) or the entry (`Busy`), whichever path removed it, whenever. No path can remove a
-   connection without honouring what it is owed. A debug assertion in `retire` checks that the kind is set.
-4. **RFC 1337 falls out of it.** A RST reaching a connection already in TIME-WAIT (in the gap, before its entry
+   connection without honouring what it is owed. A kind not yet set is handled in point 4.
+   **Caller by caller (the PM's read of `e2f76ba4f`, item 1).** Every call of `retire`, and the `inner` section that
+   comes before it in the same thread:
+   - **completion** (receive): it is the recorder. It records under `inner`, releases it, then calls `retire`;
+     program order.
+   - **`end_orphan_if_done`**: called after the peer-RST arm (which took `inner` and recorded) and after the receive
+     block (which took `inner`); it also takes `inner` again to read the state.
+   - **`finish_served`**: retires only a `Served::Deleted`, which only `serve_locked` produces, from
+     `close_and_record` inside its `inner` section (the close's delete rows, `close_locked` for every reset, the
+     deadline). A deadline that finds the exchange already over returns `Served::Nothing` and retires nothing.
+   - **`remove_connection(tuple)`** (the abandon path): it takes **the entry's `inner`**, records `None` there if
+     nothing is recorded, releases it, then calls `retire`.
+   - **A second call for a socket another path made terminal** (the completion's own `retire` after a close's, a
+     deadline's after a RST's): that caller took `inner` for its own terminal step, whether its record won or lost.
+   - **`retire_for_test`**: test-only, and deliberately unrecorded (C20, below).
+
+   So no caller reaches `retire` without having taken `inner` after the recorder released it. The atomics would
+   carry it even without that: the record is written once (writers are serialised by `inner`), the numbers before
+   the kind, and the kind with `Release`; a reader whose `Acquire` load sees the kind set also sees the numbers. A
+   reader that saw nothing recorded would take the unrecorded path below, which is safe.
+4. **Nothing recorded is defined, not asserted (the PM's item 2).** `retire` on a connection whose terminal step
+   recorded nothing is a caller's defect. In every build it then **keeps the connection in the table**: its tuple
+   stays held, so TIME-WAIT exclusion can't be lost, and a later, recorded retirement removes it. Removing it
+   instead could drop an owed entry, and inserting one would need numbers no one recorded. It is counted
+   (`retire_unrecorded()`) and logged the first time. Host test: `retire_keeps`; leg **C20** retires an unrecorded
+   connection and requires it kept and counted once, then abandons it properly and requires it gone
+   (`kept/1/gone`).
+5. **RFC 1337 falls out of it.** A RST reaching a connection already in TIME-WAIT (in the gap, before its entry
    exists) can't erase the owed retirement: the entry is still inserted.
 
 ### Who records what
@@ -444,8 +470,10 @@ Every terminal transition with the feature on. "Removes" names the call to `reti
 | Abandoned before use: a failed active open, an install that failed after creation (the five `remove_connection(tuple)` sites in `syscall.rs` and `happy_eyeballs.rs`) | SYN-SENT, or any, unexchanged | none | `None` | `remove_connection(tuple)` itself, with the feature: it looks the entry up, records `None` on it if unset, and calls `retire` (so the five call sites are unchanged; built this way instead of a new `abandon`) |
 
 Removal from `CONNECTIONS` anywhere else is a defect. The xtask source test `tcp_connections_have_one_remover`
-fails if any function that mutates `CONNECTIONS` is compiled with the feature and is not `retire` or
-`insert_connection` (the old removers are now compiled only without the feature, or without K1).
+fails if any function compiled with the feature, other than `retire` and `insert_connection`, has a statement that
+mutates `CONNECTIONS` (a `let mut` binding of its guard, or a mutating call on it, chained or split over lines). The
+old removers are now compiled only without the feature, or without K1. The test plants a direct `remove` in another
+function, in both forms, and requires it caught (the PM's item 3); a real plant in `is_orphan` failed it once.
 
 **Without the feature** nothing changes: completion inserts the entry under `inner` and the socket stays in the
 table until its close, as on main (K1's close path when K1 is on).

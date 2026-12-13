@@ -1104,10 +1104,17 @@ struct OrphanDrops {
 #[cfg(feature = "tcp-close-fin")]
 fn retire(socket: &TcpSocket) {
     let owed = socket.owed();
-    debug_assert!(
-        owed != Owed::Unset,
-        "a connection retired before its terminal step recorded what it is owed"
-    );
+    // §9a (the PM's 896 read, item 2): unrecorded is a caller's defect; in
+    // every build it keeps the connection (the tuple stays held), counted,
+    // and logged the first time.
+    if crate::net::tcp_close_logic::retire_keeps(owed) {
+        if RETIRE_UNRECORDED.fetch_add(1, Ordering::AcqRel) == 0 {
+            crate::serial_println!(
+                "[tcp] retire: a connection with no recorded retirement stays in the table (counted)"
+            );
+        }
+        return;
+    }
     let removed = {
         let mut table = CONNECTIONS.lock();
         let removed = match table.get(&socket.tuple) {
@@ -1123,6 +1130,24 @@ fn retire(socket: &TcpSocket) {
         socket.release_orphan();
     }
     drop(removed);
+}
+
+/// tcp-close-fin §9a: `retire` calls on a connection whose terminal step
+/// recorded nothing (kept in the table, see `retire_keeps`).
+#[cfg(feature = "tcp-close-fin")]
+static RETIRE_UNRECORDED: AtomicU64 = AtomicU64::new(0);
+
+/// tcp-close-fin §9a: how many `retire` calls found nothing recorded.
+#[cfg(feature = "tcp-close-fin")]
+pub fn retire_unrecorded() -> u64 {
+    RETIRE_UNRECORDED.load(Ordering::Acquire)
+}
+
+/// tcp-close-fin's C20 (test-only): `retire` on a connection, as a caller
+/// that skipped its record would.
+#[cfg(all(feature = "neo-test", feature = "tcp-close-fin"))]
+pub fn retire_for_test(socket: &TcpSocket) {
+    retire(socket);
 }
 
 /// tcp-close-fin's seams (test-only, §9a): a hook armed for one local port

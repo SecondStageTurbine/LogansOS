@@ -835,7 +835,7 @@ mod tcp_close_tests {
     use super::tcp_close_logic::{
         Action, MAX_ORPHANS, MAX_ORPHANS_PER_OWNER, ORPHAN_MAX_RETAINED, OrphanLedger, Owed, Send,
         State, TimeWaitInput, admits, data_after_close_resets, deadline_ends, decide,
-        retained_cost, retire_inserts, time_wait_input, wants_orphan,
+        retained_cost, retire_inserts, retire_keeps, time_wait_input, wants_orphan,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1089,6 +1089,10 @@ mod tcp_close_tests {
         assert_eq!(retire_inserts(false, tw), None);
         assert_eq!(retire_inserts(true, Owed::Nothing), None);
         assert_eq!(retire_inserts(true, Owed::Unset), None);
+        // Nothing recorded: kept in the table (the PM's 896 read, item 2).
+        assert!(retire_keeps(Owed::Unset));
+        assert!(!retire_keeps(Owed::Nothing));
+        assert!(!retire_keeps(tw));
         let mut in_table = true;
         let inserts: usize = (0..2)
             .map(|_| {

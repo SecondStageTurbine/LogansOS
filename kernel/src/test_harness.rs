@@ -51824,6 +51824,29 @@ mod tcp_close_fin {
         Ok(format!("{}:{}", words(&out), orphans()))
     }
 
+    /// C20 (the PM's 896 read, item 2): `retire` on a connection whose
+    /// terminal step recorded nothing keeps it in the table, and counts it.
+    #[cfg(feature = "tcp-close-fin")]
+    fn unrecorded_retire() -> R<String> {
+        let c = connect(41025)?;
+        let before = tcp::retire_unrecorded();
+        tcp::retire_for_test(&c.socket);
+        let kept = if tcp::lookup_connection(tuple(&c)?).is_some() {
+            "kept"
+        } else {
+            "removed"
+        };
+        let counted = tcp::retire_unrecorded() - before;
+        // Abandoned properly: recorded (nothing owed), then retired.
+        let _ = tcp::remove_connection(tuple(&c)?);
+        let after = if tcp::lookup_connection(tuple(&c)?).is_none() {
+            "gone"
+        } else {
+            "stuck"
+        };
+        Ok(format!("{kept}/{counted}/{after}"))
+    }
+
     /// C17-C19's second terminal path, run by a seam at a retirement gap.
     #[cfg(feature = "tcp-close-fin")]
     #[derive(Clone, Copy)]
@@ -52356,14 +52379,16 @@ mod tcp_close_fin {
 
         // C15b, C17-C19 (with the feature; relay 896).
         #[cfg(feature = "tcp-close-fin")]
-        let (c15b, c17, c18, c19) = (
+        let (c15b, c17, c18, c19, c20) = (
             over_cap_close()?,
             seam_leg(41022, Seam::LocalClose)?,
             seam_leg(41023, Seam::OrphanRst)?,
             seam_leg(41024, Seam::DeadlineRst)?,
+            unrecorded_retire()?,
         );
         #[cfg(not(feature = "tcp-close-fin"))]
-        let (c15b, c17, c18, c19) = (
+        let (c15b, c17, c18, c19, c20) = (
+            String::from("n/a"),
             String::from("n/a"),
             String::from("n/a"),
             String::from("n/a"),
@@ -52377,7 +52402,7 @@ mod tcp_close_fin {
             return Err("reason=orphans_left");
         }
         Ok(format!(
-            "c1={c1} c1b={c1b} c2={c2} c3={c3} c4={c4} c5={c5} c6={c6} c7={c7} c7g={c7g} c8={c8} c9={c9} c9b={c9b} c9c={c9c} c10={c10} c11={c11} c12={c12} c13={c13} c14={c14} c15={c15} c15b={c15b} c16={c16} c17={c17} c18={c18} c19={c19}"
+            "c1={c1} c1b={c1b} c2={c2} c3={c3} c4={c4} c5={c5} c6={c6} c7={c7} c7g={c7g} c8={c8} c9={c9} c9b={c9b} c9c={c9c} c10={c10} c11={c11} c12={c12} c13={c13} c14={c14} c15={c15} c15b={c15b} c16={c16} c17={c17} c18={c18} c19={c19} c20={c20}"
         ))
     }
 }

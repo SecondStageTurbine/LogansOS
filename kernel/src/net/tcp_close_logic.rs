@@ -279,6 +279,15 @@ impl Owed {
     }
 }
 
+/// §9a: a connection whose terminal step recorded nothing is a caller's
+/// defect. `retire` then keeps it in the table: its tuple stays held, so
+/// TIME-WAIT exclusion can't be lost, and a later, recorded retirement
+/// removes it. (Removing it would risk dropping an owed entry; inserting one
+/// would need numbers no one recorded.) The kernel counts and logs it.
+pub fn retire_keeps(owed: Owed) -> bool {
+    owed == Owed::Unset
+}
+
 /// The one remover's decision (§9a): the TIME-WAIT entry to insert, in the
 /// same step, if this call removed the connection and one is owed. A call that
 /// found it gone inserts nothing: whoever removed it did.
