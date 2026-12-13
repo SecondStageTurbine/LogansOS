@@ -150,6 +150,7 @@ fn scenario(root: &Path, name: &str, kernel: &str, program: &[&str]) -> Scenario
             "prog".to_string(),
             root.join("userland/prog"),
             program.iter().map(|f| (*f).to_string()).collect(),
+            None,
         )],
     }
 }
@@ -653,7 +654,7 @@ fn the_check_uses_the_features_the_build_uses() {
     let of = |program: &str| {
         &s.programs
             .iter()
-            .find(|(name, _, _)| name == program)
+            .find(|(name, _, _, _)| name == program)
             .expect(program)
             .2
     };
@@ -675,4 +676,90 @@ fn the_check_uses_the_features_the_build_uses() {
         "{:?}",
         s.kernel_features
     );
+}
+
+/// The programs a scenario stages besides the four are read too, from the
+/// binary's own root file: the broker and its content process dial, and a
+/// fault probe only writes and exits, through its crate's library.
+#[test]
+fn staged_programs_are_read_from_their_own_binary() {
+    let root = super::workspace_root();
+    let calls = |dir: &str, bin: &str, features: &[&str]| -> BTreeSet<String> {
+        let mut problems = Vec::new();
+        let calls = super::syscall_closure::user_calls(
+            &root,
+            &root.join(dir),
+            Some(bin),
+            features,
+            &mut problems,
+        )
+        .expect("the program is read");
+        assert!(problems.is_empty(), "{problems:?}");
+        calls.into_iter().map(|c| c.name).collect()
+    };
+    let broker = calls(
+        "userland/fetch-broker",
+        "src/main.rs",
+        &["fixture-loopback"],
+    );
+    let content = calls(
+        "userland/fetch-broker",
+        "src/content.rs",
+        &["fixture-loopback"],
+    );
+    assert!(
+        broker.contains("SYS_NET_DIAL") && broker.contains("SYS_GETRANDOM"),
+        "{broker:?}"
+    );
+    // The content process dials too, to prove it is refused.
+    assert!(
+        content.contains("SYS_NET_DIAL") && content.contains("SYS_SEND"),
+        "{content:?}"
+    );
+    let probe = calls("userland/fault-probe", "src/bin/ud.rs", &[]);
+    assert!(
+        probe.contains("SYS_WRITE") && probe.contains("SYS_EXIT"),
+        "{probe:?}"
+    );
+    assert!(
+        !probe.contains("SYS_NET_DIAL") && !probe.contains("SYS_SEND"),
+        "{probe:?}"
+    );
+}
+
+/// Every binary of the staged crates is one the check reads for some
+/// scenario, so a new binary cannot be staged unread.
+#[test]
+fn every_binary_of_a_staged_crate_is_checked() {
+    let root = super::workspace_root();
+    let mut checked: BTreeSet<(String, String)> = BTreeSet::new();
+    for scenario in super::TEST_SCENARIOS {
+        for (name, dir, _, _) in super::staged_programs(scenario.name) {
+            checked.insert((dir.to_string(), name.to_string()));
+        }
+    }
+    for dir in [super::FETCH_BROKER_DIR, super::FAULT_PROBE_DIR] {
+        let manifest = fs::read_to_string(root.join(dir).join("Cargo.toml")).expect("a manifest");
+        let mut bins = 0;
+        let mut lines = manifest.lines();
+        while let Some(line) = lines.next() {
+            if line.trim() != "[[bin]]" {
+                continue;
+            }
+            let name = lines
+                .by_ref()
+                .find_map(|l| {
+                    l.trim()
+                        .strip_prefix("name = ")
+                        .map(|n| n.trim_matches('"').to_string())
+                })
+                .expect("a [[bin]] has a name");
+            assert!(
+                checked.contains(&(dir.to_string(), name.clone())),
+                "{dir}: `{name}` is not checked"
+            );
+            bins += 1;
+        }
+        assert!(bins >= 2, "{dir}: {bins} binaries found");
+    }
 }

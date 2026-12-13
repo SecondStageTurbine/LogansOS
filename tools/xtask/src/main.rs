@@ -10128,28 +10128,33 @@ fn syscall_closure_scenarios() -> Result<Vec<syscall_closure::ScenarioBuild>, St
         out.push(syscall_closure::ScenarioBuild {
             name: scenario.name.to_string(),
             kernel_features,
-            programs: vec![
-                (
-                    "neo-init".to_string(),
-                    userland.join("neo-init"),
-                    plan.init.clone(),
-                ),
-                (
-                    "neo-worker".to_string(),
-                    userland.join("neo-worker"),
-                    plan.worker.clone(),
-                ),
-                (
-                    "neo-shell".to_string(),
-                    userland.join("neo-shell"),
-                    plan.shell.clone(),
-                ),
-                (
-                    "neo-arthur".to_string(),
-                    userland.join("neo-arthur"),
-                    plan.arthur.clone(),
-                ),
-            ],
+            programs: {
+                let always = |name: &str, features: &[String]| {
+                    (
+                        name.to_string(),
+                        userland.join(name),
+                        features.to_vec(),
+                        None,
+                    )
+                };
+                let mut programs = vec![
+                    always("neo-init", &plan.init),
+                    always("neo-worker", &plan.worker),
+                    always("neo-shell", &plan.shell),
+                    always("neo-arthur", &plan.arthur),
+                ];
+                programs.extend(staged_programs(scenario.name).into_iter().map(
+                    |(name, dir, bin, features)| {
+                        (
+                            name.to_string(),
+                            workspace_root().join(dir),
+                            features.iter().map(|f| (*f).to_string()).collect(),
+                            Some(bin),
+                        )
+                    },
+                ));
+                programs
+            },
         });
     }
     Ok(out)
@@ -10430,6 +10435,44 @@ fn fetch_broker_bin_path(bin: &str) -> PathBuf {
         .join("debug")
         .join(bin)
 }
+
+/// The features the fetch broker's two binaries are built with.
+const FETCH_BROKER_FEATURES: &[&str] = &["fixture-loopback"];
+
+/// The no_std programs a scenario stages besides the four every scenario
+/// builds: (binary, crate directory, root file, features). The
+/// syscall-closure check reads these; `build_user_members` builds the same
+/// binaries (a test holds the two together).
+fn staged_programs(
+    scenario: &str,
+) -> Vec<(&'static str, &'static str, String, &'static [&'static str])> {
+    let mut out = Vec::new();
+    if scenario == FETCH_BROKER_SCENARIO {
+        out.push((
+            "fetch-broker",
+            FETCH_BROKER_DIR,
+            "src/main.rs".to_string(),
+            FETCH_BROKER_FEATURES,
+        ));
+        out.push((
+            "fetch-content",
+            FETCH_BROKER_DIR,
+            "src/content.rs".to_string(),
+            FETCH_BROKER_FEATURES,
+        ));
+    }
+    if let Some(bin) = fault_probe_for(scenario) {
+        for b in [bin, "fault-probe-ok"] {
+            let file = b
+                .strip_prefix("fault-probe-")
+                .expect("a fault probe's name");
+            out.push((b, FAULT_PROBE_DIR, format!("src/bin/{file}.rs"), &[]));
+        }
+    }
+    out
+}
+
+const FAULT_PROBE_DIR: &str = "userland/fault-probe";
 
 fn set_fault_probe_stage(bin: Option<&'static str>) {
     *FAULT_PROBE_STAGE.lock().expect("fault probe stage lock") = bin;
@@ -12024,7 +12067,7 @@ fn build_user_members(
             "fetch-broker",
             FETCH_BROKER_DIR,
             USER_TARGET,
-            &["fixture-loopback"],
+            FETCH_BROKER_FEATURES,
             false,
         )?;
         build_member(
@@ -12033,7 +12076,7 @@ fn build_user_members(
             "fetch-content",
             FETCH_BROKER_DIR,
             USER_TARGET,
-            &["fixture-loopback"],
+            FETCH_BROKER_FEATURES,
             false,
         )?;
     }
@@ -12043,7 +12086,7 @@ fn build_user_members(
                 "userspace fault-probe",
                 "fault-probe",
                 b,
-                "userland/fault-probe",
+                FAULT_PROBE_DIR,
                 USER_TARGET,
                 &[],
                 false,
