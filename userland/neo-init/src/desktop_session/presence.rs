@@ -189,6 +189,24 @@ impl Scene {
         Ok(())
     }
 
+    /// Put the light out now (Home takes the screen): level 0, no frames
+    /// due; returns what it lit, for the caller to recompose.
+    pub(super) fn presence_out(&mut self) -> Rect {
+        let lit = core::mem::take(&mut self.presence.bounds);
+        let was_lit = !self.presence.light.at_rest();
+        self.presence.light.level = 0;
+        self.presence.next_ns = u64::MAX;
+        self.presence.was_working = false;
+        if was_lit {
+            Line::new()
+                .s(b"PRESENCE rest turn=")
+                .n(self.presence_turn())
+                .s(b" by=home\n")
+                .emit();
+        }
+        lit
+    }
+
     /// The instant of the light's next frame (`u64::MAX`: none due; a
     /// change of input wakes the loop by itself: the emblem starts and ends
     /// on Arthur's messages).

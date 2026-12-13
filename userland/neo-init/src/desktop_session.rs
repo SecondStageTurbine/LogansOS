@@ -8517,6 +8517,14 @@ mod home {
             self.chrome.set_lens_selected(false);
             #[cfg(feature = "desktop-pointer")]
             self.hide_sprite();
+            // OT-127 I3b-0: Home takes the screen, so the light goes out at
+            // once (Home runs no light frames); the next present recomposes
+            // what it lit, with Home's own pixels.
+            #[cfg(feature = "desktop-presence")]
+            {
+                let lit = self.presence_out();
+                self.extra_damage = self.extra_damage.union(&lit);
+            }
             self.set_focused(false);
             self.home = Some(HomeState {
                 focused,
