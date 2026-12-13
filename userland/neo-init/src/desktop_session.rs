@@ -8726,6 +8726,27 @@ mod home {
                 super::zone_verb::run(scene, line.as_bytes())?;
                 continue;
             }
+            // OT-128 T0c-3c: `machine` is the WM's, and so are `ok`, `yes` and
+            // `no` while the machine card shows (the store is the WM's).
+            #[cfg(feature = "tier-picker")]
+            if key == Key::Enter {
+                let line = home.line.clone();
+                let machine = line
+                    .as_bytes()
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"machine");
+                if machine || super::intro::machine_answer_due(scene.intro.card, line.as_bytes()) {
+                    home.line.clear();
+                    scene.repaint_chrome(field);
+                    scene.present(false, field).map_err(|c| 100 + c)?;
+                    if machine {
+                        super::intro::show_machine(scene, b"typed")?;
+                    } else {
+                        super::intro::machine_answer(scene, line.as_bytes())?;
+                    }
+                    continue;
+                }
+            }
             // `desktop-intro`: `help` is the WM's, never Arthur's.
             #[cfg(feature = "desktop-intro")]
             if key == Key::Enter && neo_atrium::intro::is_help(home.line.as_bytes()) {
@@ -9196,6 +9217,10 @@ mod intro {
         /// OT-133 (Depak 4): Arthur failed and was ended.
         #[cfg(feature = "arthur-contained")]
         Notice,
+        /// OT-128 T0c-3c: the machine card (health, a pending notice, the
+        /// core question).
+        #[cfg(feature = "tier-picker")]
+        Machine,
     }
 
     #[derive(Default)]
@@ -9275,6 +9300,116 @@ mod intro {
             #[cfg(feature = "boot-time")]
             boot_row: scene.intro.boot_row.take(),
         };
+        // OT-128 T0c-3c: with no intro, the machine card when something
+        // about this machine is to be said (painted with Home's first frame).
+        #[cfg(feature = "tier-picker")]
+        if !shown && let Some(rows) = machine_rows(false) {
+            scene.chrome.set_card(rows);
+            scene.intro.card = Card::Machine;
+            log_machine(scene, b"boot");
+        }
+    }
+
+    /// OT-128 T0c-3c: the machine card's rows (`tier::rows`, then what the
+    /// owner can type), or `None` when there is nothing to say and `always`
+    /// is false.
+    #[cfg(feature = "tier-picker")]
+    fn machine_rows(always: bool) -> Option<alloc::vec::Vec<alloc::string::String>> {
+        use alloc::string::String;
+        let mut rows = super::tier::rows();
+        if rows.is_empty() && !always {
+            return None;
+        }
+        if rows.is_empty() {
+            rows.push(String::from("Nothing new about this machine."));
+        }
+        let p = super::tier::pending();
+        if p.ask.is_some() {
+            rows.push(String::from("Type yes or no."));
+        } else if p.notice {
+            rows.push(String::from("Type ok to dismiss this."));
+        }
+        Some(rows)
+    }
+
+    #[cfg(feature = "tier-picker")]
+    fn log_machine(scene: &Scene, via: &[u8]) {
+        let p = super::tier::pending();
+        Line::new()
+            .s(b"DESKTOP machine card shown via=")
+            .s(via)
+            .s(b" rows=")
+            .n(scene.chrome.card_rows() as u64)
+            .s(b" notice=")
+            .n(u64::from(p.notice))
+            .s(b" ask=")
+            .n(u64::from(p.ask.unwrap_or(0)))
+            .s(b"\n")
+            .emit();
+    }
+
+    /// The `machine` verb, and the card again after an answer.
+    #[cfg(feature = "tier-picker")]
+    pub fn show_machine(scene: &mut Scene, via: &[u8]) -> Result<(), i32> {
+        if scene.intro.card == Card::Intro {
+            close(scene, b"typed")?;
+        }
+        let rows = machine_rows(true).unwrap_or_default();
+        scene.intro.card = Card::Machine;
+        scene.chrome.set_card(rows);
+        present_slot(scene)?;
+        log_machine(scene, via);
+        Ok(())
+    }
+
+    /// Whether `line` is an answer [`machine_answer`] takes now: `ok` with a
+    /// notice pending, or `yes`/`no` with the question asked, while the card
+    /// shows. Anything else stays Arthur's.
+    #[cfg(feature = "tier-picker")]
+    pub fn machine_answer_due(card: Card, line: &[u8]) -> bool {
+        if card != Card::Machine {
+            return false;
+        }
+        let word = line.trim_ascii();
+        let p = super::tier::pending();
+        (word.eq_ignore_ascii_case(b"ok") && p.notice)
+            || ((word.eq_ignore_ascii_case(b"yes") || word.eq_ignore_ascii_case(b"no"))
+                && p.ask.is_some())
+    }
+
+    /// While the machine card shows: `ok` acknowledges the pending notice,
+    /// `yes`/`no` answer the core question (each one record write, through
+    /// `tier`). `false` for any other line, which goes on to Arthur.
+    #[cfg(feature = "tier-picker")]
+    pub fn machine_answer(scene: &mut Scene, line: &[u8]) -> Result<bool, i32> {
+        if scene.intro.card != Card::Machine {
+            return Ok(false);
+        }
+        let word = line.trim_ascii();
+        let p = super::tier::pending();
+        let done = if word.eq_ignore_ascii_case(b"ok") && p.notice {
+            super::tier::acknowledge()
+        } else if (word.eq_ignore_ascii_case(b"yes") || word.eq_ignore_ascii_case(b"no"))
+            && p.ask.is_some()
+            && let Some(now) = super::tier::now()
+        {
+            super::tier::answer(&now, word.eq_ignore_ascii_case(b"yes"))
+        } else {
+            return Ok(false);
+        };
+        Line::new()
+            .s(b"DESKTOP machine answer word=")
+            .s(word)
+            .s(b" write=")
+            .s(if done { b"one" } else { b"failed" })
+            .s(b"\n")
+            .emit();
+        if super::tier::rows().is_empty() {
+            close(scene, b"answered")?;
+        } else {
+            show_machine(scene, b"answered")?;
+        }
+        Ok(true)
     }
 
     /// The model-ready intro's rows: OT-85, with the wall clock the greeting
@@ -9383,6 +9518,8 @@ mod intro {
             Card::Zone => b"zone",
             #[cfg(feature = "arthur-contained")]
             Card::Notice => b"notice",
+            #[cfg(feature = "tier-picker")]
+            Card::Machine => b"machine",
             _ => b"help",
         };
         Line::new()

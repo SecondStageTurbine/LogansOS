@@ -100,3 +100,28 @@ fn gib(w: &mut dyn Write, g: u32) -> fmt::Result {
         write!(w, "{g} GiB")
     }
 }
+
+/// `text` cut at spaces into lines of at most `width` bytes, for a card that
+/// doesn't wrap. A word longer than `width` stands on its own line, uncut.
+pub fn wrap(text: &str, width: usize) -> impl Iterator<Item = &str> {
+    let mut rest = text.trim();
+    core::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let cut = if rest.len() <= width {
+            rest.len()
+        } else {
+            match rest.as_bytes()[..=width.min(rest.len() - 1)]
+                .iter()
+                .rposition(|&b| b == b' ')
+            {
+                Some(0) | None => rest.find(' ').unwrap_or(rest.len()),
+                Some(i) => i,
+            }
+        };
+        let (line, tail) = rest.split_at(cut);
+        rest = tail.trim_start();
+        Some(line.trim_end())
+    })
+}

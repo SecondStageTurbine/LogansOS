@@ -98,3 +98,24 @@ fn core_question() {
          Is 14 this machine's normal number of cores?"
     );
 }
+
+#[test]
+fn wrap_cuts_at_spaces() {
+    let lines: std::vec::Vec<&str> =
+        wrap("This machine has changed: cores from 8 to 16.", 20).collect();
+    assert_eq!(
+        lines,
+        ["This machine has", "changed: cores from", "8 to 16."]
+    );
+    // Exactly the width fits; a longer word stands alone, uncut.
+    assert_eq!(
+        wrap("abcd efgh", 4).collect::<std::vec::Vec<_>>(),
+        ["abcd", "efgh"]
+    );
+    assert_eq!(
+        wrap("a verylongword b", 4).collect::<std::vec::Vec<_>>(),
+        ["a", "verylongword", "b"]
+    );
+    assert_eq!(wrap("", 10).count(), 0);
+    assert_eq!(wrap("short", 10).collect::<std::vec::Vec<_>>(), ["short"]);
+}

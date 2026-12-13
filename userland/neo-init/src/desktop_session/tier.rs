@@ -12,8 +12,19 @@
 //! so [`may_run`] is the check a later load goes through.
 
 use super::{Line, settings};
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use settings_core::{Key, Settings};
 use tier_core::facts::{self, CoreRun, Now};
+use tier_core::words;
+
+/// This boot's frozen facts, kept for the surfaces (T0c-3c): reported,
+/// admitted, features, GPU GiB, and 1 once set.
+static NOW: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+
+/// The card's wrap width, in bytes (the Home field's width in text).
+pub const CARD_COLS: usize = 56;
 
 /// What the session knows after [`at_session_start`].
 #[derive(Clone, Copy)]
@@ -149,6 +160,15 @@ pub fn at_session_start() -> Option<State> {
         })
         .s(b"\n")
         .emit();
+    for (slot, v) in NOW.iter().zip([
+        now.cpus_reported,
+        now.cpus_admitted,
+        now.features,
+        now.gpu_gib,
+        1,
+    ]) {
+        slot.store(v, Ordering::Release);
+    }
     Some(State { now, tx })
 }
 
@@ -206,4 +226,91 @@ pub fn acknowledge() -> bool {
 /// in this boot's frozen features.
 pub const fn may_run(state: &State, required_features: u32) -> bool {
     facts::may_run(required_features, state.now.features)
+}
+
+/// This boot's frozen facts, once [`at_session_start`] has read them.
+pub fn now() -> Option<Now> {
+    let v: [u32; 5] = core::array::from_fn(|i| NOW[i].load(Ordering::Acquire));
+    (v[4] == 1).then_some(Now {
+        cpus_reported: v[0],
+        cpus_admitted: v[1],
+        features: v[2],
+        gpu_gib: v[3],
+    })
+}
+
+/// What waits on the owner (T0c-3c): a pending notice, and the core
+/// question's `b` while it is asked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    pub notice: bool,
+    pub ask: Option<u32>,
+}
+
+pub fn pending() -> Pending {
+    let (_, run, notice) = stored(&settings::current());
+    Pending {
+        notice: notice.fields != 0,
+        ask: match run {
+            CoreRun::Asked { b } => Some(u32::from(b)),
+            _ => None,
+        },
+    }
+}
+
+fn push_wrapped(rows: &mut Vec<String>, text: &str) {
+    rows.extend(words::wrap(text, CARD_COLS).map(String::from));
+}
+
+/// The rows the owner is shown about this machine (the boot summary and
+/// Home's machine card): the health line on a boot where cores didn't
+/// start, the pending notice, and the core question, each wrapped. The text
+/// is `tier-core::words`', as data; nothing here changes the store.
+pub fn rows() -> Vec<String> {
+    let mut rows = Vec::new();
+    let Some(now) = now() else {
+        return rows;
+    };
+    let mut text = String::new();
+    if words::health(&mut text, now.cpus_reported, now.cpus_admitted) == Ok(true) {
+        push_wrapped(&mut rows, &text);
+    }
+    if let Some(sentence) = notice_sentence() {
+        push_wrapped(&mut rows, &sentence);
+    }
+    if let Some(b) = pending().ask {
+        text.clear();
+        if words::question(&mut text, b, now.cpus_reported).is_ok() {
+            push_wrapped(&mut rows, &text);
+        }
+    }
+    rows
+}
+
+/// The pending notice's sentence (`tier-core::words::notice`, against the
+/// stored facts, which a changed boot has already written), or `None`.
+pub fn notice_sentence() -> Option<String> {
+    let s = settings::current();
+    let (Some(stored_facts), _, notice) = stored(&s) else {
+        return None;
+    };
+    let mut text = String::new();
+    (words::notice(&mut text, &notice, &stored_facts) == Ok(true)).then_some(text)
+}
+
+/// The sign-in screen's rows: the health line, and a short pointer to Home
+/// for a pending notice (the full sentence is the machine card's).
+pub fn sign_in_rows() -> Vec<String> {
+    let mut rows = Vec::new();
+    let Some(now) = now() else {
+        return rows;
+    };
+    let mut text = String::new();
+    if words::health(&mut text, now.cpus_reported, now.cpus_admitted) == Ok(true) {
+        rows.push(text);
+    }
+    if pending().notice {
+        rows.push(String::from("This machine has changed. Details on Home."));
+    }
+    rows
 }

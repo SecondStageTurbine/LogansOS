@@ -753,6 +753,18 @@ fn sign_in(scene: &mut Scene, focus: &HomeFocus, mut current: Current) -> Result
         .emit();
     let mut note: Option<&str> = None;
     let boot = boot_row("Sign-in");
+    // OT-128 T0c-3c: the machine's health line and a pending notice's
+    // pointer, after the boot summary.
+    #[cfg(feature = "tier-picker")]
+    let machine = super::tier::sign_in_rows();
+    #[cfg(feature = "tier-picker")]
+    for row in &machine {
+        Line::new()
+            .s(b"LOGIN machine row=\"")
+            .s(row.as_bytes())
+            .s(b"\"\n")
+            .emit();
+    }
     loop {
         let mut rows = alloc::vec![
             name.as_str(),
@@ -762,6 +774,8 @@ fn sign_in(scene: &mut Scene, focus: &HomeFocus, mut current: Current) -> Result
         // L7.1's boot summary, then (F9) the note: the last row, the one
         // nearest the field.
         rows.extend(boot.as_deref());
+        #[cfg(feature = "tier-picker")]
+        rows.extend(machine.iter().map(String::as_str));
         rows.extend(note);
         show(scene, b"password", &rows, true)?;
         match answer(scene, focus, false, true)? {
