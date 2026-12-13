@@ -4,7 +4,8 @@
 # model and EHCI, built exactly as docs/runbook-baremetal-lenovo-80e3.md says
 # (`cargo xtask iso --with-model <neom> --usb-ehci --evidence-holds`), so nobody has to build it
 # on their own PC. The ISO goes up as a workflow artifact with RUN-IMAGE.txt
-# (the main commit, the command, the build id and the ISO's SHA-256).
+# (the main commit, the command, the build id and the ISO's SHA-256), once the
+# ISO has booted in QEMU and Arthur's READY line named the pinned model's size.
 #
 # Manual dispatch only: never on a push or a schedule. Read-only token; no
 # release and nothing published beyond the run's artifact.
@@ -185,6 +186,29 @@ jobs:
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           cat target/lenovo/RUN-IMAGE.txt >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      # The ISO boots: under QEMU (UEFI, no network) Home comes up, an
+      # intent starts Arthur, and its READY line names the pinned model's size
+      # and the load bound from it (scripts/preview/lenovo-image-boot-check.py).
+      # No artifact goes up unless this passes.
+      - name: Boot the image in QEMU and require Arthur's sized READY
+        timeout-minutes: 45
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q qemu-system-x86 ovmf
+          python3 scripts/preview/lenovo-image-boot-check.py \
+            target/lenovo/neoplutarch.iso /usr/share/OVMF/OVMF_CODE_4M.fd \
+            target/lenovo/boot-check-serial.log
+
+      - name: Upload the boot check's serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lenovo-run-image-boot-check-${{ github.sha }}
+          path: target/lenovo/boot-check-serial.log
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Upload the ISO and its record
         uses: actions/upload-artifact@v4
