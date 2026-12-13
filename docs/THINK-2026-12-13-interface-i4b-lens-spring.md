@@ -33,38 +33,122 @@ just to close. The bloom has a little overshoot (`BLOOM`, bounce 0.15), so it re
 
 ```
 Scene::lens_spring: Option<LensSpring {
-    motion: spring::Motion,   // the iris scale, 0 (closed) to 256 (open), in 1/256 units
+    motion: spring::Motion,   // the Lens's openness: 0 closed, 256 open (1/256 units, I4a's SUB)
     rects, anchor, bounds,    // the Lens's two regions and its halo, as today
+    next_ns: u64,             // the next frame's instant
 }>
+// motion_from (F) holds the Lens-off picture of `rects`, motion_to (T) the Lens-on picture,
+// for the motion's whole life, whichever way it is going.
 ```
 
-- **Start (`show_lens(true)`, profile Full, feature on):**
-  - F and T are captured exactly as `play` does today: the screen into `motion_from`, the composed Lens-on change
-    into `motion_to`;
-  - the spring starts at rest at 0 and is retargeted to 256;
-  - no frame is drawn here; the call returns at once to the event loop.
-- **Each WM frame while it moves:**
-  - the park deadline includes the spring's next frame (the same input as the light's: one `Animating` reason, not
-    two);
-  - one `Motion::step()`;
+### 3.1 Frames
+
+- Each pass of a loop that serves the scene calls `lens_spring_tick()` (§3.4) after `pointer_tick`, as I3b-0's
+  `presence_tick` is called (`claude/ot127-i3b0-presence-wm`, `desktop_session.rs:2932`). It does nothing unless a
+  spring is moving and `now ≥ next_ns`. Then it does exactly one `Motion::step()`, draws, presents, and sets `next_ns`
+  to one frame later. A late pass delays the motion and never skips a step.
+- **The guards come first.** Before it draws, the tick checks the lock and the SAK (§3.5). If either applies, it cuts
+  instead of drawing.
+- **Drawing:**
   - the scale is `a = clamp(value, 0, 256)`. It drives both the iris (`motion::iris`'s formula, with `a` in place of
-    `a(k)`) and the blend (`motion::frame`'s per-pixel rule with weight `a`);
-  - the frame is drawn over the Lens's rects and presented. Overshoot above 256 clamps: the iris already covers the
-    bounds, and the blend is T.
-- **Esc during the bloom (`show_lens(false)` while `lens_spring` is moving):** the chrome's Lens state flips as
-  today, and the spring is retargeted to 0. F and T are kept: the iris shrinks back over the same pair, so nothing
-  is recomposed mid-flight.
+    `a(k)`) and the blend (`motion::frame`'s per-pixel rule, weight `a`), from F and T, over the Lens's rects;
+  - overshoot above 256 clamps: the iris already covers the bounds, and the blend is T.
 - **Rest:**
-  - At 256, the WM presents its ordinary Lens-on present, as `transition`'s finals do today. The end frame is
-    therefore the change's own present by construction, and `end_mismatch` is measured as today (`out` against `T`).
-  - At 0, it presents the ordinary Lens-off present, and `end_mismatch` is measured against a fresh Lens-off
-    composition, not against F. F was the screen before the bloom, and the Lens-off present must not trust it.
-- **Anything else touching the Lens's rects mid-flight** (a repaint of those regions for another reason, the view
-  switching to Home, a session end) first `jump`s the spring to its target and presents that state, then proceeds.
-  The F/T pair is only valid while nothing else changes under it. This is logged (`DESKTOP spring cut reason=…`) so a
-  scenario can tell a cut from an interruption.
-- **Not in I4b:** Arthur's window sliding to make room for the bloom (`bloom_origin`) stays instant, as today. Springs
-  for the other kinds (open, close, view, focus) follow once the Lens has been seen.
+  - at 256, the WM presents its ordinary Lens-on present, and `end_mismatch` is measured against a fresh Lens-on
+    composition;
+  - at 0, it presents the ordinary Lens-off present, and `end_mismatch` is measured against a fresh Lens-off
+    composition;
+  - F and T are never trusted for the end frame. Then `lens_spring` is `None`.
+
+### 3.2 Requests, including overlapping ones
+
+Every request is a retarget from the current scale, at the current velocity. Its rule is fixed by the Lens's
+**logical** state (the chrome's `lens_shown`), which flips at once as today. The pixels follow the spring.
+
+| Request | No spring (at rest) | Spring moving |
+|---|---|---|
+| `show_lens(true)` (a bloom) | F ← the screen now (Lens off), T ← a fresh Lens-on composition; spring at rest at 0, retargeted to 256 | T ← a fresh Lens-on composition (a new Lens session has new content); F kept; **retarget 256** from the current scale and velocity |
+| `show_lens(false)` (Esc, the Lens's session ending, the Lens dying) | F ← a fresh Lens-off composition, T ← the screen now (Lens on); spring at rest at 256, retargeted to 0 | F kept, T kept; **retarget 0** from the current scale and velocity |
+| The same request as the logical state (Esc twice; a second bloom while already shown) | No-op, as main's `set_lens` | No-op: the target is unchanged, nothing is recaptured |
+
+So "bloom, Esc, bloom again before rest" is three retargets (256, 0, 256) from wherever the iris is. Only the third
+recomposes T, because the new Lens session's pixels are new. A failed present during a bloom is handled as main's
+`show_lens` handles it: the Lens is set hidden and the spring is cut (§3.3) to rest at 0.
+
+### 3.3 Cuts: what else may change the pixels under a moving spring
+
+F and T are valid only while nothing else changes the Lens's rects or the geometry they were captured in. Each path
+below that can do so first **cuts** the spring, then makes its own change. A cut is:
+1. `jump` to the current logical target (256 if the Lens is logically shown, else 0);
+2. present the ordinary state of the Lens's rects from a fresh composition;
+3. log `DESKTOP spring cut reason=R`;
+4. set `lens_spring` to `None`.
+
+After a cut no spring frame can be drawn, because there is no spring.
+
+| Path | Where it starts (main) | `R` | Cut, then |
+|---|---|---|---|
+| Lock engaging (Super+L, the idle lock) | `lock::lock_input` | `lock` | the lock's input swap and its paint (§3.5) |
+| A SAK escape to the Spine (Super+Escape, Super+Space, Super+Tab) | `pointer::take_sak` → `Action` | `sak` | the view switch |
+| View change: Home ↔ window view, hold or resume, the Lens view | `Scene::view_transition` (from `home::hold`, `home::resume`, the Lens view), `show_home`, `show_window` | `view` | the view's own transition (DM-1, as today) |
+| Geometry: a resize, a refit, a window moved, a docked Lens's slide | `refit_pending_for_dock`, the pointer's move and resize paths, `show_lens`'s bloom origin | `layout` | the new layout's paint |
+| Mode: the focus light, Reduce Transparency, the motion profile | `set_focused`, the settings apply path | `mode` | the mode's repaint |
+| A client present whose damage intersects the spring's `bounds` | `commit_present`/`present` for a client | `client` | that present |
+| Any other base repaint intersecting `bounds` (a Workfield sync, a chip repaint) | `repaint_chrome` | `repaint` | that repaint |
+
+Two rules hold this in place rather than a list that can drift:
+- **A structural backstop.** `repaint_chrome` and the client present paths begin with `cut_if_intersects(rect, R)`.
+  It cuts when the rect intersects a moving spring's `bounds` and the caller isn't the spring itself. A path missing
+  from the table is then still cut before it paints.
+- **Not a cut:**
+  - Arthur's client presents never intersect the Lens's rects (main's `repaint_lens` comment: "these regions never
+    cover" the client);
+  - I3b's light never paints inside glass, and the Lens frame is glass;
+  - so both run beside a moving spring. Their damage is unioned into the frame's presents.
+
+### 3.4 Park and loops: never park past a moving spring's frame
+
+On main there is no park "reason". Each loop computes one deadline as the minimum of its bounds and passes it to
+`Scene::park`:
+- `busy_deadline`, the apps tick and the latch (main `desktop_session.rs:2955-2985`);
+- `lock::park_deadline_ns` inside `park` (`:488-490`);
+- I3b-0 adds `presence_deadline()` at the same site (`claude/ot127-i3b0-presence-wm:2988`).
+
+The spring does the same, and nothing more:
+- `lens_spring_deadline()` is `next_ns` while a spring moves, and `u64::MAX` at rest. Every loop that parks with the
+  scene reachable folds it in with `.min()`. Those are the loops that already call `lock::service`: the session
+  loop, the window view's tick, Home's loop and the Lens view's loop (`lock.rs:305-311`).
+- So **a park never sleeps past a moving spring's next frame**, and once every spring and the light rest, the
+  deadline is what it would be without them.
+- The tick after the park draws that frame. The oversleep witness measures each park against the spring's own
+  `next_ns`, as I3b-0's `presence_parked` does against the light's.
+- **Waits that can't reach the scene** (the `HANDOFF` closures, `lock::guard_input`'s callers) cut the spring
+  (`R = handoff`) before they start, so no spring is ever left moving with no loop to step it.
+- **If Seat J's park rule lands first,** the spring's deadline becomes one input to it, the same shape as the light's.
+  The rule's pinned list gains that row, reviewed as `GrantsRequested` was.
+- **The invariant, asserted in debug builds and by the scenario:** after any park returns, a moving spring's
+  `next_ns` is at most one frame period in the future, or it is already due.
+
+### 3.5 The lock and the SAK close every window
+
+The reviewer's sequence: a bloom is moving; the pass runs `lock::service` (not locked); then `pointer_tick` takes
+Super+L. On main, `note_sak` only latches the request, and the lock engages at the *next* pass's `service`. A spring
+tick later in the same pass could therefore present a frame after the key arrived. Closed as follows:
+- `lens_spring_tick` draws only if `!lock::locked() && !lock::requested()`. `lock::requested()` is new: it is true
+  once `note_sak` has latched Super+L, or the idle lock is due (`due()`).
+- If either is true, the tick **cuts** (`R = lock`) and draws nothing. So between the key reaching the WM and the
+  lock screen, the only thing drawn in the Lens's rects is the cut's ordinary state.
+- `lock_input` also cuts first (the table), for the loops that engage it without a tick in between.
+- While locked nothing starts. `show_lens` under the lock changes the logical state only, as main's composition
+  already suppresses everything but the lock (`:1169-1174`). The spring that would follow is started at rest at its
+  target, with no frames.
+- **Sign-in comes before any session**, so no Lens and no spring can exist while it is shown. `debug_assert!`
+  (`lens_spring.is_none()`) when the sign-in prompt is painted documents it.
+
+### 3.6 Not in I4b
+
+Arthur's window sliding to make room for the bloom (`bloom_origin`) stays instant, as today: it is a `layout` cut if
+a spring is moving. Springs for the other kinds (open, close, view, focus) follow once the Lens has been seen.
 
 ## 4. The off mode is today's frames, bit for bit
 
@@ -114,10 +198,13 @@ So:
     not from open. It never logs a completed bloom for that Lens;
   - the close comes to rest at 0 with `end_mismatch=0` against the fresh Lens-off composition, and the end capture
     equals `desktop_lens_boot`'s Lens-off view;
+  - **presents = logged spring frames × the Lens's rects, asserted** (not only reported);
   - every spring frame was presented and paced (no frame before its deadline; the oversleep witness, CP-14), and
     damage stayed within the Lens's rects;
-  - **each spring motion rested within 60 frames** (1 s). A spring that rests later, or only by I4a's 600-frame
-    guard, fails the scenario. The number comes from `BLOOM`'s integer steps (the oracle's arithmetic):
+  - **bounded completion: each spring motion rested within 60 frames** (1 s). A spring that rests later, or only
+    by I4a's 600-frame guard, or never logs its rest before the session ends, fails the scenario. Frames, not wall
+    time, are the bound: under TCG the WM goes unscheduled for about 0.5 s at a time (relay 889). The wall time to
+    rest is reported. The number comes from `BLOOM`'s integer steps (the oracle's arithmetic):
     - a bloom from closed to open rests in 38 frames;
     - a close started after 1 to 39 frames of bloom rests in at most 39.
 
@@ -127,41 +214,32 @@ So:
 - **Tier:** userland plus scenario rows in `tools/xtask/src/main.rs`, so `gate-plan` decides (likely full-alone
   because of xtask, as I3b's).
 
-## 6a. The secure-attention key and the sign-in prompt during a bloom
+## 6a. The SAK leg: what the scenario asserts
 
-Neither may be delayed or drawn over by a bloom.
-- **The SAK is not delayed.** Today a bloom does delay it: `play` doesn't return to the loop that reads the SAK latch
-  (`WAIT_KIND_SAK`, `pointer::take_sak`) until the 12 frames end, about 0.2 s. With I4b the bloom is state in the
-  event loop, so the latch is read on the next loop iteration, as with no bloom at all. The spring adds one reason to
-  wake (its next frame) and never a reason to wait.
-- **Nothing is drawn over the lock or the sign-in prompt.** The moment the WM takes the SAK, shows the lock, or shows
-  a sign-in prompt:
-  - it first `jump`s any moving spring to its target, logging `DESKTOP spring cut reason=lock` (or `reason=sak`);
-  - no spring frame is presented while the lock or sign-in is up, because the spring is at rest and no new motion
-    starts while they are shown (`show_lens` under the lock changes the chrome only, as today);
-  - the cut's state is presented underneath first, so the lock is drawn over a settled scene and nothing from the
-    bloom shows through or after it.
-- **The test:** a second leg of `desktop_spring_lens_boot`. The bloom is held at frame 4 as before, then the harness
-  sends the SAK instead of Esc. It asserts:
-  - the WM logs the cut, then the lock in the same loop iteration (no spring frame between them);
-  - no `DESKTOP spring` frame line appears while the lock is up;
-  - the lock's capture equals `login_lock_*`'s lock view (the lock scenarios' oracle).
+The design is §3.5. The scenario leg holds the bloom at spring frame 4 as before, then the harness sends Super+L
+instead of Esc, and asserts:
+- **cut before any frame:** after the hold line, the next `DESKTOP spring` line is `DESKTOP spring cut reason=lock`.
+  No `DESKTOP spring frame` line appears between the hold line and `LOCK locked`, nor while locked. Test builds log
+  one `DESKTOP spring frame n= scale=` line per spring frame, which is what makes this checkable;
+- **not delayed:** `LOCK locked` follows the cut within the same loop pass or the next (no spring frame period
+  between them). The lock's own timing checks (the lock scenarios') pass unchanged;
+- **not drawn over:** the lock capture equals the lock scenarios' lock view, byte for byte, outside its own
+  time-dependent text;
+- **after unlock:** the Lens is at its logical state (shown, the cut's target) with no spring; `end_mismatch=0`.
 
-  **Open, to settle at build time:** `desktop_lens_boot`'s image may not build the lock (the lock scenarios run on
-  the login image). If it doesn't, this leg runs on the lock image with the Lens and the feature on, as its own
-  scenario. Its assertions stay the same.
+**Open, to settle at build time:** `desktop_lens_boot`'s image may not build the lock (the lock scenarios run on the
+login image). If it doesn't, this leg runs on the lock image with the Lens and the feature on, as its own scenario.
+Its assertions stay the same.
 
 ## 7. Pitfalls and seams
 
-- **CP-14 (lost wakeup):** the spring's frames depend on the park deadline, exactly as the light's. The same witness
-  applies: the WM measures each park's oversleep against the spring's own next frame. It shares the light's
-  `Animating` input, so the two can't disagree about whether the WM must wake.
+- **CP-14 (lost wakeup):** the spring's frames depend on the park deadline, exactly as the light's (§3.4). The same
+  witness applies: the WM measures each park's oversleep against the spring's own next frame.
 - **Two animations at once:** the light and the bloom both damage the same frame. Their rects are unioned into one
   present per frame, and the light never paints inside glass (the Lens's frame is glass), so their pixels don't
   overlap.
 - **No kernel, no SMP:** WM-only, single-threaded.
-- **Seat J's park rule:** `Animating` replaces I3b-0's light-only reason, with its row in the pinned list reviewed, as
-  `GrantsRequested` was.
+- **Seat J's park rule:** not on main. If it lands first, the spring's deadline becomes one input to it (§3.4).
 - **J.c.:** `BLOOM`'s duration and bounce are provisional until he has seen the bloom move, and so is the interrupted
   close. The PR carries the mid capture and a short frame strip (open, interrupted, closed).
 
