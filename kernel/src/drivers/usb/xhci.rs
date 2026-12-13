@@ -1003,6 +1003,18 @@ impl Bound {
         })
     }
 
+    /// Polls a wait under this bound may take: [`WAIT_BUDGET`], and for a
+    /// recovery wait never more than `halt_logic::WAIT_ITERATION_CAP` (H16:
+    /// the fixed cap that ends a wait whose clocks have both stopped).
+    fn polls(&self) -> u64 {
+        let budget = WAIT_BUDGET.load(Ordering::Acquire);
+        #[cfg(feature = "usb-halt-recovery")]
+        if self.yields {
+            return budget.min(super::halt_logic::WAIT_ITERATION_CAP);
+        }
+        budget
+    }
+
     /// Between two polls: yield to any ready thread (a recovery wait, which
     /// must leave the CPU to governance threads), or spin.
     fn pause(&self) {
@@ -1044,7 +1056,7 @@ fn wait_event_match(matches: impl Fn(&Trb) -> bool, bound: Bound) -> Option<Trb>
         note_operation_no_event_exhaustion();
         return None;
     }
-    let mut budget = WAIT_BUDGET.load(Ordering::Acquire);
+    let mut budget = bound.polls();
     loop {
         if bound.passed() {
             return None;
@@ -1077,6 +1089,28 @@ fn wait_event_match(matches: impl Fn(&Trb) -> bool, bound: Bound) -> Option<Trb>
         }
         bound.pause();
     }
+}
+
+/// B-23 H16 seam: the real waits under a bound whose clocks never reach
+/// their deadline (a tick deadline that never comes and no TSC budget, as if
+/// both clocks had stopped) end at the iteration cap: an event wait that
+/// nothing answers, and command-owner admission while the owner is held.
+/// `cap` lowers the budget for the check, so it runs in moments. Returns
+/// (the wait ended, admission ended).
+#[allow(dead_code)] // gate seam — feature-gated scenario consumer
+#[cfg(all(feature = "neo-test", feature = "usb-halt-recovery"))]
+pub fn debug_frozen_bound_check(cap: u64) -> (bool, bool) {
+    let _budget = WaitBudgetGuard::new(cap);
+    let frozen = Bound {
+        tick: Some(u64::MAX),
+        tsc: None,
+        yields: true,
+    };
+    let wait_ended = wait_event_match(|_| false, frozen).is_none();
+    let held = CMD_OWNER.lock();
+    let admit_ended = admit_command_owner(frozen).is_none();
+    drop(held);
+    (wait_ended, admit_ended)
 }
 
 /// B-23 H15 seam: queue a successful EP0 Transfer Event for `slot`, as if
@@ -1193,7 +1227,7 @@ fn admit_command_owner(
     if bound.tick.is_none() && bound.tsc.is_none() {
         return Some(CMD_OWNER.lock());
     }
-    let mut tries = WAIT_BUDGET.load(Ordering::Acquire);
+    let mut tries = bound.polls();
     loop {
         if bound.passed() {
             return None;

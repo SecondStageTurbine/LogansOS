@@ -1751,6 +1751,22 @@ fn drive_hub(
     Ok(())
 }
 
+/// B-23 H16 seam: `CMD_LOCK` admission under a deadline that never comes in
+/// either clock, while the lock is held, ends at [`WAIT_CAP`] tries.
+#[allow(dead_code)] // gate seam — feature-gated scenario consumer
+#[cfg(all(feature = "neo-test", feature = "usb-halt-recovery"))]
+pub fn debug_frozen_cmd_lock_check() -> bool {
+    let frozen = super::halt_logic::Deadline {
+        end_tick: u64::MAX,
+        start_tsc: 0,
+        tsc_limit: None,
+    };
+    let held = CMD_LOCK.lock();
+    let ended = cmd_lock(Some(&frozen)).is_none();
+    drop(held);
+    ended
+}
+
 // --- B-23: halted-endpoint recovery ------------------------------------------
 
 /// The EHCI half of halted-endpoint recovery

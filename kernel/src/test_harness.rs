@@ -20910,6 +20910,22 @@ fn run_usb_halt_ecm() -> ! {
     #[cfg(feature = "neo-test-usb-halt-ecm-norecord")]
     crate::drivers::usb::halt::SUPPRESS_RECORD.store(true, core::sync::atomic::Ordering::Release);
 
+    // H16: the real xHCI waits end at their cap when neither clock moves.
+    #[cfg(not(feature = "neo-test-usb-halt-ecm-off"))]
+    {
+        let t0 = ticks();
+        let (wait_ended, admit_ended) = crate::drivers::usb::xhci::debug_frozen_bound_check(20_000);
+        serial_println!(
+            "[ kernel ] usb-halt: H16 frozen clocks - wait ended={} admission ended={} in {} ticks",
+            wait_ended,
+            admit_ended,
+            ticks() - t0
+        );
+        if !wait_ended || !admit_ended {
+            fail("reason=halt_h16_wait_did_not_end");
+        }
+    }
+
     // The notification pipe is live: QEMU answers each posted IN at once.
     pump_for(50);
     let before = notifications();
@@ -21113,6 +21129,11 @@ fn run_usb_halt_msc() -> ! {
     let block = DmaBuffer::alloc_in_arena(512).unwrap_or_else(|_| fail("reason=alloc"));
     if device.read_block(0, core::slice::from_ref(&block)).is_err() {
         fail("reason=halt_msc_first_read_failed");
+    }
+    // H16: EHCI's CMD_LOCK admission ends at its cap when neither clock moves.
+    #[cfg(feature = "neo-test-usb-halt-msc")]
+    if !crate::drivers::usb::ehci::debug_frozen_cmd_lock_check() {
+        fail("reason=halt_h16_cmd_lock_did_not_end");
     }
     let before = probe::old_path_counts();
     let result = probe::run();
