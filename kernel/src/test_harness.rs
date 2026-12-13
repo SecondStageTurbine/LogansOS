@@ -1275,6 +1275,12 @@ const SCENARIO: &str = "usb_baremetal_probe";
 const SCENARIO: &str = "usb_ethernet";
 #[cfg(feature = "neo-test-usb-ethernet-baremetal")]
 const SCENARIO: &str = "usb_ethernet_baremetal";
+#[cfg(feature = "neo-test-usb-halt-ecm")]
+const SCENARIO: &str = "usb_halt_ecm";
+#[cfg(feature = "neo-test-usb-halt-ecm-off")]
+const SCENARIO: &str = "usb_halt_ecm_off";
+#[cfg(feature = "neo-test-usb-halt-ecm-norecord")]
+const SCENARIO: &str = "usb_halt_ecm_norecord";
 #[cfg(feature = "neo-test-mt7601u-scan-baremetal")]
 const SCENARIO: &str = "mt7601u_scan_baremetal";
 #[cfg(feature = "neo-test-mt7601u-assoc-baremetal")]
@@ -2005,6 +2011,9 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-baremetal-probe",
     feature = "neo-test-usb-ethernet",
     feature = "neo-test-usb-ethernet-baremetal",
+    feature = "neo-test-usb-halt-ecm",
+    feature = "neo-test-usb-halt-ecm-off",
+    feature = "neo-test-usb-halt-ecm-norecord",
     feature = "neo-test-mt7601u-scan-baremetal",
     feature = "neo-test-mt7601u-assoc-baremetal",
     feature = "neo-test-mt7601u-wlan0-dora",
@@ -2390,6 +2399,9 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-usb-baremetal-probe",
         feature = "neo-test-usb-ethernet",
         feature = "neo-test-usb-ethernet-baremetal",
+        feature = "neo-test-usb-halt-ecm",
+        feature = "neo-test-usb-halt-ecm-off",
+        feature = "neo-test-usb-halt-ecm-norecord",
         feature = "neo-test-mt7601u-scan-baremetal",
         feature = "neo-test-mt7601u-assoc-baremetal",
         feature = "neo-test-mt7601u-wlan0-dora",
@@ -6193,6 +6205,13 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-ethernet-baremetal")]
     run_usb_ethernet_baremetal();
+
+    #[cfg(any(
+        feature = "neo-test-usb-halt-ecm",
+        feature = "neo-test-usb-halt-ecm-off",
+        feature = "neo-test-usb-halt-ecm-norecord"
+    ))]
+    run_usb_halt_ecm();
 
     #[cfg(feature = "neo-test-mt7601u-scan-baremetal")]
     run_mt7601u_scan_baremetal();
@@ -20517,7 +20536,10 @@ fn run_dhcp_rx_real_lease() -> ! {
 /// OFFER-refused are distinct verdicts in the stats line.
 #[cfg(any(
     feature = "neo-test-usb-ethernet",
-    feature = "neo-test-usb-ethernet-baremetal"
+    feature = "neo-test-usb-ethernet-baremetal",
+    feature = "neo-test-usb-halt-ecm",
+    feature = "neo-test-usb-halt-ecm-off",
+    feature = "neo-test-usb-halt-ecm-norecord"
 ))]
 mod usb_eth {
     use alloc::sync::Arc;
@@ -20832,6 +20854,234 @@ fn run_usb_ethernet() -> ! {
     pass(
         "usb_ethernet=ok claim=cdc-ecm dora=real_over_wire lease=10.0.2.15 dns_roundtrip=ok kill_switch=build_a_equiv rx_flood=bounded_counted post_flood=alive fence_refusals=0 i14=held opens=adr-047",
     );
+}
+
+/// B-23 QEMU A (`docs/THINK-2026-12-13-usb-halt-recovery.md` §4): a real
+/// STALL on a live interrupt pipe. QEMU's `usb-net` stalls a notification IN
+/// shorter than 8 bytes and its xHCI halts the endpoint context, so one
+/// 4-byte transfer posted on the ECM notification pipe halts it for real.
+///
+/// - `usb_halt_ecm` (recovery on): the halt is recorded, `usb-service`
+///   recovers the same slot and endpoint, and notifications flow on the pipe
+///   again. Injected twice: with the ring partly full, and again after it has
+///   wrapped (the zeroed ring and the epoch, H12), the second time while a
+///   keyboard is hot-added, so recovery's commands and EP0 transfers run
+///   beside an enumeration (H7, H13). Then a real DHCP lease on the bulk
+///   pipes.
+/// - `usb_halt_ecm_off` (feature off): the same injection leaves the pipe
+///   stopped (no notification within a bounded wait) and DHCP still leases.
+/// - `usb_halt_ecm_norecord` (recovery on, the record step suppressed, H9):
+///   the service runs but the pipe stays stopped: the tick alone recovers
+///   nothing.
+#[cfg(any(
+    feature = "neo-test-usb-halt-ecm",
+    feature = "neo-test-usb-halt-ecm-off",
+    feature = "neo-test-usb-halt-ecm-norecord"
+))]
+fn run_usb_halt_ecm() -> ! {
+    use crate::drivers::dma_arena;
+    use crate::drivers::usb::cdc_ecm;
+
+    let Some(device) = cdc_ecm::debug_primary_device() else {
+        fail("reason=halt_ecm_not_bound");
+    };
+    let ticks = || crate::arch::x86_64::timer::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    let notifications = || cdc_ecm::debug_counters().3;
+    // Service the device and yield for `n` ticks.
+    let pump_for = |n: u64| {
+        let end = ticks() + n;
+        while ticks() < end {
+            device.service();
+            while let Some(frame) = device.rx_take() {
+                device.rx_recycle(frame);
+            }
+            crate::sched::yield_now();
+        }
+    };
+    #[cfg(feature = "neo-test-usb-halt-ecm-norecord")]
+    crate::drivers::usb::halt::SUPPRESS_RECORD.store(true, core::sync::atomic::Ordering::Release);
+
+    // The notification pipe is live: QEMU answers each posted IN at once.
+    pump_for(50);
+    let before = notifications();
+    if before < 8 {
+        fail("reason=halt_ecm_notifications_not_flowing");
+    }
+
+    // Injection 1: the ring partly full.
+    let Some((slot, ep)) = cdc_ecm::debug_inject_short_notification() else {
+        fail("reason=halt_ecm_inject_failed");
+    };
+    serial_println!(
+        "[ kernel ] usb-halt: injected a 4-byte notification IN on slot={} ep={:#04x}",
+        slot,
+        ep
+    );
+    crate::log::flush();
+
+    #[cfg(feature = "neo-test-usb-halt-ecm")]
+    {
+        use crate::drivers::usb::halt;
+        let wait_recovered = |n: u64| {
+            let end = ticks() + 300;
+            while ticks() < end {
+                device.service();
+                while let Some(frame) = device.rx_take() {
+                    device.rx_recycle(frame);
+                }
+                if halt::counters()[2] >= n {
+                    return true;
+                }
+                crate::sched::yield_now();
+            }
+            false
+        };
+        if !wait_recovered(1) {
+            halt::log_summary();
+            fail("reason=halt_ecm_not_recovered_1");
+        }
+        let after1 = notifications();
+        pump_for(50);
+        if notifications() <= after1 {
+            fail("reason=halt_ecm_no_notification_after_recovery_1");
+        }
+        // H15: another device's EP0 status event, still unclaimed, must not
+        // be taken by this device's control wait; it ages out only when its
+        // slot's generation changes.
+        const FOREIGN: u8 = 200;
+        crate::drivers::usb::xhci::debug_push_foreign_ep0_event(FOREIGN);
+        if let Err(reason) = cdc_ecm::debug_get_status() {
+            serial_println!("[ kernel ] usb-halt: GET_STATUS failed: {}", reason);
+            fail("reason=halt_ecm_h15_own_transfer_failed");
+        }
+        if crate::drivers::usb::xhci::debug_pending_ep0_events(FOREIGN) != 1 {
+            fail("reason=halt_ecm_h15_foreign_event_consumed");
+        }
+        crate::drivers::usb::xhci::retire_slot(FOREIGN);
+        if crate::drivers::usb::xhci::debug_pending_ep0_events(FOREIGN) != 0 {
+            fail("reason=halt_ecm_h15_foreign_event_not_aged_out");
+        }
+        serial_println!(
+            "[ kernel ] usb-halt: H15 - own EP0 status taken, a foreign slot's left pending until it retired"
+        );
+        // Let the ring wrap (64 TRBs) before the second injection.
+        let wrap_from = notifications();
+        let end = ticks() + 1000;
+        while notifications() < wrap_from + 80 {
+            if ticks() > end {
+                fail("reason=halt_ecm_ring_did_not_wrap");
+            }
+            pump_for(5);
+        }
+        // Injection 2, with a keyboard hot-added at the same time (the
+        // script answers this line).
+        serial_println!("[ kernel ] usb-halt=hotplug-now");
+        crate::log::flush();
+        pump_for(20);
+        if cdc_ecm::debug_inject_short_notification().is_none() {
+            fail("reason=halt_ecm_inject_failed_2");
+        }
+        if !wait_recovered(2) {
+            halt::log_summary();
+            fail("reason=halt_ecm_not_recovered_2");
+        }
+        let after2 = notifications();
+        pump_for(50);
+        if notifications() <= after2 {
+            fail("reason=halt_ecm_no_notification_after_recovery_2");
+        }
+        // The keyboard enumerated beside the recoveries.
+        let end = ticks() + 500;
+        while !crate::drivers::usb::xhci::keyboard_bound() {
+            if ticks() > end {
+                fail("reason=halt_ecm_hotplug_keyboard_not_bound");
+            }
+            pump_for(5);
+        }
+        let [
+            halts,
+            attempts,
+            recovered,
+            gave_up,
+            gone,
+            _unclassified,
+            _tx,
+            _clear_stalled,
+        ] = halt::counters();
+        if halts != 2 || recovered != 2 || gave_up != 0 || gone != 0 || attempts != 2 {
+            halt::log_summary();
+            fail("reason=halt_ecm_counters");
+        }
+        halt::log_summary();
+    }
+
+    #[cfg(not(feature = "neo-test-usb-halt-ecm"))]
+    {
+        // The STALL halts the endpoint (its context reads Halted, 2), then
+        // nothing more completes on it for a bounded wait.
+        let end = ticks() + 300;
+        while cdc_ecm::debug_int_ep_state() != Some(2) {
+            if ticks() > end {
+                fail("reason=halt_ecm_stall_not_seen");
+            }
+            pump_for(1);
+        }
+        pump_for(20);
+        let stopped_at = notifications();
+        pump_for(200);
+        if notifications() != stopped_at {
+            fail("reason=halt_ecm_control_pipe_recovered");
+        }
+        #[cfg(feature = "neo-test-usb-halt-ecm-norecord")]
+        {
+            let c = crate::drivers::usb::halt::counters();
+            if c[0] != 0 || c[1] != 0 || c[2] != 0 {
+                crate::drivers::usb::halt::log_summary();
+                fail("reason=halt_ecm_norecord_attempted");
+            }
+        }
+        if cdc_ecm::debug_int_ep_state() != Some(2) {
+            fail("reason=halt_ecm_control_endpoint_not_halted");
+        }
+        serial_println!(
+            "[ kernel ] usb-halt: control - pipe stays stopped (endpoint Halted, notifications={} over 2 s)",
+            stopped_at
+        );
+    }
+
+    // The bulk pipes: a real DHCP lease from slirp.
+    let mut stats = usb_eth::PumpStats::default();
+    let _xid = crate::net::dhcpv4::start_discover();
+    let end = ticks() + 2000;
+    loop {
+        let _ = usb_eth::pump_once(&device, 40000, &mut stats);
+        if crate::net::dhcpv4::snapshot().state == crate::net::dhcpv4::DhcpState::Bound {
+            break;
+        }
+        if ticks() > end {
+            stats.log("dhcp-timeout");
+            fail("reason=halt_ecm_dhcp_no_lease");
+        }
+        crate::sched::yield_now();
+    }
+    if dma_arena::fence_refusals() != 0 {
+        fail("reason=halt_ecm_unfenced_dma");
+    }
+    let (_, _, _, n, ep_errors) = cdc_ecm::debug_counters();
+    serial_println!(
+        "[ kernel ] usb-halt: done notifications={} ep_errors={} lease=10.0.2.15",
+        n,
+        ep_errors
+    );
+    crate::log::flush();
+    #[cfg(feature = "neo-test-usb-halt-ecm")]
+    pass(
+        "usb_halt_ecm=ok recovered=2 ring=partly_full,wrapped hotplug_beside=ok h15=identity_routed dhcp=leased",
+    );
+    #[cfg(feature = "neo-test-usb-halt-ecm-off")]
+    pass("usb_halt_ecm_off=ok pipe=stays_stopped dhcp=leased");
+    #[cfg(feature = "neo-test-usb-halt-ecm-norecord")]
+    pass("usb_halt_ecm_norecord=ok pipe=stays_stopped attempts=0 dhcp=leased");
 }
 
 /// Phase 7.5 BUILD-B Stage B: the blind bare-metal USB-Ethernet gate — a

@@ -3703,6 +3703,8 @@ fn scenario_timeout(name: &str) -> Duration {
         // BUILD-B: real DORA + DNS round-trips against slirp under TCG.
         "usb_ethernet" => Duration::from_secs(420),
         "usb_ethernet_baremetal" => Duration::from_secs(420),
+        // B-23: two recoveries and a real DORA against slirp under TCG.
+        "usb_halt_ecm" | "usb_halt_ecm_off" | "usb_halt_ecm_norecord" => Duration::from_secs(420),
         // CB-1b ISC-3: real DORA over the wire against slirp (virtio) under TCG.
         "dhcp_rx_real_lease" => Duration::from_secs(420),
         // BUILD-W1: the scan dwells on each of the 14 2.4 GHz channels.
@@ -7586,6 +7588,32 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         name: "usb_ethernet_baremetal",
         feature: "neo-test-usb-ethernet-baremetal",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // B-23 QEMU A (docs/THINK-2026-12-13-usb-halt-recovery.md §4): a real
+    // STALL on the CDC-ECM notification pipe, recovered (twice: ring partly
+    // full, ring wrapped, the second beside a hot-added keyboard); then DHCP.
+    TestScenario {
+        name: "usb_halt_ecm",
+        feature: "neo-test-usb-halt-ecm",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Its controls: recovery off (the pipe stays stopped), and recovery on
+    // with the record step suppressed (H9: the tick alone recovers nothing).
+    TestScenario {
+        name: "usb_halt_ecm_off",
+        feature: "neo-test-usb-halt-ecm-off",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "usb_halt_ecm_norecord",
+        feature: "neo-test-usb-halt-ecm-norecord",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -18854,6 +18882,15 @@ fn run_qemu_test_invocation(
             .arg("usb-net,netdev=usbnet0,bus=xhci0.0");
     }
 
+    if scenario.name.starts_with("usb_halt_ecm") {
+        // B-23 QEMU A: the usb-net on root port 1 (port 2 is left for the
+        // keyboard the script hot-adds in `usb_halt_ecm`).
+        qemu.arg("-device").arg("qemu-xhci,id=xhci0");
+        qemu.args(["-netdev", "user,id=usbnet0"]);
+        qemu.arg("-device")
+            .arg("usb-net,netdev=usbnet0,bus=xhci0.0,port=1");
+    }
+
     if scenario.name == "dhcp_rx_real_lease" {
         // CB-1b ISC-3: a virtio-net on slirp's user netdev — slirp's real DHCP
         // server (10.0.2.2, lease 10.0.2.15) answers the kernel's REAL DORA over
@@ -19345,6 +19382,12 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
         "neo_shell_builtins" => Some(ScenarioScript {
             steps: NEO_SHELL_BUILTINS_SERIAL_STEPS,
             transport: ScriptTransport::Serial,
+            screenshot_rel: None,
+            screenshot_after_command: None,
+        }),
+        "usb_halt_ecm" => Some(ScenarioScript {
+            steps: USB_HALT_ECM_HMP_STEPS,
+            transport: ScriptTransport::HmpKeyboard,
             screenshot_rel: None,
             screenshot_after_command: None,
         }),
@@ -19858,6 +19901,12 @@ const USB_PERSIST_UNPLUG_HMP_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
 }];
 
 /// usb_storage_unplug (#30): plug the stick, then pull it once a reader runs.
+/// usb_halt_ecm (B-23): hot-add a keyboard while the second recovery runs.
+const USB_HALT_ECM_HMP_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
+    prompt: b"usb-halt=hotplug-now",
+    command: &[HMP_HOTPLUG_ADD_KBD],
+}];
+
 const USB_STORAGE_UNPLUG_HMP_STEPS: &[SerialScriptStep] = &[
     SerialScriptStep {
         prompt: b"msc-unplug=ready-for-plug",
