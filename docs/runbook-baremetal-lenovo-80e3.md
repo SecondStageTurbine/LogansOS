@@ -197,7 +197,8 @@ for anything to be plugged in or pressed, so a run where nobody touches the lapt
 | 2 | `i2c-hid: holding this screen 30 s for a photo (press Shift to continue)` | From the top: the `usb-summary:` block, `rtl8125: pci 10ec:8125 absent` (expected: this laptop has no RTL8125), the `net-summary:` lines, then the `i2c-hid:` lines | **Yes: the network photo.** Take it in the first few seconds, before the countdown lines push the top up. Then press Shift |
 
 Hold 1 is skipped when a USB keyboard or mouse is bound. An input check (6 s) runs instead: press a key and move the
-mouse when it says `INPUT CHECK`.
+mouse when it says `INPUT CHECK`. If the USB device sends nothing, the screen is held up to 30 s; USB input or a
+key on the built-in keyboard ends that hold too. Every hold ends at its deadline when nothing is pressed.
 
 **`i2c-hid: TOUCHPAD NOT WORKING … touchpad not present` is expected on this laptop.** Its touchpad is on the PS/2
 port (`i8042: aux …`), not I2C, and that check is the Zenbook's. The hold is useful here only because it keeps the
@@ -207,14 +208,26 @@ network lines on screen.
 
 | First line, `net-summary: eth0 status=` | Meaning | Next line(s) |
 |---|---|---|
-| `lease` | The adapter bound and DHCP gave an address | `net-summary: adapter host=… port=… vid=… pid=… claimed=cdc-ecm` |
-| `no-lease` | Bound, link up, but no address: `offers=0` means no reply at all; `offers` above `acks` means the server stopped answering | the `adapter` line |
-| `no-link` | Bound, but the adapter reports no cable link | the `adapter` line |
-| `no-device` | No adapter bound | Every USB device seen, `net-summary: usb i/n host=… vid=… pid=… class=… claimed=<driver>\|none` (eight at most, then a count), or `no usb devices enumerated` |
-| `not-run` | The bring-up didn't run | — |
+| `lease` | The adapter bound and DHCP reached a lease within the attempts | `net-summary: adapter host=… port=… vid=… pid=… claimed=cdc-ecm` |
+| `no-lease` | The adapter bound and DHCP was tried, but no lease was taken within the attempts. DHCP is tried unless the adapter reported its link down **and** sent no frame while the link settled, so this does not show the link was up: an adapter that reported link down but had already delivered a frame ends here too. The counters show how far DHCP got (below); they don't say why no lease was taken | the `adapter` line |
+| `no-link` | The adapter bound, reported its link down while the link settled, and delivered no frame. DHCP was not tried (`dhcp_attempts=0/4`) | the `adapter` line |
+| `no-device` | No device was bound by the network driver (`cdc-ecm`): nothing enumerated, or what did enumerate was claimed by another driver or by none | Every USB device seen, `net-summary: usb i/n host=… vid=… pid=… class=… claimed=<driver>\|none` (eight at most, then a count), or `no usb devices enumerated` |
+| `not-run` | No outcome was recorded: the bring-up didn't run in this image | — |
 
-The counters after it (`dhcp_attempts=`, `rx_frames=`, `offers=`, `acks=`, `tx_complete=`, `fence_refusals=`) are
-the evidence for the next build. No line shows a MAC address, an IP address or a serial number. The `vid`/`pid`
+The adapter line is kept apart from the eight-device list, so it is printed however many devices enumerated
+before the adapter.
+
+The counters after it are the evidence for the next build:
+- `dhcp_attempts=N/4`: DHCP discovers sent, out of 4;
+- `rx_frames=`: frames received from the adapter, of any kind;
+- `offers=` and `acks=`: DHCP offers and acks among them. `offers=0` means none arrived, `offers` above `acks`
+  means an offer arrived without a matching ack, whatever the cause;
+- `tx_complete=`: frames the adapter confirmed it sent;
+- `fence_refusals=`: DMA addresses the fence refused, which must be 0.
+
+The lines carry only these fields: decimal counts, the 4-digit `vid`/`pid`, the 2-digit `class`, the bus position,
+and words from fixed lists. A host test (`tools/boot-eth0-logic-tests`) holds every line to those shapes, and checks
+that no MAC address (in any common form), IPv4 or IPv6 address, or free text such as a serial string can appear. The `vid`/`pid`
 pair names the adapter model, so it can be checked against the network THINK
 (`docs/THINK-2026-12-13-lenovo-80e3-network.md`).
 

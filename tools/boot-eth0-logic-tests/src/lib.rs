@@ -64,9 +64,17 @@ mod tests {
 
     // --- The evidence summary (C1) -------------------------------------
 
-    fn lines(ev: &Evidence, kept: &[SeenDevice], total: usize) -> Vec<String> {
+    fn log(devices: &[SeenDevice]) -> SeenLog {
+        let mut seen = SeenLog::new();
+        for d in devices {
+            seen.note(*d);
+        }
+        seen
+    }
+
+    fn lines(ev: &Evidence, devices: &[SeenDevice]) -> Vec<String> {
         let mut out = Vec::new();
-        summary(ev, kept, total, |l| out.push(l.to_string()));
+        summary(ev, &log(devices), |l| out.push(l.to_string()));
         out
     }
 
@@ -105,7 +113,7 @@ mod tests {
         let stick = dev(0x0781, 0x5567, 0x00, Some("usb-storage"));
         let adapter = dev(0x0b95, 0x1790, 0xff, Some(CDC_ECM_DRIVER));
         assert_eq!(
-            lines(&e, &[stick, adapter], 2),
+            lines(&e, &[stick, adapter]),
             vec![
                 "net-summary: eth0 status=lease dhcp_attempts=1/4 rx_frames=12 offers=1 acks=1 tx_complete=4 fence_refusals=0",
                 "net-summary: adapter host=xhci port=1 route=0x1 speed=high vid=0b95 pid=1790 class=ff claimed=cdc-ecm",
@@ -122,7 +130,6 @@ mod tests {
             let l = lines(
                 &ev(status),
                 &[dev(0x0b95, 0x1790, 0xff, Some(CDC_ECM_DRIVER))],
-                1,
             );
             assert_eq!(l.len(), 2);
             assert!(
@@ -144,7 +151,6 @@ mod tests {
                 dev(0x0781, 0x5567, 0x00, Some("usb-storage")),
                 dev(0x0b95, 0x1790, 0xff, None),
             ],
-            2,
         );
         assert_eq!(
             l,
@@ -158,7 +164,7 @@ mod tests {
 
     #[test]
     fn no_device_and_nothing_enumerated_says_so() {
-        let l = lines(&ev(BootEth0Status::NoDevice), &[], 0);
+        let l = lines(&ev(BootEth0Status::NoDevice), &[]);
         assert_eq!(
             l[1],
             "net-summary: no usb devices enumerated (hubs are not listed)"
@@ -168,10 +174,8 @@ mod tests {
 
     #[test]
     fn the_device_list_is_capped() {
-        let kept: Vec<SeenDevice> = (0..SEEN_SHOWN as u16)
-            .map(|i| dev(0x1000 + i, 1, 0, None))
-            .collect();
-        let l = lines(&ev(BootEth0Status::NoDevice), &kept, 11);
+        let all: Vec<SeenDevice> = (0..11u16).map(|i| dev(0x1000 + i, 1, 0, None)).collect();
+        let l = lines(&ev(BootEth0Status::NoDevice), &all);
         assert_eq!(l.len(), 1 + SEEN_SHOWN + 1);
         assert!(l[1].starts_with("net-summary: usb 1/11 "), "{}", l[1]);
         assert!(
@@ -187,21 +191,216 @@ mod tests {
     }
 
     #[test]
-    fn nothing_identifies_the_machine_or_network() {
-        // The lines carry no MAC address and no IPv4 address: no ':'-separated
-        // hex pairs and no dotted quads.
-        let mut e = ev(BootEth0Status::Lease);
-        e.offers = 1;
-        e.acks = 1;
-        for line in lines(&e, &[dev(0x0b95, 0x1790, 0xff, Some(CDC_ECM_DRIVER))], 1) {
-            let after_prefix = line.trim_start_matches("net-summary:");
-            assert!(!after_prefix.contains(':'), "{line}");
-            assert!(
-                !line
-                    .split(|c: char| !(c.is_ascii_digit() || c == '.'))
-                    .any(|w| w.matches('.').count() == 3),
-                "{line}"
-            );
+    fn an_adapter_past_the_cap_is_still_printed() {
+        // Relay 895 (2): eight other devices, then the adapter ninth.
+        let mut all: Vec<SeenDevice> = (0..8u16).map(|i| dev(0x1000 + i, 1, 0, None)).collect();
+        all.push(dev(0x0b95, 0x1790, 0xff, Some(CDC_ECM_DRIVER)));
+        all.push(dev(0x2000, 2, 0, None));
+        let seen = log(&all);
+        assert_eq!(seen.total(), 10);
+        assert_eq!(seen.kept().count(), SEEN_SHOWN);
+        assert_eq!(seen.adapter().map(|d| d.vid), Some(0x0b95));
+        let l = lines(&ev(BootEth0Status::NoLease), &all);
+        assert_eq!(l.len(), 2);
+        assert_eq!(
+            l[1],
+            "net-summary: adapter host=xhci port=1 route=0x1 speed=high vid=0b95 pid=1790 class=ff claimed=cdc-ecm"
+        );
+    }
+
+    #[test]
+    fn the_first_adapter_is_the_one_kept() {
+        let first = dev(0x0b95, 0x1790, 0xff, Some(CDC_ECM_DRIVER));
+        let second = dev(0x0525, 0xa4a2, 0x02, Some(CDC_ECM_DRIVER));
+        assert_eq!(log(&[first, second]).adapter(), Some(&first));
+    }
+
+    // --- Privacy: every line held to its fields' shapes (relay 895 (3)) --
+
+    fn is_dec(v: &str) -> bool {
+        !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit())
+    }
+
+    fn is_hex(v: &str, len: usize) -> bool {
+        v.len() == len && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+
+    fn is_ratio(v: &str) -> bool {
+        v.split_once('/')
+            .is_some_and(|(a, b)| is_dec(a) && is_dec(b))
+    }
+
+    /// One `key=value` token: the key is one the summary prints, and the
+    /// value has that key's shape.
+    fn field_ok(key: &str, value: &str) -> bool {
+        match key {
+            "status" => ["lease", "no-lease", "no-link", "no-device", "not-run"].contains(&value),
+            "dhcp_attempts" => is_ratio(value),
+            "rx_frames" | "offers" | "acks" | "tx_complete" | "fence_refusals" => is_dec(value),
+            "host" => ["xhci", "ehci"].contains(&value),
+            "port" => is_dec(value) && value.parse::<u16>().is_ok_and(|p| p <= 255),
+            "route" => value
+                .strip_prefix("0x")
+                .is_some_and(|h| (1..=5).contains(&h.len()) && is_hex(h, h.len())),
+            "speed" => ["low", "full", "high", "super", "unknown"].contains(&value),
+            "vid" | "pid" => is_hex(value, 4),
+            "class" => is_hex(value, 2),
+            "claimed" => [
+                "none",
+                "cdc-ecm",
+                "usb-storage",
+                "hid-mouse",
+                "hid-keyboard",
+                "mt7601u",
+            ]
+            .contains(&value),
+            _ => false,
         }
+    }
+
+    /// The words a line may carry outside `key=value`.
+    fn word_ok(word: &str) -> bool {
+        [
+            "eth0",
+            "adapter",
+            "usb",
+            "no",
+            "devices",
+            "enumerated",
+            "(hubs",
+            "are",
+            "not",
+            "listed)",
+            "...",
+            "more",
+            "shown",
+        ]
+        .contains(&word)
+            || is_ratio(word)
+            || is_dec(word)
+    }
+
+    /// A MAC address in any common form: six hex pairs split by ':', '-' or
+    /// '.', three 4-digit groups split by '.', or 12 hex digits in a row (with
+    /// a letter among them; an all-digit run is a count, and the field check
+    /// already holds counts to decimal).
+    fn looks_like_mac(text: &str) -> bool {
+        let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let words: Vec<&str> = text
+            .split(|c: char| c.is_whitespace() || c == '=')
+            .collect();
+        words.iter().any(|w| {
+            [':', '-', '.'].iter().any(|&sep| {
+                let parts: Vec<&str> = w.split(sep).collect();
+                (parts.len() == 6 && parts.iter().all(|p| hex(p, 2)))
+                    || (sep == '.' && parts.len() == 3 && parts.iter().all(|p| hex(p, 4)))
+            })
+        }) || text
+            .split(|c: char| !c.is_ascii_hexdigit())
+            // A run of digits alone is a decimal count (the counters reach
+            // 20 digits); one with a hex letter is not.
+            .any(|run| run.len() >= 12 && run.bytes().any(|b| b.is_ascii_alphabetic()))
+    }
+
+    fn looks_like_ip(text: &str) -> bool {
+        // IPv4: a dotted quad. IPv6: any ':' (every form has one).
+        text.contains(':')
+            || text
+                .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+                .any(|w| w.split('.').count() == 4 && w.split('.').all(|p| !p.is_empty()))
+    }
+
+    /// The check, on one line.
+    fn line_is_private(line: &str) -> Result<(), String> {
+        let body = line
+            .strip_prefix("net-summary: ")
+            .ok_or_else(|| format!("no prefix: {line}"))?;
+        for token in body.split(' ') {
+            let ok = match token.split_once('=') {
+                Some((k, v)) => field_ok(k, v),
+                None => word_ok(token),
+            };
+            if !ok {
+                return Err(format!("token {token:?} is not a summary field: {line}"));
+            }
+        }
+        if looks_like_mac(body) || looks_like_ip(body) {
+            return Err(format!("address-shaped text: {line}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_privacy_check_catches_what_it_claims_to() {
+        // Each line here is what a leak would look like; each must fail.
+        for bad in [
+            "net-summary: adapter mac=02:00:00:aa:bb:cc",
+            "net-summary: adapter 02-00-00-aa-bb-cc",
+            "net-summary: adapter 0200.00aa.bbcc",
+            "net-summary: adapter 020000aabbcc",
+            "net-summary: eth0 ip=192.168.1.20",
+            "net-summary: eth0 192.168.1.20",
+            "net-summary: eth0 fe80::1",
+            "net-summary: eth0 router=10.0.0.1",
+            "net-summary: adapter serial=SERIAL-SENTINEL-123",
+            "net-summary: adapter SERIAL-SENTINEL-123",
+            "net-summary: adapter claimed=SERIAL-SENTINEL-123",
+            "net-summary: adapter vid=0b95aabbccdd",
+            "net-summary: adapter route=0x1234567",
+        ] {
+            assert!(line_is_private(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn nothing_identifies_the_machine_or_network() {
+        // Every line of every outcome, with the counters and ids at their
+        // extremes, holds only the summary's fields in their shapes.
+        let extremes = Evidence {
+            status: BootEth0Status::Lease,
+            attempts: u32::MAX,
+            attempts_max: u32::MAX,
+            rx_frames: u64::MAX,
+            offers: u64::MAX,
+            acks: u64::MAX,
+            tx_complete: u64::MAX,
+            fence_refusals: u64::MAX,
+        };
+        let mut wide = dev(0xffff, 0xffff, 0xff, Some(CDC_ECM_DRIVER));
+        wide.port = u8::MAX;
+        wide.route = u32::MAX;
+        wide.host = UsbHost::Ehci;
+        let others: Vec<SeenDevice> = (0..11u16)
+            .map(|i| {
+                let mut d = dev(0xfff0 + i, 0xabcd, 0xfe, None);
+                d.speed = ["low", "full", "high", "super", "unknown"][usize::from(i) % 5];
+                d.claimed_by = [
+                    None,
+                    Some("usb-storage"),
+                    Some("hid-mouse"),
+                    Some("hid-keyboard"),
+                    Some("mt7601u"),
+                ][usize::from(i) % 5];
+                d
+            })
+            .collect();
+        let statuses = [
+            BootEth0Status::NotStarted,
+            BootEth0Status::NoDevice,
+            BootEth0Status::NoLink,
+            BootEth0Status::NoLease,
+            BootEth0Status::Lease,
+        ];
+        let mut checked = 0;
+        for status in statuses {
+            let e = Evidence { status, ..extremes };
+            for devices in [&[wide][..], &others[..], &[][..]] {
+                for line in lines(&e, devices) {
+                    line_is_private(&line).unwrap();
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 5 * (2 + 10 + 2), "{checked}");
     }
 }

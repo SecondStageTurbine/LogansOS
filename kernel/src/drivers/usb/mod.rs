@@ -227,38 +227,34 @@ static DEVICES: SwitchMutex<Vec<Arc<UsbDevice>>> =
 static CLAIMS: spin::Mutex<Vec<(u8, &'static str)>> = spin::Mutex::new(Vec::new());
 
 /// OT-123 C1: every USB device enumerated, as the eth0 evidence summary
-/// prints it: the first [`boot_eth0_logic::SEEN_SHOWN`] kept, all counted.
-/// Model ids and bus position only (no serial-number string).
+/// prints it: the first [`boot_eth0_logic::SEEN_SHOWN`] kept, all counted,
+/// and the adapter kept on its own. Model ids and bus position only (no
+/// serial-number string).
 #[cfg(feature = "boot-eth0")]
-static SEEN: spin::Mutex<(Vec<boot_eth0_logic::SeenDevice>, usize)> =
-    spin::Mutex::new((Vec::new(), 0));
+static SEEN: spin::Mutex<boot_eth0_logic::SeenLog> =
+    spin::Mutex::new(boot_eth0_logic::SeenLog::new());
 
 #[cfg(feature = "boot-eth0")]
 fn note_seen(device: &UsbDevice, host: boot_eth0_logic::UsbHost, claimed_by: Option<&'static str>) {
-    let mut seen = SEEN.lock();
-    seen.1 += 1;
-    if seen.0.len() < boot_eth0_logic::SEEN_SHOWN {
-        seen.0.push(boot_eth0_logic::SeenDevice {
-            host,
-            port: device.port,
-            #[cfg(feature = "usb-hotplug")]
-            route: device.route,
-            #[cfg(not(feature = "usb-hotplug"))]
-            route: 0,
-            speed: device.speed.name(),
-            vid: device.vendor_id,
-            pid: device.product_id,
-            class: device.class,
-            claimed_by,
-        });
-    }
+    SEEN.lock().note(boot_eth0_logic::SeenDevice {
+        host,
+        port: device.port,
+        #[cfg(feature = "usb-hotplug")]
+        route: device.route,
+        #[cfg(not(feature = "usb-hotplug"))]
+        route: 0,
+        speed: device.speed.name(),
+        vid: device.vendor_id,
+        pid: device.product_id,
+        class: device.class,
+        claimed_by,
+    });
 }
 
-/// The devices kept for the evidence summary, and how many were seen.
+/// The devices seen, for the evidence summary (a copy; the lock is released).
 #[cfg(feature = "boot-eth0")]
-pub(crate) fn seen_devices() -> (Vec<boot_eth0_logic::SeenDevice>, usize) {
-    let seen = SEEN.lock();
-    (seen.0.clone(), seen.1)
+pub(crate) fn seen_devices() -> boot_eth0_logic::SeenLog {
+    *SEEN.lock()
 }
 
 /// (slot, driver name) for every claimed device.
@@ -599,16 +595,23 @@ fn input_check(check_ticks: u64, hold_ticks: u64) {
             hold_ticks / 100
         );
         crate::log::flush();
+        // A PS/2 key (the built-in keyboard on the Lenovo 80E3) ends it too
+        // (relay 895 (8)); with no input it ends at the deadline.
+        let keys_before = ps2_key_bytes();
         if wait_ticks_until(hold_ticks, || {
             pump_input_for_check();
-            all_reported()
+            all_reported() || ps2_key_bytes() != keys_before
         }) {
             let (keyboard, mouse) = xhci::report_counts();
-            crate::serial_println!(
-                "usb-summary: input arrived during the hold: keyboard reports={} mouse reports={}",
-                keyboard,
-                mouse
-            );
+            if all_reported() {
+                crate::serial_println!(
+                    "usb-summary: input arrived during the hold: keyboard reports={} mouse reports={}",
+                    keyboard,
+                    mouse
+                );
+            } else {
+                crate::serial_println!("usb-summary: hold ended by a key press");
+            }
             crate::log::flush();
         }
     }

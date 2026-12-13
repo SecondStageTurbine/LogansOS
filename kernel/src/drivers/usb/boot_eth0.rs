@@ -250,8 +250,8 @@ fn record(status: BootEth0Status, attempts: u32, stats: &PumpStats) {
 #[cfg(feature = "fb-progress-console")]
 pub fn evidence_summary() {
     let evidence = *EVIDENCE.lock();
-    let (kept, total) = super::seen_devices();
-    boot_eth0_logic::summary(&evidence, &kept, total, |line| {
+    let seen = super::seen_devices();
+    boot_eth0_logic::summary(&evidence, &seen, |line| {
         crate::serial_println!("{}", line);
     });
     crate::log::flush();
