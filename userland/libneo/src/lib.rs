@@ -738,6 +738,70 @@ pub struct NetDialCap(pub Handle);
 /// Explicit negative-control sentinel. It can never name an installed handle.
 pub const NO_NET_DIAL_CAP: NetDialCap = NetDialCap(Handle(u32::MAX));
 
+/// Close a dial capability (`SYS_CLOSE`). Only a kernel that accepts a dial
+/// capability there closes it; the declaration lets the host check
+/// (`cargo xtask syscall-closure`) see that for every scenario whose program
+/// reaches this call. A free function with its own name, not a `close`
+/// method: the check finds calls by name.
+#[inline]
+pub fn sys_close_net_dial(cap: NetDialCap) -> i64 {
+    crate::kernel_accepts!(SYS_CLOSE, NetDial);
+    // SAFETY: SYS_CLOSE takes a handle index; the kernel validates it.
+    unsafe { raw3(SYS_CLOSE, cap.0.0 as u64, 0, 0) }
+}
+
+/// The kinds of handle the kernel's table holds (`Handle` in
+/// `kernel/src/sched/process.rs`), by name. Used only to say, in a program,
+/// which kind a syscall is given: see [`kernel_accepts!`]. The host check
+/// holds this list to the kernel's.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum KernelHandleKind {
+    Channel,
+    Process,
+    File,
+    Socket,
+    TcpSocket,
+    TcpListener,
+    NetDial,
+    Tensor,
+    Model,
+    Buffer,
+    InputFocus,
+    GpuSubmit,
+    InputSystem,
+    BrowserRuntime,
+    Installer,
+    SystemStore,
+    ArthurStore,
+    MountAuthority,
+    PowerControl,
+    Pipe,
+    GpuCompute,
+}
+
+/// Say that the code here gives `$sys` a handle of kind `$kind` and needs the
+/// kernel to accept it. It expands to a constant and costs nothing at run
+/// time. `cargo xtask syscall-closure` reads it, under the same `#[cfg]` as
+/// the code around it, and fails when a scenario's kernel refuses that kind
+/// (`Plans/NOTE-2026-12-13-syscall-kind-check.md`). Put it beside the call
+/// whose result the code depends on.
+#[macro_export]
+macro_rules! kernel_accepts {
+    ($sys:ident, $kind:ident) => {
+        const _: (u64, $crate::KernelHandleKind) = ($crate::$sys, $crate::KernelHandleKind::$kind);
+    };
+}
+
+/// The opposite of [`kernel_accepts!`]: the code here expects the kernel to
+/// refuse a handle of kind `$kind` given to `$sys` (a leg that asserts the
+/// refusal). The host check fails when a scenario's kernel accepts it.
+#[macro_export]
+macro_rules! kernel_refuses {
+    ($sys:ident, $kind:ident) => {
+        const _: (u64, $crate::KernelHandleKind) = ($crate::$sys, $crate::KernelHandleKind::$kind);
+    };
+}
+
 /// A capability to operate on a spawned child process. Returned by
 /// `sys_spawn` alongside the child's pid; Phase 2 activates `sys_kill`,
 /// `sys_wait`, and `sys_inspect` through per-operation rights.
@@ -746,6 +810,16 @@ pub const NO_NET_DIAL_CAP: NetDialCap = NetDialCap(Handle(u32::MAX));
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(transparent)]
 pub struct ProcessHandle(pub u32);
+
+/// Close a process handle (`SYS_CLOSE`). Only a kernel with
+/// `close-object-handles` accepts a process handle there; the declaration
+/// lets the host check see that (see [`kernel_accepts!`]).
+#[inline]
+pub fn sys_close_process(process: ProcessHandle) -> i64 {
+    crate::kernel_accepts!(SYS_CLOSE, Process);
+    // SAFETY: SYS_CLOSE takes a handle index; the kernel validates it.
+    unsafe { raw3(SYS_CLOSE, process.0 as u64, 0, 0) }
+}
 
 /// A capability-shaped file handle returned by `sys_open`.
 /// BUILD-1 reserves fd 1 for serial stdout; `sys_open` will not return it.
@@ -1171,6 +1245,7 @@ pub fn sys_close(handle: FileHandle) -> i64 {
 /// operation observes `EPIPE`, matching process-exit cleanup.
 #[inline]
 pub fn sys_channel_close(handle: Handle) -> i64 {
+    crate::kernel_accepts!(SYS_CLOSE, Channel);
     unsafe { raw3(SYS_CLOSE, handle.0 as u64, 0, 0) }
 }
 
