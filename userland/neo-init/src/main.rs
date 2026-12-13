@@ -11403,14 +11403,28 @@ mod netdial_holders_tests {
         Ok(alloc::format!("{given}/{receipt}"))
     }
 
-    fn finish(child: &Child, kill: bool) -> Result<(), i32> {
-        if kill {
-            let _ = sys_kill(child.proc);
-            let _ = sys_wait(child.proc, 0);
-            return Ok(());
-        }
-        if sys_send(child.ctrl, b"x\0\0") != 3 {
-            return Err(64);
+    /// How a child ends: a parked receiver is killed; a donor is told `x`;
+    /// a query child has already reported and exits by itself.
+    #[derive(Clone, Copy)]
+    enum End {
+        Kill,
+        Tell,
+        Exits,
+    }
+
+    fn finish(child: &Child, end: End) -> Result<(), i32> {
+        match end {
+            End::Kill => {
+                let _ = sys_kill(child.proc);
+                let _ = sys_wait(child.proc, 0);
+                return Ok(());
+            }
+            End::Tell => {
+                if sys_send(child.ctrl, b"x\0\0") != 3 {
+                    return Err(64);
+                }
+            }
+            End::Exits => {}
         }
         if sys_wait(child.proc, 0) != Ok(0) {
             return Err(65);
@@ -11468,13 +11482,13 @@ mod netdial_holders_tests {
         // R4 (row 4, test-only): a worker spawned with the root.
         let fixture = spawn_role("worker", b'q', &[ROOT]).map_err(|_| 6)?;
         let r4 = word(fixture.ctrl)?;
-        finish(&fixture, false).map_err(|_| 7)?;
+        finish(&fixture, End::Exits).map_err(|_| 7)?;
 
         // X1: init spawns Arthur with the root (no Spawn row names Arthur).
         let x1 = match spawn_role("arthur", b'q', &[ROOT]) {
             Ok(child) => {
                 let w = word(child.ctrl)?;
-                finish(&child, false).map_err(|_| 8)?;
+                finish(&child, End::Exits).map_err(|_| 8)?;
                 alloc::format!("ok/{w}")
             }
             Err(e) => String::from(errno_word(e)),
@@ -11503,11 +11517,11 @@ mod netdial_holders_tests {
         let line = alloc::format!("[ neo-init ] netdial_holders {got}\n");
         let _ = sys_write(1, line.as_ptr(), line.len());
 
-        finish(&shell, false).map_err(|_| 12)?;
-        finish(&broker, false).map_err(|_| 13)?;
-        finish(&unknown, false).map_err(|_| 14)?;
-        finish(&arthur, true)?;
-        finish(&receiver, true)?;
+        finish(&shell, End::Tell).map_err(|_| 12)?;
+        finish(&broker, End::Tell).map_err(|_| 13)?;
+        finish(&unknown, End::Tell).map_err(|_| 14)?;
+        finish(&arthur, End::Kill)?;
+        finish(&receiver, End::Kill)?;
 
         if got != if TABLE { WANT_ON } else { WANT_OFF } {
             return Err(42);
