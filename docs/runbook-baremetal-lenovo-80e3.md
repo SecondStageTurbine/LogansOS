@@ -8,6 +8,57 @@
 This is the access, boot and evidence procedure for every bare-metal run on the Lenovo. It has the same shape as
 `docs/runbook-baremetal-zenbook-s14.md`: no serial port, so **photos of the screen are the evidence**.
 
+## At the machine: the one-page checklist (first network run)
+
+Everything below this page is the reference. At the laptop this page is enough. It assumes the PM has sent the
+link to the **Lenovo run image** workflow run, and the firmware is already set (**Firmware settings**, below).
+
+**Bring**
+- [ ] The USB stick, written from that run's `neoplutarch.iso`, with the SHA-256 checked against `RUN-IMAGE.txt`
+      (**Preparing the stick**).
+- [ ] `RUN-IMAGE.txt` (its `main commit` is the `build: id=` line on screen).
+- [ ] The USB Ethernet adapter (AX88179), a small USB hub, an Ethernet cable, and a free port on the router.
+- [ ] The charger: **run on mains power** the whole time.
+- [ ] A phone for photos, and for a video as backup.
+
+**Each boot**
+1. Laptop off. Set up the rung (below), cable to the router, adapter's link light on.
+2. **Start a video** of the screen, then power on. **F12** (or Fn+F12) → the stick's **EFI** entry.
+3. Don't touch anything until the screen stops scrolling. The first lines (`build: id=…`, `cpu:`, `pci: network …`)
+   scroll away fast; the video catches them.
+4. **The screen holds twice, up to 30 s each, just before the desktop.**
+   - Hold 1 ends with `usb-summary: NO keyboard or mouse …`: press **Shift** (or wait).
+   - Hold 2 ends with `i2c-hid: holding this screen 30 s for a photo (press Shift to continue)`. **Photograph the
+     whole screen now, in the first few seconds.** It shows the `usb-summary:` block and the `net-summary:` lines.
+     Then press Shift. (`TOUCHPAD NOT WORKING` on that screen is expected on this laptop.)
+5. At the desktop, photograph it. Stop the video.
+6. Read the first `net-summary: eth0 status=…` line on your hold-2 photo, and use the table to pick the next step.
+
+**The ladder** (try rung 1 first; move only as the table says)
+
+| Rung | Setup |
+|---|---|
+| 1 | The hub in the **USB 3.0 socket** (the blue one), holding **both** the stick and the adapter |
+| 2 | The adapter **directly in the USB 3.0 socket**, the stick in a **USB 2.0 socket**. If the F12 menu doesn't list the stick there, this rung is out: go to rung 3 |
+| 3 | Boot the last rung again; if it says the same, try another router port or cable once more |
+
+| The hold-2 photo says | On rung 1 | On rung 2 | On rung 3 |
+|---|---|---|---|
+| `status=lease` | **Done.** Send everything back | **Done** | **Done** |
+| `status=no-device`, and **no** `net-summary: usb … vid=0b95` line | Rung 2 | Stop: send the photos | Stop |
+| `status=no-device`, with a `net-summary: usb … vid=0b95 … claimed=none` line | **Stop**: the adapter was seen but not bound. Send the photos | Stop | Stop |
+| `status=no-link` | Check the cable and the link light, then rung 3 | Rung 3 | Stop |
+| `status=no-lease … offers=0` | Rung 3 | Rung 3 | Stop |
+| `status=no-lease`, `offers` above `acks` | Rung 3, on a different router port | Rung 3 | Stop |
+
+"Stop" means that's the evidence for the next image: no more boots are needed.
+
+**Send back**
+- [ ] Every photo and video, named or noted by boot (boot 1 rung 1, boot 2 rung 2, …).
+- [ ] For each boot: which socket held the stick, which held the adapter, whether the hub was used, whether the
+      adapter's link light was on, and which router port.
+- [ ] The `main commit` and `ISO SHA-256` from `RUN-IMAGE.txt`, and the firmware settings as you found them.
+
 ## The target
 
 | | |
