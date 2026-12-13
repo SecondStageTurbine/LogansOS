@@ -9,6 +9,9 @@
 - the retirement queue has fixed capacity reserved at creation;
 - the completion promise is worded without a deadline, with a shutdown drain handshake (§3.2b);
 - the tests gain a completion rendezvous, transition legs and a stalled-worker leg.
+- §3.5 answers the PM after relay 969 (the ledger compression): **no new ledger row.** The draft I-19 is withdrawn,
+  each of its clauses is placed against I-18, the token type and the feature's own scope, and merge options are
+  listed in case J.c. wants a row.
 Revision 2 answered relay 953.
 
 **Seat:** R. **Base:** `main` at `6c6004ba4`. Relay 953 found the cited paths unchanged at `6020c71e5`.
@@ -279,27 +282,70 @@ kind of writer is excluded by its own guard (relay 953 item 3):
 | Replace, single unmap | refused (§3.2, paths 3 and 4) |
 | Fork, inherit | none exist; a debug assertion that only `map_secret_locked` creates `SECRET_LEAF` |
 | Borrow, share, grant | refused by the bitmap check. `SYS_GRANT` moves capabilities, not pages (`syscall.rs:100`); there is no anonymous-share syscall |
-| Swap, migrate, huge-page promotion or split, dump | none exist. The ledger row (§3.5) requires any future one to skip or refuse secret frames |
+| Swap, migrate, huge-page promotion or split, dump | none exist. Any future one must take the frame out of its leaf, and the leaf removal refuses a secret leaf (§3.5), so it must skip or refuse secret frames |
 | DMA | no API pins a user page for a device. DMA buffers allocate their own backing (`kernel/src/drivers/block/dma.rs:70`, `:108`; the fenced arena for connectivity, `dma_arena.rs:21`). Arbitrary device DMA on a machine with no driven IOMMU is outside this guarantee (`docs/complexity-governance.md:85`) |
 | Caller-requested byte copies (`SYS_WRITE`, IPC, a syscall given a pointer into the page) | allowed: the caller chose to transfer those bytes. The destinations are governed by their own contracts and are not secret (`syscall.rs:1822`, `ipc/mod.rs:916`) |
 | Kernel reads through the HHDM | a stated limit (§7) |
 
-### 3.5 The ledger, and its prerequisite
+### 3.5 The ledger: no new row (answer to the PM, 2026-12-13, after relay 969)
 
-**The row (proposed I-19):**
-> A frame that backs a secret page is never installed at a second mapping, never moved, swapped or dumped, and is
-> zeroed before it can be reused, is never readable through any mapping while it holds secret bytes, and is
-> drained by a clean shutdown; until its deferred zero completes it stays owned and charged by the kernel, and
-> it is never mapped again. The kernel's HHDM alias of all RAM is the stated exception. Byte transfers the owning
-> process requests are outside this row, and are governed by their own destinations.
+The ledger is at 18 rows, and the compression (`acc2adcf7`) did not make room for a 19th. So the question comes
+first: **does secret pages need a row of its own, or is it a case of an existing row with a new guard?**
 
-**Its guards:** the incoming-alias refusal, the queue order, and the tests in §4.
+**Answer: no new row is needed, provided the build keeps one type rule.** Revision 2 proposed an I-19; this
+revision withdraws it. Below, each clause of that draft row is assigned to where it belongs. Rule 2's test for a
+row is a "cross-cutting invariant … one future builds must also preserve" (`docs/complexity-governance.md:116`).
 
-**The prerequisite:** the ledger rule forbids an I-19 until the I-14…I-18 row prose is compressed
-(`docs/complexity-governance.md:276-278`; Rule 2 at `:116`). So the build plan is:
-1. **a consolidation rung first** that compresses those rows, PM-approved;
-2. this rung, which adds I-19.
-No row is consumed by this note.
+| Clause of the withdrawn I-19 | Where it belongs | Why |
+|---|---|---|
+| **(a)** Until its deferred zero completes, a frame stays owned and charged | **I-18, as it stands.** No change to its text. | I-18 already says a frame is "released when freed". A frame waiting on the queue has not been freed: its token is in the queue entry, not in the allocator (§3.4). The new guard is the §4 test leg that checks the account is still charged while the frame waits on the queue, and back to its prior value after the drain. |
+| **(b)** The per-process secret count (64) | **Not a ledger matter.** It is a local limit, like the 16-page cap per call. | It caps one feature's resource. No future build has to preserve it. It is not on the account chain, and this note doesn't propose putting it there. |
+| **(c)** Never installed at a second mapping | **A guard, not an invariant.** It is carried by the type. | An installer must hand over a `UserFrameToken` or `BorrowedFrames` (§3.4). Each is minted only by the allocator or by the owning buffer. A secret frame's token sits in its leaf or its queue entry, and only `free_secret` consumes it. Breaking the rule needs `unsafe` (`forge_for_test`). CI's `unsafe`-diff scrutiny already watches for that; it is a guard I-4 lists. |
+| **(d)** Zeroed before reuse, drained by a clean shutdown, never moved, swapped or dumped | **Feature-scoped, carried by (c), recorded in the design doc and in the ADR the build writes.** | See the next paragraph. |
+
+**Why (d) is not cross-cutting once (c) is in place.** A future build could break (d) by *omission* only if it
+could get hold of a secret frame without knowing the frame was secret. Today no path moves, swaps, migrates,
+promotes or dumps a user frame (§3.4). A future one has to take the frame out of its leaf to do any of that.
+The only way out of a leaf is the user-leaf removal, which returns a token. For a `SECRET_LEAF`, that removal
+refuses, and the frame leaves only through the release path (§3.2). So a future swap or migrate path fails to
+compile, or gets a refusal, instead of silently carrying secret bytes. This is the I-4 pattern: "the type system,
+not vigilance, carries this". The only remaining route that needs no token is a kernel read through the HHDM,
+for example a future crash dump or hibernation writer. That is already the stated exception (§7). Such a
+writer is a new subsystem with its own dispatch, and the §3.4 table already says it must skip or refuse secret
+frames.
+
+**What the build records instead of a row.** Under the table, a dated Rule-2 note of the same kind as the
+2026-10-29 I-18 note: "secret pages: no new row".
+- (a) is an I-18 case, and the note names its new test leg.
+- (c) is the token rule, guarded by the compiler and by the `unsafe`-diff check.
+- (d) is feature-scoped; it is stated in the ADR and tested in §4.
+- No row's text changes.
+
+The build writes that note in the same commit as the code. Nothing in the ledger is touched by this design note.
+
+**Where my answer could be wrong, and how to tell.** The test that would prove it wrong is one path, on `main` or
+in a later build, that removes a user leaf without going through the token-returning removal. Examples: a direct
+`set_unused` on a user leaf outside `pmap.rs`, or a second removal function. Any such path is a way to break (d)
+by omission, and then (d) does need a row. The §3.0 search finds every page-table writer: re-run it, and every
+user-leaf hit must be inside `pmap.rs`'s removal and release paths. The build's AAG checklist carries this as an
+item.
+
+#### If J.c. wants the promise on the one page anyway
+
+He might. The vision is a machine that acts for its owner, so the owner's secrets are a headline property, and
+"feature-scoped" hides it from a reader of the ledger alone. A row then needs a merge or a retirement elsewhere.
+Options, for J.c. through the PM, best first:
+
+| Option | What changes | What it costs |
+|---|---|---|
+| **M1: fold I-9 (pin protection) into I-4 as a corollary** | I-4 gains one sentence: "so an in-flight op's operands and output are never evicted or migrated (formerly I-9)". I-4's guard column takes I-9's pinned-set checks. I-9's line leaves the table. A dated note under the table says I-9 is now part of I-4 and the identifier is never reused, so every citation still resolves through the note. | **Little.** The ledger already says I-9 "falls out of I-4" (row I-9). ADR-043 has an "I-9 unification" section, and ADR-041 and ADR-048 list I-9 as falling out of I-4. Citations: 7 code files and 11 under `docs/`, plus historical `Plans/`; none need editing, because the note resolves them. **The cost:** pin protection stops being a headline of its own, and I-4's row gets one sentence longer. The table goes from 18 rows to 17, which makes room for the 19th invariant at 18 rows. |
+| **M2: merge I-7 (residency ≤ capacity) into I-6 (accounting exactness)** | One "§9.5 accounting" row with two properties: exact per-move deltas, and peak ≤ capacity. | **Moderate.** Citations: 0 code files and 6 under `docs/`. The two properties have different guards (delta assertions against the high-water check), so the merged row is two checks under one name. That is less clean to verify row by row, which is the Rule-4 legibility test. |
+| **R1: retire I-12 (byte oracle) to CLAUDE.md only** | The row leaves the table; the standing rule in CLAUDE.md stays the authority. | **High, not recommended.** I-12 is a rule about how specs are written, not about how the kernel runs, so it is the least kernel-like row. But it is cited in 23 code files and 25 under `docs/`, and module docs name it as their oracle's authority. Retiring it moves a heavily used anchor off the page meant to hold every guard. |
+| **E1: widen I-14 into "memory isolation"** (devices *and* secret pages) | I-14 grows a clause; no row is added. | **High, not recommended.** It changes the scope of the most-cited row (444 files). It puts two threat models in one row: a driver reaching governance memory, and one owner's bytes reaching another owner. It also changes an invariant's statement, which is J.c.'s call under Rule 2. |
+
+**My recommendation:** no row, as above. If J.c. wants the row, take **M1**, then add the secret-pages row in the
+build that ships the feature. M1 is a ledger-shape change, so it is J.c.'s decision. It would be its own docs-only
+rung, as the compression was, and this note does not do it.
 
 ## 4. The tests
 
