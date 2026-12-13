@@ -456,7 +456,31 @@ type 2.
   none before, none or the new one; and if the write had reported success, the new one. A volume that does not
   mount, a copy that does not read, or any other record, fails the scenario.
 
-**Result.** @@RESULT@@
+**Result. Every cut left the record from before the write or the record being written.** The gate's run sweeps
+five of the eleven writes and writes the other six whole:
+
+| Write | Record | To | Device events | Swept |
+|---|---|---|---|---|
+| 1 | generation 1, 10,323 bytes (the install) | copy A, created | 82 | every event |
+| 2 | generation 1 again (the install) | copy B, created | 82 | every event |
+| 3 | generation 2, 10,323 bytes | copy B, replaced | 82 | every event |
+| 4 | generation 3, 171,011 bytes (growth to the largest) | copy A | 402 | every event |
+| 5 to 10 | generations 4 to 9, 171,011 bytes each | alternating | 402 each | written whole, then read back |
+| 11 | generation 10, 10,323 bytes (shrink to the smallest) | copy B | 82 | every event |
+
+730 cuts, 2,150 post-cut states: 1,685 held the record from before, 465 the new one, none anything else, and
+every one mounted and read. The scenario then shows 12.2's damage result. It took 570 s of QEMU on this machine
+(with another scenario's runs sharing it for part of that); its timeout is 1,500 s.
+
+**The largest record replacing the largest** (write 6) is not in the gate's run, for time: each post-cut check is
+a cold mount that hashes both copies, and the dev-profile kernel is slow at it. An earlier run of this round swept
+it too before running out of time in a later write: 402 events, 1,198 states, all the old record or the new
+(1,050 cuts and 3,110 states in that run). `neo-test-trust-store-cut-all`, run by hand, sweeps all eleven; a
+complete run of it is not in this note.
+
+**What the event count says about the store.** A write of the smallest record is 82 device events and of the
+largest 402, the mount's own included. So the claim "the copy holding the current record is never written" is
+tested against a few hundred real block writes per record, not against the model's idea of them.
 
 **What it does not show.**
 - The device is a model. A sector is whole or absent; nothing outside the written sectors is damaged; a flush the

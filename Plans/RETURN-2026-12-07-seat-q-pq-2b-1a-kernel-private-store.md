@@ -180,3 +180,57 @@ full QEMU suite.
   content is replaced, so the store never holds a longer record's tail. `Record::decode` (exact length) is the
   reader to use, not `decode_region`.
 - The record's format can now be frozen, as the plan says, once this rung is reviewed.
+
+## Round 2 (2026-12-13), after relay 827 (Janus) and J.c.'s decision
+
+The design note's section 12 is the account; this is what changed and what was run. Branch
+`claude/ot129-pq-2b-1a-r2` (a new branch: revision 1's `claude/ot129-pq-2b-1a` is left as the reviewer read it).
+It is stacked on #115's head `361d08921`, then rungs 2a, 2b.0 and 2b.1 with the sequence-floor change.
+
+| Relay 827 / the PM | What was done | Where |
+|---|---|---|
+| 1. The visibility contract | Stated: ownership against userland on the running system; not secrecy; not protection from whoever has the disk. "Every older reader fails closed" withdrawn (the old inspector reads the object). What userland can still learn is listed. Two code changes: a listing hides the reserved names at the root whatever their kind; a kernel-private object as a destination answers `EPERM`, not "exists" | Note 12.1; `dir_ops_logic::unlisted` and its host test; `dir_ops.rs`; four new scenario legs |
+| 2. "Survives a lost copy" | Withdrawn. Measured: one byte changed in either copy stops the volume mounting | Note 12.2; the last leg of `trust_store_power_cut` |
+| 3. First creation | One commit (`private_put`): absent, or whole content. Failed create and squatter stated. The install writes the record to both copies before the target is bootable | Note 12.3; `inode.rs` |
+| 4. The kill-switch bar | Feature-off `.text` and `.rodata` are byte for byte the kernel's from before the rung; what differs is line numbers in panic locations, each resolved to its file | Note 12.7 |
+| The real-write power-cut run, before the freeze | `trust_store_power_cut`: real records, NeoFS's real write path on a device that loses power at every write and flush, the record's real `select` after each | Note 12.5; `cut_device.rs`; the harness |
+| Fresh installs only | Stated as the rule; made mechanical by the type-version proposal | Note 12.4 |
+| "Installed by a newer release", told apart from damage | Possible with a field that already exists (the superblock's `type_version`). **Proposed, not built** | Note 12.4 |
+| Prior art for a kernel-owned filesystem object | Six sources read at the raw host, with licences and file hashes; nothing copied | Note 12.6 |
+
+### What was run
+
+| Check | Result |
+|---|---|
+| `trust_store_power_cut` | **Pass.** 11 writes, 730 cuts, 2,150 post-cut states: 1,685 the old record, 465 the new, none other; then one changed byte in either copy stops the mount. 570 s of QEMU |
+| The same, an earlier run of this round that also swept the largest record replacing the largest | 1,050 cuts and 3,110 states, all old or new, then **timed out** at 1,500 s in the last write's sweep while other runs shared the machine. That sweep was moved to the by-hand feature |
+| `trust_store_private` | Pass: `holder=eperm:22+17 capless=eperm:22+17`, the host cross-check included |
+| Its control (`neo-test-trust-store-control`) | Fails, as it must: neo-init reports FAIL at its first refusal leg. The kernel then panics `frame leak ... +1`: neo-init left blocks dirty and the frame audit caught writeback in flight. That is the hazard `claude/frame-audit-block-idle` fixes, and it is not on this branch |
+| `neofs_dir_ops`, `arthur_store_gate`, `mount_authority` | Pass |
+| `cargo test -p signed-manifest-tests` | 60 passed (the fixture test is the new one) |
+| `cargo test -p neofs-dir-ops-logic-tests` | 16 passed |
+| `cargo test -p neo-sign` | 9 passed |
+| Kernel clippy `-D warnings`: default, `--features trust-store` | Clean |
+| Kernel clippy with `neo-test-trust-store-cut` | The same 15 dead-code errors any single scenario feature gives on this base (compared with `neo-test-mount-authority`); none is this branch's |
+| `cargo fmt --all --check` | Clean |
+| The kill-switch comparison | Note 12.7: `.text`, `.rodata` identical; 569 panic line numbers in seven files |
+| `cargo xtask gate-plan` | Full tier (it names core paths from the rungs under it) |
+
+### Was anything weakened
+
+- `trust_store_private`'s pass line changed from `eperm:22+13` to `eperm:22+17`: four legs were added. Two
+  expectations changed with the design: `mkdir_at` and a rename onto a kernel-private object now expect `EPERM`
+  where revision 1 expected "exists" (relay 827, point 1). Nothing else in an existing test changed.
+- `nothing_else_depends_on_the_contract` now allows one more dependent of `signed-manifest-core`: the kernel,
+  and it checks that the dependency is optional and that exactly one feature, `neo-test-trust-store-cut`, turns
+  it on. That is a wider allowance, made on purpose and stated here: no image depends on the crate.
+- The kernel heap floor is 64 MiB under `neo-test-trust-store-cut` (the scenario keeps its model disk in RAM). No
+  other build's heap changes.
+- The scenario's timeout is 1,500 s. It is a new scenario.
+
+### Not done
+
+- The type version of note 12.4 is not built.
+- No close-gate and no full-tier run: the branch is stacked on four unlanded rungs.
+- The kill-switch comparison is for the dev profile only.
+- The full sweep (`neo-test-trust-store-cut-all`, every one of the eleven writes cut) has not been run to the end.

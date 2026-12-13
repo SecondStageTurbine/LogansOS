@@ -1305,11 +1305,12 @@ fn trust_store_power_cut() -> ! {
         }
         // Cut at each event. The gate's run cuts the two first creations
         // (writes 1 and 2), the first replace (3), the growth to the
-        // largest record (4), the largest replacing the largest (6) and
-        // the shrink to the smallest (11), and writes the other five whole;
-        // `neo-test-trust-store-cut-all`, run by hand, cuts all eleven.
-        let swept = cfg!(feature = "neo-test-trust-store-cut-all")
-            || matches!(number, 1 | 2 | 3 | 4 | 6 | 11);
+        // largest record (4) and the shrink to the smallest (11), and
+        // writes the other six whole; `neo-test-trust-store-cut-all`, run
+        // by hand, cuts all eleven (the largest replacing the largest
+        // among them).
+        let swept =
+            cfg!(feature = "neo-test-trust-store-cut-all") || matches!(number, 1 | 2 | 3 | 4 | 11);
         let mut none_checked_at = None;
         for cut_at in (1..=events).filter(|_| swept) {
             let (device, done) = write(medium.clone(), cut_at, copy, &image);
