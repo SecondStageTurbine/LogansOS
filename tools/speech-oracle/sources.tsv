@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: MPL-2.0
+# OT-126 speech S0: every file fetch.sh downloads, pinned by SHA-256. Nothing here is
+# committed. Tab-separated.
+# file	sha256	source	licence
+libri-0.wav	6bc58a4efdf20daac252b6b1502632601a71efe0308f6757dc1eda34891a7e4f	https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/resolve/d42f2d9f7ca24806fb667456a18a9f1b60f70d16/test_wavs/0.wav	LibriSpeech (CC-BY-4.0), from the sherpa-onnx model repo (Apache-2.0)
+libri-1.wav	5143a6ba93c4b274e2c4ac22deb75c2c48936c853f0519add1de828b6c79cc5a	https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/resolve/d42f2d9f7ca24806fb667456a18a9f1b60f70d16/test_wavs/1.wav	LibriSpeech (CC-BY-4.0), from the sherpa-onnx model repo (Apache-2.0)
+jfk.wav	59dfb9a4acb36fe2a2affc14bacbee2920ff435cb13cc314a08c13f66ba7860e	https://raw.githubusercontent.com/ggml-org/whisper.cpp/c331e9ca30b539cb5104150cabd654b6d6cd011c/samples/jfk.wav	public domain (US government work), from whisper.cpp (MIT)
+librispeech-dummy.parquet	4e69a06fa5edc90921e5e7e39a7084881f8b3ed9c805c574f4f39c6fde27c603	https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy/resolve/5be91486e11a2d616f4ec5db8d3fd248585ac07a/clean/validation-00000-of-00001.parquet	LibriSpeech dev-clean sample (CC-BY-4.0), hf-internal-testing/librispeech_asr_dummy
+sherpa-onnx-moonshine-tiny-en-int8.tar.bz2	d5fe6ec4334fef36255b2a4010412cad4c007e33103fec62fb5d17cad88086f2	https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-tiny-en-int8.tar.bz2	MIT (Moonshine English model, sherpa-onnx export)
+sherpa-onnx-whisper-tiny.en.tar.bz2	2bd6cf965c8bb3e068ef9fa2191387ee63a9dfa2a4e37582a8109641c20005dd	https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.en.tar.bz2	MIT (Whisper, sherpa-onnx export)
