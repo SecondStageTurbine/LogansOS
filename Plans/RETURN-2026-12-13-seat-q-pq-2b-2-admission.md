@@ -5,6 +5,33 @@
 (`b0c748794`, cleared). **Plan:** `docs/THINK-2026-12-06-ot129-2b-signed-admission.md` 4.3, 4.6 and section 7's
 row for 2b.2 (on `claude/ot129-pq-2b-think`). No kernel code, no QEMU, no CI dispatched.
 
+## Revision after relay 909 (FAIL: items 3, 4, 6, 8)
+
+Plan first: section 20 at `0a335c6ea` on `claude/ot129-pq-2b-think` (20.1, 20.2 step 2a, 20.3, 20.4, 20.5).
+Then the code. **This section is current; where the sections below differ, they describe the first build.**
+
+| Item | What was wrong | Change |
+|---|---|---|
+| 4, 8 | "Admission is off while the running release is not yet good" was enforced only when the *anchor* was pending. A release on trial with a committed anchor could be overwritten. My claim that such a release's anchor must be pending was false | `Host` carries `running: &Running`. A `Running` is made only by `BootRoot::running(&BootableRelease)`: the `boot_root` result for a slot and the boot check that passed on the manifest whose hash the record held for that slot. `admit` requires the record, as it is now, to hold that slot as `good` with that manifest hash (else `Off::RunningNotGood`), the target to be the other slot (else `Refused::TargetIsRunning`), and the compiled anchor's version to be the running slot's (else `AnchorRefusal::NotTheRunningSlots`). `boot_root` reports `Off::RunningNotGood` for a `placed` or `trial` slot, so the two agree. `Off::RunningOnTrial` is gone |
+| 3 | The stack check ran before the hash | The hash is first; then the stack check. Tested with junk bytes and no stack |
+| 6 | The product alone at boot, the walk's stack arm, a trial `boot_root`, and several admitted cases not carried to `good` | Each has a test. The walk's loop is its own function, `follow`, tested with a counting verifier: it stops at the first failure without another call, and a stack shortage is an error. Every admitted case in the tests goes through one helper that carries the two records through `check_step` to `good` |
+
+**The source of "which slot is running" in a kernel:** the record plus the slot the boot step loaded from, after
+its boot check passed. The boot step keeps the `Running` value; no caller can fill one in, because its fields are
+private and its only constructor needs both results. The record is read again at admission, so a slot marked good
+after boot admits, and a slot replaced since does not.
+
+**Checks:** `signed-manifest-tests` 84 pass (24 in `admit.rs`); `neo-sign` 9; clippy `-D warnings` on the three
+crates and `cargo fmt --all --check` clean. The reviewer's sequence is
+`a_release_on_trial_admits_nothing_whatever_its_anchor`.
+
+**Mutation controls, redone:** 26 one-line changes (the reviewer's 19 kinds and the new rules). 25 fail a test.
+One survives: the epoch floor not passed from `admit`, which relay 909 agreed is equivalent. The other survivor
+of the first run (the walk continuing past a failure) is now caught by the counting test.
+
+**One consequence to know:** the record's refusal "no other good slot" can no longer be reached through `admit`
+(the running slot must be good and the target must be the other one). Rung 2b.1's own tests still cover it.
+
 ## What is built
 
 All in `userland/signed-manifest-core` (`no_std`, no `unsafe`). No cryptographic primitive is written here: the
