@@ -2690,8 +2690,14 @@ fn kill_ready_in_kernel_worker() -> i32 {
     if sys_recv(MAIN, &mut b) < 1 {
         return 90;
     }
+    // The yields give init the CPU to park in its recv. They must be in
+    // this kernel: an ENOSYS yield returns at once. Without them, exit
+    // without the report, so init's recv fails (step 3).
     for _ in 0..200 {
-        libneo::sys_sched_yield();
+        // SAFETY: SYS_SCHED_YIELD() takes no arguments and touches no memory.
+        if unsafe { libneo::raw3(libneo::SYS_SCHED_YIELD, 0, 0, 0) } != 0 {
+            return 92;
+        }
     }
     sys_send(MAIN, &[0]);
     // Reached only if the kill left this thread running.
