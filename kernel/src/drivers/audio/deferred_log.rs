@@ -5,7 +5,7 @@
 //! framebuffer progress console built in it also drew the line on screen
 //! under the framebuffer lock: on QEMU a line cost about 20 ms. Done under
 //! the driver lock (interrupts off) it starved the other stream's service
-//! into a lost lap (the capture START lock, 2026-12-13; CP-118). So once the
+//! into a lost lap (the capture START lock, 2026-12-13; CP-123). So once the
 //! `hda-log` kernel thread runs, [`hda_log!`] formats the line into a stack
 //! buffer and copies it into a fixed slot, and that thread prints the slots
 //! every tick, to the serial port and the log sink only, never the screen.

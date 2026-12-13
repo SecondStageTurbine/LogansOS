@@ -237,7 +237,7 @@ no-IOMMU notice says so on screen. The full I-14 guarantee isn't claimed here.
    ears, plus each leg's verdict line.
 5. Warm reboot (from the OS, no power-off) and repeat step 3 once.
 
-**Driver lines on screen stop when the audio service starts (2026-12-13, CP-118).** Printing a line costs
+**Driver lines on screen stop when the audio service starts (2026-12-13, CP-123).** Printing a line costs
 about 20 ms on screen, and the driver must not wait that long while holding its lock, so once the audio service runs,
 the driver's lines go to serial and the NVMe log sink only. This machine has neither, so those lines are not
 visible here. What still reaches the screen:

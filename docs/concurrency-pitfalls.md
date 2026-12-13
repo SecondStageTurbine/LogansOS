@@ -160,6 +160,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-116 | **A driver that starts its service thread from its boot probe, before the scheduler exists** (OT-126 rung 1A, 2026-12-04). Device probes run before `sched::init_bsp()`; a `sched::spawn` from one panics (`current_scheduler: cpu_id=0 not initialized`). The interrupt side has the mirror trap: the device can interrupt from the moment the probe enables it, long before any thread exists to service it | Any driver with a service thread and a boot-time probe | **Guarded (HD Audio):** the probe only publishes state; `start_service()` runs after `init_bsp`, once; the handler masks the controller on entry, so interrupts taken before the service exists leave it masked, not storming | **Yes (every `audio_hda_*` scenario boots through the probe; `audio_hda_codec_identity` requires the service's first re-enable, `rearms > 0`)** |
 | CP-117 | **A park that sleeps on work it already read** (park audit, 2026-12-07; #197's batch red). An event loop reads its input (consuming it), notes work for its next turn instead of doing it now, then parks on a wait set that no longer has anything ready: the work waits for an unrelated wake (a key, a client message, the idle deadline). On an idle desktop that is never | Any level-triggered event loop that consumes its wake source before it acts: the WM's session loop (`apps::turns` → pointer tick → park), Home's loops, the lock | **Guarded (WM, the one park rule):** every kind of read-but-not-done work is one `neo_atrium::park::PendingWork` variant; the loop's park deadline is 0 while any is pending; work that can't run in the next turn (the screen changed hands) is dropped or answered at that exit, never carried. Events with no wake source at all get a bounded watch, scoped to while they can happen, not a global tick (CP-58) | **Yes: `desktop_park_latch_boot` (H1), `login_windows_open_with_yield` (relay 739), `login_lock_no_pointer` (H6), `desktop_lens_exit_boot` (H3); each fails without its fix; host tests walk `PendingWork::ALL`** |
 | CP-122 | **Authority checked at lookup, used after the revoke returned** (OT-126 rung 1B, 2026-12-05). A syscall copies a handle's object out of the table (a transient `Arc`), then works outside the table lock; a revoke on another CPU removes the handle and returns, and the syscall then publishes through its copy. The object's lifetime is not its authority | Any handle whose object a syscall uses after dropping the table lock (streams, sockets, pipes) | **Designed out (audio streams):** table membership carries the count; the last removal clears ALIVE and waits out any publish already in its IF-off window; a publish starts only while ALIVE. No lock in the release path (CP-37), no hardware (the service stops the converter) | **Yes (`audio_hda_playback`: the stream revoked, then the cap above a second stream granted to another process: every later write and query is EBADF in both)** |
+| CP-123 | **A serial print under a driver lock** (OT-126 capture START lock, 2026-12-13). A driver logs while holding its own (often IF-off) lock; the print takes the serial lock, writes COM1 a byte at a time and, with the framebuffer progress console, draws under the framebuffer lock. On QEMU one line held the HD Audio lock 17-19 M TSC cycles (a tick is about 21 M), and the other stream sharing it lost laps | Every driver that prints between taking its lock and dropping it, or in a function called with it held | **Guarded (HD Audio):** `deferred_log` formats into a stack buffer and copies into fixed slots under a leaf lock (`AUDIO_LOG` above `AUDIO_DRIVER`); a thread that never exits prints them each tick to serial and the sink only; queueing starts before any thread that logs under the driver lock and never stops; the panic flush copies each line out before printing it; drops are counted and reported | **Yes: `audio_hda_bringup_capture_churn` (START hold under half the measured tick), `audio_hda_log_order` (lockdep refuses the driver lock under the queue lock), `audio_hda_log_panic` (the panic flush prints a held-back line), `audio_hda_storm` (the quarantine's line is printed after the service exits)** |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. The bank has entries up to CP-112; #110 adds CP-113 and #115 adds CP-114 when they land.
 
@@ -5032,7 +5033,7 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
 - **Source.** Ours (design §3.3 asked for the linearization; the shape is the classic TOCTOU between capability check
   and use).
 
-### CP-118 — A serial print under a driver lock
+### CP-123 — A serial print under a driver lock
 
 - **Shape.** A driver logs while it holds its own lock, often an interrupt-safe one (IF=0). The print looks free but
   takes the serial lock and writes COM1 a byte at a time. With the framebuffer progress console built in, it also
@@ -5051,21 +5052,31 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     - on the syscall's way out, the caller missed its own deadline (neo-init underran, code 38);
     - on a log thread that also drew to the screen, `show()` waited 280–570 M.
 - **Guard (HD Audio).** `drivers/audio/deferred_log.rs` and `hda_log!`:
-  - Once the `hda-log` thread runs, a line is formatted into a stack buffer and copied into a fixed slot (64 slots of
-    160 bytes, nothing allocated). The queue's lock is a lockdep leaf (`AUDIO_LOG`, 30) above the driver lock
-    (`AUDIO_DRIVER`, 29).
-  - The thread prints the slots every tick, one at a time outside the queue lock, to serial and the log sink only,
-    never the screen. A stream's STOP and the panic handler (never waiting for the queue lock) flush too.
+  - A line is formatted into a stack buffer and copied into a fixed slot: 64 slots of 320 bytes, nothing
+    allocated. A longer line is cut and ends in `~`. The queue's lock is a lockdep leaf (`AUDIO_LOG`, 30) above the
+    driver lock (`AUDIO_DRIVER`, 29), and nothing prints under it.
+  - Queueing starts in `start_service`, before any thread that logs under the driver lock is spawned, and never
+    stops. The `hda-log` thread never exits and prints the slots every tick, one at a time outside the queue lock,
+    to serial and the log sink only, never the screen.
+    - So there is no shutdown to race: a line queued after a quarantine is printed like any other. An earlier
+      version stopped the logger on the same state, and a quarantine's line queued after its last pass was lost
+      (relay 911).
+    - Lines print directly only from the boot probe, which holds no driver lock.
+  - A stream's STOP flushes too, after the driver lock is released.
+  - The panic handler flushes without ever waiting for the queue lock or printing with it held, before the bounded
+    log-sink flush.
   - When the queue is full, lines are dropped and counted. The count is in the driver's report (`QUERY_LOG_DROPPED`)
-    and on neo-init's per-leg verdict line, beside the counters a verdict needs (laps lost, restarts, overruns, the
-    quarantine reason).
-  - After the fix, a START holds the lock about 1.5 M cycles, and `show()` takes 5.5–26 M.
+    and on neo-init's per-leg verdict line, beside the counters a verdict needs: laps lost, restarts, overruns, the
+    quarantine reason, and read-back mismatches with the last one.
+  - After the fix, a START holds the lock about 1.5-2.8 M cycles, and `show()` takes 5.5-28 M.
 - **Discriminator.**
   - `audio_hda_bringup_capture_churn`: four capture restarts under a playing stream. It passes only if playback loses
     no lap and never restarts, and a START holds the driver lock for under half a tick (the tick measured by the
     harness over four timer ticks). With the print under the lock, 2 of 3 runs failed; after the fix, 5 of 5 passed.
   - `audio_hda_log_order`: taking the driver lock with the queue's lock held must panic in lockdep.
   - `audio_hda_log_panic`: a line queued with every other flush held must be printed by the panic handler's flush.
+  - `audio_hda_storm`: after the controller quarantines and its service thread exits, the log thread must still
+    print the quarantine's line.
 - **Finding other drivers that do it (not fixed here).**
   - By reading: for each driver lock (`rg -n "IrqSafeMutex|SwitchMutex" kernel/src/drivers`), list the prints between
     the guard's `lock()` and its drop (`rg -n "serial_println!|println!|log::" <file>`), including prints in functions

@@ -85,7 +85,7 @@ On #231's head. Follow-up 2 from #231's "Found on the way": capture START held t
   - the service loop's timing printed with any lost lap (capture or playback);
   - the longest START hold and its parts;
   - the longest `show()`.
-- Docs: CP-118 in `docs/concurrency-pitfalls.md`: a serial print under a driver lock, with this case's numbers, the
+- Docs: CP-123 in `docs/concurrency-pitfalls.md`: a serial print under a driver lock, with this case's numbers, the
   discriminators, and how to find other drivers that do it (not fixed here). The Zenbook and Lenovo runbooks say
   driver lines stop reaching the screen when the service starts, and how to read the verdict lines instead.
 
@@ -114,7 +114,7 @@ On #231's head. Follow-up 2 from #231's "Found on the way": capture START held t
 | CP-37 (a plain spin lock from both IF=0 and preemptible contexts) | **Avoided.** The queue lock is an `IrqSafeMutex`: it is taken under the driver lock (IF=0) and by the log thread (IF=1). | By construction (the type). |
 | CP-71 (a log flush at IF=0 or under another lock) | **Guarded.** Every flush runs with no driver lock held: on the log thread (IF=1), after a stream's STOP has released the driver lock, in the harness's `debug_exit`, and in the panic handler (which never waits for the queue lock). Lines logged before the thread starts or after it exits print directly, as every driver print did before: that exposure isn't new, and isn't removed either. | `audio_hda_log_panic`; the churn control. |
 | CP-116 (a service thread spawned from the boot probe) | **Guarded.** `hda-log` is spawned from `start_service`, after the scheduler, with the service thread. | The existing cells (the probe path is unchanged). |
-| CP-118 (new: a serial print under a driver lock) | **Guarded.** This change is the case it records. | The churn control's hold bound; `audio_hda_log_order` (lockdep refuses the driver lock under the queue lock). |
+| CP-123 (new: a serial print under a driver lock) | **Guarded.** This change is the case it records. | The churn control's hold bound; `audio_hda_log_order` (lockdep refuses the driver lock under the queue lock). |
 | Lock order | The queue lock (`AUDIO_LOG`, 30) is a leaf above the driver lock (`AUDIO_DRIVER`, 29). Nothing is taken or printed under it, and nothing allocates under it or under the driver lock in this path: the line is formatted on the stack before the queue lock is taken. | `audio_hda_log_order`. |
 
 ### Decision (PM, 2026-12-13: option (a), with conditions)
@@ -142,3 +142,8 @@ None of the checks is loosened. One host assertion changed because the ABI grew:
 `queries_and_actions_reject_unknown_values` checked that selector 5 is refused. 5 is now `QUERY_RESTARTS`, so it
 checks 9 (the first unknown), and adds that a stream queue refuses 7 (`QUERY_CONTROLLER`, which only the driver
 answers). Everything else is new cells, host tests and diagnostics.
+
+Relay 911 moves the "first unknown selector" checks again, because selectors 9 and 10 are now defined. The host
+test checks 11 and that a stream queue refuses 7 to 10. neo-init's playback fixture step 32 checks 11 for EINVAL and
+that 9 and 10 answer 0 on a clean stream (it used to check 9 for EINVAL). Two existing host source tests follow the
+new call form (`quarantine(stage_reason(...))`, `quarantine(reason!(...))`) and still check the same order.
