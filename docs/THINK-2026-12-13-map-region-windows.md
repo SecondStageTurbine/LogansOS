@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: MAP_REGION with interrupt windows — publication (2026-12-13, r2)
+# THINK: MAP_REGION with interrupt windows — publication (2026-12-13, r2.1)
 
 Seat L. Design only; docs. This is the separate design read that `THINK-2026-12-13-long-if0-syscalls.md` r3 §6 asks
 for before `SYS_MAP_REGION` / `SYS_VM_MAP` gets interrupt windows. That note's primitive (`irq_window`, the held-lock
@@ -21,6 +21,18 @@ cited.
 - r1's test controls couldn't tell right from wrong on several legs. r2's legs use forced schedules, with one control
   for each leg and a matrix of the expected results (§6).
 - r1's pitfall table claimed more than its tests show (§8), and its Linux row named the wrong file (§7).
+
+**r2.1 (relay 974, Jarvis).** It closed the commit design, initial absence (once B-22 lands), the bound and the
+ownership as design. Two test gaps remained, plus one wording fix; r2.1 answers them:
+- **Allocation failures while the owner is being built.** New leg 10 fails each private table, scratch table and
+  spare allocation by index, at the boundary geometries. Its control drops one cleanup obligation (§6).
+- **Leg 5's accounting baseline.** The hook's fixture now has its own expected delta, and the call's allocations are
+  tracked by identity (§6).
+- **Initialize-before-publish.** A volatile write alone doesn't order ordinary initializing stores. The build must
+  publish every entry through one helper whose ordering is stated (§3).
+
+Smaller fixes: leg 3's "every page" means the payload pages (the guard stays absent); test parking keeps A Ready;
+the caller audit names the thread-stack caller; and off's functional checks need their own schedule.
 
 ## 1. The schedule it must answer (relay 935 item 5)
 
@@ -75,7 +87,8 @@ The cost (§3) stays inside the two allocators.
 
 **Size.** The windowed path takes at most **4096 pages**, the syscall's cap (`syscall.rs:8456`, `:8467`, `:8512`). The
 public pmap functions have no cap of their own (`pmap.rs:806`, `:874`). The build lists every in-kernel caller and its
-largest request. A caller above 4096 pages is a stop-and-ask, not a silent size-dependent commit. Within the cap, the
+largest request (the thread-stack caller is `sched/process.rs:5373`). A caller above 4096 pages is a stop-and-ask,
+not a silent size-dependent commit. Within the cap, the
 span geometry has these maxima, enumerated by relay 956 for every page count 1–4096 and every starting index:
 - 8 middle spans (whole 2 MiB, one PD entry each);
 - 2 edge spans (head and tail, partial, sharing a PT with what lies before or after), with at most 1022 leaves
@@ -120,8 +133,17 @@ Across an upper-level boundary, at most **6 upper tables** can be missing: 2 PDP
 4. move ownership in one step (§4);
 5. drop the lock.
 
-On x86 those stores become visible in program order. Each store goes through a volatile write, so the compiler can't
-reorder an entry's initialization after the store that publishes it.
+**Initialize-before-publish is enforced by one helper (relay 974).** A volatile write alone doesn't do it. Rust orders
+volatile accesses against each other, not against the ordinary stores that zero a table, fill a leaf's frame or
+initialize a spare.
+- Every entry that makes something reachable is written through one `pmap` publication helper: a PD entry, an
+  upper-table link, or an edge leaf.
+- The helper stores the 64-bit entry as an atomic with **Release** ordering. That orders every earlier store to the
+  table or frame it points at before the entry, for the compiler. On x86, ordinary stores already become visible in
+  program order, and the Release store compiles to one aligned `mov`, so a walker can never see a torn entry.
+- No other write, and no bulk copy, may store a live entry. The build's review checks that every live-entry store in
+  the new path goes through the helper. That includes table zeroing, leaf and data initialization, and parent links;
+  main's equivalents are at `pmap.rs:678`, `:687`, `:847`, `:851`.
 
 **After the commit** (lock released, IF restored): free the scratch PTs and any unused spares, then release their
 charges. None of them was ever reachable. The local flush that main does after a successful region syscall stays
@@ -218,7 +240,10 @@ cancellation and no rollback of published entries, so the unmap protocol's clear
 
 ## 6. Tests
 
-Every leg uses a forced schedule. Test hooks (test build only) park A at a named window and release it on a signal.
+Every leg uses a forced schedule. Test hooks (test build only) hold A at a named window and release it on a signal.
+"Holding" keeps A **Ready** inside its syscall: it waits by yielding at the window, never by a real park, which OT-93's
+kill rules treat differently (`scheduler.rs:1660–1662`). Off has no windows, so off's functional checks use their own
+schedule, without the window hook.
 Each leg names the control that must fail it. The matrix at the end gives every build's expected result, so no single
 control is claimed to catch every bug.
 
@@ -230,7 +255,9 @@ Builds:
 - **cached-tail control** (`map-region-cached-tail-control`): at commit, links its scratch PT as the tail PT using the
   absence it saw during population, instead of re-walking. A table a sibling installed meanwhile is replaced, and the
   sibling's leaf is lost;
-- **no-rollback control** (`map-region-no-rollback-control`): on a kill at a window, returns without the rollback.
+- **no-rollback control** (`map-region-no-rollback-control`): on a kill at a window, returns without the rollback;
+- **partial-owner control** (`map-region-partial-owner-leak-control`): on an allocation failure partway through
+  building the owner, it forgets the last table or spare it adopted, one dropped cleanup obligation.
 
 Legs:
 1. **Prefix unmap.** A maps 16 MiB. The hook parks A at window 2, after two batches are populated. B, on another
@@ -244,8 +271,8 @@ Legs:
    - r2 control: the protect succeeds, and those pages are read-only.
 3. **Absent at every window.** At each window, the hook counts the mapped pages of the whole reserved interval,
    guard included. Run it for an aligned range, a partial (skewed) range and a guarded range.
-   - on: zero at every window, the number of windows taken is at least `pages / 64`, and every page is present after
-     the commit.
+   - on: zero at every window, the number of windows taken is at least `pages / 64`, and every **payload** page is
+     present after the commit. The guard page stays absent.
    - r2 control: a growing nonzero count.
    - off: no windows, so the leg doesn't apply to it. That is not evidence for this property.
 4. **OOM in population.** A hook fails the 2000th **leaf** allocation (counted apart from PT and spare
@@ -258,7 +285,15 @@ Legs:
    - (a) A test-build hook maps a page in A's *later* edge span while A is parked at a window. B-22 forbids an ELF
      doing this, so only the hook can.
    - (b) The same at a middle-span PD entry.
-   - on: `ENOMEM`; the hook's page untouched; nothing of A's range mapped; ledger and census equal as in leg 4.
+   - on: `ENOMEM`; the hook's page untouched; nothing of A's range mapped.
+   - **The accounting baseline (relay 974 B).** The hook's fixture allocates frames of its own while A is held: the
+     page, and any table it has to create. The hook records their PFNs and charges as the fixture set, `h` frames.
+     - Expected after A's refusal, with the pmap pinned and other allocation quiesced: the ledger equals the
+       pre-call value plus `h`, and the free-frame set equals the pre-call set minus the fixture's PFNs.
+     - Separately, every PFN A allocated (tracked by identity) is free again, and no reachable entry in A's interval
+       points at one of A's frames.
+     - The fixture is left as the hook made it. Its later teardown goes through the normal unmap, which keeps
+       intermediate tables, so a final global comparison isn't expected to return to the pre-call value.
    - span-wise commit control: A's earlier span stays mapped after the failure.
 6. **Shared tail.** First, skew the cursor (a 3-page region) so A's 16 MiB range ends partway through a PT. A
    populates and parks at a window. The leg records that A's tail PT is still absent from the live hierarchy. B then
@@ -284,18 +319,28 @@ Legs:
      5 ms, or no IPI lands inside it, the run is inconclusive, not a pass.
 9. **Cursor and guard.** After each failure leg, the next region starts past the burned reservation, and the guard
    page is absent. After every leg, each frame of the range is distinct and belongs to exactly one mapping.
+10. **Allocation failure while the owner is built (relay 974 A).** A hook fails the *k*-th private PT, scratch PT or
+    spare allocation, for every *k* the geometry has. It is run as a physical allocation failure and, separately, as
+    a quota refusal. Geometries: the cursor just below a 1 GiB boundary (the next PD missing), just below a 512 GiB
+    boundary (the next PDPT missing), and with partial head and tail edges. At each *k*, some earlier tables and spares
+    are already in the owner.
+    - on: `ENOMEM`; no entry published (no reachable entry in A's interval); with the pmap pinned and allocation
+      quiesced, the ledger and the per-PFN census equal their pre-call values; the cursor is burned.
+    - partial-owner control: the census shows the forgotten frame and its charge.
+    - span-wise commit control (with its allocation deferred into the commit, as r1 did): its published prefix shows.
 
-| Leg | on | off | r2 | span-wise | cached-tail | no-rollback |
-|---|---|---|---|---|---|---|
-| 1 prefix unmap | pass | pass (no window) | **fail** | pass | pass | pass |
-| 2 prefix protect | pass | pass (no window) | **fail** | pass | pass | pass |
-| 3 absent at every window | pass | n/a | **fail** | pass | pass | pass |
-| 4 OOM in population | pass | prefix mapped (today) | prefix mapped | pass | pass | pass |
-| 5 refusal at preflight | pass | today's assert/overwrite | — | **fail** | pass | pass |
-| 6 shared tail | pass | pass (one hold) | pass | pass | **fail** | pass |
-| 7 kill at a window | pass | n/a (no window) | — | pass | pass | **fail** |
-| 8 service | pass | **exceeds bound** | — | — | — | — |
-| 9 cursor and guard | pass | pass | — | pass | pass | pass |
+| Leg | on | off | r2 | span-wise | cached-tail | no-rollback | partial-owner |
+|---|---|---|---|---|---|---|---|
+| 1 prefix unmap | pass | pass (no window) | **fail** | pass | pass | pass | pass |
+| 2 prefix protect | pass | pass (no window) | **fail** | pass | pass | pass | pass |
+| 3 absent at every window | pass | n/a | **fail** | pass | pass | pass | pass |
+| 4 OOM in population | pass | prefix mapped (today) | prefix mapped | pass | pass | pass | pass |
+| 5 refusal at preflight | pass | today's assert/overwrite | — | **fail** | pass | pass | pass |
+| 6 shared tail | pass | pass (one hold) | pass | pass | **fail** | pass | pass |
+| 7 kill at a window | pass | n/a (no window) | — | pass | pass | **fail** | pass |
+| 8 service | pass | **exceeds bound** | — | — | — | — | — |
+| 9 cursor and guard | pass | pass | — | pass | pass | pass | pass |
+| 10 allocation failure in the owner | pass | today's prefix | — | **fail** (deferred allocation) | pass | pass | **fail** |
 
 A retained-translation oracle (r3 §7) isn't needed. The rollback frees only frames that were never reachable, and
 the publish can't fail, so nothing that was published is freed or remapped by this change. If a later revision ever
@@ -324,7 +369,7 @@ fail gets FreeBSD's "mutators can't touch it" without its flag and waiter, and a
 | CP-64 (long `IF=0`) | **guarded, by measurement:** batches of 64; the commit is bounded by the cap's geometry; the rollback is windowed. The lock wait is outside this design's control | leg 8, covering commit, refusal and rollback tails |
 | CP-37 (a pmap guard held across an IPI wait) | **unchanged:** no shootdown, and no allocation under the lock (the spares are made before it) | code reading |
 | CP-12 (slot reuse) | **guarded:** a frame belongs to the owner or to the reachable tables, never both; preflight re-walks the live hierarchy | leg 6 (cached-tail control), leg 9 |
-| CP-53 (an authority with no recovery owner) | **guarded:** one owner holds every private frame, PT and spare until publish or rollback | legs 4, 5 and 7, with identity census and the no-rollback control |
+| CP-53 (an authority with no recovery owner) | **guarded:** one owner holds every private frame, PT and spare until publish or rollback, including while it is being built | legs 4, 5, 7 and 10, with identity census, the no-rollback control and the partial-owner control |
 | quota accounting (OT-61 C2.2) | **relied on:** every frame charged before allocation, released after its free; spares and scratch PTs included | ledger equality in legs 4, 5 and 7 |
 
 ## 9. For the PM
