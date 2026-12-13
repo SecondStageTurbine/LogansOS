@@ -253,6 +253,116 @@ pub fn verify_release(
     Ok(VerifiedRelease(manifest))
 }
 
+/// What the boot check needs to know about the device and the running
+/// kernel. **No sequence and no clock:** an installed release that is older
+/// than another, or has aged, must still boot (plan 4.3).
+#[derive(Clone, Copy, Debug)]
+pub struct Boot<'a> {
+    pub product: &'a [u8; LABEL_LEN],
+    pub platform: &'a [u8; LABEL_LEN],
+    /// The epoch floor: the record's, or 0 when there is no record.
+    pub policy_epoch_floor: u32,
+    /// The SHA-512 the record holds for this slot's manifest.
+    pub manifest_sha512: &'a [u8; 64],
+    /// The running kernel's compiled anchor version.
+    pub anchor_version: u32,
+}
+
+/// A manifest that passed [`verify_bootable`]. A separate type from
+/// [`VerifiedRelease`]: a boot check never stands in for admission.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BootableRelease(ReleaseManifest);
+
+/// May this slot, admitted earlier, still run?
+///
+/// `object` is the manifest object as read from the slot. In order:
+/// 1. its SHA-512 is the one the record holds, before anything else: a
+///    different, validly signed manifest is refused here;
+/// 2. the release key is the root's, and both signatures verify;
+/// 3. the manifest's epoch is the root's, and the root's is not below the
+///    floor;
+/// 4. the product and the platform are this device's;
+/// 5. the release's kernel root version is the running kernel's compiled
+///    anchor version.
+///
+/// It does not compare the sequence, `min_installed_sequence` or the
+/// expiry, and has no parameter through which they could be asked for.
+pub fn verify_bootable(
+    root: &TrustedRoot,
+    object: &[u8],
+    boot: &Boot<'_>,
+    stack: StackBounds,
+) -> Result<BootableRelease, Error> {
+    require_stack(stack)?;
+    if Sha512::digest(object).as_slice() != boot.manifest_sha512 {
+        return Err(Error::NotTheAdmittedManifest);
+    }
+    let envelope = Envelope::decode(object)?;
+    if envelope.role != Role::Release {
+        return Err(Error::WrongRole);
+    }
+    let manifest = ReleaseManifest::decode(envelope.body)?;
+    let trusted = root.metadata();
+
+    if manifest.release_pair_id != trusted.release.pair_id()
+        || manifest.release_key_version != trusted.release_key_version
+        || manifest.release_key_version < trusted.min_release_key_version
+    {
+        return Err(Error::UntrustedReleaseKey);
+    }
+    check_signatures(&envelope, Role::Release, &trusted.release, stack)?;
+
+    if manifest.policy_epoch != trusted.policy_epoch
+        || trusted.policy_epoch < boot.policy_epoch_floor
+    {
+        return Err(Error::PolicyEpoch);
+    }
+    if &manifest.product != boot.product || &manifest.platform != boot.platform {
+        return Err(Error::WrongDevice);
+    }
+    if manifest.kernel_root_version != boot.anchor_version {
+        return Err(Error::NotThisKernel);
+    }
+    Ok(BootableRelease(manifest))
+}
+
+fn begin_check<'a>(
+    manifest: &'a ReleaseManifest,
+    kind: ArtifactKind,
+    name: &[u8],
+) -> Result<ArtifactCheck<'a>, Error> {
+    let artifact = manifest
+        .artifact(kind, name)
+        .ok_or(Error::UnknownArtifact)?;
+    Ok(ArtifactCheck {
+        artifact,
+        hash: Sha512::new(),
+        seen: 0,
+    })
+}
+
+impl BootableRelease {
+    pub fn manifest(&self) -> &ReleaseManifest {
+        &self.0
+    }
+
+    /// Start checking one artifact as the kernel reads it to use it.
+    pub fn begin(&self, kind: ArtifactKind, name: &[u8]) -> Result<ArtifactCheck<'_>, Error> {
+        begin_check(&self.0, kind, name)
+    }
+
+    pub fn check_artifact(
+        &self,
+        kind: ArtifactKind,
+        name: &[u8],
+        bytes: &[u8],
+    ) -> Result<(), Error> {
+        let mut check = self.begin(kind, name)?;
+        check.update(bytes)?;
+        check.finish()
+    }
+}
+
 impl VerifiedRelease {
     pub fn manifest(&self) -> &ReleaseManifest {
         &self.0

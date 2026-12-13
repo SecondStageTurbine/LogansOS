@@ -38,7 +38,7 @@ struct Chain {
     rotations: Vec<Vec<u8>>,
 }
 
-fn metadata(version: u32) -> RootMetadata {
+pub(crate) fn metadata(version: u32) -> RootMetadata {
     RootMetadata {
         root_version: version,
         policy_epoch: if version >= EPOCH_2_FROM { 2 } else { 1 },
@@ -69,17 +69,17 @@ static CHAIN: LazyLock<Chain> = LazyLock::new(|| {
 });
 
 /// The rotation that leads to `version`.
-fn rot(version: u32) -> &'static [u8] {
+pub(crate) fn rot(version: u32) -> &'static [u8] {
     &CHAIN.rotations[(version - 2) as usize]
 }
 
 /// The rotations that lead from above `from` up to `to`.
-fn rots(from: u32, to: u32) -> Vec<&'static [u8]> {
+pub(crate) fn rots(from: u32, to: u32) -> Vec<&'static [u8]> {
     (from + 1..=to).map(rot).collect()
 }
 
 /// The root metadata object at `version`.
-fn root_object(version: u32) -> &'static [u8] {
+pub(crate) fn root_object(version: u32) -> &'static [u8] {
     if version == 1 {
         &CHAIN.root_1
     } else {
@@ -87,7 +87,7 @@ fn root_object(version: u32) -> &'static [u8] {
     }
 }
 
-fn hash(byte: u8) -> [u8; 64] {
+pub(crate) fn hash(byte: u8) -> [u8; 64] {
     [byte; 64]
 }
 
@@ -112,7 +112,7 @@ fn state_of(record: &Record, slot: SlotId) -> Option<LiveState> {
 }
 
 /// Apply a change and check what must hold of every change.
-fn step(old: &Record, new: Result<Record, Refusal>) -> Record {
+pub(crate) fn step(old: &Record, new: Result<Record, Refusal>) -> Record {
     let new = new.expect("the change is allowed");
     check_step(old, &new).expect("a change keeps the step rules");
     new.check().expect("a change keeps the record's rules");
@@ -220,7 +220,7 @@ fn hand_laid_record() -> Record {
 }
 
 /// Recompute the checksum after changing a byte, so a rule is what refuses.
-fn reseal(mut bytes: Vec<u8>) -> Vec<u8> {
+pub(crate) fn reseal(mut bytes: Vec<u8>) -> Vec<u8> {
     let covered = bytes.len() - 64;
     let checksum = Sha512::digest(&bytes[..covered]);
     bytes[covered..].copy_from_slice(&checksum);
@@ -864,7 +864,7 @@ fn cap_refuses_one_update_with_nine_rotations() {
 /// The old floor: near the top of the range.
 const OLD_FLOOR: u64 = u64::MAX - 1;
 
-fn key_1() -> Record {
+pub(crate) fn key_1() -> Record {
     Record::first(&oracle::root_v1_object(), A, OLD_FLOOR, hash(0xA5), 1).expect("first")
 }
 
@@ -889,7 +889,7 @@ fn crossed() -> Record {
 }
 
 /// A manifest signed by release pair 2 at key version 2, epoch 2.
-fn key_2_release(sequence: u64, applies_over: u64) -> Vec<u8> {
+pub(crate) fn key_2_release(sequence: u64, applies_over: u64) -> Vec<u8> {
     let mut manifest = manifest();
     manifest.release_pair_id = release_2().public().pair_id();
     manifest.release_key_version = 2;

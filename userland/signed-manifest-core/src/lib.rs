@@ -46,6 +46,7 @@ compile_error!(
      .cargo/config.toml rustflags (tools/xtask/src/serial_pin_tests.rs)."
 );
 
+pub mod admit;
 pub mod envelope;
 pub mod keys;
 pub mod release;
@@ -97,6 +98,12 @@ pub enum Error {
     WrongDevice,
     /// The manifest's expiry time has passed.
     Expired,
+    /// Boot check: the manifest object in the slot is not the one the
+    /// record holds the SHA-512 of. Checked before anything else.
+    NotTheAdmittedManifest,
+    /// Boot check: the release's kernel was built against another root
+    /// version than the running kernel's compiled anchor.
+    NotThisKernel,
     /// No artifact with that kind and name is in the manifest.
     UnknownArtifact,
     /// The artifact's length or digest is not the manifest's.

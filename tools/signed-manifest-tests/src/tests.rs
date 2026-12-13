@@ -135,9 +135,9 @@ pub(crate) fn manifest() -> ReleaseManifest {
     }
 }
 
-const PRODUCT: [u8; 16] = *b"logansos\0\0\0\0\0\0\0\0";
-const PLATFORM: [u8; 16] = *b"x86_64-uefi\0\0\0\0\0";
-const NOW: Option<u64> = Some(1_850_000_000);
+pub(crate) const PRODUCT: [u8; 16] = *b"logansos\0\0\0\0\0\0\0\0";
+pub(crate) const PLATFORM: [u8; 16] = *b"x86_64-uefi\0\0\0\0\0";
+pub(crate) const NOW: Option<u64> = Some(1_850_000_000);
 
 pub(crate) fn device(installed_sequence: u64, policy_epoch: u32) -> Device<'static> {
     Device {
@@ -296,7 +296,7 @@ fn any_altered_byte_is_refused() {
 }
 
 /// Where each signature slot starts in an object with this body.
-fn slots(body_len: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+pub(crate) fn slots(body_len: usize) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
     let ed25519 = HEADER_LEN + body_len;
     let mldsa87 = ed25519 + 4 + 32 + 64;
     (ed25519..mldsa87, mldsa87..mldsa87 + 4 + 32 + 4627)
