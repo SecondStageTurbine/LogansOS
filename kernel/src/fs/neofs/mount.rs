@@ -474,6 +474,7 @@ fn select_superblock(device: &Arc<dyn BlockDevice>) -> Result<MountSelection, Ne
     let mut valid = 0usize;
     let mut rejected = 0usize;
     let mut rejected_mask = 0u8;
+    let mut newer = false;
     for (slot, offset) in SUPERBLOCK_COPY_OFFSETS.iter().copied().enumerate() {
         if !super::format::superblock_copy_on_device(offset, device_bytes) {
             continue;
@@ -504,14 +505,21 @@ fn select_superblock(device: &Arc<dyn BlockDevice>) -> Result<MountSelection, Ne
                     selected = Some(candidate);
                 }
             }
-            Err(_) => {
+            Err(error) => {
+                newer |= error == NeoFsError::NewerFormat;
                 rejected += 1;
                 rejected_mask |= 1 << slot;
             }
         }
     }
 
-    let mut selected = selected.ok_or(NeoFsError::NoValidSuperblock)?;
+    // No copy this kernel can use. If one of them was whole and from a
+    // newer release, that is the reason, and it is not "no superblock".
+    let mut selected = selected.ok_or(if newer {
+        NeoFsError::NewerFormat
+    } else {
+        NeoFsError::NoValidSuperblock
+    })?;
     selected.valid_superblocks = valid;
     selected.rejected_superblocks = rejected;
     selected.rejected_superblock_mask = rejected_mask;

@@ -62,7 +62,7 @@ three copies.
 | 0 | 8 | `magic: [u8; 8] = b"NEOFSv1\0"` |
 | 8 | 2 | `format_version: u16 = 1` |
 | 10 | 2 | `block_size_log2: u16 = 12` |
-| 12 | 1 | `type_version: u8 = 1` |
+| 12 | 1 | `type_version: u8`: `1`, or `2` for a volume that may hold `KernelPrivate` inodes (3.1a) |
 | 13 | 3 | `flags_reserved: [u8; 3] = 0` |
 | 16 | 8 | `total_blocks: u64` |
 | 24 | 8 | `next_free_block: u64` |
@@ -78,6 +78,63 @@ three copies.
 | 480 | 32 | `checksum: [u8; 32] = BLAKE3(bytes 0..479)` |
 
 The checksum covers bytes `0..480` and excludes bytes `480..512`.
+
+### 3.1a The superblock at each type version
+
+OT-129 rung 2b.1a. The superblock's `type_version` says which inode kinds the volume may hold.
+
+| Value | Meaning | Written by |
+|---:|---|---|
+| `1` | Kinds 0 to 3. Every volume made before rung 2b.1a | `neofs-mkfs create` |
+| `2` | Kinds 0 to 4: the volume may hold `KernelPrivate` inodes (the trust record's copies) | `neofs-mkfs create --variant kernel-objects` (or `--type-version 2`); the installer's volume builder for a release with signed admission |
+
+- A volume keeps the type version it was made with. A kernel never changes it: every superblock a mount writes
+  carries the value it read. So a volume made at type version 1 never gets a `KernelPrivate` inode (the kernel
+  refuses to write one there), and a record exists only on a volume the installer made for it.
+- An inode's own `type_version` (4.2, offset 9) stays `1` at either value.
+- **A reader that knows only type version 1** and meets a superblock with the right magic, a **valid checksum**
+  and a higher type version (or a higher format version) reports that the volume was made by a newer release
+  (`NeoFsError::NewerFormat`; at boot: `this disk was installed by a newer release of LogansOS; it is not mounted
+  and nothing on it is changed`). It reads nothing more from the volume. The checksum covers byte 12, so damage
+  to a superblock fails the checksum first and is reported as damage, as before.
+- Kernels built before this rule reject type version 2 as an invalid superblock and say "no valid NeoFS
+  superblock".
+- **Order of checks, and three copies that disagree.** Magic, then checksum, then version. A volume whose copies
+  differ is read like this: any copy that is whole, of a version the reader knows, and whose tree validates is
+  mountable, and the newest generation among those is taken (3.2); with none, one whole copy of a newer version
+  makes the result "newer release"; with none whole, "no valid superblock".
+- A "newer release" result says the superblock is whole, not that the volume is. A reader never formats, repairs
+  or writes a volume because of it.
+
+**Worked example.** One superblock at each value. Only byte 12 and the checksum differ.
+
+```
+offset  bytes                                         field
+     0  4e 45 4f 46 53 76 31 00                       magic "NEOFSv1\0"
+     8  01 00                                         format version 1
+    10  0c 00                                         block size 2^12
+    12  01            (type version 1)   or   02      (type version 2)
+    13  00 00 00                                      zero
+    16  00 80 00 00 00 00 00 00                       32,768 blocks
+    24  0a 40 00 00 00 00 00 00                       next free block 16,394
+    32  07 00 00 00 00 00 00 00                       generation 7
+    40  02 40 00 00 00 00 00 00                       root inode block 16,386
+    48  ab × 32                                       root inode hash
+    80  00 01 00 00                                   inode size 256
+    84  09 00 00 00                                   next generation 9
+    88  01 40 00 00 00 00 00 00                       free map at block 16,385
+    96  01 00 00 00 00 00 00 00                       one block
+   104  cd × 32                                       free map hash
+   136  00 × 344                                      zero
+   480  BLAKE3 of bytes 0 to 479                      32 bytes
+```
+
+`hand_laid_superblock_at_each_type_version` (`tools/neofs-mkfs/src/format.rs`) lays both out by hand, computes
+the checksum with the `blake3` crate directly, and checks that the writer gives these bytes, the reader takes
+both, the two differ only at byte 12 and in the checksum, a type version of 3 is refused, and a changed byte under
+either value is a checksum failure. The kernel's reader is checked against the same writer by the scenarios
+`trust_store_private` (type 2, kernel with the feature), `trust_store_power_cut` (type 2, and type 1 refused a
+record) and `boot_neofs_newer_release` (type 2, kernel without the feature).
 
 ### 3.2 Copy Selection
 

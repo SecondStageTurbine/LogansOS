@@ -61,6 +61,39 @@ pub use inode::{FreeMapStats, GcStats};
 pub(crate) use inode::{pause_next_state_drop_for_test, state_drop_paused_for_test};
 pub use mount::{MountReport, NeoFs};
 
+/// `boot_neofs_newer_release`: parse the device's first superblock copy,
+/// with one byte changed if `bend` names its offset.
+#[cfg(feature = "neo-test-boot-neofs-newer-release")]
+pub fn debug_parse_first_superblock(
+    device: &alloc::sync::Arc<dyn crate::drivers::block::BlockDevice>,
+    bend: Option<usize>,
+) -> Result<(), NeoFsError> {
+    let mut bytes = [0u8; format::SUPERBLOCK_SIZE];
+    inode::read_bytes_at(device, format::SUPERBLOCK_COPY_OFFSETS[0], &mut bytes)?;
+    if let Some(at) = bend {
+        bytes[at] ^= 0x01;
+    }
+    format::parse_superblock(&bytes, 0).map(|_| ())
+}
+
+/// `trust_store_power_cut`: the device's superblock copy `slot`, rewritten
+/// with another type version and a fresh checksum, and the sector it
+/// starts at. `None` if the copy does not parse.
+#[cfg(feature = "neo-test-trust-store-cut")]
+pub fn debug_superblock_copy_as_type_version(
+    device: &alloc::sync::Arc<dyn crate::drivers::block::BlockDevice>,
+    slot: usize,
+    type_version: u8,
+) -> Option<(u64, [u8; format::SUPERBLOCK_SIZE])> {
+    let offset = format::SUPERBLOCK_COPY_OFFSETS[slot];
+    let mut bytes = [0u8; format::SUPERBLOCK_SIZE];
+    inode::read_bytes_at(device, offset, &mut bytes).ok()?;
+    let mut superblock = format::parse_superblock(&bytes, slot).ok()?;
+    superblock.type_version = type_version;
+    let sector = offset / u64::from(device.geometry().logical_block_size);
+    Some((sector, format::write_superblock(&superblock)))
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum NeoFsError {
     NoBlockDevice,
@@ -68,6 +101,11 @@ pub enum NeoFsError {
     InvalidDeviceGeometry,
     NoValidSuperblock,
     InvalidSuperblock,
+    /// A superblock with NeoFS's magic and a valid checksum whose format or
+    /// type version is above the ones this kernel knows: the volume was
+    /// made by a newer release. It is not mounted and nothing on it is
+    /// changed. Damage does not produce this: it fails the checksum.
+    NewerFormat,
     InvalidInode,
     InvalidDirectory,
     UnsupportedType,

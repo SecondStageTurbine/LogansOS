@@ -1694,6 +1694,11 @@ neo-test-vm-one-disk-4k = ["neo-test-vm-one-disk", "virtio-blk-size"]
 # expected arm (rather than accepting a printed string).
 neo-test-boot-neofs-no-block-device = ["neo-test", "boot-neofs"]
 neo-test-boot-neofs-no-valid-superblock = ["neo-test", "boot-neofs"]
+# OT-129 rung 2b.1a: a kernel WITHOUT `trust-store` boots on a volume whose
+# superblock type version is 2. It must say the disk was installed by a
+# newer release, not that there is no superblock; and a damaged superblock
+# must still be damage.
+neo-test-boot-neofs-newer-release = ["neo-test", "boot-neofs"]
 neo-test-boot-neofs-unexpected-error = ["neo-test", "boot-neofs"]
 neo-test-arthur-memory-io-trace = []
 virtio-blk-irq = []

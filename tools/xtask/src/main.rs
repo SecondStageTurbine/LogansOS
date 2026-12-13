@@ -3655,6 +3655,13 @@ fn scenario_timeout(name: &str) -> Duration {
         // (run 41244601019) with the same kernel code, each stopped after
         // step 3. Headroom only; the oracle is unchanged.
         "neofs_large_write" => Duration::from_secs(300),
+        // The by-hand run that cuts all eleven writes takes about an hour.
+        "trust_store_power_cut"
+            if env::var("NEO_TEST_EXTRA_FEATURES")
+                .is_ok_and(|features| features.contains("neo-test-trust-store-cut-all")) =>
+        {
+            Duration::from_secs(5400)
+        }
         "trust_store_power_cut" => Duration::from_secs(1500),
         // DM-1: every view/Lens/focus change is a paced transition, each
         // frame a full TCG recompose of its rects (~0.1 s); desktop_motion_boot
@@ -6306,6 +6313,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         name: "boot_neofs_no_valid_superblock",
         feature: "neo-test-boot-neofs-no-valid-superblock",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-129 rung 2b.1a: a kernel without `trust-store` on a volume
+        // whose superblock type version is 2. Boot says the disk was
+        // installed by a newer release and mounts nothing; the same
+        // superblock with a byte changed is still a checksum failure.
+        name: "boot_neofs_newer_release",
+        feature: "neo-test-boot-neofs-newer-release",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -20928,6 +20946,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "boot_neofs_userland_persistence"
         || scenario.name == "product_integration"
         || scenario.name == "boot_neofs_no_valid_superblock"
+        || scenario.name == "boot_neofs_newer_release"
         || scenario.name == "boot_neofs_unexpected_error"
         || scenario.name == "neo_shell_builtins"
         || scenario.name == "neofs_large_file"
@@ -21894,8 +21913,12 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "phase3_neofs_writeback_worker_stop_join" => Some("normal"),
         "neo_shell_builtins" => Some("normal"),
         "mount_authority" => Some("normal"),
-        "trust_store_private" => Some("normal"),
-        "trust_store_power_cut" => Some("normal"),
+        // Volumes that may hold kernel-private inodes: superblock type
+        // version 2 (OT-129 rung 2b.1a). `boot_neofs_newer_release` boots a
+        // kernel without `trust-store` on one.
+        "trust_store_private" | "trust_store_power_cut" | "boot_neofs_newer_release" => {
+            Some("kernel-objects")
+        }
         "arthur_store_gate" => Some("normal"),
         "phase3_neofs_writeback_reboot_after_drain" => Some("normal"),
         "phase3_neofs_writeback_crash_before_drain" => Some("normal"),
@@ -25671,6 +25694,23 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     if scenario.name == "desktop_wheel_boot" {
         let serial = read_serial(observed)?;
         check_wheel_sequence(&serial).map_err(|e| format!("`{}` {e}", scenario.name))?;
+    }
+    if scenario.name == "boot_neofs_newer_release" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "[ kernel ] boot-neofs: this disk was installed by a newer release of LogansOS; it is not mounted and nothing on it is changed; boot continues",
+            ],
+            "the boot message for a volume from a newer release",
+        )?;
+        let serial = read_serial(observed)?;
+        if serial.contains("no valid NeoFS superblock") {
+            return Err(format!(
+                "`{}` reported a newer release's volume as having no valid superblock",
+                scenario.name
+            ));
+        }
     }
     if scenario.name == "arthur_store_gate" {
         require_serial_sequence(

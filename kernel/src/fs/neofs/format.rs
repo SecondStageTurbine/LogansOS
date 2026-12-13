@@ -23,6 +23,18 @@ pub const MAX_FILE_SIZE: usize = 2 * 1024 * 1024 * 1024;
 pub const MAX_FILE_BLOCKS: u64 = (MAX_FILE_SIZE / FS_BLOCK_SIZE) as u64;
 pub const FORMAT_VERSION: u16 = 1;
 pub const TYPE_VERSION: u8 = 1;
+/// OT-129 rung 2b.1a: a superblock with this type version says the volume
+/// may hold inodes of the kernel-private kind (4). The installer's volume
+/// builder writes it when it makes a volume for a release with signed
+/// admission; a kernel never changes a volume's type version. Inodes keep
+/// their own `type_version` 1.
+#[cfg(feature = "trust-store")]
+pub const TYPE_VERSION_KERNEL_OBJECTS: u8 = 2;
+/// The highest superblock type version this kernel reads.
+#[cfg(feature = "trust-store")]
+pub const MAX_SUPERBLOCK_TYPE_VERSION: u8 = TYPE_VERSION_KERNEL_OBJECTS;
+#[cfg(not(feature = "trust-store"))]
+pub const MAX_SUPERBLOCK_TYPE_VERSION: u8 = TYPE_VERSION;
 pub const SUPERBLOCK_COPY_OFFSETS: [u64; 3] = [0, 1024 * 1024, 64 * 1024 * 1024];
 /// Whether the superblock copy at `offset` is on a device of
 /// `device_bytes`: the single rule every reader and writer of the copies,
@@ -128,6 +140,10 @@ pub struct Superblock {
     pub root_inode_hash: [u8; 32],
     pub next_generation: u32,
     pub free_map: Option<FreeMapRef>,
+    /// The volume's type version, kept as it was read: every superblock
+    /// this mount writes carries it unchanged.
+    #[cfg(feature = "trust-store")]
+    pub type_version: u8,
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -170,9 +186,18 @@ pub fn parse_superblock(
     if hash(&bytes[..480]) != bytes[480..512] {
         return Err(NeoFsError::InvalidSuperblock);
     }
+    // The magic is NeoFS's and the checksum holds, so these bytes are a
+    // superblock as some NeoFS wrote it, not damage. A format or type
+    // version above the ones this kernel knows means a newer release made
+    // the volume: say so, and read nothing more from it.
+    if get_u16(bytes, 8) > FORMAT_VERSION
+        || (get_u16(bytes, 8) == FORMAT_VERSION && bytes[12] > MAX_SUPERBLOCK_TYPE_VERSION)
+    {
+        return Err(NeoFsError::NewerFormat);
+    }
     if get_u16(bytes, 8) != FORMAT_VERSION
         || get_u16(bytes, 10) != FS_BLOCK_SIZE_LOG2
-        || bytes[12] != TYPE_VERSION
+        || bytes[12] < TYPE_VERSION
         || get_u32(bytes, 80) != INODE_SIZE as u32
     {
         return Err(NeoFsError::InvalidSuperblock);
@@ -206,6 +231,8 @@ pub fn parse_superblock(
         root_inode_hash,
         next_generation: get_u32(bytes, 84),
         free_map,
+        #[cfg(feature = "trust-store")]
+        type_version: bytes[12],
     })
 }
 
@@ -330,7 +357,14 @@ pub fn write_superblock(superblock: &Superblock) -> [u8; SUPERBLOCK_SIZE] {
     out[0..8].copy_from_slice(SUPERBLOCK_MAGIC);
     put_u16(&mut out, 8, FORMAT_VERSION);
     put_u16(&mut out, 10, FS_BLOCK_SIZE_LOG2);
-    out[12] = TYPE_VERSION;
+    #[cfg(not(feature = "trust-store"))]
+    {
+        out[12] = TYPE_VERSION;
+    }
+    #[cfg(feature = "trust-store")]
+    {
+        out[12] = superblock.type_version;
+    }
     put_u64(&mut out, 16, superblock.total_blocks);
     put_u64(&mut out, 24, superblock.next_free_block);
     put_u64(&mut out, 32, superblock.generation);

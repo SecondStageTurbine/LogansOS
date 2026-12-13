@@ -325,7 +325,9 @@ record exists is not a secret: every installed machine has one.
 |---|---|
 | That two root entries are taken | The root holds 64 entries. With both copies written, the 63rd visible entry cannot be created. Section 12.4 makes this the same on every installed volume from the first boot |
 | That a listing skipped something | `readdir`'s cursor counts entries, hidden ones included, so the cursor values a listing returns have gaps |
-| That blocks are in use | Up to 88 blocks (360,448 bytes: two copies of the largest record, 42 data blocks each, with an inode and a pointer block each). Userland has no free-space call today |
+| That blocks are in use | The two live copies hold up to 88 blocks (360,448 bytes: two copies of the largest record, 42 data blocks each, with an inode and a pointer block each). **That is the live trees, not the most the store ever holds**: while a copy is replaced the new tree exists beside the old one, the old one's blocks are reusable only after every superblock copy is durable, and each replace also writes a new root directory and free map. Userland has no free-space call today |
+| That the root changed, through a directory handle held open (relay 878) | A process opens `/neofs` for listing. The kernel replaces a copy; nothing in the ordinary namespace changed, but the root directory was rewritten. The next read through that handle fails `ESTALE`, as it does after any change to the directory, and the process must reopen. So a process that holds the root open can tell **when** the kernel wrote the record. Permitted: it is timing, like the sync latency below, and gives nothing of the record |
+| That a folder holds something it cannot list (relay 878) | Only where a kernel-private object is in a folder other than the root, which a product build never makes (the scenario's test hook does). There a listing of the folder is empty while `stat_at` on the folder reports one entry, and removing the folder answers "not empty". Permitted: a count, not a name and not a byte |
 | When the kernel wrote | A record write ends in a sync of the mount, which other writers can see as latency |
 
 **Two changes to the code since revision 1 that belong to this point:**
@@ -375,7 +377,7 @@ object.
 |---|---|
 | Cut while the first copy is being created, nothing before it | No record, or the new one. `trust_read` answers "absent" for a name with no entry, and `select` over two absent copies has no current record: the plan's "no readable record" row |
 | Cut while the second copy is being created | The record in the first copy, whichever way the cut falls |
-| The create fails (no space, or the root is full) | An error to the caller. The blocks it had reserved are given back and the directory is untouched |
+| The create fails (no space, or the root is full) | An error to the caller, the name is not published and the directory is untouched. **The blocks it reserved are given back only for some failures** (relay 878 corrected the unconditional claim): a failure after the allocation and before the publish (a cache write, the inode's write) releases them. A failure **inside** the allocation (two blocks free where three are needed: the two are taken, then "no space") and a failure of the directory publish itself do not: those reservations stay taken in memory until the next mount, or NeoFS's sweep, rebuilds the free map from the tree. That is NeoFS's existing allocator limit (its `release_on_error` says so), reached by this writer as by every other; nothing on the disk is wrong, and the volume has less free space until then |
 | The name is held by something that is not kernel-private | Refused. The kernel does not take over, or delete, an object it did not make (section 6's squatter) |
 
 **The rule for the install (rung 2b.3):** the installer writes the first record to copy A and then the same bytes
@@ -403,7 +405,9 @@ copies, and reports `NoValidSuperblock`. Damage reports the same.
 
 *The field already exists.* The superblock has `type_version: u8` at offset 12, value 1, inside the bytes its
 BLAKE3 checksum covers (`docs/specs/neofs-format.md`). Every kernel so far refuses a superblock whose type
-version is not 1. It has never been used to mean anything else. **Proposal, to be decided before the freeze:**
+version is not 1. It has never been used to mean anything else. **The PM accepted the proposal below on
+2026-12-13, inside the one-way format change J.c. accepted, and it is built** (the end of this section says what
+was run):
 
 | | |
 |---|---|
@@ -411,7 +415,9 @@ version is not 1. It has never been used to mean anything else. **Proposal, to b
 | **Who writes it** | The installer's volume builder, when it makes a volume for a release with signed admission. A kernel never changes a mounted volume's type version, so a type-1 volume stays type 1 (fresh installs only, mechanically) |
 | **A kernel with `trust-store`** | Mounts type 1 and type 2. Writes a kernel-private object only on a type-2 volume; on a type-1 volume `trust_replace` is refused |
 | **A kernel without it, built from now on** | A superblock with the right magic, a **valid checksum**, and a type version above the one it knows is not damage: the superblock is whole and says so itself. When every readable copy is like that, the mount fails with a new error, and boot prints `boot-neofs: this disk was installed by a newer release of LogansOS; it is not mounted and nothing on it is changed` |
-| **A damaged superblock** | Fails its checksum, as now, and is reported as now. A valid checksum with a higher type version cannot be produced by damage short of a BLAKE3 collision |
+| **A damaged superblock** | Fails its checksum, as now, and is reported as now. **The checksum is checked first**, before the version is looked at, so a valid checksum with a higher type version cannot be produced by damage short of a BLAKE3 collision |
+| **Three copies that disagree** | A volume has three superblock copies. If any copy is whole and of a version the kernel reads, and its tree validates, the kernel mounts the newest such copy, whatever the others are. If none is, and at least one is whole and newer, the answer is "newer release". If none is whole, it is "no valid superblock" |
+| **What the diagnosis does not say** | That the rest of the volume is intact: only that its superblock is whole and newer. And it changes nothing: no kernel path formats, repairs or writes a volume because a mount failed. Installing over such a disk is a person's explicit act in the installer, as it is for any disk |
 | **Kernels already built** | Cannot be changed. They see type version 2, reject the superblock, and say "no valid NeoFS superblock". Nothing is installed, so none of them is on a machine |
 
 *What this also removes.* Section 1's "one window where an older kernel could still mount" (a cut during the
@@ -425,9 +431,41 @@ value, one branch in the superblock parser and one boot message, on a path that 
 `InvalidSuperblock`. For every volume that exists (type version 1) it would behave as it does now. The same
 field's "format version" (offset 8) gets the same treatment for free.
 
-**Not built.** This is a format rule and the PM asked for it as a proposal. It is small: the parser's branch and
-error, the superblock's field carried through a mount, `neofs-mkfs`'s option, and the scenario's image made as
-type 2.
+**The kill-switch cost, plainly.** The kernel **without** `trust-store` gains this one diagnosis, and it is not
+behind any feature, because that kernel is the one that has to say it:
+- one error value, `NeoFsError::NewerFormat`;
+- one branch in the superblock parser, after the magic and the checksum have passed: a format or type version
+  above the kernel's own returns it;
+- the mount's copy selection and the boot's device probe (whole disks and partitions) pass it up where they
+  returned "no valid superblock";
+- one boot message.
+
+For every volume that exists today (type version 1) such a kernel does what it did. So section 12.7's "byte for
+byte" comparison is true of the round's first two commits and **no longer true of the head**: the feature-off
+kernel's code now differs by this diagnosis, on purpose. I have not re-measured how many bytes.
+
+**The write guard.** The block write guard decides which devices the kernel may write, and it recognises a NeoFS
+volume by its superblock, type version included (`write_guard_logic::neofs_volume_bytes`). A kernel with
+`trust-store` must be able to write its own type-2 volume, so with the feature the guard also takes type version
+2; without it the guard is unchanged and still takes only 1. That is a change to security-reviewed code (PRs #85
+and #88) and wants its own look. Its host tests cover both builds: type 2 is NeoFS's only with the feature, type
+3 and type 0 never, and a type-2 superblock with a changed byte is damage.
+
+**What was built and run.**
+
+| Leg the PM asked for | Where | Result |
+|---|---|---|
+| A type-1 volume on the new kernel | `trust_store_power_cut`, last leg: the scenario's disk with its three superblock copies rewritten at type 1 | Mounts read-write; both copies absent; `trust_replace` refused (`UnsupportedType`); still absent after |
+| A type-2 volume on the new kernel | `trust_store_private` and `trust_store_power_cut`, whose disks are now made at type 2 | Both pass, the host cross-check included |
+| A type-2 volume on a feature-off kernel | new scenario `boot_neofs_newer_release` | Boot prints `this disk was installed by a newer release of LogansOS; it is not mounted and nothing on it is changed`, and never "no valid NeoFS superblock" |
+| A damaged superblock | the same scenario: the type-2 superblock with one byte changed in its body, in its checksum, and at byte 12 itself | `InvalidSuperblock` each time, as before |
+| The byte oracle | `hand_laid_superblock_at_each_type_version` in `tools/neofs-mkfs`; the bytes are in `docs/specs/neofs-format.md` 3.1a | The writer gives the hand-laid bytes at each version; they differ at byte 12 and in the checksum only |
+
+The image builder makes a type-2 volume with `--variant kernel-objects` or `--type-version 2`.
+
+**Not done:** the installer's own volume builder does not write type version 2 yet; that is rung 2b.3, where the
+first record is written. `tools/neofs-inspect.py` reads a type-2 volume as it reads a type-1 one and does not
+print the type version.
 
 *Prior art for the field:* section 12.6.
 
@@ -548,7 +586,8 @@ does not change. No column, file name or length differs.
 
 **What this evidence does not cover:**
 - It is the dev profile. The release profile was not compared.
-- If 12.4's proposal is accepted, the feature-off kernel changes by that one diagnosis, on purpose.
+- **It is true of this round's first two commits, and not of the head.** 12.4's diagnosis is now built, and the
+  feature-off kernel differs by it, on purpose (12.4, "The kill-switch cost").
 
 ### 12.8 The policy epoch is the root's (the PM's ruling on relay 847, item 9)
 
@@ -587,15 +626,14 @@ by: a release whose epoch is above its root's is refused at admission; one below
 floor at the tip's epoch whatever a manifest said. The rung 2a tests that use a manifest epoch above the root's
 as "accepted" change to "refused".
 
-**Not built in this round.** It goes into the next round of rung 2b.1 (`signed-manifest-core`, `verify.rs` and
-`trust.rs`), with the plan's 4.3 table and section 19's last paragraph updated to say it is decided.
+**Built** on `claude/ot129-pq-2b-1` at `02923754c` and brought into this branch; the record's layout note,
+section 3b, is the rule as built, with its tests and four mutation controls.
 
 ### 12.9 What is still open before the format is frozen
 
 1. **A read of this round** against relay 827's four points.
-2. **12.8's epoch rule** built and re-checked on rung 2b.1.
-3. **12.4's type version**: accept it, and it is built and the scenarios' images become type 2; or decide the
-   misleading message stays.
+2. **12.8's epoch rule** is built on rung 2b.1 (`02923754c`) and out for a narrow review.
+3. **12.4's type version** is built; it wants a read, the write guard's part above all.
 4. **The install rule of 12.3** (both copies, then bootable) is rung 2b.3's to implement; it is stated here so the
    format's reviewer knows the root always has both entries.
 5. **Rebase.** The branch is stacked on #115's head and on rungs 2a, 2b.0 and 2b.1. The close-gate and the full

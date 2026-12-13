@@ -449,6 +449,8 @@ const SCENARIO: &str = "boot_neofs_userland_persistence";
 const SCENARIO: &str = "boot_neofs_no_block_device";
 #[cfg(feature = "neo-test-boot-neofs-no-valid-superblock")]
 const SCENARIO: &str = "boot_neofs_no_valid_superblock";
+#[cfg(feature = "neo-test-boot-neofs-newer-release")]
+const SCENARIO: &str = "boot_neofs_newer_release";
 #[cfg(feature = "neo-test-boot-neofs-unexpected-error")]
 const SCENARIO: &str = "boot_neofs_unexpected_error";
 #[cfg(feature = "neo-test-arthur-memory-encrypted")]
@@ -1238,10 +1240,10 @@ fn trust_store_power_cut() -> ! {
         stop("history_sizes");
     }
 
-    let Ok(inner) = crate::fs::debug_neofs_block_device() else {
+    let Ok(base_device) = crate::fs::debug_neofs_block_device() else {
         stop("no_device");
     };
-    let base = CutBase::new(inner);
+    let base = CutBase::new(base_device.clone());
 
     // What a cold boot finds on `medium`: the record `select` takes, and
     // the copy the next write goes to.
@@ -1425,6 +1427,105 @@ fn trust_store_power_cut() -> ! {
             }
         }
     }
+    // Fresh installs only. The scenario's disk was made with superblock
+    // type version 2 ("may hold a kernel-owned record"). The same disk with
+    // its three superblock copies at type version 1, as every volume made
+    // before this change is: it mounts, it has no record, and the kernel
+    // refuses to write one onto it.
+    {
+        let mut made_before = Sectors::new();
+        for slot in 0..3 {
+            let Some((sector, bytes)) =
+                crate::fs::neofs::debug_superblock_copy_as_type_version(&base_device, slot, 1)
+            else {
+                stop("superblock_copy_unreadable");
+            };
+            made_before.insert(sector, bytes.to_vec());
+        }
+        let device = CutDevice::new(base.clone(), made_before, 0);
+        let Ok(fs) = NeoFs::mount_readwrite(device.clone()) else {
+            stop("type_version_1_volume_does_not_mount");
+        };
+        let absent = matches!((fs.trust_read(0), fs.trust_read(1)), (Ok(None), Ok(None)));
+        let refused = fs.trust_replace(0, &records[0].encode());
+        let still_absent = matches!((fs.trust_read(0), fs.trust_read(1)), (Ok(None), Ok(None)));
+        let _ = fs.debug_stop_writeback_worker();
+        if !absent || refused != Err(crate::fs::neofs::NeoFsError::UnsupportedType) || !still_absent
+        {
+            serial_println!(
+                "[ trust-cut ] type version 1: absent={} replace={:?} still_absent={}",
+                absent,
+                refused,
+                still_absent
+            );
+            stop("type_version_1_volume_took_a_record");
+        }
+        if !matches!(read(device.settled()), Ok((None, _))) {
+            stop("type_version_1_volume_holds_a_record_after_the_refusal");
+        }
+        serial_println!(
+            "[ trust-cut ] a volume made at type version 1 mounts, has no record, and the kernel refuses to write one (UnsupportedType)"
+        );
+    }
+
+    // Three superblock copies that disagree. Type version 3 is newer than
+    // this kernel knows; a copy with a byte changed is damaged.
+    {
+        use crate::fs::neofs::NeoFsError;
+        let copy = |slot: usize, type_version: u8, bend: bool| -> (u64, Vec<u8>) {
+            let Some((sector, mut bytes)) = crate::fs::neofs::debug_superblock_copy_as_type_version(
+                &base_device,
+                slot,
+                type_version,
+            ) else {
+                stop("superblock_copy_unreadable");
+            };
+            if bend {
+                bytes[20] ^= 0x01;
+            }
+            (sector, bytes.to_vec())
+        };
+        let mount = |copies: [(u8, bool); 3]| -> Result<(), NeoFsError> {
+            let mut medium = Sectors::new();
+            for (slot, (type_version, bend)) in copies.into_iter().enumerate() {
+                let (sector, bytes) = copy(slot, type_version, bend);
+                medium.insert(sector, bytes);
+            }
+            NeoFs::mount_readonly(CutDevice::new(base.clone(), medium, 0)).map(|_| ())
+        };
+        let (known, newer, damaged) = ((2, false), (3, false), (2, true));
+        let cases = [
+            ("all three known", [known, known, known], Ok(())),
+            ("one known, two newer", [newer, known, newer], Ok(())),
+            ("one known, two damaged", [damaged, damaged, known], Ok(())),
+            (
+                "all newer",
+                [newer, newer, newer],
+                Err(NeoFsError::NewerFormat),
+            ),
+            (
+                "one newer, two damaged",
+                [damaged, newer, damaged],
+                Err(NeoFsError::NewerFormat),
+            ),
+            (
+                "a newer copy that is damaged, and two damaged",
+                [(3, true), damaged, damaged],
+                Err(NeoFsError::NoValidSuperblock),
+            ),
+        ];
+        for (what, copies, expected) in cases {
+            let got = mount(copies);
+            if got != expected {
+                serial_println!("[ trust-cut ] superblock copies, {}: {:?}", what, got);
+                stop("superblock_copy_precedence");
+            }
+        }
+        serial_println!(
+            "[ trust-cut ] superblock copies: a known whole copy mounts whatever the others are; else a whole newer copy is NewerFormat; else NoValidSuperblock"
+        );
+    }
+
     serial_println!(
         "NEO_TEST/1 event=TRUST_STORE_POWER_CUT name={} writes={} cuts={} views={} kept_old={} took_new={}",
         SCENARIO,
@@ -1434,7 +1535,9 @@ fn trust_store_power_cut() -> ! {
         kept_old,
         took_new
     );
-    pass("trust_store_power_cut=ok every_cut=old_or_new damaged_copy=volume_does_not_mount");
+    pass(
+        "trust_store_power_cut=ok every_cut=old_or_new damaged_copy=volume_does_not_mount type_version_1=no_record_written superblock_copies=known_then_newer_then_none",
+    );
 }
 
 /// OT-129 rung 2b.1a, `trust_store_private`: no userland operation reaches
@@ -2174,6 +2277,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-boot-neofs-userland-persistence",
     feature = "neo-test-boot-neofs-no-block-device",
     feature = "neo-test-boot-neofs-no-valid-superblock",
+    feature = "neo-test-boot-neofs-newer-release",
     feature = "neo-test-boot-neofs-unexpected-error",
     feature = "neo-test-arthur-memory-encrypted",
     feature = "neo-test-arthur-memory-delegation",
@@ -2589,6 +2693,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-boot-neofs-userland-persistence",
         feature = "neo-test-boot-neofs-no-block-device",
         feature = "neo-test-boot-neofs-no-valid-superblock",
+        feature = "neo-test-boot-neofs-newer-release",
         feature = "neo-test-boot-neofs-unexpected-error",
         feature = "neo-test-arthur-memory-encrypted",
         feature = "neo-test-arthur-memory-delegation",
@@ -5359,6 +5464,45 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         }
         pass(
             "boot_neofs_degrade=no_valid_superblock boot_continues=true outcome_latch=NoValidSuperblock probe_attempts=1",
+        );
+    }
+
+    // OT-129 rung 2b.1a: this kernel has no `trust-store`, and the disk's
+    // superblock says type version 2. Boot must have reported "installed by
+    // a newer release" (the serial line is checked by xtask), not "no valid
+    // superblock"; and the same superblock with one byte changed must be
+    // damage, as before.
+    #[cfg(feature = "neo-test-boot-neofs-newer-release")]
+    {
+        use crate::fs::neofs::NeoFsError;
+        if crate::fs::debug_boot_neofs_outcome() != crate::fs::BootNeoFsOutcome::NewerFormat {
+            fail("reason=boot_neofs_expected_newer_release_outcome");
+        }
+        let checks = [
+            (None, Err(NeoFsError::NewerFormat), "whole"),
+            // A byte the checksum covers: damage, at any version.
+            (Some(20), Err(NeoFsError::InvalidSuperblock), "bent_body"),
+            (
+                Some(500),
+                Err(NeoFsError::InvalidSuperblock),
+                "bent_checksum",
+            ),
+            // The type version byte itself changed without the checksum.
+            (
+                Some(12),
+                Err(NeoFsError::InvalidSuperblock),
+                "bent_type_version",
+            ),
+        ];
+        for (bend, expected, what) in checks {
+            let got = crate::fs::debug_neofs_parse_first_superblock(bend);
+            if got != expected {
+                serial_println!("[ newer-release ] {}: {:?}", what, got);
+                fail("reason=boot_neofs_newer_release_superblock_reading");
+            }
+        }
+        pass(
+            "boot_neofs_degrade=newer_release boot_continues=true outcome_latch=NewerFormat whole=newer_format damaged=invalid_superblock",
         );
     }
 

@@ -1178,6 +1178,15 @@ impl NeoFsState {
         if !self.is_writable() {
             return Err(NeoFsError::ReadOnly);
         }
+        // Fresh installs only: a kernel-private object is written only on
+        // a volume whose superblock says it may hold one (type version 2,
+        // set when the installer made the volume). A volume made without
+        // it is never converted.
+        if self.metadata.lock().superblock.type_version
+            != super::format::TYPE_VERSION_KERNEL_OBJECTS
+        {
+            return Err(NeoFsError::UnsupportedType);
+        }
         #[cfg(feature = "power-clean")]
         let _op = self.begin_write()?;
         if bytes.len() > MAX_FILE_SIZE {

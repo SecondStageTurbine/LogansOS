@@ -50,6 +50,11 @@ const NEOFS_CHECKSUM_AT: usize = 480;
 const NEOFS_FORMAT_VERSION: u16 = 1;
 const NEOFS_BLOCK_SIZE_LOG2: u16 = 12;
 const NEOFS_TYPE_VERSION: u8 = 1;
+/// OT-129 rung 2b.1a: a NeoFS volume that may hold kernel-private inodes
+/// (`fs::neofs::format::TYPE_VERSION_KERNEL_OBJECTS`). Only a kernel that
+/// can mount such a volume counts its superblock as NeoFS's.
+#[cfg(feature = "trust-store")]
+const NEOFS_TYPE_VERSION_KERNEL_OBJECTS: u8 = 2;
 
 /// Log-sink header magic (`log::block_sink::LOG_MAGIC`).
 pub const LOG_MAGIC: &[u8; 11] = b"NEO_LOG_v1\0";
@@ -159,11 +164,14 @@ fn le_u64(b: &[u8], at: usize) -> u64 {
 /// BLAKE3 checksum, format version, 4 KiB blocks, type version, a non-zero
 /// block count.
 pub fn neofs_volume_bytes(sb: &[u8; NEOFS_SUPERBLOCK_SIZE]) -> Option<u64> {
+    let type_version_known = sb[12] == NEOFS_TYPE_VERSION;
+    #[cfg(feature = "trust-store")]
+    let type_version_known = type_version_known || sb[12] == NEOFS_TYPE_VERSION_KERNEL_OBJECTS;
     if &sb[..8] != NEOFS_MAGIC
         || seal(&sb[..NEOFS_CHECKSUM_AT]) != sb[NEOFS_CHECKSUM_AT..]
         || le_u16(sb, 8) != NEOFS_FORMAT_VERSION
         || le_u16(sb, 10) != NEOFS_BLOCK_SIZE_LOG2
-        || sb[12] != NEOFS_TYPE_VERSION
+        || !type_version_known
     {
         return None;
     }

@@ -5,6 +5,10 @@
 *.iso
 *.img
 *.bin
+# OT-129 rung 2b.1a: a test fixture, not a firmware or model blob. The kernel
+# scenario `trust_store_power_cut` embeds it and a host test holds it to the
+# chain the record's own tests sign.
+!tools/signed-manifest-tests/fixtures/trust-chain-9.bin
 # OT-27a (2026-06-21): vendor device-firmware blobs are NO LONGER committed.
 # The MT7601U firmware (`kernel/assets/firmware/mediatek/mt7601u.bin`) is staged
 # onto the boot image as a Limine module by xtask and looked up at runtime — the

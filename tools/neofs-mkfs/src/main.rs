@@ -173,6 +173,17 @@ fn options_from_args(args: &[String]) -> Result<MkfsOptions, String> {
             .parse::<u32>()
             .map_err(|_| format!("invalid --block-size `{block_size}`"))?;
     }
+    if let Some(version) = optional_value(args, "--type-version") {
+        options.superblock_type_version = match version.as_str() {
+            "1" => 1,
+            "2" => format::TYPE_VERSION_KERNEL_OBJECTS,
+            _ => {
+                return Err(format!(
+                    "invalid --type-version `{version}`, expected 1 or 2"
+                ));
+            }
+        };
+    }
     if let Some(kind) = optional_value(args, "--model-kind-id") {
         options.model_kind_id = kind
             .parse::<u8>()
@@ -244,7 +255,7 @@ fn print_help() {
     println!();
     println!("USAGE:");
     println!(
-        "    neofs-mkfs create --output <path> [--variant normal|arthur-memory|arthur-memory-forgetting|arthur-reversibility|arthur-reversibility-stakes|corrupt-primary|highest-generation|reserved-type|corrupt-free-map] [--size-mib 128] [--block-size 4096] [--model-path <neom>] [--extra-model <name=neom> ...] [--extra-file <name=path> ...]"
+        "    neofs-mkfs create --output <path> [--variant normal|arthur-memory|arthur-memory-forgetting|arthur-reversibility|arthur-reversibility-stakes|corrupt-primary|highest-generation|reserved-type|corrupt-free-map] [--type-version 1|2] [--size-mib 128] [--block-size 4096] [--model-path <neom>] [--extra-model <name=neom> ...] [--extra-file <name=path> ...]"
     );
     println!("    neofs-mkfs verify <path>");
     println!("    neofs-mkfs sanity [--output-dir <dir>] [--size-mib 128]");

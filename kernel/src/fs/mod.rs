@@ -1121,6 +1121,7 @@ static BOOT_NEOFS_OUTCOME: AtomicU8 = AtomicU8::new(0);
     feature = "neo-test-product-integration",
     feature = "neo-test-boot-neofs-no-block-device",
     feature = "neo-test-boot-neofs-no-valid-superblock",
+    feature = "neo-test-boot-neofs-newer-release",
     feature = "neo-test-boot-neofs-unexpected-error"
 ))]
 static NEOFS_PROBE_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
@@ -1211,6 +1212,7 @@ fn find_neofs_block_device()
         feature = "neo-test-product-integration",
         feature = "neo-test-boot-neofs-no-block-device",
         feature = "neo-test-boot-neofs-no-valid-superblock",
+        feature = "neo-test-boot-neofs-newer-release",
         feature = "neo-test-boot-neofs-unexpected-error"
     ))]
     NEOFS_PROBE_ATTEMPTS.store(0, Ordering::Release);
@@ -1220,8 +1222,12 @@ fn find_neofs_block_device()
     }
     // OT-87 R3: a LogansOS NeoFS partition, on any device, before any whole
     // device.
+    // Set when a probe finds a volume a newer release made (a whole
+    // superblock with a version above this kernel's): that is then the
+    // answer, and not "no valid superblock".
+    let mut newer = false;
     #[cfg(feature = "neofs-partition")]
-    if let Some(found) = find_neofs_partition(count) {
+    if let Some(found) = find_neofs_partition(count, &mut newer) {
         return Ok(found);
     }
     for index in 0..count {
@@ -1229,6 +1235,7 @@ fn find_neofs_block_device()
             feature = "neo-test-product-integration",
             feature = "neo-test-boot-neofs-no-block-device",
             feature = "neo-test-boot-neofs-no-valid-superblock",
+            feature = "neo-test-boot-neofs-newer-release",
             feature = "neo-test-boot-neofs-unexpected-error"
         ))]
         NEOFS_PROBE_ATTEMPTS.fetch_add(1, Ordering::AcqRel);
@@ -1243,11 +1250,17 @@ fn find_neofs_block_device()
             ident.name,
             ident.pci_bdf
         );
-        if neofs::NeoFs::probe(&device).is_ok() {
-            return Ok((index, device));
+        match neofs::NeoFs::probe(&device) {
+            Ok(_) => return Ok((index, device)),
+            Err(neofs::NeoFsError::NewerFormat) => newer = true,
+            Err(_) => {}
         }
     }
-    Err(neofs::NeoFsError::NoValidSuperblock)
+    Err(if newer {
+        neofs::NeoFsError::NewerFormat
+    } else {
+        neofs::NeoFsError::NoValidSuperblock
+    })
 }
 
 /// OT-87 R3: the first LogansOS-typed partition, without the INCOMPLETE
@@ -1256,6 +1269,7 @@ fn find_neofs_block_device()
 #[cfg(feature = "neofs-partition")]
 fn find_neofs_partition(
     count: usize,
+    newer: &mut bool,
 ) -> Option<(usize, Arc<dyn crate::drivers::block::BlockDevice>)> {
     use crate::drivers::block::gpt_logic::{ATTR_INCOMPLETE, LOGANSOS_NEOFS_TYPE_GUID};
     use crate::drivers::block::partition::PartitionDevice;
@@ -1282,7 +1296,9 @@ fn find_neofs_partition(
                 continue;
             };
             let part: Arc<dyn crate::drivers::block::BlockDevice> = Arc::new(part);
-            if neofs::NeoFs::probe(&part).is_ok() {
+            let probed = neofs::NeoFs::probe(&part);
+            *newer |= probed == Err(neofs::NeoFsError::NewerFormat);
+            if probed.is_ok() {
                 serial_println!(
                     "[ kernel ] fs: NeoFS partition device_index={} partition={} first_lba={} lba_count={}",
                     index,
@@ -1651,6 +1667,13 @@ pub fn mount_boot_neofs_from_device0_readwrite() {
             BOOT_NEOFS_OUTCOME.store(3, Ordering::Release);
             serial_println!("[ kernel ] boot-neofs: no valid NeoFS superblock; boot continues");
         }
+        Err(neofs::NeoFsError::NewerFormat) => {
+            #[cfg(feature = "neo-test")]
+            BOOT_NEOFS_OUTCOME.store(5, Ordering::Release);
+            serial_println!(
+                "[ kernel ] boot-neofs: this disk was installed by a newer release of LogansOS; it is not mounted and nothing on it is changed; boot continues"
+            );
+        }
         Err(error) => {
             #[cfg(feature = "neo-test")]
             BOOT_NEOFS_OUTCOME.store(4, Ordering::Release);
@@ -1670,6 +1693,7 @@ pub enum BootNeoFsOutcome {
     NoBlockDevice,
     NoValidSuperblock,
     UnexpectedError,
+    NewerFormat,
 }
 
 #[cfg(all(feature = "boot-neofs", feature = "neo-test"))]
@@ -1679,6 +1703,7 @@ pub fn debug_boot_neofs_outcome() -> BootNeoFsOutcome {
         2 => BootNeoFsOutcome::NoBlockDevice,
         3 => BootNeoFsOutcome::NoValidSuperblock,
         4 => BootNeoFsOutcome::UnexpectedError,
+        5 => BootNeoFsOutcome::NewerFormat,
         _ => BootNeoFsOutcome::NotAttempted,
     }
 }
@@ -1687,10 +1712,20 @@ pub fn debug_boot_neofs_outcome() -> BootNeoFsOutcome {
     feature = "neo-test-product-integration",
     feature = "neo-test-boot-neofs-no-block-device",
     feature = "neo-test-boot-neofs-no-valid-superblock",
+    feature = "neo-test-boot-neofs-newer-release",
     feature = "neo-test-boot-neofs-unexpected-error"
 ))]
 pub fn debug_neofs_probe_attempts() -> usize {
     NEOFS_PROBE_ATTEMPTS.load(Ordering::Acquire)
+}
+
+/// `boot_neofs_newer_release`: read the first registered device's first
+/// superblock copy, change one byte of it in memory if asked (`bend` is
+/// the byte's offset), and parse it as mount does.
+#[cfg(feature = "neo-test-boot-neofs-newer-release")]
+pub fn debug_neofs_parse_first_superblock(bend: Option<usize>) -> Result<(), neofs::NeoFsError> {
+    let device = crate::drivers::block::get_device(0).ok_or(neofs::NeoFsError::NoBlockDevice)?;
+    neofs::debug_parse_first_superblock(&device, bend)
 }
 
 #[cfg(feature = "neo-test")]

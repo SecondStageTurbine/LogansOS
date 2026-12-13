@@ -234,3 +234,51 @@ It is stacked on #115's head `361d08921`, then rungs 2a, 2b.0 and 2b.1 with the 
 - No close-gate and no full-tier run: the branch is stacked on four unlanded rungs.
 - The kill-switch comparison is for the dev profile only.
 - The full sweep (`neo-test-trust-store-cut-all`, every one of the eleven writes cut) has not been run to the end.
+
+## Round 2, second part (2026-12-13): the superblock type version, built
+
+The PM said yes to the design note's 12.4 after relay 878 went out, so this is on top of the commits that relay
+is reading (`99e03977f`). The branch also takes in the root-set policy epoch from rung 2b.1 (`02923754c`).
+
+**What it is.** Superblock byte 12, `type_version`: 1 as before, or 2 for a volume that may hold kernel-private
+inodes. A volume keeps the value it was made with. The rule and the worked bytes are `docs/specs/neofs-format.md`
+3.1a; the account is the design note's 12.4.
+
+| Piece | Where |
+|---|---|
+| A superblock with a valid checksum and a version above the kernel's is `NewerFormat`, not `InvalidSuperblock` (**in every kernel, feature or not**) | `kernel/src/fs/neofs/format.rs`, `parse_superblock` |
+| The mount's copy selection and the boot probe (whole disks and partitions) report it; boot prints the message | `mount.rs`, `fs/mod.rs` |
+| With `trust-store`: the mount reads type 1 and 2, carries the value into every superblock it writes, and writes a kernel-private object only on a type-2 volume | `format.rs`, `inode.rs` (`private_put`) |
+| With `trust-store`: the block write guard counts a type-2 superblock as NeoFS's | `kernel/src/drivers/block/write_guard_logic.rs` |
+| The image builder: `--variant kernel-objects`, `--type-version 2`; its reader takes both | `tools/neofs-mkfs` |
+| The trust scenarios' disks are made at type 2 | `tools/xtask` |
+
+**The kill-switch cost.** A kernel without `trust-store` now differs from the one before this rung by the
+`NewerFormat` diagnosis: an error value, a branch in the parser, its pass-through in the mount and the boot probe,
+and a boot message. The note's 12.7 comparison (`.text` identical) holds for the round's first commits and not for
+this head. I did not re-measure.
+
+**The write guard is security-reviewed code** (PRs #85 and #88). The change is two gated lines: without the
+feature it is as it was. It should still get its own read.
+
+### What was run
+
+@@TVRUNS@@
+
+### Was anything weakened
+
+- `nothing_else_depends_on_the_contract` and the heap floor: as in the first part.
+- `tools/xtask` and `tools/block-guard-logic-tests` each declare a `trust-store` feature, off by default, because
+  both include the guard's logic file, which now names it. With it off they compile the guard as a kernel without
+  the feature does. The guard's differential oracle is unchanged and still passes.
+- `trust_store_private` and `trust_store_power_cut` now run on type-2 disks. That is the format they are for; a
+  type-1 disk is covered by the new last leg of `trust_store_power_cut`.
+- No existing assertion was changed in this part.
+
+### Not done
+
+- The installer's own volume builder does not write type version 2 (rung 2b.3).
+- `tools/neofs-inspect.py` does not print the type version.
+- The by-hand sweep of all eleven writes was started twice and stopped both times to free the machine; it has not
+  run to the end. xtask gives it a 5,400 s timeout when `neo-test-trust-store-cut-all` is asked for.
+- No close-gate, no full tier.

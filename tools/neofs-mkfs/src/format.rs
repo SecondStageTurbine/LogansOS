@@ -19,6 +19,10 @@ pub const MAX_FILE_BLOCKS: u64 = (MAX_FILE_SIZE / FS_BLOCK_SIZE as usize) as u64
 pub const DEFAULT_IMAGE_SIZE_BYTES: u64 = 128 * 1024 * 1024;
 pub const FORMAT_VERSION: u16 = 1;
 pub const TYPE_VERSION: u8 = 1;
+/// OT-129 rung 2b.1a: the superblock type version of a volume that may hold
+/// kernel-private inodes (kind 4). `create --type-version 2` writes it; a
+/// volume keeps the type version it was made with.
+pub const TYPE_VERSION_KERNEL_OBJECTS: u8 = 2;
 pub const FREE_MAP_BITS_PER_BLOCK: u64 = FS_BLOCK_SIZE as u64 * 8;
 
 const SUPERBLOCK_MAGIC: &[u8; 8] = b"NEOFSv1\0";
@@ -63,6 +67,9 @@ pub struct MkfsOptions {
     /// OT-66 L1: an empty `.system/` at the root, where sign-in keeps the
     /// account's credential record (userland makes no directories).
     pub include_system_dir: bool,
+    /// The superblock's type version: 1, or 2 for a volume that may hold
+    /// kernel-private inodes.
+    pub superblock_type_version: u8,
 }
 
 impl Default for MkfsOptions {
@@ -79,6 +86,7 @@ impl Default for MkfsOptions {
             include_arthur_reversibility: false,
             include_arthur_stakes_policy: false,
             include_system_dir: false,
+            superblock_type_version: TYPE_VERSION,
         }
     }
 }
@@ -105,6 +113,9 @@ pub enum ImageVariant {
     /// block twice (`direct_blocks = [D, D]`, hash over D‖D). Mount must
     /// reject it.
     DoubledBlock,
+    /// `normal` with superblock type version 2: a volume that may hold
+    /// kernel-private inodes (OT-129 rung 2b.1a).
+    KernelObjects,
 }
 
 impl ImageVariant {
@@ -122,6 +133,7 @@ impl ImageVariant {
             "corrupt-free-map" => Ok(Self::CorruptFreeMap),
             "shared-inode" => Ok(Self::SharedInode),
             "doubled-block" => Ok(Self::DoubledBlock),
+            "kernel-objects" => Ok(Self::KernelObjects),
             _ => Err(format!("unknown image variant `{name}`")),
         }
     }
@@ -140,6 +152,7 @@ impl ImageVariant {
             Self::CorruptFreeMap => "corrupt-free-map",
             Self::SharedInode => "shared-inode",
             Self::DoubledBlock => "doubled-block",
+            Self::KernelObjects => "kernel-objects",
         }
     }
 }
@@ -230,6 +243,8 @@ struct Superblock {
     inode_size_bytes: u32,
     next_generation: u32,
     free_map: Option<FreeMapRef>,
+    /// Byte 12, kept as made or as read.
+    type_version: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -888,6 +903,7 @@ pub fn create_image(path: &Path, options: &MkfsOptions) -> Result<ImageSummary, 
             block_count: free_map_block_count,
             hash: blake3_hash(&free_map_bytes),
         }),
+        type_version: options.superblock_type_version,
     });
 
     let mut file = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
@@ -1146,9 +1162,13 @@ pub fn create_image_variant(
         options.include_arthur_reversibility = true;
         options.include_arthur_stakes_policy = true;
     }
+    if variant == ImageVariant::KernelObjects {
+        options.superblock_type_version = TYPE_VERSION_KERNEL_OBJECTS;
+    }
     let mut summary = create_image(path, &options)?;
     match variant {
         ImageVariant::Normal => {}
+        ImageVariant::KernelObjects => {}
         ImageVariant::ArthurMemory => {}
         ImageVariant::ArthurMemorySystem => {}
         ImageVariant::ArthurMemoryForgetting => {}
@@ -1416,7 +1436,7 @@ fn write_superblock(sb: Superblock) -> [u8; SUPERBLOCK_SIZE] {
     out[0..8].copy_from_slice(SUPERBLOCK_MAGIC);
     put_u16(&mut out, 8, FORMAT_VERSION);
     put_u16(&mut out, 10, FS_BLOCK_SIZE_LOG2);
-    out[12] = TYPE_VERSION;
+    out[12] = sb.type_version;
     put_u64(&mut out, 16, sb.total_blocks);
     put_u64(&mut out, 24, sb.next_free_block);
     put_u64(&mut out, 32, sb.generation);
@@ -1448,7 +1468,7 @@ fn read_superblock(bytes: &[u8; SUPERBLOCK_SIZE]) -> Result<Superblock, String> 
     if get_u16(bytes, 10) != FS_BLOCK_SIZE_LOG2 {
         return Err("unsupported block size".to_string());
     }
-    if bytes[12] != TYPE_VERSION {
+    if bytes[12] != TYPE_VERSION && bytes[12] != TYPE_VERSION_KERNEL_OBJECTS {
         return Err("unsupported superblock type version".to_string());
     }
     if !all_zero(&bytes[13..16]) {
@@ -1468,6 +1488,7 @@ fn read_superblock(bytes: &[u8; SUPERBLOCK_SIZE]) -> Result<Superblock, String> 
         inode_size_bytes: get_u32(bytes, 80),
         next_generation: get_u32(bytes, 84),
         free_map,
+        type_version: bytes[12],
     })
 }
 
@@ -2532,6 +2553,77 @@ mod tests {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
+    /// A superblock laid out by hand, at type version 1 and at type version
+    /// 2 (`docs/specs/neofs-format.md`, "The superblock at each type
+    /// version"). The writer must give these bytes, the reader must take
+    /// both, and the two differ in byte 12 and the checksum and nowhere
+    /// else. A type version above 2, and a bent checksum at either
+    /// version, are refused.
+    #[test]
+    fn hand_laid_superblock_at_each_type_version() {
+        let hand_laid = |type_version: u8| -> [u8; SUPERBLOCK_SIZE] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"NEOFSv1\0"); // 0: magic
+            bytes.extend_from_slice(&[0x01, 0x00]); // 8: format version 1
+            bytes.extend_from_slice(&[0x0c, 0x00]); // 10: block size 2^12
+            bytes.push(type_version); // 12: type version
+            bytes.extend_from_slice(&[0, 0, 0]); // 13: zero
+            bytes.extend_from_slice(&[0x00, 0x80, 0, 0, 0, 0, 0, 0]); // 16: 32,768 blocks
+            bytes.extend_from_slice(&[0x0a, 0x40, 0, 0, 0, 0, 0, 0]); // 24: next free 16,394
+            bytes.extend_from_slice(&[0x07, 0, 0, 0, 0, 0, 0, 0]); // 32: generation 7
+            bytes.extend_from_slice(&[0x02, 0x40, 0, 0, 0, 0, 0, 0]); // 40: root inode block 16,386
+            bytes.extend_from_slice(&[0xab; 32]); // 48: root inode hash
+            bytes.extend_from_slice(&[0x00, 0x01, 0, 0]); // 80: inode size 256
+            bytes.extend_from_slice(&[0x09, 0, 0, 0]); // 84: next generation 9
+            bytes.extend_from_slice(&[0x01, 0x40, 0, 0, 0, 0, 0, 0]); // 88: free map at 16,385
+            bytes.extend_from_slice(&[0x01, 0, 0, 0, 0, 0, 0, 0]); // 96: one block
+            bytes.extend_from_slice(&[0xcd; 32]); // 104: free map hash
+            assert_eq!(bytes.len(), 136);
+            bytes.resize(480, 0); // 136: zero
+            let checksum = *blake3::hash(&bytes).as_bytes(); // 480: BLAKE3 of 0..480
+            bytes.extend_from_slice(&checksum);
+            bytes.try_into().expect("512 bytes")
+        };
+        let value = |type_version: u8| Superblock {
+            total_blocks: 32_768,
+            next_free_block: 16_394,
+            generation: 7,
+            root_inode_block: 16_386,
+            root_inode_hash: [0xab; 32],
+            inode_size_bytes: 256,
+            next_generation: 9,
+            free_map: Some(FreeMapRef {
+                start_block: 16_385,
+                block_count: 1,
+                hash: [0xcd; 32],
+            }),
+            type_version,
+        };
+        let (one, two) = (hand_laid(1), hand_laid(2));
+        for (type_version, bytes) in [(1, &one), (2, &two)] {
+            assert_eq!(&write_superblock(value(type_version)), bytes, "writer");
+            let read = read_superblock(bytes).expect("reader");
+            assert_eq!(read.type_version, type_version);
+            assert_eq!((read.total_blocks, read.generation), (32_768, 7));
+        }
+        let differing: Vec<usize> = (0..SUPERBLOCK_SIZE).filter(|&i| one[i] != two[i]).collect();
+        assert_eq!(differing[0], 12);
+        assert!(differing[1..].iter().all(|&i| i >= 480), "{differing:?}");
+
+        assert_eq!(
+            read_superblock(&hand_laid(3)).unwrap_err(),
+            "unsupported superblock type version"
+        );
+        for bytes in [one, two] {
+            let mut bent = bytes;
+            bent[20] ^= 0x01;
+            assert_eq!(
+                read_superblock(&bent).unwrap_err(),
+                "bad superblock checksum"
+            );
+        }
+    }
+
     const LARGE_TEST_BLOCKS: usize = DIRECT_BLOCKS + SINGLE_INDIRECT_BLOCKS + 3;
     const LARGE_TEST_BYTES: usize = LARGE_TEST_BLOCKS * FS_BLOCK_SIZE as usize + 137;
 
@@ -3341,6 +3433,7 @@ mod tests {
                 block_count: free_map_block_count,
                 hash: blake3_hash(&free_map_bytes),
             }),
+            type_version: TYPE_VERSION,
         });
 
         let mut image = vec![0u8; options.image_size_bytes as usize];
