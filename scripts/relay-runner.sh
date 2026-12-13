@@ -356,15 +356,36 @@ status_push() {
 }
 
 # ── A relay's own bookkeeping ─────────────────────────────────────────────────
+# return_target SECTION: the RETURN file and the branch the queue line names, as
+# `path TAB branch`, from the form  RETURN `Plans/RETURN-x.md` on `branch`. Nothing
+# if the line does not name both in that form.
+return_target() {
+  printf '%s\n' "$1" | sed -n 's/.*RETURN `\(Plans\/[A-Za-z0-9._-]*\.md\)` on `\([A-Za-z0-9._\/-]*\)`.*/\1	\2/p' | head -n 1
+}
+
 # relay_outcome ID RC SECTION: how the run ended, as `done <class>` or `failed <class>`.
-# Done if the CLI exited 0 and its reply names a commit: coders exit 0 when they
-# report a block.
+# Done means the RETURN file the queue line names is on the branch it names, on
+# origin: not "the reply held something that looks like a commit". Only when the line
+# names no file and branch in the known form does the old rule apply (exit 0 and a hex
+# string in the reply), and then the class is unverified-done.
 relay_outcome() {
-  local rc="$2" last="$STATE/relay-$1.last"
+  local id="$1" rc="$2" target path branch last="$STATE/relay-$1.last" named=0
+  if [ "$rc" -eq 0 ] && grep -qE '\b[0-9a-f]{7,40}\b' "$last" 2>/dev/null; then named=1; fi
+  target=$(return_target "$3")
+  if [ -n "$target" ]; then
+    path=${target%%	*}; branch=${target#*	}
+    if git check-ref-format --branch "$branch" >/dev/null 2>&1 &&
+       git -C "$REPO" fetch -q origin "+refs/heads/$branch:refs/relay-check/$id" 2>/dev/null &&
+       git -C "$REPO" cat-file -e "refs/relay-check/$id:$path" 2>/dev/null; then
+      echo "done -"; return
+    fi
+  elif [ "$named" = 1 ]; then
+    echo "done unverified-done"; return
+  fi
   if [ "$rc" -ne 0 ]; then echo "failed exit-nonzero"
   elif [ ! -s "$last" ]; then echo "failed empty-reply"
-  elif grep -qE '\b[0-9a-f]{7,40}\b' "$last" 2>/dev/null; then echo "done -"
-  else echo "failed no-commit-in-reply"; fi
+  elif [ "$named" = 0 ]; then echo "failed no-commit-in-reply"
+  else echo "failed return-not-on-origin"; fi
 }
 
 # begin_relay ID: a run starts. If the last run of this relay never finished (the
@@ -484,7 +505,7 @@ while true; do
       log "relay $id: exit $rc"
       clean_after_relay "$coder" "$id"                   # still inside this coder's lock
       rmdir "$lock" 2>/dev/null
-      # Done only if the reply names a commit SHA: coders exit 0 when they report a block.
+      # Done only if the RETURN the queue line names is on origin (relay_outcome).
       outcome=$(relay_outcome "$id" "$rc" "$section")
       log "relay $id: ${outcome% *} (${outcome#* })"
       end_relay "$id" "${outcome% *}" "${outcome#* }"

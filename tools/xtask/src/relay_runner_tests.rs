@@ -990,3 +990,120 @@ fn an_interrupted_run_does_not_cost_a_try() {
     );
     let _ = fs::remove_dir_all(&b.root);
 }
+
+/// "Done" means the RETURN file the queue line names is on the branch it
+/// names, on origin; not "the reply holds something that looks like a
+/// commit". Only a line that names no file and branch falls back to the old
+/// rule, and then says so.
+#[cfg(unix)]
+#[test]
+fn done_means_the_return_is_on_origin() {
+    let b = Scratch::new("done", &["chad"]).with_runner_repo();
+    // The reviewer pushed its RETURN on its branch.
+    let chad = b.coder("chad");
+    git(&chad, &["checkout", "-q", "-b", "codex/review-chad"]);
+    fs::create_dir_all(chad.join("Plans")).unwrap();
+    fs::write(chad.join("Plans/RETURN-1.md"), "pass").unwrap();
+    git(&chad, &["add", "-A"]);
+    git(&chad, &["commit", "-q", "-m", "RETURN"]);
+    git(&chad, &["push", "-q", "origin", "codex/review-chad"]);
+
+    let named = "review; RETURN `Plans/RETURN-1.md` on `codex/review-chad`";
+    let missing_file = "review; RETURN `Plans/RETURN-2.md` on `codex/review-chad`";
+    let missing_branch = "review; RETURN `Plans/RETURN-1.md` on `codex/not-pushed`";
+    let unnamed = "Section 12";
+    let reply = |text: &str| format!("printf '%s' '{text}' > \"$STATE/relay-9.last\"");
+    let check = |rc: u32, section: &str, last: &str, want: &str| {
+        let (code, _) = b.sh(
+            &[("WANT", want)],
+            &format!(
+                "{}\n[ \"$(relay_outcome 9 {rc} '{section}')\" = \"$WANT\" ]",
+                reply(last)
+            ),
+        );
+        assert_eq!(
+            code, 0,
+            "rc={rc} section=`{section}` reply=`{last}` should be `{want}`"
+        );
+    };
+    // The RETURN is on origin: done, whatever the CLI said or exited with.
+    check(0, named, "pushed abc1234", "done -");
+    check(0, named, "", "done -");
+    check(1, named, "", "done -");
+    // The reply names a commit but the RETURN is not on origin: not done.
+    check(
+        0,
+        missing_file,
+        "pushed abc1234",
+        "failed return-not-on-origin",
+    );
+    check(
+        0,
+        missing_branch,
+        "pushed abc1234",
+        "failed return-not-on-origin",
+    );
+    check(
+        0,
+        missing_file,
+        "I could not do it",
+        "failed no-commit-in-reply",
+    );
+    check(0, missing_file, "", "failed empty-reply");
+    check(1, missing_file, "pushed abc1234", "failed exit-nonzero");
+    // The line names no file and branch: the old rule, marked as unverified.
+    check(0, unnamed, "pushed abc1234", "done unverified-done");
+    check(0, unnamed, "blocked", "failed no-commit-in-reply");
+    check(1, unnamed, "pushed abc1234", "failed exit-nonzero");
+    // A branch name that is not one is never passed to git as a ref: one
+    // that starts with a dash is refused, and one with other characters is
+    // not read as a name at all.
+    check(
+        0,
+        "RETURN `Plans/RETURN-1.md` on `-x`",
+        "abc1234",
+        "failed return-not-on-origin",
+    );
+    check(
+        0,
+        "RETURN `Plans/RETURN-1.md` on `--upload-pack=x`",
+        "abc1234",
+        "done unverified-done",
+    );
+
+    // end_relay records it: done goes to `done` and to the status queue.
+    let (code, log) = b.sh(
+        &[],
+        "begin_relay 9; end_relay 9 done -; grep -qx 9 \"$STATE/done\" || exit 3\n\
+         begin_relay 10; end_relay 10 done unverified-done\n\
+         begin_relay 11; end_relay 11 failed return-not-on-origin; grep -qx 11 \"$STATE/done\" && exit 4; exit 0",
+    );
+    assert_eq!(code, 0, "{log}");
+    assert!(
+        b.state("status-queue/9")
+            .unwrap()
+            .starts_with("9\tdone\t0\t-\t")
+    );
+    assert!(
+        b.state("status-queue/10")
+            .unwrap()
+            .starts_with("10\tdone\t0\tunverified-done\t")
+    );
+    assert_eq!(b.state("tries-11").as_deref(), Some("1"));
+    assert_eq!(
+        b.state("relay-11.class").as_deref(),
+        Some("return-not-on-origin")
+    );
+
+    // The loop uses these, in this order, and the old rule is gone from it.
+    let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
+    let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("`{needle}`"));
+    assert!(at("      given_up \"$id\" && continue") < at("      begin_relay \"$id\""));
+    assert!(
+        at("      begin_relay \"$id\"")
+            < at("      outcome=$(relay_outcome \"$id\" \"$rc\" \"$section\")")
+    );
+    assert!(at("      outcome=$(relay_outcome") < at("      end_relay \"$id\""));
+    assert!(!script.contains("&& echo \"$id\" >> \"$STATE/done\""));
+    let _ = fs::remove_dir_all(&b.root);
+}
