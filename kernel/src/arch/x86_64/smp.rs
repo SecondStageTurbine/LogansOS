@@ -82,7 +82,10 @@ fn record_rejection(cpu_id: u32, rejection: x86_64::Rejection) {
     }
     #[cfg(not(feature = "xsave-fpu"))]
     match rejection {}
+    // The census first, so a reader that sees the flag sees the count too
+    // (the late-sample control's hold relies on it).
     #[cfg_attr(not(feature = "xsave-fpu"), allow(unreachable_code))]
+    APS_REJECTED.fetch_add(1, Ordering::Release);
     AP_REJECTED[cpu_id as usize].store(true, Ordering::Release);
 }
 
@@ -282,10 +285,14 @@ pub fn bring_up_aps() {
         // OT-128 T0c test only: the late and delayed scenarios hold one AP back
         // on purpose, so they shorten this wait (and the barrier's below)
         // rather than spend minutes of TCG time on it. Production unchanged.
-        const AP_READY_SPIN_LIMIT: u64 = if cfg!(any(
+        // The late-reject legs wait out the limit about seven times (a
+        // timed-out AP stays counted as started, so each later wait expects
+        // one ready signal too many): shorter still.
+        const AP_READY_SPIN_LIMIT: u64 = if cfg!(feature = "neo-test-xsave-ap-policy-late-reject") {
+            15_000_000
+        } else if cfg!(any(
             feature = "neo-test-machine-report-late",
-            feature = "neo-test-machine-report-delayed",
-            feature = "neo-test-xsave-ap-policy-late-reject"
+            feature = "neo-test-machine-report-delayed"
         )) {
             50_000_000
         } else {
@@ -374,10 +381,11 @@ pub fn bring_up_aps() {
     // ready-count line and to fail-safe (warn + proceed degraded) rather than brick
     // the boot if an AP was skipped/degraded above.
     let mut spins: u64 = 0;
-    const BARRIER_LIMIT: u64 = if cfg!(any(
+    const BARRIER_LIMIT: u64 = if cfg!(feature = "neo-test-xsave-ap-policy-late-reject") {
+        15_000_000
+    } else if cfg!(any(
         feature = "neo-test-machine-report-late",
-        feature = "neo-test-machine-report-delayed",
-        feature = "neo-test-xsave-ap-policy-late-reject"
+        feature = "neo-test-machine-report-delayed"
     )) {
         50_000_000
     } else {
@@ -451,7 +459,6 @@ unsafe extern "C" fn ap_entry(info: &MpInfo) -> ! {
     if let Err(rejection) = local {
         // Its own slot; the BSP prints the line.
         record_rejection(cpu_id, rejection);
-        APS_REJECTED.fetch_add(1, Ordering::Release);
         halt_forever();
     }
 
