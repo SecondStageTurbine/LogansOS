@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: K1, network objects belong to the dial capability that made them
 
-Status: design note, revision 5. By Seat D. K1 is the first of N2's kernel items; the PM put it first as its own
+Status: design note, revision 5 (with relay 860's wording notes). By Seat D. K1 is the first of N2's kernel items; the PM put it first as its own
 kernel change.
 
 **Revisions:**
@@ -143,8 +143,10 @@ peer rejects. r3 settles each operation, on one CPU and on two.
 - `tx` serialises everything that puts this socket's bytes on the wire: a send's prepare-and-queue, a shutdown's FIN,
   a retransmission (842 F4), and a close's or reset's RST.
 - `inner` is the existing state lock.
-- The order is `tx` → `inner`, `tx` → `OUTBOUND`, and `tx` → `CONNECTIONS` (a served close takes its entry out). `tx`
-  is never taken under `inner` or `CAP_GRAPH`. Nothing takes them the other way.
+- The order is `tx` → `inner` and `tx` → `OUTBOUND`. A served close releases `tx` before it takes the `CONNECTIONS`
+  entry out (and only if the entry is still this socket, compared by pointer, so an old socket never removes a
+  connection that reused its tuple), so there is no `tx` → `CONNECTIONS` edge in practice; the table lists it only as
+  a conservative bound. `tx` is never taken under `inner` or `CAP_GRAPH`. Nothing takes them the other way (860).
 
 **Taking `tx` (810 §1; r5, 842 F2-F4).** r4 made every taker wait for `tx` by yielding, and argued that no taker held
 another lock and that the egress pump never took `tx`. Both claims were false (842):
@@ -185,8 +187,18 @@ r5 splits the takers in two:
 lock while it does. A request never waits. A `tx` holder never waits either, except at T13's test seam, which waits
 for a flag the revoke's walk sets without `tx`.
 
-**Why a waiting send can't starve:** every `tx` holder releases it after bounded work (one prepare-and-queue, one FIN,
-one retransmission pass, one served close). It isn't a fair lock, and it doesn't need to be.
+**What a waiting send relies on (860):** every `tx` holder releases it after bounded work (one prepare-and-queue, one
+FIN, one retransmission pass, one served close). That bounds each hold, not the wait: `tx` is not a fair lock, and
+another taker could in principle take it at every release before the waiting send's next try. The progress claim is
+therefore conditional, and the conditions are these:
+- the contention on one socket's `tx` is finite: its takers are the sends and shutdowns of the processes holding its
+  handle, one retransmission pass per tick, and its pending closes;
+- the scheduler runs the yielding sender again (`yield_now` puts it back on the ready queue), so it retries between
+  other takers' holds.
+
+Under continuing, unbounded contention on one socket a sender can wait arbitrarily long. That is a fairness limit,
+not a deadlock or a lost close, and nothing in K1 depends on a sender's latency. What the protocol does guarantee
+unconditionally is that no pending close is lost (CP-9 below).
 
 **Why a close is never lost to a waiting send:** a send that takes `tx` after a close was served finds `Closed` and
 returns `ENOTCONN`. A close requested while a send holds `tx` is served when that send releases it, after its data
@@ -353,7 +365,7 @@ report identifies the old connection on its own.
 | T11a revoke during accept | The peer dials 4442 at a listener made from L'. Accept, with an inline seam between the dequeue and the install that revokes the listener's own handle, at the same point in both kernels | `EACCES`, the dequeued connection gets a RST | `EINVAL`, and a silent close (`open:0`). Both kernels parent an accepted socket to its listener, so the baseline refuses this install too; K1 changes the answer and adds the RST. r4 put the off seam before the dequeue and expected `installed`, which the baseline can't produce (842 F7). The control now shows the baseline as it is |
 | T11i accept between removal and close (810 §2) | A worker A gets a GRANT-less, LISTEN-bearing child of x7 by grant, and listens on 4444. The peer dials in. A accepts, and the seam parks A after its listener lookup until the revoke's **walk**. Init revokes x7 | A is refused (`EAGAIN`, `EACCES` or `ENOTCONN`); no handle; the peer sees a RST | `installed`; the peer's connection is open |
 | T12 read in flight | A worker R holds a GRANT-less dial capability granted from x5 (without `GRANT`), dials 4438, and reads. The peer has staged a byte. The read seam parks R after its socket lookup, before `inner`. Init revokes x5. The seam releases R when that revoke's **release** has run | `ENOTCONN`, zero bytes copied: the read buffer starts as a 0xAA sentinel and must still hold it (842 T12) | the byte is copied |
-| T13 write in flight | Worker W, as R, on 4439, sends 4 bytes. The seam parks W **holding `tx`**, after the prepare, before the queue. Init revokes x6. The seam releases W when the revoke's **walk** has removed the handles. The revoke's release then waits for `tx` | the peer reports the 4 bytes, then `rst`, in that order | the 4 bytes, and no `rst` |
+| T13 write in flight | Worker W, as R, on 4439, sends 4 bytes. The seam parks W **holding `tx`**, after the prepare, before the queue. Init revokes x6. The seam releases W when the revoke's **walk** has removed the handles. The revoke's release finds `tx` held and hands the reset to W, whose release of `tx` serves it | the peer reports the 4 bytes, then `rst`, in that order | the 4 bytes, and no `rst` |
 | T14 write before prepare | As T13 on 4440. The seam parks W before it takes `tx`, and releases it after the revoke's **release** | `ENOTCONN`, and nothing arrives | the 4 bytes arrive |
 
 **The seams, and how they run on one CPU (795 §3).**
@@ -367,13 +379,16 @@ report identifies the old connection on its own.
 - **The two release conditions are kernel flags,** set by `revoke_handle` under the scenario features: "walk done"
   after the handles are removed, and "release done" after `Detached` drops. Each seam is armed by the destination
   port, has a bounded spin, and logs `reached` and `released`. A timeout fails the run.
-- **T13's seam doesn't deadlock.** The revoke's walk never takes `tx`, so it completes while W holds `tx`. W then
-  queues and releases `tx`, and only the release, which comes after the walk, takes `tx` for the RST. It takes it
-  through §3a's yield loop.
+- **T13's seam doesn't deadlock.** The revoke's walk never takes `tx`, so it completes while W holds `tx`. The
+  release, which comes after the walk, requests the reset; finding `tx` held, it hands the reset over and returns.
+  W then queues its data and releases `tx`, and its guard serves the reset: data first, then the RST (§3a, the
+  close hand-off; 860).
 - **`net_socket_lineage_up`** is the on-scenario again, with the same kernel, userland and required lines, run at
   `-smp 1` (xtask's per-scenario CPU count). On one CPU every overlap goes through `yield_now` or the close hand-off.
-  So a reset that waited for `tx` instead of handing over would hang T13, and the run would time out. That is the
-  one-CPU discriminator 810 §1 asks for. Its kernel reports under the on-scenario's name, so xtask reads its frames
+  So a reset that **spun** on `tx` would hang T13, and the run would time out. That is the one-CPU discriminator 810
+  §1 asks for. It does not tell the hand-off from every other waiting design: a reset that waited by yielding (r4's
+  `lock_tx`) would let W run and finish, and pass too (860). The no-waiting-close rule itself is held by the source
+  test (§8, CP-1 row), not by this run. Its kernel reports under the on-scenario's name, so xtask reads its frames
   by that name (842 F8; tested through the frame parser).
 
 **Mutations each leg catches (776 §5.5):**
@@ -381,7 +396,8 @@ report identifies the old connection on its own.
 - the parent re-read from the slot → T7b;
 - no close check in read → T12;
 - the RST taken without `tx`, or the send not holding `tx` across queue → T13 (RST before data);
-- a reset that waits for `tx` instead of handing over → T13 in `net_socket_lineage_up` (a hang);
+- a reset that spins on `tx` → T13 in `net_socket_lineage_up` (a hang); a reset that waits by yielding instead of
+  handing over → the source test (§8), not a leg;
 - a grant refusal that doesn't reach a parked receiver, or a transfer that delivers the wrong object → T2, T3, T11's
   receipts;
 - no `Closed` error in send → T14 (`EAGAIN` instead of `ENOTCONN`);
@@ -426,7 +442,7 @@ outside `inner` is a structural check of the close, in review (§8, CP-111). No 
 | CP-87, revoke walk vs concurrent install | Touches it: dial and listen install naming a parent | T7, T7b; `cap_graph_revoke`'s legs unchanged |
 | CP-12, slot reuse (ABA) | Touches it: the snapshot is by cap id, never by slot | T7b |
 | CP-88, laundering by close or exit | Touches it: a socket below a closed capability must re-parent, not escape | T9; `cap_graph_revoke`'s close, exit and kill legs |
-| CP-1, lock order and progress (the new `tx` lock) | Touches it. `tx` → `inner`, `tx` → `OUTBOUND`, `tx` → `CONNECTIONS`; never under `CAP_GRAPH` or `inner`. Only a send and a shutdown wait for `tx` (yielding, holding no other lock); every other taker tries once or hands its close to the holder, so the pump, the receive path and a nested reap never wait (r5, 842 F2/F3). A holder never waits, except T13's seam, which waits for a flag set without `tx` | Source test: no blocking `tx.lock()`; `try_lock` only in `try_tx` and `serve_pending`; `lock_tx` called only by `send_stream` and `shutdown_write`. T13 at `-smp 4` and in `net_socket_lineage_up` at `-smp 1` |
+| CP-1, lock order and progress (the new `tx` lock) | Touches it. `tx` → `inner`, `tx` → `OUTBOUND` (and, conservatively, `tx` → `CONNECTIONS`, though a served close releases `tx` first); never under `CAP_GRAPH` or `inner`. Only a send and a shutdown wait for `tx` (yielding, holding no other lock); every other taker tries once or hands its close to the holder, so the pump, the receive path and a nested reap never wait (r5, 842 F2/F3). A holder never waits, except T13's seam, which waits for a flag set without `tx` | Source test: no blocking `tx.lock()`; `try_lock` only in `try_tx` and `serve_pending`; `lock_tx` called only by `send_stream` and `shutdown_write`. T13 at `-smp 4` and in `net_socket_lineage_up` at `-smp 1` |
 | CP-9, store→load reordering (the close hand-off) | Touches it: the requester's store of `pending_close` then try of `tx`, against the holder's release of `tx` then load of `pending_close`, is a Dekker-style pair | Both sides fenced: the request is a `SeqCst` `fetch_max`, the serve loop starts with a `SeqCst` fence. Review; T13 (a lost request leaves the peer `open`, not `rst`) |
 | CP-1, lock order (the rest) | Guards it. The dial snapshot takes only the handle lock. The install takes `CAP_GRAPH` → handles. The release takes `inner`, then `CONNECTIONS`, `LISTENERS` and the egress queue, each after `CAP_GRAPH`. The existing grant order, `Channel.state` → `CAP_GRAPH`, is unchanged, and nothing takes `CAP_GRAPH` under a TCP lock | Review against this list; `release_net`'s `!cap_graph_held_here()` assertion (2236) |
 | CP-111, a last reference dropped under a global lock | Touches it: the close drops queues and TLS state | Dropped after `inner` and after `CAP_GRAPH`; the same assertion |

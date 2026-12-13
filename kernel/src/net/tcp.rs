@@ -616,8 +616,9 @@ impl TcpSocket {
             (seq, ack, wire_payload)
         };
         // K1 T13's seam: prepared, holding `tx`, not yet queued; parked until
-        // a revoke's walk has removed the handles. The revoke's release, which
-        // queues the RST, then waits for `tx`: data first, then the RST.
+        // a revoke's walk has removed the handles. The revoke's release finds
+        // `tx` held and hands the reset over; this send's release of `tx`
+        // serves it: data first, then the RST.
         #[cfg(any(
             feature = "neo-test-net-socket-lineage",
             feature = "neo-test-net-socket-lineage-off"
