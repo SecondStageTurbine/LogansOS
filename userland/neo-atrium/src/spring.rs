@@ -309,3 +309,76 @@ impl Motion {
         self.value()
     }
 }
+
+/// OT-127 I4b: the Lens's openness in a bloom's scale: 0 closed, 256 open.
+pub const OPEN: i64 = 256 * SUB;
+/// OT-127 I4b: the most frames one spring motion of the Lens may take to
+/// rest (the scenario's bound, relay 930): `BLOOM` rests in 38 from closed
+/// and in at most 39 when it turns back mid-bloom.
+pub const BLOOM_FRAME_BOUND: u32 = 60;
+
+/// OT-127 I4b: a Lens bloom in flight (`docs/THINK-2026-12-13-interface-i4b-lens-spring.md`
+/// §3.2). Every request is a retarget from where it is, at the speed it has.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Bloom {
+    motion: Motion,
+    /// Frames since the last retarget (one motion's count).
+    frames: u32,
+}
+
+impl Bloom {
+    /// The Lens opening from closed.
+    pub fn opening(spring: Spring) -> Self {
+        let mut motion = Motion::at_rest(spring, 0);
+        motion.retarget(OPEN);
+        Self { motion, frames: 0 }
+    }
+
+    /// The Lens closing from open.
+    pub fn closing(spring: Spring) -> Self {
+        let mut motion = Motion::at_rest(spring, OPEN);
+        motion.retarget(0);
+        Self { motion, frames: 0 }
+    }
+
+    /// A request for the Lens shown (`true`) or hidden. The same as the
+    /// current target is a no-op (`false`); a change retargets from the
+    /// current scale and velocity, and starts a new motion's frame count.
+    pub fn request(&mut self, shown: bool) -> bool {
+        let target = if shown { OPEN } else { 0 };
+        if self.motion.target() == target {
+            return false;
+        }
+        self.motion.retarget(target);
+        self.frames = 0;
+        true
+    }
+
+    /// One frame; returns the weight (`0..=256`).
+    pub fn step(&mut self) -> u32 {
+        self.motion.step();
+        self.frames += 1;
+        self.weight()
+    }
+
+    /// The weight now: the scale, clamped to `0..=256` (an overshoot past
+    /// open is open).
+    pub fn weight(&self) -> u32 {
+        (self.motion.value() / SUB).clamp(0, 256) as u32
+    }
+
+    /// Whether it is at rest at its target.
+    pub fn at_rest(&self) -> bool {
+        self.motion.at_rest_now()
+    }
+
+    /// Whether it is going to (or resting at) open.
+    pub fn opening_now(&self) -> bool {
+        self.motion.target() == OPEN
+    }
+
+    /// Frames since the last retarget.
+    pub fn frames(&self) -> u32 {
+        self.frames
+    }
+}

@@ -384,3 +384,104 @@ fn a_step_never_returns_a_value_past_the_domain() {
         }
     }
 }
+
+// OT-127 I4b: the bloom.
+
+use crate::layout::Rect;
+use crate::motion::{self, Shape};
+use crate::spring::{BLOOM_FRAME_BOUND, Bloom, OPEN};
+
+/// The spring path's drawing at DM-1's weights is DM-1's, byte for byte:
+/// for every frame of both bloom plans (12 Grow, 10 Shrink), the iris and the
+/// frame equal DM-1's, on synthetic F and T planes.
+#[test]
+fn the_weighted_frame_at_dm1_weights_is_dm1s_frame() {
+    let (w, h) = (64usize, 40usize);
+    let from: alloc::vec::Vec<u32> = (0..w * h)
+        .map(|i| (i as u32).wrapping_mul(2654435761))
+        .collect();
+    let to: alloc::vec::Vec<u32> = (0..w * h)
+        .map(|i| (i as u32).wrapping_mul(40503) ^ 0x00FF_00FF)
+        .collect();
+    let anchor = Rect::new(20, 10, 8, 6);
+    let rect = Rect::new(4, 3, 50, 30);
+    for (shape, n) in [(Shape::Grow, 12), (Shape::Shrink, 10), (Shape::Dissolve, 6)] {
+        for k in 1..=n {
+            let a = motion::weight(k, n);
+            let iris = motion::iris(shape, anchor, rect, k, n);
+            assert_eq!(
+                motion::iris_weighted(shape, anchor, rect, a),
+                iris,
+                "{shape:?} {k}/{n}"
+            );
+            let (mut dm1, mut ours) = (from.clone(), from.clone());
+            motion::frame(&mut dm1, &from, &to, w, rect, shape, iris, k, n);
+            motion::frame_weighted(&mut ours, &from, &to, w, rect, shape, iris, a);
+            assert!(dm1 == ours, "{shape:?} frame {k}/{n}");
+        }
+    }
+}
+
+/// §3.2's table: a repeat is a no-op; a change retargets from where it is.
+#[test]
+fn bloom_requests_retarget_from_where_it_is() {
+    let spring = Spring::new(BLOOM);
+    let mut b = Bloom::opening(spring);
+    assert!(b.opening_now());
+    assert!(!b.request(true), "a second bloom while opening is a no-op");
+    for _ in 0..4 {
+        b.step();
+    }
+    let mid = b.weight();
+    assert!(mid > 0 && mid < 256, "{mid}");
+    assert!(b.request(false), "hiding mid-bloom retargets");
+    assert_eq!(b.weight(), mid, "from where it is");
+    assert_eq!(b.frames(), 0, "a new motion's count");
+    assert!(!b.request(false), "a repeat is a no-op");
+    let next = b.step();
+    assert!(
+        next >= mid,
+        "the speed it had still carries it one frame: {next} {mid}"
+    );
+    assert!(b.request(true), "bloom again before rest");
+    let mut n = 0;
+    while !b.at_rest() {
+        b.step();
+        n += 1;
+    }
+    assert_eq!(b.weight(), 256);
+    assert!(n <= BLOOM_FRAME_BOUND, "{n}");
+}
+
+/// The scenario's bound, from the stepper: a bloom rests in 38 frames, a
+/// close started after 1..=39 frames of bloom in at most 39, both within
+/// BLOOM_FRAME_BOUND; a close from open likewise.
+#[test]
+fn every_bloom_motion_rests_within_the_bound() {
+    let spring = Spring::new(BLOOM);
+    let rest = |mut b: Bloom| {
+        let mut n = 0;
+        while !b.at_rest() {
+            b.step();
+            n += 1;
+            assert!(n <= 600);
+        }
+        (n, b.weight())
+    };
+    assert_eq!(rest(Bloom::opening(spring)), (38, 256));
+    let (n, w) = rest(Bloom::closing(spring));
+    assert!(n <= BLOOM_FRAME_BOUND && w == 0, "{n} {w}");
+    let mut worst = 0;
+    for k in 1..=39 {
+        let mut b = Bloom::opening(spring);
+        for _ in 0..k {
+            b.step();
+        }
+        b.request(false);
+        let (n, w) = rest(b);
+        assert_eq!(w, 0, "closed after turning back at frame {k}");
+        worst = worst.max(n);
+    }
+    assert!(worst <= 39 && worst <= BLOOM_FRAME_BOUND, "{worst}");
+    assert_eq!(OPEN, 256 * SUB);
+}
