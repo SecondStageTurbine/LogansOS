@@ -53,4 +53,4 @@ The health line, the pending notice and the core question are `tier-core::words`
 sign-in screen ("This machine has changed. Details on Home.") and on Home's machine card; `ok`, `yes` and
 `no` on that card are the window manager's. **These strings are English only for now:** they are not in
 `i18n-core`, so a session in another language shows them in English. Moving them into `i18n-core`, with
-each language's sentences and their tests, is `docs/BACKLOG.md` B-19. Arthur saying the notice is B-18.
+each language's sentences and their tests, is `docs/BACKLOG.md` B-20. Arthur saying the notice is B-19.

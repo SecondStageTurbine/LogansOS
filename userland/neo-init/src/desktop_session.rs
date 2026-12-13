@@ -9312,7 +9312,7 @@ mod intro {
 
     /// OT-128 T0c-3c: the machine card's rows (`tier::rows`, then what the
     /// owner can type), or `None` when there is nothing to say and `always`
-    /// is false. English only for now (`docs/BACKLOG.md` B-19), unlike the
+    /// is false. English only for now (`docs/BACKLOG.md` B-20), unlike the
     /// other cards' `i18n-core` text.
     #[cfg(feature = "tier-picker")]
     fn machine_rows(always: bool) -> Option<alloc::vec::Vec<alloc::string::String>> {

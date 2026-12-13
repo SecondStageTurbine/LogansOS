@@ -308,7 +308,7 @@ pub fn notice_sentence() -> Option<String> {
 
 /// The sign-in screen's rows: the health line, and a short pointer to Home
 /// for a pending notice (the full sentence is the machine card's). English
-/// only for now, like every tier string (`docs/BACKLOG.md` B-19).
+/// only for now, like every tier string (`docs/BACKLOG.md` B-20).
 pub fn sign_in_rows() -> Vec<String> {
     let mut rows = Vec::new();
     let Some(now) = now() else {
