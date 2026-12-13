@@ -4791,6 +4791,17 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   every registered CPU. Bringup now unregisters it (`apic::unregister_lapic_id`). `xsave_ap_policy` requires
   CPU 1 (the rejected one) out of the registry and CPU 2 in it; with the unregister removed it FAILs
   `rejected_ap_still_registered`.
+- **Fourth, the attribution itself (OT-128 T0c, relay 872 item 3).** Bringup took any rise of the
+  **global** rejection count, while it waited for the AP it had just launched, as that AP's rejection. The
+  baseline fix above assumed the previous AP had already decided, but the wait times out: an AP that was
+  timed out (counted as a degraded start) and rejects later raises the count during its successor's wait,
+  and the BSP unregisters the successor, which then comes up anyway. A ready CPU outside the registry trips
+  `send_fixed_ipi`'s assertion on the next shootdown. **Guard:** each AP's rejection goes into its own slot
+  (`smp::AP_REJECTED[cpu_id]`, the verdict in plain atomics beside it), and the BSP reads only the slot of
+  the AP it launched; `APS_REJECTED` is a census only. **Discriminator:** `xsave_ap_policy` with
+  `neo-test-xsave-ap-policy-late-reject` (AP 1 records its rejection only after the BSP timed it out and
+  AP 2 was checked; AP 2 waits for it) must keep CPU 2 registered and shootdown-ready. Control
+  `neo-test-xsave-ap-policy-global-count` (the old attribution) FAILs `successor_unregistered`.
 
 ### CP-109 — A fatal trap that prints before it panics
 
