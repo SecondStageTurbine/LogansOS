@@ -1056,6 +1056,9 @@ neo-test-rtl8125-vtd = ["neo-test", "rtl8125", "vtd"]
 #   read through CORB/RIRB DMA, a real MSI counted and masked by the handler,
 #   then a clean stop that releases the spans.
 neo-test-audio-hda-codec-identity = ["neo-test", "audio-hda", "vtd"]
+# - control: `audio_hda_isr_unmasked`, the same scenario with a handler that
+#   skips its INTCTL mask write; the handler's read-back must catch it.
+neo-test-audio-hda-isr-unmasked = ["neo-test-audio-hda-codec-identity"]
 # - no IOMMU on the machine (no DMAR, no IVRS): `audio_hda_no_iommu`. The
 #   controller runs under the fenced arena alone, the notice is raised once,
 #   and the same transport works. `vtd` is built in: the outcome follows the

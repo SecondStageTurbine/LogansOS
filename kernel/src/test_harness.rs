@@ -950,8 +950,13 @@ const SCENARIO: &str = "ps2_mouse";
 const SCENARIO: &str = "rtl8125_absent";
 #[cfg(feature = "neo-test-rtl8125-vtd")]
 const SCENARIO: &str = "rtl8125_vtd";
-#[cfg(feature = "neo-test-audio-hda-codec-identity")]
+#[cfg(all(
+    feature = "neo-test-audio-hda-codec-identity",
+    not(feature = "neo-test-audio-hda-isr-unmasked")
+))]
 const SCENARIO: &str = "audio_hda_codec_identity";
+#[cfg(feature = "neo-test-audio-hda-isr-unmasked")]
+const SCENARIO: &str = "audio_hda_isr_unmasked";
 #[cfg(all(
     feature = "neo-test-audio-hda-playback",
     not(feature = "neo-test-audio-hda-playback-arena")
@@ -32408,7 +32413,9 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
     if report.irq_mode != IrqMode::Msi {
         fail("reason=audio_hda_irq_polled");
     }
-    if hda::irqs() == 0 || hda::masks() == 0 {
+    // The control kernel's handler never masks, so it counts no masks.
+    let masks_ok = cfg!(feature = "neo-test-audio-hda-isr-unmasked") || hda::masks() != 0;
+    if hda::irqs() == 0 || !masks_ok {
         fail(&format!(
             "reason=audio_hda_no_real_irq irqs={} masks={}",
             hda::irqs(),
@@ -32416,9 +32423,14 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
         ));
     }
 
-    // The handler masks the controller on entry: right after a verb's
-    // response interrupt, INTCTL reads 0. The service may re-enable it
-    // within a tick, so look for the masked reading over several verbs.
+    // The handler masks the controller on entry. The verdict is the
+    // handler's own read-back of INTCTL right after its mask write
+    // (`hda::isr_mask_readbacks`): every read must be 0, except one that
+    // overlapped a re-enable from another CPU, and at least one must be 0.
+    // That doesn't depend on when this thread looks. The loop below is the
+    // old outside view (read INTCTL right after a verb's interrupt): it
+    // raced the service's re-arm (one miss in about 155 runs), so it now
+    // only prints what it saw.
     let mut saw_masked = false;
     let mut verbs = 0u32;
     // Evidence for a failing run: tries where the IRQ count rose during the
@@ -32448,21 +32460,55 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
             break;
         }
     }
-    if !saw_masked {
+    if saw_masked {
         serial_println!(
-            "[ kernel ] audio-hda masked-read evidence: verbs={} irq_rose={} rearms={} reads={:x?}",
+            "[ kernel ] audio-hda masked-read: seen after {} verb(s), irq_rose={}",
+            verbs,
+            irq_rose
+        );
+    } else {
+        serial_println!(
+            "[ kernel ] audio-hda masked-read evidence: not seen; verbs={} irq_rose={} rearms={} reads={:x?}",
             verbs,
             irq_rose,
             hda::rearms(),
             reads
         );
-        fail("reason=audio_hda_irq_never_masked_intctl");
     }
+    let (masked, raced, unmasked) = hda::isr_mask_readbacks();
     serial_println!(
-        "[ kernel ] audio-hda masked-read: seen after {} verb(s), irq_rose={}",
-        verbs,
-        irq_rose
+        "[ kernel ] audio-hda isr read-back: masked={} raced={} unmasked={} irqs={}",
+        masked,
+        raced,
+        unmasked,
+        hda::irqs()
     );
+    let readback = format!(
+        "masked={} raced={} unmasked={} irqs={}",
+        masked,
+        raced,
+        unmasked,
+        hda::irqs()
+    );
+    if cfg!(feature = "neo-test-audio-hda-isr-unmasked") {
+        // Control: a handler that skips the mask must be caught by its own
+        // read-back, and nothing else here may be what failed.
+        if unmasked == 0 || masked != 0 {
+            fail(&format!(
+                "reason=audio_hda_isr_unmasked_control_not_caught {}",
+                readback
+            ));
+        }
+        serial_println!(
+            "[ kernel ] audio-hda isr-unmasked control: caught ({})",
+            readback
+        );
+    } else if unmasked != 0 || masked == 0 {
+        fail(&format!(
+            "reason=audio_hda_irq_never_masked_intctl {}",
+            readback
+        ));
+    }
     if hda::rearms() == 0 || hda::pending() > 32 {
         fail("reason=audio_hda_service_never_rearmed");
     }

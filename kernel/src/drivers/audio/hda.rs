@@ -198,6 +198,50 @@ static RECOVERIES: AtomicU64 = AtomicU64::new(0);
 static SERVICE_PASSES: AtomicU64 = AtomicU64::new(0);
 static REARMS: AtomicU64 = AtomicU64::new(0);
 
+/// Test kernels only: the handler reads INTCTL back right after its mask
+/// write. `ISR_MASKED_READS` counts reads of 0, `ISR_RACED_READS` reads that
+/// overlapped a re-enable from another CPU (see `INTCTL_ENABLES`), and
+/// `ISR_UNMASKED_READS` the rest: a nonzero read that no re-enable explains,
+/// which only a handler that failed to mask can produce. Plain atomics, no
+/// lock (the handler runs with IF=0 and takes none).
+#[cfg(feature = "neo-test")]
+static ISR_MASKED_READS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test")]
+static ISR_RACED_READS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test")]
+static ISR_UNMASKED_READS: AtomicU64 = AtomicU64::new(0);
+/// Test kernels only: bumped once before and once after every write that
+/// enables INTCTL, so it is odd while such a write may be in flight. The
+/// handler samples it before its mask write and after its read-back: an odd
+/// or changed value means a re-enable may have landed in between.
+#[cfg(feature = "neo-test")]
+static INTCTL_ENABLES: AtomicU64 = AtomicU64::new(0);
+
+/// Write an enabling INTCTL value. In a test kernel the write is bracketed
+/// by `INTCTL_ENABLES` (above); otherwise it expands to the bare write, so a
+/// non-test kernel's code is unchanged. A macro, not a function: even an
+/// always-inlined call changes unoptimised code.
+macro_rules! intctl_enable {
+    ($regs:expr, $value:expr) => {{
+        #[cfg(feature = "neo-test")]
+        INTCTL_ENABLES.fetch_add(1, Ordering::SeqCst);
+        $regs.w32(reg::INTCTL, $value);
+        #[cfg(feature = "neo-test")]
+        INTCTL_ENABLES.fetch_add(1, Ordering::SeqCst);
+    }};
+}
+
+/// Test kernels only: the handler's INTCTL read-backs, as
+/// (masked, raced, unmasked).
+#[cfg(feature = "neo-test")]
+pub fn isr_mask_readbacks() -> (u64, u64, u64) {
+    (
+        ISR_MASKED_READS.load(Ordering::SeqCst),
+        ISR_RACED_READS.load(Ordering::SeqCst),
+        ISR_UNMASKED_READS.load(Ordering::SeqCst),
+    )
+}
+
 /// Why DMA was last refused.
 static LAST_REFUSAL: SwitchMutex<Option<Refusal>> = SwitchMutex::new(None);
 
@@ -1155,7 +1199,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
     // 7. The handler may now find the controller; then let it interrupt.
     STREAMS.store(gcap.streams(), Ordering::Release);
     MMIO.store(base.as_u64(), Ordering::Release);
-    regs.w32(reg::INTCTL, intctl);
+    intctl_enable!(regs, intctl);
 
     // 8. Every codec that announced itself.
     for cad in 0..logic::MAX_CODECS {
@@ -1251,9 +1295,29 @@ pub fn handle_interrupt() {
         base: VirtAddr::new(base),
     };
     let intsts = regs.r32(reg::INTSTS);
-    // Mask first: nothing more arrives until the service re-enables.
-    regs.w32(reg::INTCTL, 0);
-    MASKS.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "neo-test")]
+    let enables_before = INTCTL_ENABLES.load(Ordering::SeqCst);
+    // Mask first: nothing more arrives until the service re-enables. (The
+    // control kernel `neo-test-audio-hda-isr-unmasked` leaves this out, so
+    // the read-back below must catch it.)
+    #[cfg(not(feature = "neo-test-audio-hda-isr-unmasked"))]
+    {
+        regs.w32(reg::INTCTL, 0);
+        MASKS.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(feature = "neo-test")]
+    {
+        let read = regs.r32(reg::INTCTL);
+        let enables_after = INTCTL_ENABLES.load(Ordering::SeqCst);
+        let counter = if read == 0 {
+            &ISR_MASKED_READS
+        } else if enables_before % 2 == 1 || enables_after != enables_before {
+            &ISR_RACED_READS
+        } else {
+            &ISR_UNMASKED_READS
+        };
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
 
     let plan = logic::isr_plan(intsts, STREAMS.load(Ordering::Acquire));
     let mut streams = plan.streams;
@@ -1319,7 +1383,7 @@ fn service_pass(ctrl: &mut Controller) {
             PENDING.store(0, Ordering::Release);
             IRQ_SDSTS.store(0, Ordering::Release);
             REARMS.fetch_add(1, Ordering::Relaxed);
-            ctrl.regs.w32(reg::INTCTL, ctrl.intctl);
+            intctl_enable!(ctrl.regs, ctrl.intctl);
         }
         logic::ServiceVerdict::Quarantine => ctrl.quarantine("irq-storm"),
     }
@@ -1930,7 +1994,7 @@ impl Controller {
         IRQ_SDSTS.store(0, Ordering::Release);
         self.intctl |= 1 << play.sd_index;
         if self.irq_mode == IrqMode::Msi {
-            regs.w32(reg::INTCTL, self.intctl);
+            intctl_enable!(regs, self.intctl);
         }
         // EAPD before the amps open, so the external amplifier is powered
         // when the signal arrives; then the readbacks. Any failure closes
