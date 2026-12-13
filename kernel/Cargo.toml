@@ -2396,8 +2396,10 @@ usb-ehci = ["usb-host", "dma-isolation"]
 # runs the controller's hard path (Reset Endpoint or schedule pause, an empty
 # ring, CLEAR_FEATURE(ENDPOINT_HALT), the TT rule) under a per-attempt deadline
 # and a per-pipe and per-device budget. Off: no thread, no recording, and the
-# drains repost and recycle exactly as before (the kill-switch).
-usb-halt-recovery = ["usb-host"]
+# drains repost and recycle exactly as before (the kill-switch). Needs
+# `tick-sleep` so the service thread's idle nap parks on a timed wake rather
+# than becoming a yield loop (CP-81).
+usb-halt-recovery = ["usb-host", "tick-sleep"]
 # Zenbook USB input lane (Plans/NOTE-2026-10-22-zenbook-usb-input.md): xHCI
 # bring-up for real Intel client silicon. Census every xHCI and choose the one
 # a keyboard/mouse can appear on (the USB-C ports' USB 2 pins are on the south
@@ -2508,7 +2510,7 @@ neo-test-usb-ethernet = ["neo-test", "usb-host"]
 # recovered by usb-service; injected twice (ring partly full, ring wrapped),
 # the second time beside a hot-added keyboard. Controls: the same injection
 # with recovery off, and with recovery on but the record step suppressed.
-neo-test-usb-halt-ecm = ["neo-test", "usb-host", "usb-halt-recovery", "usb-hid", "usb-hotplug", "tick-sleep"]
+neo-test-usb-halt-ecm = ["neo-test", "usb-host", "usb-halt-recovery", "usb-hid", "usb-hotplug"]
 neo-test-usb-halt-ecm-off = ["neo-test", "usb-host"]
 neo-test-usb-halt-ecm-norecord = ["neo-test", "usb-host", "usb-halt-recovery"]
 neo-test-usb-ethernet-baremetal = ["neo-test", "usb-host"]
