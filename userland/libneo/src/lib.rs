@@ -1814,7 +1814,7 @@ impl Capture16k {
         sys_audio_control(self.stream, audio_abi::ACTION_STOP)
     }
 
-    /// Overruns (and lost laps) reported so far.
+    /// Overruns (and lost laps) reported so far: one per `EPIPE` returned.
     pub fn overruns(&self) -> u64 {
         self.overruns_seen
     }
@@ -1828,6 +1828,14 @@ impl Capture16k {
     /// what was staged before the gap. Those samples are returned first;
     /// then, instead of `EAGAIN`, one read returns `Err(EPIPE)` (ALSA's
     /// convention for an xrun): the 16 kHz output has a gap at that point.
+    /// **One `EPIPE` per overrun:** if the stream overran more than once
+    /// between reads (the caller restarted it without reading), each read
+    /// returns `EPIPE` until every overrun has been reported, so
+    /// [`Capture16k::overruns`] always equals the kernel's count once the
+    /// `EPIPE`s are taken. ALSA has no count here: its `-EPIPE` reports the
+    /// XRUN *state*, and a second xrun can only follow a `prepare`, so it
+    /// never meets this case; we report each one so the caller can't
+    /// undercount.
     /// The filter history is reset, so no output sample mixes audio from
     /// both sides of the gap. Call [`Capture16k::start`] to capture again.
     pub fn read(&mut self, out: &mut [i16]) -> Result<usize, i64> {
@@ -1838,7 +1846,10 @@ impl Capture16k {
             match sys_audio_query(self.stream, audio_abi::QUERY_OVERRUNS) {
                 q if q < 0 => Err(q),
                 q if q as u64 > self.overruns_seen => {
-                    self.overruns_seen = q as u64;
+                    // One EPIPE per overrun (relay 832): two between reads
+                    // are two gaps, and the count the caller sees matches
+                    // the kernel's.
+                    self.overruns_seen += 1;
                     self.dec.reset();
                     Err(EPIPE)
                 }

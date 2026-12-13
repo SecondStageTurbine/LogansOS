@@ -5024,10 +5024,11 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         }
         #[cfg(feature = "neo-test-audio-hda-capture")]
         {
-            // Five runs (main + duplex, overrun, revoke, the R3B 16 kHz
-            // client, and its restart after the reported overrun); one
-            // second read, then half a second at 16 kHz.
-            if report.starts != 5 || report.periods < 150 || report.indicator_refusals != 0 {
+            // Six runs (main + duplex, overrun, revoke, the R3B 16 kHz
+            // client, its restart after the reported overrun, and the
+            // restart between relay 832's two unread overruns); one second
+            // read, then half a second at 16 kHz.
+            if report.starts != 6 || report.periods < 150 || report.indicator_refusals != 0 {
                 fail("audio_capture_runs");
             }
             pass(

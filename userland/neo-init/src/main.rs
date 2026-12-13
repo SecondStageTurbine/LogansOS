@@ -11993,6 +11993,33 @@ mod audio_capture_tests {
                     }
                 }
             }
+            // Relay 832: two overruns between reads are two EPIPEs. Let it
+            // overrun, restart without reading, let it overrun again; then
+            // drain, EPIPE, EPIPE, EAGAIN, and the count is 3 in all.
+            for (code, restart) in [(85, true), (86, false)] {
+                let mut spins = 0u64;
+                while state(mic.stream()) != abi::State::Xrun as i64 {
+                    spins += 1;
+                    check(code, spins < LIMIT)?;
+                    libneo::sys_sched_yield();
+                }
+                if restart {
+                    expect(87, mic.start(), 0)?;
+                }
+            }
+            let mut drained = 0usize;
+            let gap = loop {
+                match mic.read(&mut out) {
+                    Ok(n) => drained += n,
+                    Err(e) => break e,
+                }
+                check(88, drained <= 4_000)?;
+            };
+            expect(89, gap, EPIPE)?;
+            check(90, mic.overruns() == 2)?;
+            expect(91, mic.read(&mut out).err().unwrap_or(0), EPIPE)?;
+            check(92, mic.overruns() == 3)?;
+            expect(93, mic.read(&mut out).err().unwrap_or(0), EAGAIN)?;
         }
         // Dropped: the slot is free again.
         let again = sys_audio_open(cap, &config(abi::DIRECTION_CAPTURE));
@@ -12086,7 +12113,7 @@ mod audio_capture_tests {
                 say(if privacy {
                     "audio-capture-fixture: privacy refused=ok stays_here=ok stop=ok revoke=ok\n"
                 } else {
-                    "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok client16k=8000 client_overrun=reported\n"
+                    "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok client16k=8000 client_overrun=reported client_overruns=each\n"
                 });
                 0
             }
