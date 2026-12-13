@@ -46,6 +46,8 @@ pub mod ehci;
 #[cfg(feature = "usb-ehci")]
 pub mod ehci_logic;
 #[cfg(feature = "usb-halt-recovery")]
+pub mod halt;
+#[cfg(feature = "usb-halt-recovery")]
 pub mod halt_logic;
 #[cfg(feature = "usb-hid")]
 pub mod hid_keyboard;
@@ -432,7 +434,11 @@ fn port_service(
 /// wait multiplex or `tick-sleep` the thread parks (CP-81); with neither, it
 /// yields until the tick count has moved on (the boot path's own
 /// pre-multiplex idiom).
-#[cfg(any(feature = "usb-hotplug", feature = "xhci-silicon"))]
+#[cfg(any(
+    feature = "usb-hotplug",
+    feature = "xhci-silicon",
+    feature = "usb-halt-recovery"
+))]
 pub fn nap_ticks(ticks: u64) {
     #[cfg(feature = "wait-multiplex")]
     crate::sched::wait_any::sleep_ticks(ticks);

@@ -939,6 +939,10 @@ extern "C" fn _kernel_start() -> ! {
     // ports and enumerates devices that connect after the boot scan.
     #[cfg(feature = "usb-hotplug")]
     drivers::usb::start_port_service();
+    // B-23: the USB service thread that recovers halted bulk and interrupt
+    // pipes (any controller, with or without hotplug).
+    #[cfg(feature = "usb-halt-recovery")]
+    drivers::usb::halt::start();
     // The HD Audio controller's service thread (re-enables its interrupts
     // once per tick; quarantines it on a storm).
     #[cfg(feature = "audio-hda")]

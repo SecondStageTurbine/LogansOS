@@ -32,6 +32,10 @@ use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::net::{LinkState, NetDevice, NetDeviceIdentity, NetError, NetResult, RxFrame, TxFrame};
 use crate::sync::SwitchMutex;
 
+#[cfg(feature = "usb-halt-recovery")]
+use super::halt::{DeviceBudget, Disposition, Guard, Staged};
+#[cfg(feature = "usb-halt-recovery")]
+use super::halt_logic::{Admit, Outcome, PipeKind};
 use super::host::{CC_SHORT_PACKET, CC_SUCCESS, Claimed, Pipe};
 use super::usb_parse::{self, EcmNotification};
 use super::{UsbClassDriver, UsbDevice};
@@ -354,6 +358,9 @@ struct DeviceStats {
     ax88179_phy_link_up: AtomicBool,
     ax88179_false_down_logged: AtomicBool,
     assume_up_logged: AtomicBool,
+    /// B-23: a pipe was given up on; the link stays Down (it dominates later
+    /// notifications and the assume-up fallback). Never set with recovery off.
+    dead: AtomicBool,
 }
 
 impl DeviceStats {
@@ -376,6 +383,7 @@ impl DeviceStats {
             ax88179_phy_link_up: AtomicBool::new(ax88179_phy_link_up),
             ax88179_false_down_logged: AtomicBool::new(false),
             assume_up_logged: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
         }
     }
 }
@@ -524,11 +532,24 @@ fn bind_inner(
     // Post the pre-allocated buffers — fencing each address on the way in
     // (I-14(c1)); the buffers are fresh arena allocations, so the fence
     // cannot refuse them (a refusal here would be the E7 verdict).
+    #[cfg(feature = "usb-halt-recovery")]
+    let halt = EcmHalt {
+        int: Guard::new("cdc-ecm", &claimed, &int_in, PipeKind::Interrupt),
+        rx: Guard::new("cdc-ecm", &claimed, &bulk_in, PipeKind::Bulk),
+        tx: Guard::new("cdc-ecm", &claimed, &bulk_out, PipeKind::Bulk),
+        budget: DeviceBudget::default(),
+        held_rx: Vec::new(),
+        held_tx: Vec::new(),
+        held_int: Vec::new(),
+        staged: Vec::new(),
+    };
     let mut inner = Inner {
-        _claimed: claimed,
-        int_in,
-        bulk_in,
-        bulk_out,
+        claimed: Some(claimed),
+        int_in: Some(int_in),
+        bulk_in: Some(bulk_in),
+        bulk_out: Some(bulk_out),
+        #[cfg(feature = "usb-halt-recovery")]
+        halt,
         rx_table: [const { None }; super::host::SLOT_TABLE],
         tx_table: [const { None }; super::host::SLOT_TABLE],
         int_table: [const { None }; super::host::SLOT_TABLE],
@@ -544,8 +565,10 @@ fn bind_inner(
     for slot in 0..INT_SLOTS {
         match fence_sub_span(&int_buf, slot * INT_SLOT_LEN, INT_SLOT_LEN) {
             Ok(addr) => {
-                let index = inner.int_in.submit(addr, INT_SLOT_LEN as u32);
-                inner.int_table[index] = Some(slot);
+                if let Some(pipe) = inner.int_in.as_mut() {
+                    let index = pipe.submit(addr, INT_SLOT_LEN as u32);
+                    inner.int_table[index] = Some(slot);
+                }
             }
             Err(reason) => {
                 crate::serial_println!("cdc-ecm: int post failed: {} (E7)", reason);
@@ -592,6 +615,9 @@ fn bind_inner(
     );
     crate::log::flush();
     crate::drivers::net::register_device(ecm.clone());
+    // B-23: the usb-service thread recovers this device's halted pipes.
+    #[cfg(feature = "usb-halt-recovery")]
+    super::halt::register(ecm.clone());
     *PRIMARY.lock() = Some(ecm);
     Ok(())
 }
@@ -609,10 +635,15 @@ struct EcmNetDevice {
 /// Ring-index → buffer tables: `Pipe::submit` returns the ring
 /// index; the Transfer Event's TRB pointer maps back to it.
 struct Inner {
-    _claimed: Claimed,
-    int_in: Pipe,
-    bulk_in: Pipe,
-    bulk_out: Pipe,
+    /// The device and its three pipes. Always present, except while the
+    /// usb-service thread has one pipe and the device out for a recovery
+    /// attempt (B-23 §3.2: take, recover, return); a missing pipe is held.
+    claimed: Option<Claimed>,
+    int_in: Option<Pipe>,
+    bulk_in: Option<Pipe>,
+    bulk_out: Option<Pipe>,
+    #[cfg(feature = "usb-halt-recovery")]
+    halt: EcmHalt,
     rx_table: [Option<Arc<DmaBuffer>>; super::host::SLOT_TABLE],
     tx_table: [Option<Arc<DmaBuffer>>; super::host::SLOT_TABLE],
     /// Interrupt slots: the sub-span index (0..INT_SLOTS) posted at each
@@ -625,14 +656,27 @@ struct Inner {
 
 impl Inner {
     fn post_rx(&mut self, buffer: Arc<DmaBuffer>) -> Result<(), &'static str> {
+        // B-23: a halted or recovering pipe takes no new transfer; the buffer
+        // waits in the held list and is reposted when the pipe recovers.
+        #[cfg(feature = "usb-halt-recovery")]
+        if self.halt.rx.held() {
+            self.halt.held_rx.push(buffer);
+            return Ok(());
+        }
         let addr = fence_whole(&buffer)?;
-        let index = self.bulk_in.submit(addr, RX_BUFFER_LEN as u32);
+        let Some(pipe) = self.bulk_in.as_mut() else {
+            return Err("bulk-in pipe out for recovery");
+        };
+        let index = pipe.submit(addr, RX_BUFFER_LEN as u32);
         self.rx_table[index] = Some(buffer);
         Ok(())
     }
 
     fn drain_tx(&mut self, stats: &DeviceStats) {
-        for event in self.bulk_out.completions() {
+        let Some(events) = self.bulk_out.as_mut().map(|p| p.completions()) else {
+            return;
+        };
+        for event in events {
             let Some(index) = event.index else {
                 continue;
             };
@@ -640,6 +684,18 @@ impl Inner {
             stats
                 .tx_last_completion_code
                 .store(code as u64, Ordering::Relaxed);
+            #[cfg(feature = "usb-halt-recovery")]
+            {
+                let (disposition, line) = self.halt.tx.on_completion(code);
+                self.halt.staged.push(line);
+                if disposition == Disposition::Hold {
+                    stats.ep_errors.fetch_add(1, Ordering::Relaxed);
+                    if let Some(buffer) = self.tx_table[index].take() {
+                        self.halt.held_tx.push(buffer);
+                    }
+                    continue;
+                }
+            }
             if code != CC_SUCCESS && code != CC_SHORT_PACKET {
                 stats.ep_errors.fetch_add(1, Ordering::Relaxed);
                 crate::serial_println!("cdc-ecm: bulk-out completion code={} (E5)", code);
@@ -652,7 +708,10 @@ impl Inner {
     }
 
     fn drain_rx(&mut self, stats: &DeviceStats) {
-        for event in self.bulk_in.completions() {
+        let Some(events) = self.bulk_in.as_mut().map(|p| p.completions()) else {
+            return;
+        };
+        for event in events {
             let Some(index) = event.index else {
                 continue;
             };
@@ -663,6 +722,16 @@ impl Inner {
             let Some(buffer) = self.rx_table[index].take() else {
                 continue;
             };
+            #[cfg(feature = "usb-halt-recovery")]
+            {
+                let (disposition, line) = self.halt.rx.on_completion(code);
+                self.halt.staged.push(line);
+                if disposition == Disposition::Hold {
+                    stats.ep_errors.fetch_add(1, Ordering::Relaxed);
+                    self.halt.held_rx.push(buffer);
+                    continue;
+                }
+            }
             if code == CC_SUCCESS || code == CC_SHORT_PACKET {
                 stats.rx_urb_completed.fetch_add(1, Ordering::Relaxed);
                 let len = RX_BUFFER_LEN.saturating_sub(event.residue as usize);
@@ -686,13 +755,28 @@ impl Inner {
         let Some(int_buf) = self.int_buf.clone() else {
             return;
         };
-        for event in self.int_in.completions() {
+        let Some(events) = self.int_in.as_mut().map(|p| p.completions()) else {
+            return;
+        };
+        for event in events {
             let Some(index) = event.index else {
                 continue;
             };
             let Some(slot) = self.int_table[index].take() else {
                 continue;
             };
+            #[cfg(feature = "usb-halt-recovery")]
+            {
+                // The notification pipe's errors were silent before B-23: the
+                // parser below only reads successes.
+                let (disposition, line) = self.halt.int.on_completion(event.code);
+                self.halt.staged.push(line);
+                if disposition == Disposition::Hold {
+                    stats.ep_errors.fetch_add(1, Ordering::Relaxed);
+                    self.halt.held_int.push(slot);
+                    continue;
+                }
+            }
             if event.code == CC_SUCCESS || event.code == CC_SHORT_PACKET {
                 let mut header = [0u8; 8];
                 // SAFETY: `int_buf` is an exclusively owned arena page; the
@@ -716,7 +800,9 @@ impl Inner {
                                     "cdc-ecm: link notification connected=false ignored; AX88179 PHY linked"
                                 );
                             }
-                        } else {
+                        } else if !stats.dead.load(Ordering::Acquire) {
+                            // B-23: a pipe given up on latches the link Down;
+                            // no notification raises it again.
                             let link = if up { LINK_UP } else { LINK_DOWN };
                             let previous = stats.link.swap(link, Ordering::AcqRel);
                             if previous != link {
@@ -735,10 +821,25 @@ impl Inner {
                 }
             }
             // Repost the slot.
-            if let Ok(addr) = fence_sub_span(&int_buf, slot * INT_SLOT_LEN, INT_SLOT_LEN) {
-                let new_index = self.int_in.submit(addr, INT_SLOT_LEN as u32);
-                self.int_table[new_index] = Some(slot);
-            }
+            self.post_int(&int_buf, slot);
+        }
+    }
+}
+
+impl Inner {
+    /// Post interrupt slot `slot` (a sub-span of `int_buf`) on the
+    /// notification pipe, or hold it while the pipe is halted (B-23).
+    fn post_int(&mut self, int_buf: &DmaBuffer, slot: usize) {
+        #[cfg(feature = "usb-halt-recovery")]
+        if self.halt.int.held() {
+            self.halt.held_int.push(slot);
+            return;
+        }
+        if let Ok(addr) = fence_sub_span(int_buf, slot * INT_SLOT_LEN, INT_SLOT_LEN)
+            && let Some(pipe) = self.int_in.as_mut()
+        {
+            let new_index = pipe.submit(addr, INT_SLOT_LEN as u32);
+            self.int_table[new_index] = Some(slot);
         }
     }
 }
@@ -772,6 +873,9 @@ impl NetDevice for EcmNetDevice {
     /// A pure read (Forge M2): `service` owns the assume-up latch; a
     /// getter never mutates link state.
     fn link_state(&self) -> LinkState {
+        if self.stats.dead.load(Ordering::Acquire) {
+            return LinkState::Down;
+        }
         match self.stats.link.load(Ordering::Acquire) {
             LINK_UP => LinkState::Up,
             LINK_DOWN => LinkState::Down,
@@ -802,8 +906,20 @@ impl NetDevice for EcmNetDevice {
         // wants raw frames; the ASIX header belongs only to the native vendor
         // config. Raw frames + the cfg1 vendor TX-enable transmit cleanly on
         // silicon (real DHCP lease + DNS round-trip, BUILD-B Stage B).
+        // B-23: while the bulk-out pipe is halted or recovering, the frame is
+        // dropped (its buffer goes back to the free list) and counted.
+        #[cfg(feature = "usb-halt-recovery")]
+        if inner.halt.tx.held() {
+            inner.tx_free.push(frame.buffer);
+            super::halt::TX_DROPPED.fetch_add(1, Ordering::Relaxed);
+            return Err(NetError::Io);
+        }
         let addr = fence_whole(&frame.buffer).map_err(|_| NetError::Io)?;
-        let index = inner.bulk_out.submit(addr, len as u32);
+        let Some(pipe) = inner.bulk_out.as_mut() else {
+            inner.tx_free.push(frame.buffer);
+            return Err(NetError::Io);
+        };
+        let index = pipe.submit(addr, len as u32);
         inner.tx_table[index] = Some(frame.buffer);
         self.stats.tx_submissions.fetch_add(1, Ordering::Relaxed);
         self.stats.tx_bytes.fetch_add(len as u64, Ordering::Relaxed);
@@ -838,11 +954,25 @@ impl NetDevice for EcmNetDevice {
             inner.drain_tx(&self.stats);
             inner.drain_rx(&self.stats);
             inner.drain_int(&self.stats);
+            #[cfg(feature = "usb-halt-recovery")]
+            let staged = core::mem::take(&mut inner.halt.staged);
+            drop(inner);
+            #[cfg(feature = "usb-halt-recovery")]
+            for line in staged {
+                line.emit();
+            }
+        }
+        // B-23: before the scheduler runs (the boot DHCP window) there is no
+        // usb-service thread yet, so the pump recovers a halt itself.
+        #[cfg(feature = "usb-halt-recovery")]
+        if !super::halt::scheduler_ready() {
+            super::halt::Service::service(self);
         }
         // E3: a silent interrupt endpoint must not wedge the stack — the
         // SERVICE path (the writer side) latches assume-up after a budget,
         // once, breadcrumbed. The getter stays pure.
         if services >= LINK_ASSUME_UP_AFTER
+            && !self.stats.dead.load(Ordering::Acquire)
             && self.stats.link.load(Ordering::Acquire) == LINK_UNKNOWN
             && !self.stats.assume_up_logged.swap(true, Ordering::AcqRel)
         {
@@ -851,6 +981,161 @@ impl NetDevice for EcmNetDevice {
                 LINK_ASSUME_UP_AFTER
             );
             self.stats.link.store(LINK_UP, Ordering::Release);
+        }
+    }
+}
+
+// --- B-23: halted-endpoint recovery ---------------------------------------------
+
+/// The three pipes' recovery state, the device's budget, and the buffers a
+/// halted pipe holds instead of reposting (§3.2).
+#[cfg(feature = "usb-halt-recovery")]
+struct EcmHalt {
+    int: Guard,
+    rx: Guard,
+    tx: Guard,
+    budget: DeviceBudget,
+    held_rx: Vec<Arc<DmaBuffer>>,
+    held_tx: Vec<Arc<DmaBuffer>>,
+    held_int: Vec<usize>,
+    /// Lines staged under the lock, printed after it (CP-71).
+    staged: Vec<Staged>,
+}
+
+#[cfg(feature = "usb-halt-recovery")]
+#[derive(Copy, Clone)]
+enum Which {
+    Int,
+    Rx,
+    Tx,
+}
+
+#[cfg(feature = "usb-halt-recovery")]
+impl Inner {
+    fn guard(&mut self, which: Which) -> &mut Guard {
+        match which {
+            Which::Int => &mut self.halt.int,
+            Which::Rx => &mut self.halt.rx,
+            Which::Tx => &mut self.halt.tx,
+        }
+    }
+
+    fn pipe_slot(&mut self, which: Which) -> &mut Option<Pipe> {
+        match which {
+            Which::Int => &mut self.int_in,
+            Which::Rx => &mut self.bulk_in,
+            Which::Tx => &mut self.bulk_out,
+        }
+    }
+
+    /// Every stage confirmed: the ring restarted empty at index 0, so every
+    /// buffer the old ring held (and each one the drain kept) comes back.
+    /// RX buffers and notification slots are reposted; in-flight TX frames
+    /// are dropped and counted, never replayed (§3.2 step 4).
+    fn reclaim(&mut self, which: Which) {
+        match which {
+            Which::Rx => {
+                let mut back: Vec<Arc<DmaBuffer>> = core::mem::take(&mut self.halt.held_rx);
+                back.extend(self.rx_table.iter_mut().filter_map(Option::take));
+                for buffer in back {
+                    let _ = self.post_rx(buffer);
+                }
+            }
+            Which::Int => {
+                let mut back: Vec<usize> = core::mem::take(&mut self.halt.held_int);
+                back.extend(self.int_table.iter_mut().filter_map(Option::take));
+                if let Some(int_buf) = self.int_buf.clone() {
+                    for slot in back {
+                        self.post_int(&int_buf, slot);
+                    }
+                }
+            }
+            Which::Tx => {
+                let mut back: Vec<Arc<DmaBuffer>> = core::mem::take(&mut self.halt.held_tx);
+                back.extend(self.tx_table.iter_mut().filter_map(Option::take));
+                super::halt::TX_DROPPED.fetch_add(back.len() as u64, Ordering::Relaxed);
+                self.tx_free.extend(back);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "usb-halt-recovery")]
+impl EcmNetDevice {
+    /// One pipe's service step (§3.2): admit under the lock and take the
+    /// device and the pipe out; recover with no lock held; put them back.
+    fn service_pipe(&self, which: Which) {
+        let (mut claimed, mut pipe, mut plan, k) = {
+            let mut inner = self.inner.lock();
+            let now = super::halt::ticks();
+            let mut budget = core::mem::take(&mut inner.halt.budget);
+            let admit = inner.guard(which).admit(&mut budget, now);
+            inner.halt.budget = budget;
+            let k = match admit {
+                Admit::Go { k } => k,
+                Admit::GiveUp { .. } => {
+                    self.latch_dead();
+                    return;
+                }
+                Admit::Wait => return,
+            };
+            if inner.claimed.is_none() || inner.pipe_slot(which).is_none() {
+                // Another attempt has the device out: try again next pass.
+                inner
+                    .guard(which)
+                    .finish(Outcome::Failed(super::halt_logic::Stage::Admission), k);
+                return;
+            }
+            let (Some(claimed), Some(pipe)) = (inner.claimed.take(), inner.pipe_slot(which).take())
+            else {
+                return;
+            };
+            let plan = inner.guard(which).plan(&claimed, &pipe);
+            (claimed, pipe, plan, k)
+        };
+        let outcome = super::halt::attempt(&mut claimed, &mut pipe, &mut plan);
+        let mut inner = self.inner.lock();
+        inner.claimed = Some(claimed);
+        *inner.pipe_slot(which) = Some(pipe);
+        let guard = inner.guard(which);
+        guard.absorb(&plan);
+        guard.finish(outcome, k);
+        let dead = guard.dead();
+        if outcome == Outcome::Recovered {
+            inner.reclaim(which);
+        }
+        drop(inner);
+        if dead {
+            self.latch_dead();
+        }
+    }
+
+    /// The link latched Down for good (§3.4): a pipe was given up on.
+    fn latch_dead(&self) {
+        if !self.stats.dead.swap(true, Ordering::AcqRel) {
+            self.stats.link.store(LINK_DOWN, Ordering::Release);
+            crate::serial_println!("cdc-ecm: link latched down - a pipe was given up on");
+        }
+    }
+}
+
+#[cfg(feature = "usb-halt-recovery")]
+impl super::halt::Service for EcmNetDevice {
+    fn service(&self) {
+        super::host::poll_events();
+        {
+            let mut inner = self.inner.lock();
+            inner.drain_tx(&self.stats);
+            inner.drain_rx(&self.stats);
+            inner.drain_int(&self.stats);
+            let staged = core::mem::take(&mut inner.halt.staged);
+            drop(inner);
+            for line in staged {
+                line.emit();
+            }
+        }
+        for which in [Which::Int, Which::Rx, Which::Tx] {
+            self.service_pipe(which);
         }
     }
 }
@@ -928,6 +1213,9 @@ pub fn is_bound() -> bool {
 pub fn debug_bulk_in_route() -> Option<(u8, u8)> {
     PRIMARY.lock().as_ref().and_then(|device| {
         let inner = device.inner.lock();
-        Some((inner._claimed.as_xhci()?.slot_id, inner.bulk_in.xhci_dci()?))
+        Some((
+            inner.claimed.as_ref()?.as_xhci()?.slot_id,
+            inner.bulk_in.as_ref()?.xhci_dci()?,
+        ))
     })
 }
