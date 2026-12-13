@@ -271,12 +271,16 @@ pub struct Boot<'a> {
 /// A manifest that passed [`verify_bootable`]. A separate type from
 /// [`VerifiedRelease`]: a boot check never stands in for admission.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct BootableRelease(ReleaseManifest);
+pub struct BootableRelease {
+    manifest: ReleaseManifest,
+    object_sha512: [u8; 64],
+}
 
 /// May this slot, admitted earlier, still run?
 ///
 /// `object` is the manifest object as read from the slot. In order:
-/// 1. its SHA-512 is the one the record holds, before anything else: a
+/// 1. its SHA-512 is the one the record holds, before anything else, the
+///    stack check included: a
 ///    different, validly signed manifest is refused here;
 /// 2. the release key is the root's, and both signatures verify;
 /// 3. the manifest's epoch is the root's, and the root's is not below the
@@ -293,10 +297,14 @@ pub fn verify_bootable(
     boot: &Boot<'_>,
     stack: StackBounds,
 ) -> Result<BootableRelease, Error> {
-    require_stack(stack)?;
-    if Sha512::digest(object).as_slice() != boot.manifest_sha512 {
+    // The hash comes before everything, the stack check included: an
+    // object that is not the admitted one is named as that, whatever else
+    // is wrong.
+    let object_sha512: [u8; 64] = Sha512::digest(object).into();
+    if &object_sha512 != boot.manifest_sha512 {
         return Err(Error::NotTheAdmittedManifest);
     }
+    require_stack(stack)?;
     let envelope = Envelope::decode(object)?;
     if envelope.role != Role::Release {
         return Err(Error::WrongRole);
@@ -323,7 +331,10 @@ pub fn verify_bootable(
     if manifest.kernel_root_version != boot.anchor_version {
         return Err(Error::NotThisKernel);
     }
-    Ok(BootableRelease(manifest))
+    Ok(BootableRelease {
+        manifest,
+        object_sha512,
+    })
 }
 
 fn begin_check<'a>(
@@ -343,12 +354,17 @@ fn begin_check<'a>(
 
 impl BootableRelease {
     pub fn manifest(&self) -> &ReleaseManifest {
-        &self.0
+        &self.manifest
+    }
+
+    /// The SHA-512 of the object that was checked.
+    pub fn object_sha512(&self) -> &[u8; 64] {
+        &self.object_sha512
     }
 
     /// Start checking one artifact as the kernel reads it to use it.
     pub fn begin(&self, kind: ArtifactKind, name: &[u8]) -> Result<ArtifactCheck<'_>, Error> {
-        begin_check(&self.0, kind, name)
+        begin_check(&self.manifest, kind, name)
     }
 
     pub fn check_artifact(

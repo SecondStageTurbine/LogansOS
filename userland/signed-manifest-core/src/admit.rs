@@ -27,7 +27,7 @@ use crate::trust::{
     Admitted, LiveState, MANIFEST_HASH_LEN, MAX_ROTATIONS, ROOT_OBJECT_LEN, Record, Refusal, Slot,
     SlotId,
 };
-use crate::verify::{Device, TrustedRoot, VerifiedRelease, verify_release};
+use crate::verify::{BootableRelease, Device, TrustedRoot, VerifiedRelease, verify_release};
 
 /// Why new updates are not being admitted at all. The last verified
 /// deployment stays as it is in every case.
@@ -40,9 +40,10 @@ pub enum Off {
     /// A rotation on the record's own chain, above this kernel's anchor,
     /// does not verify.
     ChainDamaged,
-    /// The running kernel's anchor is reached only by pending rotations:
-    /// the running release has not been marked good.
-    RunningOnTrial,
+    /// The running release is not marked good in the record: it is
+    /// `placed` or on `trial`, or the record's slot no longer holds the
+    /// manifest this kernel booted from.
+    RunningNotGood,
 }
 
 /// How the compiled anchor fails against the record (4.6).
@@ -54,6 +55,9 @@ pub enum AnchorRefusal {
     NotReached,
     /// The record has another root at the anchor's version.
     Fork,
+    /// The anchor's version is not the one the record holds for the
+    /// running slot.
+    NotTheRunningSlots,
 }
 
 /// Why an update was not admitted, or a slot's root not established. One
@@ -70,6 +74,8 @@ pub enum Refused {
     /// The record refuses the change: the slot, the base, the cap, the
     /// floor.
     Record(Refusal),
+    /// The update is for the slot this kernel is running from.
+    TargetIsRunning,
 }
 
 /// How far along the record's rotations a root is taken.
@@ -84,6 +90,8 @@ enum Upto {
 /// The root a walk from the anchor reached.
 struct Walk {
     root: TrustedRoot,
+    /// The anchor's own root version.
+    anchor_version: u32,
     /// Every rotation asked for verified.
     complete: bool,
 }
@@ -93,13 +101,12 @@ struct Walk {
 fn walk(anchor: &[u8], record: &Record, upto: Upto, stack: StackBounds) -> Result<Walk, Refused> {
     // The anchor verifies under its own root pair before anything on the
     // record is compared with it.
-    let mut root = TrustedRoot::anchor(anchor, stack).map_err(Refused::Object)?;
+    let root = TrustedRoot::anchor(anchor, stack).map_err(Refused::Object)?;
     let version = root.metadata().root_version;
     let base = record.base_version();
     if version < base {
         return Err(Refused::Anchor(AnchorRefusal::BelowBase));
     }
-    let committed = record.chain().len();
     let rotations: Vec<&[u8]> = match upto {
         Upto::Committed => record.chain().collect(),
         Upto::Pending => record.chain().chain(record.pending()).collect(),
@@ -110,31 +117,42 @@ fn walk(anchor: &[u8], record: &Record, upto: Upto, stack: StackBounds) -> Resul
         None => record.base(),
         Some(index) => match rotations.get(index) {
             Some(rotation) => rotation.get(..ROOT_OBJECT_LEN).unwrap_or(&[]),
-            None => {
-                let pending_reach = committed + record.pending().len();
-                return Err(if upto == Upto::Committed && above <= pending_reach {
-                    Refused::Off(Off::RunningOnTrial)
-                } else {
-                    Refused::Anchor(AnchorRefusal::NotReached)
-                });
-            }
+            None => return Err(Refused::Anchor(AnchorRefusal::NotReached)),
         },
     };
     if stored != anchor {
         return Err(Refused::Anchor(AnchorRefusal::Fork));
     }
-    let mut complete = true;
-    for rotation in &rotations[above..] {
-        match root.advance(rotation, stack) {
+    let (root, complete) = follow(root, &rotations[above..], |root, rotation| {
+        root.advance(rotation, stack)
+    })
+    .map_err(Refused::Object)?;
+    Ok(Walk {
+        root,
+        anchor_version: version,
+        complete,
+    })
+}
+
+/// The walk's loop: take `root` along `rotations` with `advance`, in
+/// order. Stops at the first rotation that fails and returns the root
+/// reached with `false`; `advance` is not called again. A stack shortage
+/// is not a failed rotation: nothing was checked, so it is an error.
+///
+/// Public so the loop can be tested with a counting `advance`; callers use
+/// [`admit`] and [`boot_root`].
+pub fn follow<R, F>(mut root: R, rotations: &[&[u8]], mut advance: F) -> Result<(R, bool), Error>
+where
+    F: FnMut(&R, &[u8]) -> Result<R, Error>,
+{
+    for rotation in rotations {
+        match advance(&root, rotation) {
             Ok(next) => root = next,
-            Err(Error::StackTooSmall) => return Err(Refused::Object(Error::StackTooSmall)),
-            Err(_) => {
-                complete = false;
-                break;
-            }
+            Err(Error::StackTooSmall) => return Err(Error::StackTooSmall),
+            Err(_) => return Ok((root, false)),
         }
     }
-    Ok(Walk { root, complete })
+    Ok((root, true))
 }
 
 /// What an update brings and where it is going.
@@ -155,6 +173,8 @@ pub struct Host<'a> {
     pub anchor: &'a [u8],
     /// The trust record, if one could be read.
     pub record: Option<&'a Record>,
+    /// The slot this kernel booted from, as its boot check established it.
+    pub running: &'a Running,
     /// The run-time kill-switch: `false` refuses every update.
     pub admission_enabled: bool,
     pub product: &'a [u8; LABEL_LEN],
@@ -187,7 +207,11 @@ pub fn manifest_sha512(object: &[u8]) -> [u8; MANIFEST_HASH_LEN] {
 /// May this update be placed? Decided in full before anything is written.
 ///
 /// In order:
-/// 1. admission is on, and there is a record;
+/// 1. admission is on, and there is a record; the running slot, as the
+///    boot check established it, is `good` in the record as it is now and
+///    still holds the manifest that booted; the update is for the other
+///    slot; the anchor's version is the one the record holds for the
+///    running slot;
 /// 2. the running kernel's anchor is on the record's committed chain, byte
 ///    for byte, and every rotation above it verifies;
 /// 3. the update brings no more than the cap of rotations, and each
@@ -207,7 +231,21 @@ pub fn admit(
         return Err(Refused::Off(Off::Disabled));
     }
     let record = host.record.ok_or(Refused::Off(Off::NoRecord))?;
+    let running = host.running;
+    let running_anchor = match record.slot(running.slot) {
+        Slot::Live {
+            state: LiveState::Good,
+            release,
+        } if release.manifest_sha512 == running.manifest_sha512 => release.anchor_version,
+        _ => return Err(Refused::Off(Off::RunningNotGood)),
+    };
+    if update.slot == running.slot {
+        return Err(Refused::TargetIsRunning);
+    }
     let walked = walk(host.anchor, record, Upto::Committed, stack)?;
+    if walked.anchor_version != running_anchor || running.anchor_version != running_anchor {
+        return Err(Refused::Anchor(AnchorRefusal::NotTheRunningSlots));
+    }
     if !walked.complete {
         return Err(Refused::Off(Off::ChainDamaged));
     }
@@ -265,6 +303,39 @@ pub struct BootRoot {
     pub manifest_sha512: Option<[u8; MANIFEST_HASH_LEN]>,
     /// Why admission is off, if it is.
     pub admission_off: Option<Off>,
+    /// The slot this root was established for; `None` with no record.
+    slot: Option<SlotId>,
+}
+
+/// The slot a kernel is running from. Only [`BootRoot::running`] makes
+/// one, from a slot's [`boot_root`] and the boot check that passed on that
+/// slot's manifest, so it is never a caller's word.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Running {
+    slot: SlotId,
+    manifest_sha512: [u8; MANIFEST_HASH_LEN],
+    anchor_version: u32,
+}
+
+impl Running {
+    pub fn slot(&self) -> SlotId {
+        self.slot
+    }
+}
+
+impl BootRoot {
+    /// The running slot, once its boot check has passed. `None` when there
+    /// was no record, or when `release` is not the manifest the record held
+    /// for this slot.
+    pub fn running(&self, release: &BootableRelease) -> Option<Running> {
+        let slot = self.slot?;
+        let manifest_sha512 = self.manifest_sha512?;
+        (release.object_sha512() == &manifest_sha512).then(|| Running {
+            slot,
+            manifest_sha512,
+            anchor_version: release.manifest().kernel_root_version,
+        })
+    }
 }
 
 /// Which root does this kernel trust for `slot` (4.6)?
@@ -273,6 +344,7 @@ pub struct BootRoot {
 /// - The slot is `empty` or `placing`: refused; it is never bootable.
 /// - The anchor is below the base, beyond what the record reaches, or not
 ///   the root the record has at its version: refused.
+/// - A `placed` or `trial` slot boots with admission off.
 /// - Otherwise the rotations above the anchor are verified in order: for a
 ///   `good` slot the chain, for a `placed` or `trial` slot the chain and
 ///   the pending rotations. If one fails, the root is the highest one
@@ -289,6 +361,7 @@ pub fn boot_root(
             policy_epoch_floor: None,
             manifest_sha512: None,
             admission_off: Some(Off::NoRecord),
+            slot: None,
         });
     };
     let Slot::Live { state, release } = record.slot(slot) else {
@@ -298,17 +371,21 @@ pub fn boot_root(
         LiveState::Good => Upto::Committed,
         LiveState::Placed | LiveState::Trial => Upto::Pending,
     };
-    let walked = match walk(anchor, record, upto, stack) {
-        // A good slot's kernel is never reached by pending rotations only.
-        Err(Refused::Off(Off::RunningOnTrial)) => {
-            return Err(Refused::Anchor(AnchorRefusal::NotReached));
-        }
-        other => other?,
+    let walked = walk(anchor, record, upto, stack)?;
+    // The same answer `admit` gives: a damaged chain, or a release that is
+    // not yet good, admits nothing.
+    let admission_off = if !walked.complete {
+        Some(Off::ChainDamaged)
+    } else if *state != LiveState::Good {
+        Some(Off::RunningNotGood)
+    } else {
+        None
     };
     Ok(BootRoot {
         root: walked.root,
         policy_epoch_floor: Some(record.policy_epoch()),
         manifest_sha512: Some(release.manifest_sha512),
-        admission_off: (!walked.complete).then_some(Off::ChainDamaged),
+        admission_off,
+        slot: Some(slot),
     })
 }

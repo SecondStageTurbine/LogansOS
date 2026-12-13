@@ -864,7 +864,7 @@ fn cap_refuses_one_update_with_nine_rotations() {
 /// The old floor: near the top of the range.
 const OLD_FLOOR: u64 = u64::MAX - 1;
 
-pub(crate) fn key_1() -> Record {
+fn key_1() -> Record {
     Record::first(&oracle::root_v1_object(), A, OLD_FLOOR, hash(0xA5), 1).expect("first")
 }
 
