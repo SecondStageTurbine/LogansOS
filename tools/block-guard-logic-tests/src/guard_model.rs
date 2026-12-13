@@ -798,6 +798,9 @@ fn model_the_walk_reads_a_hand_laid_volume() {
     }
 }
 
+/// A named edit to a superblock, an inode or a directory entry.
+type Edit = (&'static str, fn(&mut [u8]));
+
 /// The kernel parser's field rules, one at a time (relay 947, item 8).
 /// Each edit is re-sealed along the chain it sits under, so the field's own
 /// rule is what refuses and not a checksum. `main`'s guard reads none of
@@ -805,7 +808,7 @@ fn model_the_walk_reads_a_hand_laid_volume() {
 #[test]
 fn model_the_walk_keeps_the_kernel_parsers_field_rules() {
     // Superblock fields, set in all three copies and re-sealed.
-    let superblock_edits: [(&str, fn(&mut [u8])); 6] = [
+    let superblock_edits: [Edit; 6] = [
         ("generation zero", |sb| sb[32..40].fill(0)),
         ("a reserved flag byte", |sb| sb[13] = 1),
         ("inode size not 256", |sb| {
@@ -830,7 +833,7 @@ fn model_the_walk_keeps_the_kernel_parsers_field_rules() {
 
     // Inode fields, on `hello.txt`'s inode, re-sealed. (The directory does
     // not hash its children's inodes, so nothing above needs updating.)
-    let inode_edits: [(&str, fn(&mut [u8])); 4] = [
+    let inode_edits: [Edit; 4] = [
         ("type version", |i| i[9] = 2),
         ("flags", |i| i[10] = 1),
         ("the reserved field", |i| i[200] = 1),
@@ -850,7 +853,7 @@ fn model_the_walk_keeps_the_kernel_parsers_field_rules() {
     // Directory entry fields, on the hand-laid volume: the entry is
     // changed, then the root's content hash, the root's checksum and the
     // superblock's root hash are redone, so every hash above it holds.
-    let entry_edits: [(&str, fn(&mut [u8])); 3] = [
+    let entry_edits: [Edit; 3] = [
         ("a reserved entry byte", |e| e[60] = 1),
         ("bytes after the name's end", |e| e[20] = b'x'),
         ("a name with no end", |e| e[..48].fill(b'a')),
