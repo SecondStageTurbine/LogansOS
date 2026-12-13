@@ -61,7 +61,7 @@ fn handler_step(v: Variant, s: State) -> Option<State> {
             0 => n.window = true,
             // load enables: even -> mask; odd -> close the window, wait
             1 => {
-                if !v.handler_checks || s.enables % 2 == 0 {
+                if !v.handler_checks || s.enables.is_multiple_of(2) {
                     n.h = 3;
                     return Some(n);
                 }
@@ -70,7 +70,7 @@ fn handler_step(v: Variant, s: State) -> Option<State> {
             // wait for the enabling write to land (blocked while odd), then
             // start again
             2 => {
-                if s.enables % 2 == 1 {
+                if !s.enables.is_multiple_of(2) {
                     return None;
                 }
                 n.h = 0;
