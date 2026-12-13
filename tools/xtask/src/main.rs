@@ -55,10 +55,6 @@ mod a4_gate;
 
 /// OT-87 R1: the VM image layout, its firmware and its QEMU disks.
 mod vm_image;
-// OT-100 R3: the persistent image's oracle and guard KAT.
-mod persist_image;
-// OT-100 R3: the persistence scenarios (THINK §10, R3's gate).
-mod persist_scenarios;
 // OT-90 P2: QMP, QEMU's own report of why it stopped (power scenarios).
 mod qmp;
 // OT-66 L1: the sign-in scenarios on the VM layout.
@@ -95,10 +91,6 @@ mod ot61_tls_gate;
 mod ot83_tests;
 #[cfg(test)]
 mod s2_check7_tests;
-#[cfg(test)]
-mod s3_teardown_tests;
-#[cfg(test)]
-mod s3b_click_tests;
 
 mod qwen35_llama_cpp_golden {
     include!(concat!(
@@ -2456,16 +2448,6 @@ const DI1_FORWARD_HID_STEPS: &[SerialScriptStep] = &[
         command: b"\x05",
     },
 ];
-
-/// OT-61 S3b (`script_click_smoke`): once the stand-in WM's pointer route is
-/// live (its cursor at the probe surface's origin), one move to (50, 50)
-/// inside `#a`, then a press and a release there. One HMP command each, 60 ms
-/// apart, so each reaches the guest as its own usb-mouse report; the WM sums
-/// whatever motion arrives, and logs each record and the point it forwards.
-const SCRIPT_CLICK_HMP_STEPS: &[SerialScriptStep] = &[step(
-    b"CLICKWM route live cursor=0,0",
-    &[HMP_TO_CLICK_POINT, 0x03, 0x04],
-)];
 /// Must equal the kernel's `TYPED` in `run_input_queue_flood`.
 const INPUT_QUEUE_FLOOD_HID_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
     prompt: b"INPUTFLOOD ready",
@@ -3382,29 +3364,6 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "script_layout_smoke",
         feature: "neo-test-script-layout-smoke",
         user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    TestScenario {
-        // OT-61 S3a: a setTimeout changes the page after the load; the
-        // script thread's rendering loop sends a new display list, and the
-        // frames before and after are drawn by WebRender on SWGL and probed.
-        name: "script_render_smoke",
-        feature: "neo-test-script-render-smoke",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    TestScenario {
-        // OT-61 S3b: a real usb-mouse click (HMP) goes through the kernel's
-        // pointer route: the stand-in WM (neo-worker's `script-click-wm`
-        // role, which alone holds the input system) forwards it to the
-        // probe's focus, the probe hands it to Servo's script, and the frame
-        // after the click is drawn and checked. The WM first runs with no
-        // grant: both input-system calls must be EPERM.
-        name: "script_click_smoke",
-        feature: "neo-test-script-click-smoke",
-        user_feature: Some("script-click-wm"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -6509,80 +6468,6 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
-    // OT-100 R3 (THINK §10): the persistent image as a usb-storage stick
-    // under OVMF; `persist_scenarios` runs and checks them.
-    TestScenario {
-        name: "usb_persist_two_boot",
-        feature: "neo-test-usb-persist-two-boot",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    TestScenario {
-        name: "usb_persist_never_internal",
-        feature: "neo-test-usb-persist-never-internal",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    TestScenario {
-        name: "usb_persist_unplug_midwrite",
-        feature: "neo-test-usb-persist-unplug",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    TestScenario {
-        name: "usb_persist_try",
-        feature: "neo-test-usb-persist-try",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    TestScenario {
-        name: "usb_persist_absent",
-        feature: "neo-test-usb-persist-absent",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    TestScenario {
-        name: "usb_persist_corrupt",
-        feature: "neo-test-usb-persist-corrupt",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    TestScenario {
-        name: "usb_persist_second_stick",
-        feature: "neo-test-usb-persist-second-stick",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    TestScenario {
-        name: "usb_persist_two_sticks",
-        feature: "neo-test-usb-persist-two-sticks",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    // #110 review F1-F3: mutations held past admission, then the user
-    // switch or a failing foreground fsync; zero device writes after the flip.
-    TestScenario {
-        name: "usb_persist_flip_race_user",
-        feature: "neo-test-usb-persist-flip-user",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    TestScenario {
-        name: "usb_persist_flip_race_failure",
-        feature: "neo-test-usb-persist-flip-failure",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
     // #30: the stick hot-plugged, bound, read, then pulled with a reader
     // running: every read after (and the one in flight) is NoDevice and the
     // block device leaves the registry.
@@ -8164,8 +8049,6 @@ fn main() -> ExitCode {
     let result = match cmd {
         "build" => cmd_build(&args[1..]),
         "iso" => cmd_iso(&args[1..]),
-        // OT-100 R3: the persistent image's oracle and guard KAT, on any image.
-        "persist-image-check" => cmd_persist_image_check(&args[1..]),
         "vendor-verify" => cmd_vendor_verify(&args[1..]),
         "run" => cmd_run(&args[1..]),
         "run-headless" => cmd_run_headless(&args[1..]),
@@ -9188,8 +9071,6 @@ fn std_real_bins_for(scenario: &str) -> &'static [&'static str] {
         "mozjs_smoke" => &[MOZJS_BIN],
         "script_page_smoke" => &[SCRIPT_PAGE_BIN],
         "script_layout_smoke" => &[SCRIPT_LAYOUT_BIN],
-        "script_render_smoke" => &[SCRIPT_RENDER_BIN],
-        "script_click_smoke" => &[SCRIPT_CLICK_BIN],
         "mozjs_smoke_single" => &[MOZJS_SINGLE_BIN],
         "mozjs_smoke_oom" => &[MOZJS_OOM_BIN, MOZJS_SINGLE_BIN],
         "mozjs_smoke_crash" => &[MOZJS_CRASH_BIN, MOZJS_SINGLE_BIN],
@@ -9666,8 +9547,6 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("arthur-agentic-actions")
         | Some("arthur-reversibility")
         | Some("arthur-multistep-agentic") => vec!["arthur-act"],
-        // OT-61 S3b: a neo-worker role only; neo-init is not run.
-        Some("script-click-wm") => Vec::new(),
         Some(f) => vec![f],
         None => Vec::new(),
     };
@@ -10432,14 +10311,6 @@ fn build_user_members(
         if std_real_staged_bins().contains(&SCRIPT_LAYOUT_BIN) {
             build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[SCRIPT_LAYOUT_BIN], SCRIPT_PROBE_DIR)?;
         }
-        // OT-61 S3a: its fourth.
-        if std_real_staged_bins().contains(&SCRIPT_RENDER_BIN) {
-            build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[SCRIPT_RENDER_BIN], SCRIPT_PROBE_DIR)?;
-        }
-        // OT-61 S3b: its fifth.
-        if std_real_staged_bins().contains(&SCRIPT_CLICK_BIN) {
-            build_standalone_std_smoke(SCRIPT_PROBE_BIN, &[SCRIPT_CLICK_BIN], SCRIPT_PROBE_DIR)?;
-        }
         if std_real_staged_bins().contains(&WEBRENDER_BIN) {
             build_standalone_std_smoke(WEBRENDER_BIN, &[WEBRENDER_BIN], WEBRENDER_DIR)?;
         }
@@ -10503,10 +10374,6 @@ const SCRIPT_PROBE_DIR: &str = "userland/script-closure-probe";
 const SCRIPT_PAGE_BIN: &str = "script-page-probe";
 /// OT-61 S2: the page's script drives Servo's layout (the same crate).
 const SCRIPT_LAYOUT_BIN: &str = "script-layout-probe";
-/// OT-61 S3a: the rendering loop, drawn by WebRender on SWGL (the same crate).
-const SCRIPT_RENDER_BIN: &str = "script-render-probe";
-/// OT-61 S3b: a usb-mouse click reaches the page's script (the same crate).
-const SCRIPT_CLICK_BIN: &str = "script-click-probe";
 /// OT-61 rung 4 (SWGL S2): upstream WebRender on SWGL, over neo-crt.
 const WEBRENDER_BIN: &str = "webrender-smoke";
 const WEBRENDER_DIR: &str = "userland/webrender-smoke";
@@ -10552,8 +10419,7 @@ fn standalone_std_dir(bin: &str) -> Option<&'static str> {
         MOZJS_BIN | MOZJS_SINGLE_BIN | MOZJS_OOM_BIN | MOZJS_CRASH_BIN | MOZJS_EXIT_BIN => {
             Some(MOZJS_DIR)
         }
-        SCRIPT_PROBE_BIN | SCRIPT_PAGE_BIN | SCRIPT_LAYOUT_BIN | SCRIPT_RENDER_BIN
-        | SCRIPT_CLICK_BIN => Some(SCRIPT_PROBE_DIR),
+        SCRIPT_PROBE_BIN | SCRIPT_PAGE_BIN | SCRIPT_LAYOUT_BIN => Some(SCRIPT_PROBE_DIR),
         _ => None,
     }
 }
@@ -10889,13 +10755,7 @@ fn cmd_ot61_closure_build(args: &[String]) -> Result<(), String> {
         // S1's script-page-probe and S2's script-layout-probe, one crate.
         [a] if a == "--script" => (
             SCRIPT_PROBE_BIN,
-            &[
-                SCRIPT_PROBE_BIN,
-                SCRIPT_PAGE_BIN,
-                SCRIPT_LAYOUT_BIN,
-                SCRIPT_RENDER_BIN,
-                SCRIPT_CLICK_BIN,
-            ],
+            &[SCRIPT_PROBE_BIN, SCRIPT_PAGE_BIN, SCRIPT_LAYOUT_BIN],
             SCRIPT_PROBE_DIR,
         ),
         _ => {
@@ -11577,11 +11437,6 @@ fn cmd_vendor_verify(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_iso(args: &[String]) -> Result<(), String> {
-    let (persist_mib, args) = split_persist_mib(args)?;
-    if let Some(mib) = persist_mib {
-        ISO_PERSIST_MIB.store(mib, std::sync::atomic::Ordering::SeqCst);
-    }
-    let args = args.as_slice();
     let (with_model, rest) = split_with_model(args)?;
     if let Some(options) = split_product_kernel(&rest)? {
         if with_model.is_some() {
@@ -12143,37 +11998,29 @@ fn assemble_iso_with_limine_kaslr(kaslr_override: Option<bool>) -> Result<(), St
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
 
-    // OT-100 R3: the persistence area, formatted on the host, appended as a
-    // GPT partition of the LogansOS NeoFS type (THINK §2.2).
-    let persist_area = match iso_persist_mib() {
-        Some(mib) => {
-            let area = root.join(ISO_PERSIST_AREA_REL);
-            if let Some(parent) = area.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
-            }
-            eprintln!(
-                "[xtask] persistence area: {mib} MiB NeoFS at {}",
-                area.display()
-            );
-            prepare_neofs_storage_disk_with_payload_files_sized(
-                &area,
-                "normal",
-                None,
-                &[],
-                &[],
-                Some(u64::from(mib)),
-            )?;
-            Some(area)
-        }
-        None => None,
-    };
-
     eprintln!("[xtask] building ISO at {}", iso_path.display());
-    let epoch = iso_source_date_epoch();
     let xorriso_status = Command::new("xorriso")
-        .env("SOURCE_DATE_EPOCH", &epoch)
-        .args(xorriso_iso_args(&epoch, persist_area.as_deref()))
+        .args([
+            "-as",
+            "mkisofs",
+            "-R",
+            "-r",
+            "-J",
+            "-b",
+            "boot/limine-bios-cd.bin",
+            "-no-emul-boot",
+            "-boot-load-size",
+            "4",
+            "-boot-info-table",
+            "-hfsplus",
+            "-apm-block-size",
+            "2048",
+            "--efi-boot",
+            "boot/limine-uefi-cd.bin",
+            "-efi-boot-part",
+            "--efi-boot-image",
+            "--protective-msdos-label",
+        ])
         .arg(&staging)
         .arg("-o")
         .arg(&iso_path)
@@ -12189,240 +12036,8 @@ fn assemble_iso_with_limine_kaslr(kaslr_override: Option<bool>) -> Result<(), St
     // No `limine bios-install` step here. xorriso writes BIOS and UEFI El
     // Torito records and exposes the Limine UEFI image as the ISO's EFI
     // system partition for removable-media boot.
-    if let Some(area) = &persist_area {
-        // OT-100 R3: the image oracle (THINK §2.2), independent of xorriso and
-        // of the guard: the build fails if the area isn't exactly as designed.
-        let image = fs::read(&iso_path).map_err(|e| format!("read {}: {e}", iso_path.display()))?;
-        let area_bytes = fs::read(area).map_err(|e| format!("read {}: {e}", area.display()))?;
-        let area_len = area_bytes.len() as u64;
-        let found = persist_image::check(&image, &area_bytes)?;
-        persist_image::guard_arms_exactly(&image, &found)?;
-        eprintln!(
-            "[xtask] persistence area checked: GPT entry {} at LBA {}..={} ({} MiB), both GPT copies agree",
-            found.entry,
-            found.first_lba,
-            found.last_lba,
-            area_len >> 20
-        );
-    }
     eprintln!("[xtask] ISO ready: {}", iso_path.display());
     Ok(())
-}
-
-/// `persist-image-check <iso> <area>`: run the image oracle and the guard
-/// KAT (`persist_image`) on a built image and the volume it should carry.
-fn cmd_persist_image_check(args: &[String]) -> Result<(), String> {
-    let [iso, area] = args else {
-        return Err("usage: persist-image-check <iso> <area>".to_string());
-    };
-    let image = fs::read(iso).map_err(|e| format!("read {iso}: {e}"))?;
-    let area = fs::read(area).map_err(|e| format!("read {area}: {e}"))?;
-    let found = persist_image::check(&image, &area)?;
-    persist_image::guard_arms_exactly(&image, &found)?;
-    eprintln!("[xtask] persist-image-check: ok, {found:?}");
-    Ok(())
-}
-
-/// OT-100 R3: the persistence area's size in MiB for this `iso` run; 0 is
-/// none (the image is today's).
-static ISO_PERSIST_MIB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// OT-100 R3: the persistent image boots its "try" entry by default (the
-/// `usb_persist_try` scenario; nothing interactive picks it in QEMU).
-static ISO_PERSIST_TRY_DEFAULT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-/// NeoFS's third superblock copy sits at 64 MiB, so the area is larger.
-const PERSIST_MIB_MIN: u32 = 65;
-/// A bound well inside a 30 GB stick and the image's GPT arithmetic.
-const PERSIST_MIB_MAX: u32 = 16_384;
-/// The formatted area, staged beside the ISO.
-const ISO_PERSIST_AREA_REL: &str = "target/iso/persist.neofs";
-/// The LogansOS NeoFS GPT partition type (`write_guard_logic`'s
-/// `NEOFS_PARTITION_TYPE`; THINK §1).
-const PERSIST_TYPE_GUID: &str = "EAA7A9D0-75C1-4385-9664-B2A74FC2622D";
-
-fn iso_persist_mib() -> Option<u32> {
-    let mib = ISO_PERSIST_MIB.load(std::sync::atomic::Ordering::SeqCst);
-    (mib != 0).then_some(mib)
-}
-
-/// `iso --persist-mib <n>`: take the flag out of `args`.
-fn split_persist_mib(args: &[String]) -> Result<(Option<u32>, Vec<String>), String> {
-    let mut mib = None;
-    let mut rest = Vec::new();
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let value = if arg == "--persist-mib" {
-            Some(
-                iter.next()
-                    .ok_or_else(|| "--persist-mib requires a size in MiB".to_string())?
-                    .clone(),
-            )
-        } else {
-            arg.strip_prefix("--persist-mib=").map(str::to_string)
-        };
-        let Some(value) = value else {
-            rest.push(arg.clone());
-            continue;
-        };
-        if mib.is_some() {
-            return Err("--persist-mib given twice".to_string());
-        }
-        let n: u32 = value
-            .parse()
-            .map_err(|_| format!("invalid --persist-mib `{value}`"))?;
-        if !(PERSIST_MIB_MIN..=PERSIST_MIB_MAX).contains(&n) {
-            return Err(format!(
-                "--persist-mib {n}: the area must be {PERSIST_MIB_MIN}..={PERSIST_MIB_MAX} MiB"
-            ));
-        }
-        mib = Some(n);
-    }
-    Ok((mib, rest))
-}
-
-/// The xorriso timestamp every ISO is built with, so the same commit and
-/// inputs give the same bytes (OT-100 R3's kill-switch: without
-/// `--persist-mib` the image is byte-identical to the builder's before R3).
-/// `SOURCE_DATE_EPOCH` if set, else the HEAD commit's time, else 1.
-fn iso_source_date_epoch() -> String {
-    if let Ok(epoch) = env::var("SOURCE_DATE_EPOCH")
-        && !epoch.is_empty()
-        && epoch.bytes().all(|b| b.is_ascii_digit())
-    {
-        return epoch;
-    }
-    Command::new("git")
-        .current_dir(workspace_root())
-        .args(["log", "-1", "--format=%ct", "HEAD"])
-        .output()
-        .ok()
-        .filter(|out| out.status.success())
-        .and_then(|out| String::from_utf8(out.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        .unwrap_or_else(|| "1".to_string())
-}
-
-/// The ISO's xorriso arguments, before the staging tree and `-o`. The dates
-/// are pinned to `epoch` (`SOURCE_DATE_EPOCH` pins the volume dates and the
-/// GPT disk GUID; `--set_all_file_dates` the files'). With `persist`, the
-/// area is appended as a GPT partition of the LogansOS NeoFS type, and the
-/// partitions are aligned to 1 MiB cylinders (64 heads x 32 sectors), so the
-/// area starts 1 MiB-aligned (THINK §2.2).
-fn xorriso_iso_args(epoch: &str, persist: Option<&Path>) -> Vec<std::ffi::OsString> {
-    let mut args: Vec<std::ffi::OsString> = [
-        "-as",
-        "mkisofs",
-        "-R",
-        "-r",
-        "-J",
-        "-b",
-        "boot/limine-bios-cd.bin",
-        "-no-emul-boot",
-        "-boot-load-size",
-        "4",
-        "-boot-info-table",
-        "-hfsplus",
-        "-apm-block-size",
-        "2048",
-        "--efi-boot",
-        "boot/limine-uefi-cd.bin",
-        "-efi-boot-part",
-        "--efi-boot-image",
-        "--protective-msdos-label",
-        "--set_all_file_dates",
-    ]
-    .iter()
-    .map(Into::into)
-    .collect();
-    args.push(format!("={epoch}").into());
-    if let Some(area) = persist {
-        for a in [
-            "-partition_cyl_align",
-            "all",
-            "-partition_hd_cyl",
-            "64",
-            "-partition_sec_hd",
-            "32",
-            "-append_partition",
-            "3",
-            PERSIST_TYPE_GUID,
-        ] {
-            args.push(a.into());
-        }
-        args.push(area.as_os_str().to_owned());
-        args.push("-appended_part_as_gpt".into());
-    }
-    args
-}
-
-/// OT-100 R3 (THINK §2.3): the persistent image's boot menu. The source
-/// `limine.conf` has one entry; this gives it `cmdline: persist=on` and adds
-/// a second, identical entry that boots with `cmdline: persist=off` ("try"),
-/// and sets `timeout: 3` so the menu shows. Only the persistent image gets
-/// it; every other image keeps `timeout: 0` and one entry.
-fn persist_limine_conf(conf: &str) -> Result<String, String> {
-    let lines: Vec<&str> = conf.lines().collect();
-    let entries: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.starts_with('/'))
-        .map(|(i, _)| i)
-        .collect();
-    let [entry] = entries[..] else {
-        return Err(format!(
-            "limine.conf has {} entries; the persistent menu is built from exactly one",
-            entries.len()
-        ));
-    };
-    if lines.iter().any(|l| {
-        l.trim_start().starts_with("cmdline:") || l.trim_start().starts_with("kernel_cmdline:")
-    }) {
-        return Err("limine.conf already passes a command line".to_string());
-    }
-    let mut head: Vec<String> = Vec::new();
-    let mut timeout_seen = false;
-    for line in &lines[..entry] {
-        if line.starts_with("timeout:") {
-            head.push("timeout: 3".to_string());
-            timeout_seen = true;
-        } else {
-            head.push((*line).to_string());
-        }
-    }
-    if !timeout_seen {
-        return Err("limine.conf has no top-level timeout: line".to_string());
-    }
-    let name = lines[entry];
-    let body = &lines[entry + 1..];
-    let protocol = body
-        .iter()
-        .position(|l| l.trim_start().starts_with("protocol:"))
-        .ok_or("limine.conf's entry has no protocol: line")?;
-    let indent: String = body[protocol]
-        .chars()
-        .take_while(|c| c.is_whitespace())
-        .collect();
-    let entry_with = |title: &str, value: &str| -> Vec<String> {
-        let mut out = vec![title.to_string()];
-        for (i, line) in body.iter().enumerate() {
-            out.push((*line).to_string());
-            if i == protocol {
-                out.push(format!("{indent}cmdline: persist={value}"));
-            }
-        }
-        out
-    };
-    let mut out = head;
-    out.extend(entry_with(name, "on"));
-    out.push(String::new());
-    out.extend(entry_with(
-        &format!("{name} - try (nothing is saved)"),
-        "off",
-    ));
-    let mut text = out.join("\n");
-    text.push('\n');
-    Ok(text)
 }
 
 // === neo-test ===
@@ -13132,15 +12747,6 @@ fn run_test_scenario_with_retries(
             ));
         }
         return run_two_boot_scenario_with_retries(scenario, run_install_scenario);
-    }
-    if persist_scenarios::is_persist_scenario(scenario.name) {
-        if mode.is_bare_metal() {
-            return Err(format!(
-                "--bare-metal-mode is not supported for {}: it runs under OVMF",
-                scenario.name
-            ));
-        }
-        return run_two_boot_scenario_with_retries(scenario, persist_scenarios::run);
     }
     if scenario.name == VM_ONE_DISK_SCENARIO || scenario.name == VM_ONE_DISK_4K_SCENARIO {
         if mode.is_bare_metal() {
@@ -13889,7 +13495,6 @@ const NON_CORE_PATHS: &[&str] = &[
     "kernel/src/net/",
     "kernel/src/rng/",
     "kernel/src/scenario/",
-    "kernel/src/boot_medium.rs",
     "kernel/src/boot_model_logic.rs",
     "kernel/src/boot_modules.rs",
     // #16 (L7.1): write-once TSC stamps and firmware-table reads; no lock,
@@ -13904,8 +13509,6 @@ const NON_CORE_PATHS: &[&str] = &[
     "kernel/src/limine_file_logic.rs",
     "kernel/src/neofs_model.rs",
     "kernel/src/observability.rs",
-    // OT-100 R3: the persistence area's pure decisions (host-tested).
-    "kernel/src/persist_logic.rs",
     "kernel/src/user_fault_logic.rs",
     "kernel/src/watchdog_timeline_logic.rs",
     // Pure logic helpers inside the core directories.
@@ -17453,10 +17056,6 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "script_page_smoke"
             // OT-61 S2: and Servo's layout, under it.
             | "script_layout_smoke"
-            // OT-61 S3a: and WebRender on SWGL.
-            | "script_render_smoke"
-            // OT-61 S3b: and a click through the input path.
-            | "script_click_smoke"
     )
     // Desktop S1 onwards composes the same Arthur substrate (xsave-fpu, AVX2).
     || is_desktop_kernel_scenario(scenario_name)
@@ -17554,11 +17153,7 @@ fn run_qemu_test_invocation(
         "isa-debug-exit,iobase=0xf4,iosize=0x04",
     ])
     .arg("-smp")
-    .arg(
-        persist_scenarios::scenario_smp(scenario.name)
-            .map(str::to_string)
-            .unwrap_or_else(smp_count),
-    )
+    .arg(smp_count())
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
     // OT-90 P2: a restart scenario boots twice in one QEMU process, so the
@@ -17772,12 +17367,6 @@ fn run_qemu_test_invocation(
     }
 
     if scenario.name == "di1_forward" {
-        qemu.arg("-device").arg("qemu-xhci,id=xhci0");
-        qemu.arg("-device").arg("usb-mouse,bus=xhci0.0");
-    }
-
-    // OT-61 S3b: the click comes from QEMU's real usb-mouse, as di1_forward's.
-    if scenario.name == "script_click_smoke" {
         qemu.arg("-device").arg("qemu-xhci,id=xhci0");
         qemu.arg("-device").arg("usb-mouse,bus=xhci0.0");
     }
@@ -18045,8 +17634,7 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         | "mozjs_smoke_exit" => "1024M",
         // OT-61 S1: Servo's script + SpiderMonkey image as a boot module, its
         // copy in the process, and the process's 512 MiB budget.
-        "script_page_smoke" | "script_layout_smoke" | "script_render_smoke"
-        | "script_click_smoke" => "2048M",
+        "script_page_smoke" | "script_layout_smoke" => "2048M",
         _ => "512M",
     }
 }
@@ -18220,12 +17808,6 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
             screenshot_rel: None,
             screenshot_after_command: None,
         }),
-        "usb_persist_unplug_midwrite" => Some(ScenarioScript {
-            steps: USB_PERSIST_UNPLUG_HMP_STEPS,
-            transport: ScriptTransport::HmpKeyboard,
-            screenshot_rel: None,
-            screenshot_after_command: None,
-        }),
         "usb_storage_unplug" => Some(ScenarioScript {
             steps: USB_STORAGE_UNPLUG_HMP_STEPS,
             transport: ScriptTransport::HmpKeyboard,
@@ -18252,12 +17834,6 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
         }),
         "di1_forward" => Some(ScenarioScript {
             steps: DI1_FORWARD_HID_STEPS,
-            transport: ScriptTransport::HmpKeyboard,
-            screenshot_rel: None,
-            screenshot_after_command: None,
-        }),
-        "script_click_smoke" => Some(ScenarioScript {
-            steps: SCRIPT_CLICK_HMP_STEPS,
             transport: ScriptTransport::HmpKeyboard,
             screenshot_rel: None,
             screenshot_after_command: None,
@@ -18684,13 +18260,6 @@ const HMP_HOTPLUG_ADD_KBD_HUB: u8 = 0x88;
 const HMP_HOTPLUG_ADD_STICK: u8 = 0xA0;
 const HMP_HOTPLUG_DEL_STICK: u8 = 0xA1;
 
-/// OT-100 R3 `usb_persist_unplug_midwrite`: pull the boot stick (`hotstick`)
-/// once the harness is writing.
-const USB_PERSIST_UNPLUG_HMP_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
-    prompt: b"USB_PERSIST unplug-ready",
-    command: &[HMP_HOTPLUG_DEL_STICK],
-}];
-
 /// usb_storage_unplug (#30): plug the stick, then pull it once a reader runs.
 const USB_STORAGE_UNPLUG_HMP_STEPS: &[SerialScriptStep] = &[
     SerialScriptStep {
@@ -18783,8 +18352,6 @@ const HMP_ORIGIN_TO_ARTHUR_CHIP: u8 = 0xB8;
 const HMP_ORIGIN_TO_TERMINAL_CHIP: u8 = 0xB9;
 const HMP_ORIGIN_TO_FILES_CHIP: u8 = 0xBA;
 const HMP_ORIGIN_TO_PARK: u8 = 0xBB;
-/// OT-61 S3b: from the stand-in WM's cursor origin to the click point, (50, 50).
-const HMP_TO_CLICK_POINT: u8 = 0xBC;
 
 /// usb_hotplug: plug (root port 2), type, unplug, re-plug (behind the hub,
 /// port 1.1), type. Each prompt is printed
@@ -18916,7 +18483,6 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
         HMP_ORIGIN_TO_TERMINAL_CHIP => Some("mouse_move 42 234\n"),
         HMP_ORIGIN_TO_FILES_CHIP => Some("mouse_move 42 312\n"),
         HMP_ORIGIN_TO_PARK => Some("mouse_move 1200 900\n"),
-        HMP_TO_CLICK_POINT => Some("mouse_move 50 50\n"),
         _ => None,
     }
 }
@@ -22456,76 +22022,6 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 observed,
                 needle,
                 "Servo's layout must lay out script's DOM as the hand-computed rectangles say, and the script thread must send a display list",
-            )?;
-        }
-    }
-    if scenario.name == "script_render_smoke" {
-        for needle in [
-            "[ script-render ] ok(1) ScriptThread::create returned",
-            "[ script-render ] ok(2) SpawnPipeline with the srcdoc page was sent",
-            "[ script-render ] ok(3) the page's script ran (console.log \"ready\")",
-            "[ script-render ] ok(4) the load completed (LoadStatus::Complete)",
-            "[ script-render ] ok(5) F0, the first display list, is drawn by WebRender on SWGL",
-            "[ script-render ] ok(6) F0's probes == the hand-derived frame (#a red, outside white)",
-            "[ script-render ] ok(7) the setTimeout fired (console.log \"timer\")",
-            "[ script-render ] ok(8) a display list was sent after the timer's change, within 1 s, with nothing from the host in between (only the 20 ms rendering timer can have asked for it)",
-            "[ script-render ] ok(9) F1, the first display list after the timer, is drawn",
-            "[ script-render ] ok(10) F1's probes == the hand-derived frame (#a blue, outside white)",
-            "[ script-render ] ok(11) both frames' WebRender instances shut down: the scene builder and render backend loops ended, and every worker of the pool ran its exit handler",
-            "[ script-render ] ok(12) ExitScriptThread: the script thread joined, then the font service exited",
-            "[ script-render ] done",
-        ] {
-            require_serial_contains(
-                scenario,
-                observed,
-                needle,
-                "the script thread's rendering loop must send a display list after the timer's change, and WebRender on SWGL must draw both frames as the hand-derived probes say",
-            )?;
-        }
-    }
-    if scenario.name == "script_click_smoke" {
-        // The stand-in WM, in order: refused without the grant; the route
-        // live; the press forwarded, then refused when replayed; the click
-        // forwarded.
-        require_serial_sequence(
-            scenario,
-            observed,
-            &[
-                "CLICKWM no-grant activate=-1 claim=-1 want=-1",
-                "CLICKWM activator received",
-                "CLICKWM activate=0",
-                "CLICKWM route live cursor=0,0",
-                "CLICKWM replay tag=",
-                " forward=-114 want=-114",
-                "CLICKWM click forwarded",
-            ],
-            "only the input-system holder may route input; the WM must forward the usb-mouse click to the probe's focus, each record exactly once",
-        )?;
-        for needle in [
-            "[ script-click ] ok(1) ScriptThread::create returned",
-            "[ script-click ] ok(2) SpawnPipeline with the srcdoc page was sent",
-            "[ script-click ] ok(3) the page's script ran (console.log \"ready\")",
-            "[ script-click ] ok(4) the load completed (LoadStatus::Complete)",
-            "[ script-click ] ok(5) the setTimeout fired and a display list followed it (the page's pre-click state)",
-            "[ script-click ] ok(6) the probe's own input focus refuses input until the WM makes it live (input::recv: PermissionDenied)",
-            "[ script-click ] ok(7) the ACTIVATE-only activator was granted to the stand-in WM over the probe's one channel",
-            "[ script-click ] ok(8) the WM made the focus live (input::recv stopped refusing)",
-            "[ script-click ] ok(9) the click arrived through the kernel's pointer route as forwarded events: one press and one release, both at (50,50), with the WM up throughout",
-            "[ script-click ] ok(10) every forwarded event was handed to the script thread (SendInputEvent)",
-            "[ script-click ] ok(11) script fired click on #a, once (console.log \"click\")",
-            "[ script-click ] ok(12) a display list was sent after the click's log",
-            "[ script-click ] ok(13) F2, the first display list after the click, is drawn by WebRender on SWGL",
-            "[ script-click ] ok(14) F2's probes == the hand-derived frame (#a blue and 200 px wide, outside white)",
-            "[ script-click ] ok(15) every pixel of F2 == the hand-derived frame, and its hash == the recorded value",
-            "[ script-click ] ok(16) F2's WebRender instance shut down: the scene builder and render backend loops ended, and every worker of the pool ran its exit handler",
-            "[ script-click ] ok(17) ExitScriptThread: the script thread joined, then the font service exited",
-            "[ script-click ] done",
-        ] {
-            require_serial_contains(
-                scenario,
-                observed,
-                needle,
-                "a real usb-mouse click must reach the page's script through the kernel's pointer route, and the frame after it must be the hand-derived one",
             )?;
         }
     }
@@ -28382,13 +27878,6 @@ fn write_limine_conf(
     if let Some((width, height)) = desktop_resolution() {
         conf = inject_limine_resolution(&conf, width, height)?;
     }
-    // OT-100 R3: last, so the "try" entry copies every module line above.
-    if iso_persist_mib().is_some() {
-        conf = persist_limine_conf(&conf)?;
-        if ISO_PERSIST_TRY_DEFAULT.load(std::sync::atomic::Ordering::SeqCst) {
-            conf = conf.replacen("default_entry: 1", "default_entry: 2", 1);
-        }
-    }
     fs::write(dst, conf).map_err(|e| format!("write {}: {e}", dst.display()))
 }
 
@@ -28888,7 +28377,6 @@ fn cmd_vm_image(args: &[String]) -> Result<(), String> {
             iso_args.push(arg.clone());
         }
     }
-    refuse_persist_for_vm(&iso_args)?;
     cmd_iso(&iso_args)?;
     let dir = workspace_root().join(vm_image::VM_DIR_REL);
     if one_disk {
@@ -28905,22 +28393,6 @@ fn cmd_vm_image(args: &[String]) -> Result<(), String> {
         boot.display(),
         data.display()
     );
-    Ok(())
-}
-
-/// OT-100 R3 (THINK §4.1 item 4, Dexter's F5): `vm-image` always builds
-/// without the persistence area, so `check_vm_layout`, `check_one_disk` and
-/// the installer's invariants keep holding.
-fn refuse_persist_for_vm(iso_args: &[String]) -> Result<(), String> {
-    if iso_args
-        .iter()
-        .any(|a| a == "--persist-mib" || a.starts_with("--persist-mib="))
-    {
-        return Err(
-            "vm-image builds without --persist-mib: the VM's boot disk carries no persistence area"
-                .to_string(),
-        );
-    }
     Ok(())
 }
 

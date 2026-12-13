@@ -33,10 +33,6 @@ pub struct PartitionDevice {
     /// 1-based entry number, for the logs.
     index: u32,
     identity: BlockDeviceIdentity,
-    /// OT-100 R3: the last failed write or flush's class
-    /// (`persist_logic::BlockFailure` code; 0 none), for the drain worker.
-    #[cfg(feature = "usb-persistence")]
-    failure: core::sync::atomic::AtomicU8,
 }
 
 impl PartitionDevice {
@@ -56,8 +52,6 @@ impl PartitionDevice {
             lba_count: entry.lba_count,
             index: entry.index,
             identity,
-            #[cfg(feature = "usb-persistence")]
-            failure: core::sync::atomic::AtomicU8::new(0),
         })
     }
 
@@ -84,32 +78,11 @@ impl PartitionDevice {
             lba_count,
             index: entry.index,
             identity,
-            #[cfg(feature = "usb-persistence")]
-            failure: core::sync::atomic::AtomicU8::new(0),
         })
     }
 
     pub fn entry_index(&self) -> u32 {
         self.index
-    }
-
-    /// OT-100 R3: note a failed write (`flush` false) or flush, and pass the
-    /// result on unchanged.
-    #[cfg(feature = "usb-persistence")]
-    fn note(&self, flush: bool, result: BlockResult<()>) -> BlockResult<()> {
-        use crate::persist_logic::BlockFailure;
-        if let Err(error) = result {
-            let failure = match (flush, error) {
-                (_, super::BlockError::WriteRefused) => BlockFailure::WriteRefused,
-                (_, super::BlockError::NoDevice) => BlockFailure::NoDevice,
-                (true, _) => BlockFailure::Flush,
-                (false, super::BlockError::Io) => BlockFailure::Io,
-                (false, _) => BlockFailure::Other,
-            };
-            self.failure
-                .store(failure.code(), core::sync::atomic::Ordering::Release);
-        }
-        result
     }
 
     pub fn first_lba(&self) -> u64 {
@@ -151,16 +124,9 @@ impl BlockDevice for PartitionDevice {
 
     fn submit(&self, request: BlockRequest<'_>) -> BlockResult<()> {
         if request.op == BlockOp::Flush {
-            #[cfg(feature = "usb-persistence")]
-            return self.note(true, self.inner.submit(request));
-            #[cfg(not(feature = "usb-persistence"))]
             return self.inner.submit(request);
         }
         let lba = self.map(request.lba, request.buffers)?;
-        #[cfg(feature = "usb-persistence")]
-        if request.op == BlockOp::Write {
-            return self.note(false, self.inner.submit(BlockRequest { lba, ..request }));
-        }
         self.inner.submit(BlockRequest { lba, ..request })
     }
 
@@ -169,21 +135,7 @@ impl BlockDevice for PartitionDevice {
     }
 
     fn flush(&self) -> BlockResult<()> {
-        #[cfg(all(feature = "neo-test", feature = "usb-persistence"))]
-        if let Some(fault) = flip_race::submit() {
-            return self.note(true, Err(fault));
-        }
-        #[cfg(feature = "usb-persistence")]
-        return self.note(true, self.inner.flush());
-        #[cfg(not(feature = "usb-persistence"))]
         self.inner.flush()
-    }
-
-    #[cfg(feature = "usb-persistence")]
-    fn last_failure(&self) -> Option<crate::persist_logic::BlockFailure> {
-        crate::persist_logic::BlockFailure::from_code(
-            self.failure.load(core::sync::atomic::Ordering::Acquire),
-        )
     }
 
     #[cfg(feature = "usb-storage-write")]
@@ -203,32 +155,6 @@ impl BlockDevice for PartitionDevice {
 
     fn write_block(&self, lba: u64, buffers: &[Arc<DmaBuffer>]) -> BlockResult<()> {
         let lba = self.map(lba, buffers)?;
-        #[cfg(all(feature = "neo-test", feature = "usb-persistence"))]
-        if let Some(fault) = flip_race::submit() {
-            return self.note(false, Err(fault));
-        }
-        #[cfg(feature = "usb-persistence")]
-        return self.note(false, self.inner.write_block(lba, buffers));
-        #[cfg(not(feature = "usb-persistence"))]
         self.inner.write_block(lba, buffers)
-    }
-}
-
-/// OT-100 R3, #110 review F1/F2: the flip-race scenarios' device side. Every
-/// write or flush a mount sends its partition is counted here, before the
-/// device sees it; `FAIL` makes them fail as an exhausted driver `Io` would.
-#[cfg(all(feature = "neo-test", feature = "usb-persistence"))]
-pub mod flip_race {
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-
-    /// Writes and flushes submitted to any partition device.
-    pub static SUBMITTED: AtomicU64 = AtomicU64::new(0);
-    /// While set, each submission fails with `BlockError::Io`.
-    pub static FAIL: AtomicBool = AtomicBool::new(false);
-
-    /// Count one submission; the fault to return instead, if any.
-    pub(super) fn submit() -> Option<super::super::BlockError> {
-        SUBMITTED.fetch_add(1, SeqCst);
-        FAIL.load(SeqCst).then_some(super::super::BlockError::Io)
     }
 }

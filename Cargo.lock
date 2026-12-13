@@ -697,13 +697,6 @@ name = "file-cap-logic-tests"
 version = "0.0.1"
 
 [[package]]
-name = "files-core"
-version = "0.0.1"
-dependencies = [
- "i18n-core",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1509,10 +1502,6 @@ checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
 dependencies = [
  "base64ct",
 ]
-
-[[package]]
-name = "persist-logic-tests"
-version = "0.0.1"
 
 [[package]]
 name = "pico-args"

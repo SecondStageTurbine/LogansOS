@@ -36,22 +36,6 @@ path = "src/script_layout.rs"
 test = false
 bench = false
 
-# OT-61 S3a: the script thread's rendering loop, drawn by WebRender on SWGL
-# (src/script_render.rs; docs/THINK-2026-12-04-ot61-s3-render-loop.md).
-[[bin]]
-name = "script-render-probe"
-path = "src/script_render.rs"
-test = false
-bench = false
-
-# OT-61 S3b: a usb-mouse click through the kernel's pointer route reaches the
-# page's script (src/script_click.rs; the same THINK, §3 D1, §4 F2).
-[[bin]]
-name = "script-click-probe"
-path = "src/script_click.rs"
-test = false
-bench = false
-
 [dependencies]
 neo-std-pal = { path = "../neo-std-pal" }
 neo-crt = { path = "../neo-crt" }
@@ -74,8 +58,6 @@ paint_api = { package = "servo-paint-api", version = "=0.8.0" }
 pixels = { package = "servo-pixels", version = "=0.8.0" }
 profile_traits = { package = "servo-profile-traits", version = "=0.8.0" }
 script_traits = { package = "servo-script-traits", version = "=0.8.0" }
-# S3b: the input event's modifiers (none), as script-traits names them.
-keyboard-types = { version = "=0.8.3", default-features = false }
 servo_constellation_traits = { package = "servo-constellation-traits", version = "=0.8.0" }
 servo_malloc_size_of = { package = "servo-malloc-size-of", version = "=0.8.0" }
 servo_url = { package = "servo-url", version = "=0.8.0" }
@@ -86,14 +68,6 @@ background_hang_monitor_api = { package = "servo-background-hang-monitor-api", v
 fonts = { package = "servo-fonts", version = "=0.8.0" }
 media = { package = "servo-media-thread", version = "=0.8.0" }
 crossbeam-channel = "=0.5.17"
-# S3a: L3's renderer, at the webrender Servo 0.8.0's graph has (0.70.1, patched
-# for the frame timestamp, third_party/ot61-browser/patched/webrender-0.70.1).
-webrender = { version = "=0.70.1", default-features = false, features = ["sw_compositor"] }
-swgl = "=0.70.0"
-gleam = "=0.15.1"
-# S3a: the renderer's worker pool, built here so its threads are counted out
-# (render.rs, CP-111); the same rayon webrender links.
-rayon = "=1.12.0"
 
 # OT-61 S1: the QEMU scenario stages script-page-probe as a boot module; with
 # debug info the ELF is ~950 MiB (mozjs-smoke strips it the same way).
