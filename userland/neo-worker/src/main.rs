@@ -2387,16 +2387,36 @@ mod socket_lineage {
     const RST_WAIT: usize = 4096;
 
     pub fn run() -> i32 {
-        if let Ok(info) = sys_handle_info(ROOT.0.0)
-            && info.kind == HandleKind::NetDial
-        {
-            return peer();
+        // #235's first boot: on a kernel without SYS_HANDLE_INFO this call
+        // failed, the worker took the role branch and waited for a role
+        // while neo-init waited for `ready`, and nothing was printed. A
+        // failed call is now an exit with a line, and each role says it
+        // started, so a stall always names where.
+        match sys_handle_info(ROOT.0.0) {
+            Ok(info) if info.kind == HandleKind::NetDial => {
+                say(b"[ neo-worker ] socket lineage role=peer\n");
+                return peer();
+            }
+            Ok(_) | Err(EBADF) => {}
+            Err(_) => {
+                say(b"[ neo-worker ] socket lineage FAILED handle_info\n");
+                return 69;
+            }
         }
         let mut role = [0u8; 3];
         if sys_recv(CONTROL, &mut role) != 3 {
+            say(b"[ neo-worker ] socket lineage FAILED role recv\n");
             return 70;
         }
         let port = u16::from_le_bytes([role[1], role[2]]);
+        let mut line = *b"[ neo-worker ] socket lineage role=? port=00000\n";
+        line[35] = role[0];
+        let mut p = port;
+        for i in (42..47).rev() {
+            line[i] = b'0' + (p % 10) as u8;
+            p /= 10;
+        }
+        say(&line);
         match role[0] {
             b'g' => receiver(),
             b'c' => child(),
@@ -2442,12 +2462,16 @@ mod socket_lineage {
             let addr = SockAddr::Inet6(SockAddrIn6::new_loopback(port));
             match sys_net_listen_tcp_with_cap(ROOT, &addr, 4) {
                 Ok(listener) => *slot = Some((port, listener)),
-                Err(_) => return 61,
+                Err(_) => {
+                    say(b"[ neo-worker ] socket lineage FAILED listen\n");
+                    return 61;
+                }
             }
         }
         if sys_send(CONTROL, b"ready") != 5 {
             return 62;
         }
+        say(b"[ neo-worker ] socket lineage peer ready\n");
         let mut conns: alloc::vec::Vec<Conn> = alloc::vec::Vec::new();
         let mut buf = [0u8; 8];
         loop {

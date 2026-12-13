@@ -9057,9 +9057,22 @@ mod socket_lineage_tests {
         }
     }
 
+    /// Where the legs are, one line each (#235's first boot stalled with
+    /// nothing printed): `[ neo-init ] net_socket_lineage at=<leg>`.
+    fn mark(leg: &[u8]) {
+        for part in [
+            b"[ neo-init ] net_socket_lineage at=".as_slice(),
+            leg,
+            b"\n",
+        ] {
+            let _ = sys_write(1, part.as_ptr(), part.len());
+        }
+    }
+
     fn legs() -> Result<(), i32> {
         // The peer: its control channel at 0, the root dial cap at 1
         // (listening needs the root pattern and, with K1, LISTEN).
+        mark(b"start");
         let (peer_local, peer_remote) = sys_chan_create().map_err(|_| 1)?;
         let (_pid, peer_proc) = sys_spawn("worker", &[peer_remote, Handle(0)]).map_err(|_| 2)?;
         let mut ready = [0u8; 8];
@@ -9067,6 +9080,7 @@ mod socket_lineage_tests {
         if n != READY.len() as i64 || &ready[..READY.len()] != READY {
             return Err(3);
         }
+        mark(b"peer_ready");
         let mut peer = Peer {
             chan: peer_local,
             dials: [(0, 0); 8],
@@ -9082,22 +9096,28 @@ mod socket_lineage_tests {
         let y = no_grant(x).ok_or(8)?;
         let s1 = dial(&mut peer, y, PORT)?;
 
+        mark(b"T1");
         // T1: the socket's own rights, all of them (842 T1).
         let t1 = rights_word(s1.0)?;
+        mark(b"T2");
         // T2: SYS_GRANT to the receiver, proved parked in SYS_RECV_GRANT
         // first. Without K1 it completes and the receiver reports the
         // socket; with K1 it is refused and the refusal wakes the receiver
         // (`err`).
         let offered = CapRights::new(meta_rights::USE, SOCKET_READ_WRITE);
         let t2 = offer(recv_local, s1.0, offered, Grant::Blocking)?;
+        mark(b"T3");
         // T3: SYS_TRY_GRANT, the receiver re-parked and proved so first.
         let t3 = offer(recv_local, s1.0, offered, Grant::Try)?;
+        mark(b"T4");
         // T4: spawn inheritance; the child reports what it got (842 T4).
         let t4 = spawn_child(s1)?;
+        mark(b"T5");
         // T5: init's own root has GRANT, so its socket keeps it.
         let s2 = dial(&mut peer, ROOT, PORT)?;
         let t5 = grant_word(s2.0)?;
         let _ = sys_tcp_close(s2);
+        mark(b"T6");
         // T6: revoke the socket's own dial cap, then at once ask the peer
         // (before anything is sent) and use the socket (before anything else
         // can take its slot).
@@ -9106,6 +9126,7 @@ mod socket_lineage_tests {
         }
         let seen = peer.ask(PORT, 1)?;
         let t6 = alloc::format!("{}/{seen}", gone_or_open(s1));
+        mark(b"T6t");
         // T6t: as T6, with kernel TLS on the socket.
         let yt = no_grant(x).ok_or(13)?;
         let st = dial(&mut peer, yt, PORT)?;
@@ -9120,12 +9141,14 @@ mod socket_lineage_tests {
         let seen = peer.ask(PORT, nth)?;
         let t6t = alloc::format!("{}/{seen}", gone_or_open(st));
         let _ = sys_revoke(x.0);
+        mark(b"T7");
         // T7: the kernel's seam revokes y3 after the network work and before
         // the install. With K1 the install's parent check refuses it.
         let x3 = sys_net_dial_cap_derive(ROOT, HOST, DIAL_PORT).map_err(|_| 16)?;
         let y3 = no_grant(x3).ok_or(17)?;
         let t7 = seam_dial(&mut peer, y3, DIAL_PORT)?;
         let _ = sys_revoke(x3.0);
+        mark(b"T7b");
         // T7b: as T7, and the seam installs a fresh root capability in y4's
         // freed slot (the kernel logs `slot_reused`); the refusal is still
         // against y4's id. The fresh capability is closed afterwards.
@@ -9134,6 +9157,7 @@ mod socket_lineage_tests {
         let t7b = seam_dial(&mut peer, y4, DIAL_REUSE_PORT)?;
         let _ = sys_close(FileHandle(y4.0.0));
         let _ = sys_revoke(x4.0);
+        mark(b"T8");
         // T8: a fresh tree; revoke the ancestor of the socket's dial cap.
         let x5 = sys_net_dial_cap_derive(ROOT, HOST, PORT).map_err(|_| 20)?;
         let y5 = no_grant(x5).ok_or(21)?;
@@ -9144,6 +9168,7 @@ mod socket_lineage_tests {
         }
         let seen = peer.ask(PORT, nth)?;
         let t8 = alloc::format!("{}/{seen}", gone_or_open(s5));
+        mark(b"T9");
         // T9 (CP-88): close the dial cap z (the socket re-parents to x6),
         // then revoke x6.
         let x6 = sys_net_dial_cap_derive(ROOT, HOST, PORT).map_err(|_| 23)?;
@@ -9158,6 +9183,7 @@ mod socket_lineage_tests {
         }
         let seen = peer.ask(PORT, nth)?;
         let t9 = alloc::format!("{}/{seen}", gone_or_open(s6));
+        mark(b"T10");
         // T10: the broker's shape, a root-pattern copy without LISTEN (and
         // without GRANT), may not listen.
         let b = derive(
@@ -9174,6 +9200,7 @@ mod socket_lineage_tests {
             Err(e) => errno_word(e),
         };
         let _ = sys_revoke(b.0);
+        mark(b"T11");
         // T11: L1 (GRANT, LISTEN) and its GRANT-less child L. Listen with L;
         // the peer dials in; accept. The listener's and accepted socket's
         // GRANT, and a SYS_TRY_GRANT of each.
@@ -9197,6 +9224,7 @@ mod socket_lineage_tests {
             grant_word(accepted.0)?,
             offer(recv_local, accepted.0, offered, Grant::Try)?
         );
+        mark(b"T11r");
         // T11r: revoke L1; then at once accept again, and read the accepted
         // socket.
         if sys_revoke(l1.0) != 0 {
@@ -9212,6 +9240,7 @@ mod socket_lineage_tests {
         };
         let t11r = alloc::format!("{}/{}", again, gone_or_open(accepted));
         let _ = sys_close(FileHandle(listener.0));
+        mark(b"T11a");
         // T11a: an inline seam between the accept's dequeue and its install
         // revokes the listener's own handle. Both kernels parent an accepted
         // socket to its listener, so both refuse the install; K1 answers
@@ -9245,10 +9274,12 @@ mod socket_lineage_tests {
         );
         let _ = sys_close(FileHandle(listener_a.0));
         let _ = sys_revoke(la.0);
+        mark(b"T11i");
         // T11i: a worker's accept is parked after its listener lookup until
         // neo-init's revoke has removed the handles; then it races the
         // listener's deferred close. Any refusal is right; an install isn't.
         let t11i = accept_in_flight(&mut peer)?;
+        mark(b"T12-T14");
         // T12-T14: a worker's read or send is parked by a kernel seam while
         // neo-init revokes the worker's dial capability.
         let t12 = in_flight(b'r', READ_PORT)?;
