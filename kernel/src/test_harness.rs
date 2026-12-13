@@ -1268,6 +1268,8 @@ const SCENARIO: &str = "usb_storm";
 const SCENARIO: &str = "usb_baremetal_probe";
 #[cfg(feature = "neo-test-usb-ethernet")]
 const SCENARIO: &str = "usb_ethernet";
+#[cfg(feature = "neo-test-uac1-qemu-usb-audio")]
+const SCENARIO: &str = "uac1_qemu_usb_audio";
 #[cfg(feature = "neo-test-usb-ethernet-baremetal")]
 const SCENARIO: &str = "usb_ethernet_baremetal";
 #[cfg(feature = "neo-test-mt7601u-scan-baremetal")]
@@ -2000,6 +2002,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-baremetal-probe",
     feature = "neo-test-usb-ethernet",
     feature = "neo-test-usb-ethernet-baremetal",
+    feature = "neo-test-uac1-qemu-usb-audio",
     feature = "neo-test-mt7601u-scan-baremetal",
     feature = "neo-test-mt7601u-assoc-baremetal",
     feature = "neo-test-mt7601u-wlan0-dora",
@@ -2385,6 +2388,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-usb-baremetal-probe",
         feature = "neo-test-usb-ethernet",
         feature = "neo-test-usb-ethernet-baremetal",
+        feature = "neo-test-uac1-qemu-usb-audio",
         feature = "neo-test-mt7601u-scan-baremetal",
         feature = "neo-test-mt7601u-assoc-baremetal",
         feature = "neo-test-mt7601u-wlan0-dora",
@@ -6185,6 +6189,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-ethernet")]
     run_usb_ethernet();
+
+    #[cfg(feature = "neo-test-uac1-qemu-usb-audio")]
+    run_uac1_qemu_usb_audio();
 
     #[cfg(feature = "neo-test-usb-ethernet-baremetal")]
     run_usb_ethernet_baremetal();
@@ -20662,6 +20669,140 @@ mod usb_eth {
         };
         socket.send_to(dst, payload).is_ok()
     }
+}
+
+/// OT-126 R4A: QEMU's `usb-audio` (`hw/usb/dev-audio.c`, `f210851c088e`)
+/// enumerated on qemu-xhci, its configuration set read back through our
+/// host and parsed. The expected values are QEMU's own descriptor table
+/// (`desc_iface`, lines 121-247), an independent second oracle for the
+/// FreeBSD-derived layouts: a real device's bytes, never typed by hand.
+#[cfg(feature = "neo-test-uac1-qemu-usb-audio")]
+fn run_uac1_qemu_usb_audio() -> ! {
+    use crate::drivers::usb::uac1;
+    use crate::drivers::usb::uac1_logic::*;
+    let seen = uac1::seen();
+    let Some(dev) = seen
+        .iter()
+        .find(|s| s.vendor_id == 0x46f4 && s.product_id == 0x0002)
+    else {
+        fail("reason=uac1_qemu_device_not_seen");
+    };
+    let f = match &dev.function {
+        Ok(f) => f,
+        Err(_) => fail("reason=uac1_qemu_not_parsed"),
+    };
+    // AC: header 1.00 with one streaming interface; IT 1 (USB streaming,
+    // stereo) -> FU 2 (2-byte controls: master mute, L/R volume) -> OT 3
+    // (speaker).
+    let control_ok = f.control_interface == 0 && f.bcd_adc == 0x0100 && f.collection == [1];
+    let units_ok = f.units
+        == [
+            Unit {
+                id: 1,
+                kind: UnitKind::InputTerminal {
+                    terminal_type: terminal::USB_STREAMING,
+                    channels: 2,
+                },
+            },
+            Unit {
+                id: 2,
+                kind: UnitKind::Feature {
+                    source: 1,
+                    control_size: 2,
+                    controls: alloc::vec![0x0001, 0x0002, 0x0002],
+                },
+            },
+            Unit {
+                id: 3,
+                kind: UnitKind::OutputTerminal {
+                    terminal_type: terminal::SPEAKER,
+                    source: 2,
+                },
+            },
+        ];
+    let paths_ok = paths(f)
+        == [Path {
+            input: 1,
+            output: 3,
+            kind: PathKind::Playback,
+        }];
+    // AS: interface 1, alt 0 empty; alt 1 PCM S16 stereo 48 kHz, OUT 1,
+    // attributes 0x0d (isochronous, synchronous), 192 bytes, interval 1, a
+    // 9-byte audio endpoint, no sampling-frequency control.
+    let streams_ok = f.streams.len() == 2
+        && f.streams[0].interface == 1
+        && f.streams[0].alt == 0
+        && f.streams[0].endpoint.is_none()
+        && f.streams[1].terminal_link == 1
+        && f.streams[1].format_tag == asd::FORMAT_PCM
+        && f.streams[1].format
+            == Some(Format {
+                channels: 2,
+                subframe_size: 2,
+                bit_resolution: 16,
+                rates: Rates::Discrete(alloc::vec![48_000]),
+            })
+        && f.streams[1].endpoint
+            == Some(AudioEndpoint {
+                address: 0x01,
+                attributes: 0x0d,
+                max_packet: 192,
+                interval: 1,
+                refresh: Some(0),
+                synch_address: Some(0),
+                freq_control: false,
+                max_packets_only: false,
+            });
+    let choice = choose(
+        f,
+        Want {
+            direction: Direction::Out,
+            rate_hz: 48_000,
+            channels: 2,
+            subframe_size: 2,
+            bit_resolution: 16,
+        },
+    );
+    let choice_ok = choice
+        == Some(Choice {
+            interface: 1,
+            alt: 1,
+            endpoint: 0x01,
+            sync: Sync::Synchronous,
+            packet_bytes_needed: 192,
+            packet_too_small: false,
+            needs_feedback: false,
+            feedback: None,
+            set_rate: false,
+        });
+    // QEMU's device is playback only (trap U14): nothing to capture.
+    let no_capture = choose(
+        f,
+        Want {
+            direction: Direction::In,
+            rate_hz: 48_000,
+            channels: 2,
+            subframe_size: 2,
+            bit_resolution: 16,
+        },
+    )
+    .is_none();
+    serial_println!(
+        "[ kernel ] uac1-qemu: control={} units={} paths={} streams={} choice={} no_capture={}",
+        control_ok,
+        units_ok,
+        paths_ok,
+        streams_ok,
+        choice_ok,
+        no_capture
+    );
+    if !(control_ok && units_ok && paths_ok && streams_ok && choice_ok && no_capture) {
+        serial_println!("[ kernel ] uac1-qemu: parsed {:?}", f);
+        fail("reason=uac1_qemu_mismatch");
+    }
+    pass(
+        "uac1_qemu_usb_audio=parsed control=ok units=it1,fu2,ot3 path=playback alt=1 sync=synchronous capture=none",
+    );
 }
 
 /// Phase 7.5 BUILD-B Stage A (ISC-15/16): the CDC-ECM gate on QEMU. The

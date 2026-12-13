@@ -2377,6 +2377,9 @@ neo-test-vtd-fence = ["neo-test", "vtd"]
 # xtask adds `-device intel-iommu` and an NVMe disk.
 neo-test-graphics-vtd-domain = ["neo-test", "vtd"]
 usb-host = []
+# OT-126 R4A: parse and record UAC1 audio functions at enumeration
+# (read-only: no SET_INTERFACE, no request, no binding). Off => not compiled.
+uac1-parse = ["usb-host"]
 # OT-123 (J.c., 2026-12-04, CLAUDE.md I-14): decide once at boot, from the
 # firmware tables, whether this machine can isolate devices from memory (an
 # IOMMU we drive / no IOMMU at all / one we don't drive), log it, and print the
@@ -2487,6 +2490,8 @@ neo-test-usb-storage-unplug = ["neo-test", "usb-storage", "usb-hotplug", "tick-s
 neo-test-usb-storm = ["neo-test", "usb-host", "accel-sim"]
 neo-test-usb-baremetal-probe = ["neo-test", "usb-host"]
 neo-test-usb-ethernet = ["neo-test", "usb-host"]
+# OT-126 R4A: QEMU's usb-audio on qemu-xhci, read back and parsed.
+neo-test-uac1-qemu-usb-audio = ["neo-test", "uac1-parse"]
 neo-test-usb-ethernet-baremetal = ["neo-test", "usb-host"]
 # Phase 7.5 BUILD-W1: the MT7601U scan bring-up on bare metal (Stage B — the
 # conclusive gate). Enumerate 148f:7601 → firmware load → eFUSE → MAC/PHY →
