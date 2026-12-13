@@ -37,6 +37,8 @@ neo-test-sys-generate-kv-persist-equivalence = []
 mt7601u = []
 # L3u-2: the same gate also names `usb-storage` (declared, never enabled here).
 usb-storage = []
+# B-23: and `usb-halt-recovery` (declared, never enabled here).
+usb-halt-recovery = []
 # Declared (never enabled here) so mounted neo-arthur agentic grammar cfgs are
 # known under check-cfg.
 arthur-real-vocab = []
