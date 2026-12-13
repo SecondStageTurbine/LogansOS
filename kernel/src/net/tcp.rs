@@ -287,13 +287,22 @@ pub struct TcpSocket {
     owner: ProcessId,
     tuple: FourTuple,
     inner: Mutex<TcpSocketInner>,
-    /// K1 (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §3a): serialises
-    /// everything that puts this socket's bytes on the wire (a send's
-    /// prepare-and-queue, a revoke's RST), so a send is wholly before or
-    /// wholly after a close. Order: `tx`, then `inner`; `tx`, then `OUTBOUND`.
-    /// Never taken under `inner`, `CAP_GRAPH` or by the egress pump.
+    /// K1 (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §3a, r5):
+    /// serialises everything that puts this socket's bytes on the wire (a
+    /// send's prepare-and-queue, a FIN, a retransmission, a close's RST), so
+    /// each is wholly before or wholly after a close. Order: `tx`, then
+    /// `inner`; `tx`, then `OUTBOUND`; `tx`, then `CONNECTIONS`. Never taken
+    /// under `inner` or `CAP_GRAPH`. Only a send and a shutdown wait for it
+    /// (`lock_tx`, yielding, holding no other lock); every other taker tries
+    /// once (`try_tx`) or hands its close to the holder (`pending_close`).
     #[cfg(feature = "net-socket-lineage")]
     tx: Mutex<()>,
+    /// K1 r5: a close or reset waiting for `tx`'s holder (`PENDING_*`). The
+    /// holder serves it after releasing `tx` (`TxGuard::drop`), so a close
+    /// never waits, whatever locks its caller holds (a nested reap, the
+    /// pump).
+    #[cfg(feature = "net-socket-lineage")]
+    pending_close: core::sync::atomic::AtomicU8,
     pub handles: crate::net::HandleCount,
 }
 
@@ -400,6 +409,8 @@ impl TcpSocket {
             }),
             #[cfg(feature = "net-socket-lineage")]
             tx: Mutex::new(()),
+            #[cfg(feature = "net-socket-lineage")]
+            pending_close: core::sync::atomic::AtomicU8::new(PENDING_NONE),
             handles: crate::net::HandleCount::default(),
         }
     }
@@ -428,27 +439,82 @@ impl TcpSocket {
         self.inner.lock().state = TcpState::Closed;
     }
 
-    /// K1: close under `tx`, taking out the receive queue, the unacknowledged
-    /// data and the kernel TLS state, dropped after both locks (CP-111). A
-    /// read or send that takes `inner` after this sees `Closed`.
+    /// K1 r5: close this connection, now or as soon as `tx` is free; never
+    /// waits (see `request_close`). A read or send that takes `inner` after
+    /// the close sees `Closed`.
     #[cfg(feature = "net-socket-lineage")]
     pub fn close(&self) {
-        let _tx = self.lock_tx();
-        let taken = self.close_locked();
-        drop(_tx);
-        drop(taken);
+        self.request_close(PENDING_CLOSE);
     }
 
-    /// K1: `tx`, taken with a yield between attempts. Syscall bodies run
-    /// with interrupts off, so a plain spin here could wait forever on one
-    /// CPU for a holder that can't run.
+    /// K1 r5: `tx` for a send or a shutdown, the only takers that wait: they
+    /// run in a syscall holding no other lock, so yielding is safe. Syscall
+    /// bodies run with interrupts off, so a plain spin could wait forever on
+    /// one CPU for a holder that can't run; `yield_now` switches directly.
     #[cfg(feature = "net-socket-lineage")]
-    fn lock_tx(&self) -> spin::MutexGuard<'_, ()> {
+    fn lock_tx(&self) -> TxGuard<'_> {
         loop {
-            if let Some(guard) = self.tx.try_lock() {
+            if let Some(guard) = self.try_tx() {
                 return guard;
             }
             crate::sched::yield_now();
+        }
+    }
+
+    /// K1 r5: `tx` if it is free, for a taker that must not wait (the tick's
+    /// retransmission, a pending close).
+    #[cfg(feature = "net-socket-lineage")]
+    fn try_tx(&self) -> Option<TxGuard<'_>> {
+        self.tx.try_lock().map(|guard| TxGuard {
+            socket: self,
+            guard: Some(guard),
+        })
+    }
+
+    /// K1 r5: ask for a close (`PENDING_CLOSE`) or a reset (`PENDING_RESET`,
+    /// which wins over a close), then serve it if `tx` is free. If `tx` is
+    /// held, its holder serves it after releasing `tx`. Never waits, so any
+    /// context may call it: the last handle's release (a nested reap holding
+    /// filesystem locks included), the receive path, the pump.
+    #[cfg(feature = "net-socket-lineage")]
+    fn request_close(&self, kind: u8) {
+        self.pending_close.fetch_max(kind, Ordering::SeqCst);
+        self.serve_pending();
+    }
+
+    /// Serve a pending close if `tx` is free; otherwise leave it to the
+    /// holder, which calls this again after releasing. Every request is
+    /// therefore served by whoever releases `tx` last after it was made.
+    #[cfg(feature = "net-socket-lineage")]
+    fn serve_pending(&self) {
+        loop {
+            // r5: a Dekker-style pair (CP-9): the requester
+            // stores `pending_close`, then tries `tx`; the holder releases
+            // `tx`, then loads `pending_close`. Without a full fence on both
+            // sides each can read the other's old value (x86 lets a load pass
+            // an earlier store; `tx`'s release is a plain store), the request
+            // is never served and the socket stays open. The requester's
+            // `fetch_max` is a `SeqCst` LOCK RMW (its `try_lock` follows it);
+            // this fence orders the holder's release before its load.
+            core::sync::atomic::fence(Ordering::SeqCst);
+            if self.pending_close.load(Ordering::SeqCst) == PENDING_NONE {
+                return;
+            }
+            let Some(guard) = self.tx.try_lock() else {
+                return;
+            };
+            let kind = self.pending_close.swap(PENDING_NONE, Ordering::SeqCst);
+            let parts = (kind != PENDING_NONE).then(|| self.close_locked());
+            if let Some(parts) = &parts
+                && kind == PENDING_RESET
+            {
+                let _ = enqueue_tcp_segment(self.tuple, TcpFlags::RST, parts.seq, parts.ack, &[]);
+            }
+            drop(guard);
+            if parts.is_some() {
+                remove_this_connection(self);
+            }
+            drop(parts);
         }
     }
 
@@ -647,6 +713,12 @@ impl TcpSocket {
             return Err(TcpError::Invalid);
         }
         let mut inner = self.inner.lock();
+        // K1 (842 coverage note): the kernel-buffer read keeps the same rule
+        // as the syscall's: nothing is read after a close.
+        #[cfg(feature = "net-socket-lineage")]
+        if inner.state == TcpState::Closed {
+            return Err(TcpError::Closed);
+        }
         if inner.rx_queue.is_empty() {
             return Err(TcpError::WouldBlock);
         }
@@ -742,8 +814,10 @@ impl TcpListener {
         let mut queue = self.accept_queue.lock();
         // K1 (§3a): a retired (closed) listener with nothing queued answers
         // `ENOTCONN`, not `EAGAIN`; it will never queue again.
+        // r5 (842 F6): `close_listener` retires and empties the queue under
+        // this lock, so a retired listener's queue is always empty here.
         #[cfg(feature = "net-socket-lineage")]
-        if queue.is_empty() && self.is_retired() {
+        if self.is_retired() {
             return Err(TcpError::Closed);
         }
         queue.pop_front().ok_or(TcpError::WouldBlock)
@@ -817,6 +891,43 @@ fn reap_half_open(listener: &TcpListener, now: u64) {
     }
 }
 
+#[cfg(feature = "net-socket-lineage")]
+const PENDING_NONE: u8 = 0;
+#[cfg(feature = "net-socket-lineage")]
+const PENDING_CLOSE: u8 = 1;
+#[cfg(feature = "net-socket-lineage")]
+const PENDING_RESET: u8 = 2;
+
+/// K1 r5: a held `tx`. Dropping it releases `tx`, then serves any close that
+/// was handed over while it was held.
+#[cfg(feature = "net-socket-lineage")]
+struct TxGuard<'a> {
+    socket: &'a TcpSocket,
+    guard: Option<spin::MutexGuard<'a, ()>>,
+}
+
+#[cfg(feature = "net-socket-lineage")]
+impl Drop for TxGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.socket.serve_pending();
+    }
+}
+
+/// Take `socket` out of `CONNECTIONS` if the entry for its tuple is still
+/// this socket (a later connection may reuse the tuple).
+#[cfg(feature = "net-socket-lineage")]
+fn remove_this_connection(socket: &TcpSocket) {
+    let removed = {
+        let mut table = CONNECTIONS.lock();
+        match table.get(&socket.tuple) {
+            Some(entry) if core::ptr::eq(Arc::as_ptr(entry), socket) => table.remove(&socket.tuple),
+            _ => None,
+        }
+    };
+    drop(removed);
+}
+
 /// What a K1 close takes out of a socket, dropped by the caller after its locks.
 #[cfg(feature = "net-socket-lineage")]
 struct ClosedParts {
@@ -835,24 +946,26 @@ struct ClosedParts {
 /// queue is capped.
 #[cfg(feature = "net-socket-lineage")]
 pub fn reset_close(socket: &Arc<TcpSocket>) {
-    let tx = socket.lock_tx();
-    let parts = socket.close_locked();
-    let _ = enqueue_tcp_segment(socket.tuple, TcpFlags::RST, parts.seq, parts.ack, &[]);
-    drop(tx);
-    let removed = {
-        let mut table = CONNECTIONS.lock();
-        match table.get(&socket.tuple) {
-            Some(entry) if Arc::ptr_eq(entry, socket) => table.remove(&socket.tuple),
-            _ => None,
-        }
-    };
-    drop(removed);
-    drop(parts);
+    socket.request_close(PENDING_RESET);
 }
 
 /// Send `socket`'s peer a RST and close it. For connections no process has a
 /// handle to (half-open, or refused at accept).
 fn reset_and_close(socket: &Arc<TcpSocket>) {
+    // K1 r5: from the receive path and the pump, so it must never wait for
+    // `tx` (842 F2): the reset is requested, and served now or by the holder.
+    #[cfg(feature = "net-socket-lineage")]
+    {
+        reset_close(socket);
+    }
+    #[cfg(not(feature = "net-socket-lineage"))]
+    {
+        reset_and_close_unchecked(socket);
+    }
+}
+
+#[cfg(not(feature = "net-socket-lineage"))]
+fn reset_and_close_unchecked(socket: &Arc<TcpSocket>) {
     let (seq, ack) = {
         let inner = socket.inner.lock();
         (inner.snd_nxt, inner.rcv_nxt)
@@ -911,6 +1024,17 @@ pub fn remove_connection(tuple: FourTuple) -> Option<Arc<TcpSocket>> {
 /// for its four-tuple is still this socket: a later connection may reuse the
 /// tuple, and closing an old handle must not remove that one.
 pub fn close_connection(socket: &Arc<TcpSocket>) {
+    // K1 r5: the close takes the entry out itself, when it is served.
+    #[cfg(feature = "net-socket-lineage")]
+    {
+        socket.close();
+    }
+    #[cfg(not(feature = "net-socket-lineage"))]
+    close_connection_now(socket);
+}
+
+#[cfg(not(feature = "net-socket-lineage"))]
+fn close_connection_now(socket: &Arc<TcpSocket>) {
     socket.close();
     let removed = {
         let mut table = CONNECTIONS.lock();
@@ -933,6 +1057,16 @@ pub fn close_connection(socket: &Arc<TcpSocket>) {
 /// below takes. `passive_open` re-checks after it inserts its connection, for
 /// a drain that ran between its reservation and the insert.
 pub fn close_listener(listener: &Arc<TcpListener>) {
+    // K1 r5 (842 F6): retire and take the whole queue in one queue-locked
+    // step, so an accept that already holds the listener finds it retired
+    // (`ENOTCONN`), never a connection the close was draining.
+    #[cfg(feature = "net-socket-lineage")]
+    let queued: VecDeque<Arc<TcpSocket>> = {
+        let mut queue = listener.accept_queue.lock();
+        listener.retired.store(true, Ordering::SeqCst);
+        core::mem::take(&mut *queue)
+    };
+    #[cfg(not(feature = "net-socket-lineage"))]
     listener.retired.store(true, Ordering::SeqCst);
     let key = listen_key(listener.local);
     let removed = {
@@ -943,12 +1077,14 @@ pub fn close_listener(listener: &Arc<TcpListener>) {
         }
     };
     drop(removed);
+    // K1 (§3a): a queued connection whose listener closes is reset, as a
+    // half-open one is, so its peer learns.
+    #[cfg(feature = "net-socket-lineage")]
+    for socket in queued {
+        reset_close(&socket);
+    }
+    #[cfg(not(feature = "net-socket-lineage"))]
     while let Ok(queued) = listener.dequeue_accept() {
-        // K1 (§3a): a queued connection whose listener closes is reset, as a
-        // half-open one is, so its peer learns.
-        #[cfg(feature = "net-socket-lineage")]
-        reset_close(&queued);
-        #[cfg(not(feature = "net-socket-lineage"))]
         close_connection(&queued);
     }
     for socket in listener.take_all_half_open() {
@@ -1195,6 +1331,14 @@ pub fn tick() {
     #[cfg(feature = "net-tick")]
     let sockets = round(&CONNECTIONS.lock(), &CONNECTION_CURSOR, |_, s| s.clone());
     for socket in sockets {
+        // K1 r5 (842 F4): a retransmission is copied and queued under `tx`,
+        // so a reset can't fall between the copy and the queue (a reset takes
+        // `unacked` out, so none is due after it). `try_tx`: the tick never
+        // waits; a socket whose `tx` is held is retransmitted next tick.
+        #[cfg(feature = "net-socket-lineage")]
+        let Some(_tx) = socket.try_tx() else {
+            continue;
+        };
         let due = socket.retransmit_due(now);
         for segment in due {
             let _ = enqueue_tcp_segment(

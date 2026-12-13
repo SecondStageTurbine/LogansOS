@@ -6136,7 +6136,11 @@ fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
     // GRANT only if the listener has it. A closed, empty listener is
     // ENOTCONN; every install refusal resets the dequeued connection, and a
     // revoke that won the race (ParentGone) is EACCES.
-    let (listener, parent_cap_id, listener_meta) =
+    // r5 (842 F1): the process is pinned here, once, and installed into below,
+    // so a dequeued connection can't be lost to a second lookup that finds
+    // the process gone (a kill between them): every exit after the dequeue
+    // resets it.
+    let (proc, listener, parent_cap_id, listener_meta) =
         match crate::arch::x86_64::without_interrupts(|| {
             let proc = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
             let handle = proc.handles.lock().get(listener_h).ok_or(EBADF)?;
@@ -6148,7 +6152,7 @@ fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
                 } if rights.has_meta(meta_rights::USE)
                     && rights.has_semantic(socket_rights::READ) =>
                 {
-                    Ok((listener, cap_id, rights.meta))
+                    Ok((proc, listener, cap_id, rights.meta))
                 }
                 Handle::TcpListener { .. } => Err(EPERM),
                 _ => Err(EBADF),
@@ -6172,10 +6176,6 @@ fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
     let socket = match listener.dequeue_accept() {
         Ok(socket) => socket,
         Err(e) => return tcp_errno(e),
-    };
-    let proc = match process::get(crate::sched::current_pid()) {
-        Some(proc) => proc,
-        None => return EINVAL,
     };
     // K1 T11a (both scenario kernels): the accept revokes its own listener
     // between the dequeue and the install.
@@ -6223,17 +6223,6 @@ fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
         Ok(listener) => listener,
         Err(e) => return e,
     };
-    // K1 T11a's control: the same seam, without lineage.
-    #[cfg(feature = "neo-test-net-socket-lineage-off")]
-    if listener.local().port == crate::sched::process::lineage_seam::ACCEPT_PORT {
-        if let Some(proc) = process::get(crate::sched::current_pid()) {
-            let revoked = process::revoke_handle(proc.pid, listener_h);
-            serial_println!(
-                "[ kernel ] lineage seam accept revoked_own_listener ok={}",
-                revoked.is_ok()
-            );
-        }
-    }
     // K1 T11i (both scenario kernels): parked after the listener lookup until
     // a revoke's graph removal, then the dequeue races the listener's close.
     #[cfg(any(
@@ -6254,6 +6243,18 @@ fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
         Some(proc) => proc,
         None => return EINVAL,
     };
+    // K1 T11a's control (842 F7): the same seam at the same point as the K1
+    // kernel's, between the dequeue and the install. Today's accept already
+    // names the listener as the parent, so the install is refused here too;
+    // what K1 changes is the answer (EACCES, not EINVAL) and the reset.
+    #[cfg(feature = "neo-test-net-socket-lineage-off")]
+    if listener.local().port == crate::sched::process::lineage_seam::ACCEPT_PORT {
+        let revoked = process::revoke_handle(proc.pid, listener_h);
+        serial_println!(
+            "[ kernel ] lineage seam accept revoked_own_listener ok={}",
+            revoked.is_ok()
+        );
+    }
     let handle = Handle::TcpSocket {
         socket: socket.clone(),
         cap_id: process::alloc_cap_id(),
@@ -6841,6 +6842,10 @@ fn sys_socket_send_impl(h: u32, buf: *const u8, len: usize, flags: u32) -> i64 {
             };
         }
         Err(EPERM) => return EPERM,
+        // K1 (THINK §3a, 842 F5): a revoked or closed handle is the lookup's
+        // own error (`EBADF`), not ENOSYS: with K1 there is no datagram
+        // path to fall back to.
+        Err(e) if cfg!(feature = "net-socket-lineage") => return e,
         Err(_) => {}
     }
     // With NetDialCap enabled, the only writable network handle accepted here
