@@ -313,7 +313,10 @@ pub fn run() -> i32 {
                     // that from the WM's own park log).
                     if cfg!(feature = "probe-app-exit-idle") {
                         log_line(b"PROBEAPP idling before exit ms=2000\n");
-                        idle_ns(2_000_000_000);
+                        if !idle_ns(2_000_000_000) {
+                            log_line(b"PROBEAPP idle could not park\n");
+                            return 41;
+                        }
                     }
                     return 7;
                 }
@@ -358,15 +361,23 @@ fn log_fnv(prefix: &[u8], n: u64, hash: u64) {
     log_line(&line[..len + 1]);
 }
 
-/// Sleep `ns` without spinning: a futex wait on a word nobody wakes, to its
-/// deadline (an early return waits again).
-fn idle_ns(ns: u64) {
+/// Sleep `ns` without spinning: a timed `SYS_WAIT_ANY` on no items, to its
+/// deadline (an early return waits again). False if the wait can't park.
+fn idle_ns(ns: u64) -> bool {
     let now = || libneo::sys_clock_gettime(libneo::CLOCK_MONOTONIC).unwrap_or(u64::MAX);
     let deadline = now().saturating_add(ns);
-    let word = 0u32;
     while now() < deadline {
-        let _ = libneo::sys_futex_wait(&word, 0, deadline);
+        // A timed wait on nothing: parks until the deadline. The kernels that
+        // build this (`desktop_apps_reuse_boot`) have `wait-multiplex`; a
+        // futex wait needs `browser-runtime`, which they don't. Anything but
+        // a timeout (or EAGAIN: could not park now, poll again) means it
+        // can't park, and the idle would be a spin.
+        match libneo::sys_wait_any(&[], deadline) {
+            libneo::ETIMEDOUT | EAGAIN => {}
+            _ => return false,
+        }
     }
+    true
 }
 
 /// The floor, a title, and the key count with the last key's code.
