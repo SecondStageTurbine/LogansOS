@@ -936,25 +936,96 @@ fn drain_events(cap: usize) -> usize {
 static OP_BASE: AtomicU64 = AtomicU64::new(0);
 static RT_BASE: AtomicU64 = AtomicU64::new(0);
 
-/// Pull the next pending event of `ty`, polling (and draining, in poll mode
-/// or as the storm backstop) under a budget. Process context only.
-fn wait_event(ty: TrbType) -> Option<Trb> {
-    wait_event_until(ty, None)
+/// Where a wait ends (B-23 §3.6): an optional timer tick, an optional TSC
+/// budget counted from the attempt's start (a stopped tick doesn't stop the
+/// TSC), and whether the wait yields between polls instead of spinning. Every
+/// wait also stops after [`WAIT_BUDGET`] polls whatever both clocks say, so a
+/// wait never parks on the tick and always ends (H16). [`Bound::NONE`] reads
+/// no clock and spins, as every wait did before B-23.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct Bound {
+    tick: Option<u64>,
+    tsc: Option<(u64, u64)>,
+    yields: bool,
+}
+
+impl Bound {
+    pub(crate) const NONE: Bound = Bound {
+        tick: None,
+        tsc: None,
+        yields: false,
+    };
+
+    /// The tick-only deadline the existing `_until` entry points take.
+    pub(crate) const fn ticks(until: Option<u64>) -> Self {
+        Bound {
+            tick: until,
+            tsc: None,
+            yields: false,
+        }
+    }
+
+    /// A recovery attempt's deadline in both clocks; its waits yield.
+    #[cfg(feature = "usb-halt-recovery")]
+    pub(crate) fn recovery(deadline: &super::halt_logic::Deadline) -> Self {
+        Bound {
+            tick: Some(deadline.end_tick),
+            tsc: deadline.tsc_limit.map(|limit| (deadline.start_tsc, limit)),
+            yields: true,
+        }
+    }
+
+    /// Whether the tick has reached the deadline, or the TSC has run past its
+    /// budget (relay 394: an expired deadline beats a completion and stops a
+    /// submission). [`Bound::NONE`] never has, and reads no clock.
+    pub(crate) fn passed(&self) -> bool {
+        if self
+            .tick
+            .is_some_and(|end| crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed) >= end)
+        {
+            return true;
+        }
+        self.tsc.is_some_and(|(start, limit)| {
+            // SAFETY: RDTSC has no side effects.
+            unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start) >= limit
+        })
+    }
+
+    /// Between two polls: yield to any ready thread (a recovery wait, which
+    /// must leave the CPU to governance threads), or spin.
+    fn pause(&self) {
+        if self.yields {
+            crate::sched::scheduler::yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
 }
 
 /// Whether the timer tick has reached `until` (relay 394: an expired
 /// deadline beats a completion and stops a submission). `None` never has,
 /// and reads no clock.
+#[cfg(any(feature = "mt7601u", feature = "usb-storage"))]
 fn until_passed(until: Option<u64>) -> bool {
-    until.is_some_and(|end| crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed) >= end)
+    Bound::ticks(until).passed()
 }
 
-/// [`wait_event`], also ending at the timer tick `until` when one is given
-/// (OT-100 R2, relay 393 F1: the MSC write path's recovery waits share their
-/// command's absolute deadline). An expired `until` beats a pending event:
-/// the event is left queued and the wait ends (relay 394 F1a). `None` is
-/// [`wait_event`] exactly.
-fn wait_event_until(ty: TrbType, until: Option<u64>) -> Option<Trb> {
+/// A Transfer Event from slot `slot`'s EP0 (DCI 1): the identity an EP0
+/// control wait owns (B-23 §3.5, relay 975 R2-1). A wait removes only events
+/// that match it; every other event stays in `PENDING` for its own waiter, so
+/// one device's control transfer can't consume another's status.
+fn ep0_event(slot: u8) -> impl Fn(&Trb) -> bool {
+    move |t: &Trb| {
+        t.trb_type() == TrbType::TransferEvent as u32 && t.slot_id() as u8 == slot && t.ep_id() == 1
+    }
+}
+
+/// Pull the next pending event that `matches`, polling (and draining, in poll
+/// mode or as the storm backstop) under a budget, and ending once `bound`
+/// has passed. Process context only. Events that don't match stay queued
+/// (B-23 §3.5: identity before consumption). An expired bound beats a pending
+/// event: the event is left queued and the wait ends (relay 394 F1a).
+fn wait_event_match(matches: impl Fn(&Trb) -> bool, bound: Bound) -> Option<Trb> {
     #[cfg(feature = "mt7601u")]
     if !charge_operation(ChargeKind::WaitCall) {
         note_operation_no_event_exhaustion();
@@ -962,13 +1033,13 @@ fn wait_event_until(ty: TrbType, until: Option<u64>) -> Option<Trb> {
     }
     let mut budget = WAIT_BUDGET.load(Ordering::Acquire);
     loop {
-        if until_passed(until) {
+        if bound.passed() {
             return None;
         }
         {
             let mut pending = PENDING.lock();
-            if let Some(pos) = pending.iter().position(|t| t.trb_type() == ty as u32) {
-                if until_passed(until) {
+            if let Some(pos) = pending.iter().position(&matches) {
+                if bound.passed() {
                     return None;
                 }
                 return Some(pending.remove(pos));
@@ -988,10 +1059,10 @@ fn wait_event_until(ty: TrbType, until: Option<u64>) -> Option<Trb> {
             note_operation_no_event_exhaustion();
             return None;
         }
-        if until_passed(until) {
+        if bound.passed() {
             return None;
         }
-        core::hint::spin_loop();
+        bound.pause();
     }
 }
 
@@ -1063,9 +1134,50 @@ pub fn debug_flood_route(slot: u8, dci_value: u8, count: usize) -> (usize, u64) 
 
 // --- Commands -------------------------------------------------------------------
 
+/// The controller's command owner (B-23 §3.5, H13): held across one
+/// command's submit and its completion wait, so only one command is in flight
+/// and no other waiter can take its completion. Unordered for the lockdep: it
+/// is taken with no USB lock held except a class driver's own (`configure`
+/// runs under it), and nests only `CONTROLLER` and the ISR-shared event state.
+/// Recovery takes it by deadline admission ([`admit_command_owner`]).
+static CMD_OWNER: crate::sync::SwitchMutex<()> = crate::sync::SwitchMutex::new(());
+
+/// Command completions found in `PENDING` that no owner was waiting for (a
+/// command whose waiter timed out): discarded by the next owner.
+static STALE_CMD_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+/// Take [`CMD_OWNER`], trying only until `bound` has passed when it has a
+/// deadline (bounded tries, a pause between them, at most [`WAIT_BUDGET`]
+/// tries). An unbounded caller waits for it, as every command did for
+/// `CONTROLLER` before.
+fn admit_command_owner(
+    bound: Bound,
+) -> Option<crate::sync::switch_mutex::SwitchMutexGuard<'static, ()>> {
+    if bound.tick.is_none() && bound.tsc.is_none() {
+        return Some(CMD_OWNER.lock());
+    }
+    let mut tries = WAIT_BUDGET.load(Ordering::Acquire);
+    loop {
+        if bound.passed() {
+            return None;
+        }
+        if let Some(guard) = CMD_OWNER.try_lock() {
+            if bound.passed() {
+                return None;
+            }
+            return Some(guard);
+        }
+        tries -= 1;
+        if tries == 0 {
+            return None;
+        }
+        bound.pause();
+    }
+}
+
 /// Submit one command TRB and wait for its completion event (F4 counters).
 fn submit_command(trb: Trb) -> Option<Trb> {
-    submit_command_until(trb, None)
+    submit_command_bound(trb, Bound::NONE)
 }
 
 /// [`submit_command`], its waits also ending at the tick `until`. Nothing is
@@ -1073,16 +1185,40 @@ fn submit_command(trb: Trb) -> Option<Trb> {
 /// command ring (`ring::admit_until`) tries `CONTROLLER` only until `until`,
 /// and reads `until` again once the lock is held, before the ring is touched
 /// (relay 395). `None` takes the lock unconditionally, as before.
+#[cfg(any(
+    feature = "mt7601u",
+    feature = "usb-storage",
+    feature = "usb-halt-recovery"
+))]
 fn submit_command_until(trb: Trb, until: Option<u64>) -> Option<Trb> {
+    submit_command_bound(trb, Bound::ticks(until))
+}
+
+/// [`submit_command`] under `bound`: the command owner first (deadline
+/// admission when bounded), then the ring. The completion is matched by the
+/// command TRB's address before it is removed (B-23 §3.5).
+fn submit_command_bound(trb: Trb, bound: Bound) -> Option<Trb> {
+    let _owner = admit_command_owner(bound)?;
+    // No command is in flight while the owner is held, so any command
+    // completion still pending belongs to one whose waiter gave up.
+    {
+        let mut pending = PENDING.lock();
+        let before = pending.len();
+        pending.retain(|t| t.trb_type() != TrbType::CmdCompletionEvent as u32);
+        STALE_CMD_EVENTS.fetch_add((before - pending.len()) as u64, Ordering::Relaxed);
+    }
     let cmd_phys;
     {
         let mut guard = ring::admit_until(
-            until,
+            bound.tick,
             || crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed),
             || CONTROLLER.try_lock(),
             || CONTROLLER.lock(),
             core::hint::spin_loop,
         )?;
+        if bound.passed() {
+            return None;
+        }
         let ctrl = guard.as_mut()?;
         let step = ctrl.cmd_state.enqueue_step();
         let mut armed = trb;
@@ -1097,19 +1233,37 @@ fn submit_command_until(trb: Trb, until: Option<u64>) -> Option<Trb> {
         // Doorbell 0, target 0 = the command ring (xHCI §5.6).
         mmio_write32(ctrl.db, 0, 0);
     }
-    let mut budget: u32 = 64;
-    loop {
-        let event = wait_event_until(TrbType::CmdCompletionEvent, until)?;
-        if event.parameter == cmd_phys {
-            CMDS_COMPLETED.fetch_add(1, Ordering::Relaxed);
-            return Some(event);
-        }
-        // A completion for an older command — keep waiting (bounded).
-        budget -= 1;
-        if budget == 0 {
-            return None;
-        }
-    }
+    let event = wait_event_match(
+        |t| t.trb_type() == TrbType::CmdCompletionEvent as u32 && t.parameter == cmd_phys,
+        bound,
+    )?;
+    CMDS_COMPLETED.fetch_add(1, Ordering::Relaxed);
+    Some(event)
+}
+
+/// A device's generation (B-23 H4): bumped when the hotplug path removes the
+/// device in that slot. Recovery captures it when it records a halt and
+/// refuses to touch the slot once it has changed. Slots aren't reused today
+/// (no Disable Slot is issued), so the bump is what marks a slot gone.
+static SLOT_GEN: [core::sync::atomic::AtomicU32; 256] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 256];
+
+/// The generation of the device in `slot` (H4).
+#[cfg_attr(not(feature = "usb-halt-recovery"), allow(dead_code))]
+pub fn slot_generation(slot: u8) -> u32 {
+    SLOT_GEN[slot as usize].load(Ordering::Acquire)
+}
+
+/// The device in `slot` has left (the hotplug removal path): bump its
+/// generation and drop any event still pending for it, which no live waiter
+/// can own any more (B-23 §3.5: unmatched events age out only when their
+/// slot's generation changes).
+#[cfg_attr(not(feature = "usb-hotplug"), allow(dead_code))]
+pub fn retire_slot(slot: u8) {
+    SLOT_GEN[slot as usize].fetch_add(1, Ordering::AcqRel);
+    PENDING
+        .lock()
+        .retain(|t| !(t.trb_type() == TrbType::TransferEvent as u32 && t.slot_id() as u8 == slot));
 }
 
 /// CB-2: outcome of an endpoint-recovery attempt — the EP state observed before
@@ -1928,7 +2082,8 @@ fn control_in(
     // transfer (the F5 one-event-then-silence class, designed out).
     let mut tolerance: u32 = 8;
     loop {
-        let event = wait_event(TrbType::TransferEvent).ok_or("control transfer: no event (F5)")?;
+        let event = wait_event_match(ep0_event(slot_id), Bound::NONE)
+            .ok_or("control transfer: no event (F5)")?;
         let code = event.completion_code();
         if event.parameter == status_phys {
             return match code {
@@ -2315,6 +2470,25 @@ impl ClaimedDevice {
         w_index: u16,
         until: Option<u64>,
     ) -> Result<(), &'static str> {
+        self.control_no_data_bound(
+            bm_request_type,
+            b_request,
+            w_value,
+            w_index,
+            Bound::ticks(until),
+        )
+    }
+
+    /// [`Self::control_no_data`] under `bound` (a recovery attempt's two-clock
+    /// deadline, B-23 §3.6).
+    pub(crate) fn control_no_data_bound(
+        &mut self,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        bound: Bound,
+    ) -> Result<(), &'static str> {
         control_no_data(
             self.db,
             self.slot_id,
@@ -2325,7 +2499,7 @@ impl ClaimedDevice {
             b_request,
             w_value,
             w_index,
-            until,
+            bound,
         )
     }
 
@@ -2537,13 +2711,13 @@ fn control_no_data(
     b_request: u8,
     w_value: u16,
     w_index: u16,
-    until: Option<u64>,
+    bound: Bound,
 ) -> Result<(), &'static str> {
     // Nothing is published once the caller's deadline has passed (relay 394
     // F1b). `None` never refuses. EP0 is the caller's own (`&mut` on the
     // claimed device, under the class driver's lock): no lock is waited for
     // between this read and the doorbell below (relay 395).
-    if until_passed(until) {
+    if bound.passed() {
         return Err("control transfer: deadline passed before submission");
     }
     let setup_param = (bm_request_type as u64)
@@ -2578,8 +2752,8 @@ fn control_no_data(
     mmio_write32(db, (slot_id as u64) * 4, 1);
     let mut tolerance: u32 = 8;
     loop {
-        let event = wait_event_until(TrbType::TransferEvent, until)
-            .ok_or("control transfer: no event (F5)")?;
+        let event =
+            wait_event_match(ep0_event(slot_id), bound).ok_or("control transfer: no event (F5)")?;
         let code = event.completion_code();
         if event.parameter == status_phys {
             return match code {
@@ -2667,7 +2841,8 @@ fn control_out(
     mmio_write32(db, (slot_id as u64) * 4, 1);
     let mut tolerance: u32 = 8;
     loop {
-        let event = wait_event(TrbType::TransferEvent).ok_or("control-out: no event")?;
+        let event =
+            wait_event_match(ep0_event(slot_id), Bound::NONE).ok_or("control-out: no event")?;
         let code = event.completion_code();
         if event.parameter == status_phys {
             return match code {
