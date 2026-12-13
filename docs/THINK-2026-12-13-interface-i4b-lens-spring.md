@@ -115,10 +115,37 @@ So:
   - the close comes to rest at 0 with `end_mismatch=0` against the fresh Lens-off composition, and the end capture
     equals `desktop_lens_boot`'s Lens-off view;
   - every spring frame was presented and paced (no frame before its deadline; the oversleep witness, CP-14), and
-    damage stayed within the Lens's rects.
+    damage stayed within the Lens's rects;
+  - **each spring motion rested within 60 frames** (1 s). A spring that rests later, or only by I4a's 600-frame
+    guard, fails the scenario. The number comes from `BLOOM`'s integer steps (the oracle's arithmetic):
+    - a bloom from closed to open rests in 38 frames;
+    - a close started after 1 to 39 frames of bloom rests in at most 39.
+
+    60 is about 1.5 times the worst case and a tenth of the guard. If J.c. retunes `BLOOM`, the bound is recomputed
+    with it and stated again.
 - **`desktop_spring_rm_boot`** (§4).
 - **Tier:** userland plus scenario rows in `tools/xtask/src/main.rs`, so `gate-plan` decides (likely full-alone
   because of xtask, as I3b's).
+
+## 6a. The secure-attention key and the sign-in prompt during a bloom
+
+Neither may be delayed or drawn over by a bloom.
+- **The SAK is not delayed.** Today a bloom does delay it: `play` doesn't return to the loop that reads the SAK latch
+  (`WAIT_KIND_SAK`, `pointer::take_sak`) until the 12 frames end, about 0.2 s. With I4b the bloom is state in the
+  event loop, so the latch is read on the next loop iteration, as with no bloom at all. The spring adds one reason to
+  wake (its next frame) and never a reason to wait.
+- **Nothing is drawn over the lock or the sign-in prompt.** The moment the WM takes the SAK, shows the lock, or shows
+  a sign-in prompt:
+  - it first `jump`s any moving spring to its target, logging `DESKTOP spring cut reason=lock` (or `reason=sak`);
+  - no spring frame is presented while the lock or sign-in is up, because the spring is at rest and no new motion
+    starts while they are shown (`show_lens` under the lock changes the chrome only, as today);
+  - the cut's state is presented underneath first, so the lock is drawn over a settled scene and nothing from the
+    bloom shows through or after it.
+- **The test:** a second leg of `desktop_spring_lens_boot`. The bloom is held at frame 4 as before, then the harness
+  sends the SAK instead of Esc. It asserts:
+  - the WM logs the cut, then the lock in the same loop iteration (no spring frame between them);
+  - no `DESKTOP spring` frame line appears while the lock is up;
+  - the lock's capture equals `login_lock_*`'s lock view (the lock scenarios' oracle).
 
 ## 7. Pitfalls and seams
 
