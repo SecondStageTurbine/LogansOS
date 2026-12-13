@@ -180,6 +180,14 @@ static PANIC_MARKER: AtomicBool = AtomicBool::new(false);
 /// (`audio_hda_storm` waits for it: relay 911 item 3).
 #[cfg(feature = "neo-test")]
 static QUARANTINE_LINE: AtomicBool = AtomicBool::new(false);
+/// neo-test only: the panic flush found the queue lock held and printed
+/// nothing from the queue (`audio_hda_log_order` requires it).
+#[cfg(feature = "neo-test")]
+static PANIC_SAW_LOCK_HELD: AtomicBool = AtomicBool::new(false);
+/// neo-test only: the drop count the panic flush printed
+/// (`audio_hda_log_panic` requires the exact number it overfilled by).
+#[cfg(feature = "neo-test")]
+static PANIC_DROPPED_PRINTED: AtomicU64 = AtomicU64::new(0);
 /// neo-test only: the marker `audio_hda_log_panic` queues.
 #[cfg(feature = "neo-test")]
 pub const PANIC_MARKER_LINE: &str = "audio-hda: log-panic cell marker (printed by the panic flush)";
@@ -301,6 +309,8 @@ pub fn panic_flush() {
     loop {
         let Some(mut q) = QUEUE.try_lock() else {
             crate::serial_println!("audio-hda: queued log lines not printed (queue lock held)");
+            #[cfg(feature = "neo-test")]
+            PANIC_SAW_LOCK_HELD.store(true, Ordering::Release);
             break;
         };
         let got = q.pop(&mut line);
@@ -315,6 +325,8 @@ pub fn panic_flush() {
         }
     }
     let dropped = DROPPED.swap(0, Ordering::Relaxed);
+    #[cfg(feature = "neo-test")]
+    PANIC_DROPPED_PRINTED.store(dropped, Ordering::Release);
     if dropped != 0 {
         crate::serial_println!(
             "audio-hda: {} log line(s) dropped (queue full; {} since boot)",
@@ -349,6 +361,20 @@ pub fn debug_hold() {
 #[allow(dead_code)] // one cell's check
 pub fn quarantine_line_printed() -> bool {
     QUARANTINE_LINE.load(Ordering::Acquire)
+}
+
+/// neo-test only: the panic flush found the queue lock held.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's check
+pub fn panic_saw_lock_held() -> bool {
+    PANIC_SAW_LOCK_HELD.load(Ordering::Acquire)
+}
+
+/// neo-test only: the drop count the panic flush printed (0 if none).
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's check
+pub fn panic_dropped_printed() -> u64 {
+    PANIC_DROPPED_PRINTED.load(Ordering::Acquire)
 }
 
 /// neo-test only: the panic flush printed [`PANIC_MARKER_LINE`].

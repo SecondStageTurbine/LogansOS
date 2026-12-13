@@ -32620,6 +32620,19 @@ fn run_audio_hda_log_panic() -> ! {
     audio_log_queueing();
     deferred_log::debug_hold();
     crate::hda_log!("{}", deferred_log::PANIC_MARKER_LINE);
+    // Overfill the queue (relay 925): the marker plus CAP + 5 more lines,
+    // so exactly 6 are dropped. A full queue keeps what it holds, counts
+    // the rest, and the panic flush prints the count.
+    let before = deferred_log::dropped_total();
+    for n in 0..deferred_log::CAP + 5 {
+        crate::hda_log!("audio-hda: log-panic cell filler {}", n);
+    }
+    if deferred_log::dropped_total() - before != 6 {
+        fail(&alloc::format!(
+            "reason=audio_hda_log_full_not_counted dropped={}",
+            deferred_log::dropped_total() - before
+        ));
+    }
     AUDIO_LOG_EXPECT_PANIC.store(1, Ordering::Release);
     panic!("audio-hda log panic cell");
 }
@@ -32639,16 +32652,24 @@ fn audio_log_panic_verdict(info: &PanicInfo) {
     let _ = write!(text, "{}", info.message());
     let message = text.as_str();
     #[cfg(feature = "neo-test-audio-hda-log-order")]
-    if message.contains("lock-order inversion: acquiring level 29 while holding level 30") {
+    // The panic came with the queue lock held (the cell holds it): the
+    // panic flush must have found it held and printed nothing from it,
+    // without waiting (relay 925).
+    if message.contains("lock-order inversion: acquiring level 29 while holding level 30")
+        && crate::drivers::audio::deferred_log::panic_saw_lock_held()
+    {
         pass(
-            "expected_panic=lock_order_inversion acquiring=AUDIO_DRIVER(29) holding=AUDIO_LOG(30)",
+            "expected_panic=lock_order_inversion acquiring=AUDIO_DRIVER(29) holding=AUDIO_LOG(30) panic_flush=lock_held_skipped",
         );
     }
     #[cfg(feature = "neo-test-audio-hda-log-panic")]
     if message == "audio-hda log panic cell"
         && crate::drivers::audio::deferred_log::panic_marker_printed()
+        && crate::drivers::audio::deferred_log::panic_dropped_printed() == 6
     {
-        pass("expected_panic=audio_hda_log_panic marker_printed_by_panic_flush=1");
+        pass(
+            "expected_panic=audio_hda_log_panic marker_printed_by_panic_flush=1 queue_full_dropped=6_printed",
+        );
     }
     serial_println!(
         "[ kernel ] audio-hda log cell: unexpected panic: {}",
