@@ -10106,6 +10106,9 @@ fn syscall_closure_scenarios() -> Result<Vec<syscall_closure::ScenarioBuild>, St
         fs::read_to_string(&manifest).map_err(|e| format!("read {}: {e}", manifest.display()))?;
     let defaults = parse_features(&text).remove("default").unwrap_or_default();
     let userland = workspace_root().join("userland");
+    // The std-linked programs: the std platform layer, read from the overlay.
+    let std_layer = syscall_closure::StdLayer::read(&workspace_root())?;
+    let std_bins = std_program_bins()?;
     let mut plans: std::collections::BTreeMap<Option<&str>, UserFeaturePlan> =
         std::collections::BTreeMap::new();
     let mut out = Vec::new();
@@ -10155,7 +10158,78 @@ fn syscall_closure_scenarios() -> Result<Vec<syscall_closure::ScenarioBuild>, St
                 ));
                 programs
             },
+            given: {
+                let mut given = Vec::new();
+                for bin in std_real_bins_for(scenario.name) {
+                    let (dir, file) = std_bins.get(*bin).ok_or_else(|| {
+                        format!(
+                            "scenario `{}` stages `{bin}`, which no std crate's [[bin]] names",
+                            scenario.name
+                        )
+                    })?;
+                    let mut calls = std_layer.base.clone();
+                    calls.extend(std_layer.os_calls(
+                        &workspace_root(),
+                        &workspace_root().join(dir),
+                        file,
+                    )?);
+                    given.push(((*bin).to_string(), calls));
+                }
+                given
+            },
         });
+    }
+    Ok(out)
+}
+
+/// The crates whose binaries link std through the overlay.
+const STD_PROGRAM_DIRS: &[&str] = &[
+    "userland/std-real-smoke",
+    SERVO_CLOSURE_DIR,
+    STYLO_SMOKE_DIR,
+    CXX_RUNTIME_DIR,
+    SWGL_DIR,
+    LAYOUT_SMOKE_DIR,
+    WEBRENDER_DIR,
+    BROWSER_APP_DIR,
+    MOZJS_DIR,
+    SCRIPT_PROBE_DIR,
+];
+
+/// Every std-linked binary: its name -> (crate directory, root file), from
+/// the crates' `[[bin]]` tables.
+fn std_program_bins() -> Result<std::collections::BTreeMap<String, (&'static str, String)>, String>
+{
+    let mut out = std::collections::BTreeMap::new();
+    for dir in STD_PROGRAM_DIRS {
+        let path = workspace_root().join(dir).join("Cargo.toml");
+        let text =
+            fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let value = |line: &str, key: &str| {
+            line.trim()
+                .strip_prefix(key)
+                .and_then(|r| r.trim_start().strip_prefix('='))
+                .map(|v| v.trim().trim_matches('"').to_string())
+        };
+        let mut blocks = text.split("[[bin]]");
+        blocks.next();
+        for block in blocks {
+            let block = block.split("\n[").next().unwrap_or(block);
+            let name = block.lines().find_map(|l| value(l, "name"));
+            let file = block.lines().find_map(|l| value(l, "path"));
+            let (Some(name), Some(file)) = (name, file) else {
+                return Err(format!(
+                    "{}: a [[bin]] without a name and a path",
+                    path.display()
+                ));
+            };
+            if out.insert(name.clone(), (*dir, file)).is_some() {
+                return Err(format!(
+                    "{}: `{name}` is a binary of two std crates",
+                    path.display()
+                ));
+            }
+        }
     }
     Ok(out)
 }

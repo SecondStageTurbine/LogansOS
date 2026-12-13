@@ -192,9 +192,7 @@ check green meanwhile, and it must go when the scenario is fixed (a stale entry 
   features `user_feature_plan` gives them) and the no_std programs `staged_programs` lists: `fetch-broker` and
   `fetch-content` for `fetch_broker`, and the fault probes for the `ring3_fault_*` scenarios. The desktop apps are
   modules of neo-worker, so they are covered there.
-- Not checked: the std-linked programs (`std-real-smoke`, `browser-app`, and the Servo, Stylo, SWGL, WebRender,
-  layout, script and mozjs smokes). They reach the kernel through the std overlay's platform layer, not libneo's
-  wrappers, and their trees are mostly third-party. Reading them is a separate piece of work.
+- The std-linked programs are read from the std overlay, not from their own source (next section).
 - `phase3_aarch64_virtio_barrier_lane` is skipped: it builds neither this kernel nor these programs.
 - `NEO_TEST_EXTRA_FEATURES` and the bare-metal extras are not modelled: the check is of the gate's builds.
 
@@ -202,3 +200,61 @@ check green meanwhile, and it must go when the scenario is fixed (a stale entry 
 and no other change, reports five findings: `SYS_HANDLE_INFO` and `SYS_SCHED_YIELD` in neo-init and neo-worker and
 `SYS_TRY_RECV` in neo-worker, each for `net_socket_lineage`, `net_socket_lineage_up` and `net_socket_lineage_off`.
 Those are the three syscalls of #235's hang. On the fix (`d124e2ce3`) it reports none.
+
+## The std-linked programs (2026-12-13)
+
+`std-real-smoke`, `browser-app` and the Servo, Stylo, SWGL, WebRender, layout, script, cxx and mozjs smokes link std
+through the overlay. `std_real_bins_for` says which binaries each of 23 scenarios stages.
+
+**The two checks that already exist, and what this one adds.**
+- The A4 gate (host; `neo-std-pal`'s `build.rs` and `ot61_c05_tests`) is lexical: the std overlay and the PAL name
+  only syscalls in `tools/ot61-pal-manifest.toml`, each constant equals the kernel's number, and there is one
+  trampoline per file.
+- The ELF backstop (run when a scenario builds a std binary, so in the QEMU jobs) disassembles the binary: every
+  `syscall` instruction sits in one of the two trampolines.
+- Both compare against the kernel source's whole table. Neither knows which arms a scenario's kernel compiles. A
+  syscall can be listed, correctly numbered, issued only from the trampoline, and still answer ENOSYS in the kernel
+  a scenario stages the program on. That is the only thing this check looks at.
+- They catch what this one cannot: a syscall site outside the layer (third-party asm, a build script), a wrong
+  number, an unlisted syscall. This check relies on them: it reads the overlay because they guarantee nothing else
+  in a std binary can issue a syscall.
+
+**How a std binary is read.** Every manifest syscall is issued from one file, `neoplutarch_rt.rs`. Its functions
+are split in two:
+- the base: functions std itself uses (threads, futex, clock, files, the allocator, random, the process id). Any
+  Rust code reaches these through ordinary std, so every std binary is taken to call all of them;
+- functions only `std::os::neoplutarch` uses (Atrium buffers, the channel calls, input focus). Only first-party code
+  names that module, so these are read per binary, by name, from its root file, its modules and the first-party
+  crates it depends on, with every `#[cfg]` taken as on.
+
+A test requires every manifest syscall to be in the base or behind an os function some binary names, so a syscall
+added to the manifest cannot go unread.
+
+**What it finds on main.** No binary names an Atrium, channel or input function on a kernel that lacks it. The base
+gives one group: `std_real_smoke`, `std_entropy` and `std_sealed` stage std binaries on kernels without
+`browser-runtime`, so the thread, futex, clock and yield calls are not compiled there (and the process id and
+handle info on the first two). These are the C0 scenarios: std without the thread runtime, by design. They are in
+the allow-list, per scenario.
+
+**Is each of those handled on purpose, or only tolerated?** Read from the overlay, per call:
+- `SYS_THREAD_SET_TLS` (the one that could have been a silent startup dependence): it is not called at startup.
+  `tls::current_tcb` uses a static block until FS is installed, and the only caller of
+  `tls::ensure_initial_installed` is `Thread::new` (a spawn). Its doc says what a failure means ("the process must
+  stay single-threaded"), and `Thread::new` returns the errno as an `io::Error`. So is the create itself, and
+  std-real-smoke asserts `thread::Builder::spawn` is `Unsupported`. The other thread calls follow a successful create.
+- `SYS_FUTEX_WAIT`/`WAKE`: issued by a contended lock or a park. A process that cannot spawn has one thread.
+- `SYS_CLOCK_GETTIME`: `Instant::now` panics with "no monotonic clock" when it fails: a deliberate loud failure.
+  The four binaries take no time.
+- `SYS_SCHED_YIELD`: `thread::yield_now` ignores the result.
+- `SYS_PROCESS_SELF`: `process::id` panics with "no pids on this platform" without it. `std_sealed`, whose binary
+  asks for its pid, has a kernel that compiles it.
+- `SYS_HANDLE_INFO`: `std::fs` asks it for a RootDirCap and refuses the open with `PermissionDenied` when there is
+  none; std-real-smoke asserts that.
+
+**A counted prefix in the allow-list.** The syscall field may be `SYS_THREAD_*#6`: the six syscalls that start
+`SYS_THREAD_`. The number is how many distinct syscalls the entry allowed when it was written. If it comes to match
+any other number (a syscall added to the family later), the check fails and prints the names, until someone has
+looked and written the new count. A prefix needs more than `SYS_` and stands for at least two.
+
+**Limit.** The base is everything std itself can issue, for every std binary. A std binary that only some scenarios
+give threads to cannot be told apart from one that needs them everywhere; the allow-list entry is per scenario.
