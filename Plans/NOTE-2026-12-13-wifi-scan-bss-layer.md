@@ -168,19 +168,28 @@ host (a test in `tools/wifi-scan-logic-tests`):
 - **The input** is a sequence of `(frame bytes, tuned channel)` pairs, fed to both sides in the same order.
 
 **The corpus** (all committed, all synthetic):
-1. Every hand-laid frame in `tools/wifi-scan-logic-tests/src/frames.rs` and the existing `rx_logic` fixtures
-   (`tools/net-rx-logic-tests`, `tools/ai-ops-tests`).
+1. Every hand-laid frame in `tools/wifi-scan-logic-tests/src/frames.rs` and the existing `rx_logic` beacon
+   fixture (`tools/ai-ops-tests`, `mt7601u_w1_rx_beacon_oracle`; `tools/net-rx-logic-tests` has no beacon
+   fixture).
 2. Sequences built from them for the cases the MT7601U lane met:
    - a mesh (one SSID, several BSSIDs on channels 1, 6 and 11, the loud steering node first);
    - an overlapping-channel sighting (tuned 3, DS 6);
    - a hidden network revealed by a probe response;
    - more than 64 networks;
-   - a targeted (parked-channel) scan.
-3. A deterministic mutation corpus: every element byte of every fixture set to every value, as step 1's sweep
-   does, so the malformed cases are covered exhaustively, not by sampling.
+   - a targeted (parked-channel) scan;
+   - a later sighting that moves the channel, a security mix, the `[3, 2, 6]` frame, an open network with the
+     target's name, and a hidden network against a zero-filled target.
+3. A deterministic mutation corpus: every byte of every fixture set to every value, alone and after a good
+   sighting of the target, plus every prefix of each fixture, so the malformed cases are covered exhaustively,
+   not by sampling.
 4. **Real air, local only.** A `neo-test` capture mode in the MT7601U driver may dump raw beacon bytes to the
    log sink on the bare-metal run, and the replay can run on them on the PL's machine. **Captures are never
-   committed:** a neighbour's SSID and BSSID are personal data. Only the replay's counts by class are reported.
+   committed:** a neighbour's SSID and BSSID are personal data. The rules:
+   - the dump mode's output goes under a `wifi-captures/` directory, which `.gitignore` ignores wherever it
+     sits; no capture is copied anywhere else in the tree;
+   - the real-air replay reports **class counts only**: no BSSID, SSID, frame bytes or example list (the
+     synthetic examples printed for the committed corpus don't apply to it);
+   - nothing from a capture goes into a RETURN, a PR, a commit message or a relay beyond those counts.
 
 **What counts as the same output.** For each sequence, compare three things:
 - the list of recorded BSSIDs and its order;
@@ -234,6 +243,36 @@ That is the counter the PM's ruling asks the driver to log. `bss total` counts t
 
 "Fewer BSSes, `malformed` > 0, same AP joined" is a pass. "Target not found, `malformed` > 0" points at a frame
 shape class D1 drops that the access point really sends. The local real-air replay names that shape.
+
+**What happens after "target not found, `malformed` > 0"** (decided now, so the run's outcome can't be argued
+afterwards):
+1. The acceptance milestone is **not met**. The merged code stays (it cleared the merge bar), and the ledger says
+   the milestone is open.
+2. The dropped frame is described **by its shape, not its contents**: which `ParseError` rejected it, the element
+   ID and declared length where the walk stopped, and the frame's length. That is logged as a class (for
+   example `Overrun at element 3, declared 2, 1 left`), with a count. Never its bytes, the network's name or its
+   BSSID (rule 4 above).
+3. A synthetic frame of that shape is added to the committed corpus, hand-laid, with the AP's identity invented.
+   The replay then shows the D1 it causes, like any other.
+4. **The strict rule doesn't change quietly.** Accepting that shape is a new design decision: a written
+   proposal to the PM, naming the shape, why real access points send it, and what accepting it costs (what else
+   the parser would then take). No tolerance is added to `parse_bss` in the same change as the evidence, and no
+   lenient mode is added under a flag.
+5. Until the PM rules, the driver keeps the strict behaviour.
+
+**The host half (built 2026-12-13, no gate needed).** In `tools/wifi-scan-logic-tests`:
+- `old_path.rs`: the frozen old path at `050fda2162ab` (the scan code last changed at `d4a7e8397`). The three
+  `rx_logic` functions are copied verbatim; `parse_rx`'s tagging, `record_bss` and the candidate filter are
+  restated as functions, each citing its lines. Its header says it is never edited to make a replay pass.
+- `replay.rs`: runs both paths, compares the recorded list, each BSS's SSID and channel, and the candidates in
+  order, and puts each difference into D1-D6. Anything else is listed as unclassified. It also checks the
+  `malformed` counter against the frames the new parser rejects.
+- `corpus.rs`: a frame builder (IEEE layouts, invented addresses) and the designed sequences, each with the class
+  counts it must produce.
+- `replay_tests.rs`: the designed sequences give exactly their classes; the mutation sweep and prefix cuts give no
+  unclassified difference, and the sweep must see both agreeing and differing cases; a tampered new output
+  (swapped candidate order, a moved single-sighting channel, a lost network, a wrong counter) is caught.
+- The kernel switch-over waits for the PM's word and a runner window.
 
 ## 5. Traps to carry into step 1's bank (from the MT7601U lane)
 
