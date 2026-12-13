@@ -26393,6 +26393,8 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "elf_reserved_range gap refused=true mapped=false frames_taken=false",
             "elf_reserved_range stack refused=true mapped=false frames_taken=false",
             "elf_reserved_range top_guard refused=true mapped=false frames_taken=false",
+            "elf_reserved_range lower_guard refused=true mapped=false frames_taken=false",
+            "elf_reserved_range overflow refused=kernel_half mapped=false frames_taken=false",
             "elf_reserved_range prefix refused=true mapped=false frames_taken=false",
             "elf_reserved_range boundary loaded=true",
             "elf_reserved_range kernel_half refused=true",

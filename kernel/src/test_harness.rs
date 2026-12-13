@@ -46075,6 +46075,8 @@ fn run_elf_reserved_range() -> ! {
 
     const STACK_PAGE: u64 = 0x0000_7fff_ffff_0000;
     const TOP_GUARD: u64 = 0x0000_7fff_ffff_f000;
+    // The unmapped page below the main stack (USER_STACK_TOP - 64 KiB - 4 KiB).
+    const LOWER_GUARD: u64 = 0x0000_7fff_fffe_e000;
     const IMAGE: u64 = 0x40_0000;
 
     // Loads `segments` into a fresh pmap: the result, whether each address
@@ -46132,6 +46134,7 @@ fn run_elf_reserved_range() -> ! {
         refused("gap", &[(USER_HEAP_LIMIT, 0x1000)], &[USER_HEAP_LIMIT]);
         refused("stack", &[(STACK_PAGE, 0x1000)], &[STACK_PAGE]);
         refused("top_guard", &[(TOP_GUARD, 0x1000)], &[TOP_GUARD]);
+        refused("lower_guard", &[(LOWER_GUARD, 0x1000)], &[LOWER_GUARD]);
         // Every segment is checked before any is mapped: the good first
         // segment is not left behind.
         refused(
@@ -46150,6 +46153,19 @@ fn run_elf_reserved_range() -> ! {
         }
         serial_println!("elf_reserved_range boundary loaded=true");
 
+        // Relay 1005: an end that overflows is the user-half refusal (checked
+        // before the reserved range), with nothing mapped.
+        let (result, mapped, frames_taken) = load(
+            &[(0x0000_4000_0000_0000 - 0x1000, u64::MAX - 0x1000)],
+            &[0x0000_3fff_ffff_f000],
+        );
+        if !matches!(result, Err(ElfError::SegmentInKernelHalf)) || mapped[0] || frames_taken {
+            fail("reason=overflowing_segment_not_refused_cleanly");
+        }
+        serial_println!(
+            "elf_reserved_range overflow refused=kernel_half mapped=false frames_taken=false"
+        );
+
         // Unchanged: the kernel half is still its own refusal.
         let (result, _, _) = load(&[(0x0000_8000_0000_0000, 0x1000)], &[]);
         if !matches!(result, Err(ElfError::SegmentInKernelHalf)) {
@@ -46158,7 +46174,7 @@ fn run_elf_reserved_range() -> ! {
         serial_println!("elf_reserved_range kernel_half refused=true");
 
         pass(
-            "elf_reserved_range=ok heap=refused straddle=refused heap_end=refused gap=refused stack=refused top_guard=refused prefix=unmapped boundary=loaded kernel_half=refused",
+            "elf_reserved_range=ok heap=refused straddle=refused heap_end=refused gap=refused stack=refused top_guard=refused lower_guard=refused prefix=unmapped boundary=loaded overflow=refused kernel_half=refused",
         );
     }
 }
