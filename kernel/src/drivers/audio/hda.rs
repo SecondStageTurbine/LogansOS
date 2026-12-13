@@ -199,47 +199,123 @@ static SERVICE_PASSES: AtomicU64 = AtomicU64::new(0);
 static REARMS: AtomicU64 = AtomicU64::new(0);
 
 /// Test kernels only: the handler reads INTCTL back right after its mask
-/// write. `ISR_MASKED_READS` counts reads of 0, `ISR_RACED_READS` reads that
-/// overlapped a re-enable from another CPU (see `INTCTL_ENABLES`), and
-/// `ISR_UNMASKED_READS` the rest: a nonzero read that no re-enable explains,
-/// which only a handler that failed to mask can produce. Plain atomics, no
-/// lock (the handler runs with IF=0 and takes none).
+/// write. `ISR_MASKED_READS` counts reads of 0, `ISR_UNMASKED_READS` reads
+/// of anything else. No enabling write can land between the mask and the
+/// read-back (the window protocol below), so a nonzero read means the mask
+/// did not take: there is no "raced" class to excuse it (Atlas, relay 903).
+/// Plain atomics, no lock.
 #[cfg(feature = "neo-test")]
 static ISR_MASKED_READS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "neo-test")]
-static ISR_RACED_READS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "neo-test")]
 static ISR_UNMASKED_READS: AtomicU64 = AtomicU64::new(0);
-/// Test kernels only: bumped once before and once after every write that
-/// enables INTCTL, so it is odd while such a write may be in flight. The
-/// handler samples it before its mask write and after its read-back: an odd
-/// or changed value means a re-enable may have landed in between.
+/// Test kernels only, the window protocol (CP-119). Every enabling INTCTL
+/// write is bracketed by `INTCTL_ENABLES` (odd while one is in flight) and,
+/// before writing, waits for `ISR_WINDOW` to clear. The handler sets
+/// `ISR_WINDOW` before its mask write and clears it after its read-back; if
+/// it then finds an enabling write in flight (odd), it clears the window,
+/// waits for that write to land, and starts again, so it never waits while
+/// holding the window and the writer never waits on a handler that waits on
+/// it. Both sides are SeqCst, so at least one of them sees the other
+/// (store-then-load on each side): either the writer sees the window and
+/// waits, or the handler sees the write in flight and lets it land first.
 #[cfg(feature = "neo-test")]
 static INTCTL_ENABLES: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test")]
+static ISR_WINDOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Test kernels only: handler entries that found an enabling write in
+/// flight and let it land first (evidence, not a failure).
+#[cfg(feature = "neo-test")]
+static ISR_WINDOW_RETRIES: AtomicU64 = AtomicU64::new(0);
+/// Test kernels only: a wait in the window protocol that ran out its bound
+/// (either side). Any of these fails the check: the read-back next to it
+/// can't be trusted.
+#[cfg(feature = "neo-test")]
+static WINDOW_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// Test kernels only: the spin bound for either side's wait. The other side's
+/// part is a few register accesses with interrupts off.
+#[cfg(feature = "neo-test")]
+const WINDOW_WAIT_SPINS: u32 = 10_000_000;
 
-/// Write an enabling INTCTL value. In a test kernel the write is bracketed
-/// by `INTCTL_ENABLES` (above); otherwise it expands to the bare write, so a
+/// Write an enabling INTCTL value. In a test kernel the write follows the
+/// window protocol (above); otherwise it expands to the bare write, so a
 /// non-test kernel's code is unchanged. A macro, not a function: even an
 /// always-inlined call changes unoptimised code.
 macro_rules! intctl_enable {
     ($regs:expr, $value:expr) => {{
         #[cfg(feature = "neo-test")]
-        INTCTL_ENABLES.fetch_add(1, Ordering::SeqCst);
+        {
+            INTCTL_ENABLES.fetch_add(1, Ordering::SeqCst);
+            let mut spins = 0u32;
+            while ISR_WINDOW.load(Ordering::SeqCst) {
+                spins += 1;
+                if spins >= WINDOW_WAIT_SPINS {
+                    WINDOW_WAIT_TIMEOUTS.fetch_add(1, Ordering::SeqCst);
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
         $regs.w32(reg::INTCTL, $value);
         #[cfg(feature = "neo-test")]
         INTCTL_ENABLES.fetch_add(1, Ordering::SeqCst);
     }};
 }
 
-/// Test kernels only: the handler's INTCTL read-backs, as
-/// (masked, raced, unmasked).
+/// Test kernels only: the handler's INTCTL read-backs and the window
+/// protocol's evidence: (masked, unmasked, retries, timeouts).
 #[cfg(feature = "neo-test")]
-pub fn isr_mask_readbacks() -> (u64, u64, u64) {
+pub fn isr_mask_readbacks() -> (u64, u64, u64, u64) {
     (
         ISR_MASKED_READS.load(Ordering::SeqCst),
-        ISR_RACED_READS.load(Ordering::SeqCst),
         ISR_UNMASKED_READS.load(Ordering::SeqCst),
+        ISR_WINDOW_RETRIES.load(Ordering::SeqCst),
+        WINDOW_WAIT_TIMEOUTS.load(Ordering::SeqCst),
     )
+}
+
+/// Test kernels only: the handler opens its window before its mask write
+/// (CP-119). An enabling write already in flight lands first; the handler
+/// never waits with the window open. Both waits are bounded; running one
+/// out is counted (and fails the check) and the window is opened anyway.
+#[cfg(feature = "neo-test")]
+fn isr_window_open() {
+    loop {
+        ISR_WINDOW.store(true, Ordering::SeqCst);
+        if INTCTL_ENABLES.load(Ordering::SeqCst).is_multiple_of(2) {
+            return;
+        }
+        ISR_WINDOW.store(false, Ordering::SeqCst);
+        ISR_WINDOW_RETRIES.fetch_add(1, Ordering::SeqCst);
+        let mut spins = 0u32;
+        while !INTCTL_ENABLES.load(Ordering::SeqCst).is_multiple_of(2) {
+            spins += 1;
+            if spins >= WINDOW_WAIT_SPINS {
+                WINDOW_WAIT_TIMEOUTS.fetch_add(1, Ordering::SeqCst);
+                ISR_WINDOW.store(true, Ordering::SeqCst);
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Test kernels only: the handler's read-back, taken inside the window, then
+/// the window closed.
+#[cfg(feature = "neo-test")]
+fn isr_window_close(read: u32) {
+    ISR_WINDOW.store(false, Ordering::SeqCst);
+    let counter = if read == 0 {
+        &ISR_MASKED_READS
+    } else {
+        &ISR_UNMASKED_READS
+    };
+    counter.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Test kernels only: read-backs of 0 so far (a verb's snapshot).
+#[cfg(feature = "neo-test")]
+pub fn isr_masked_reads() -> u64 {
+    ISR_MASKED_READS.load(Ordering::SeqCst)
 }
 
 /// Why DMA was last refused.
@@ -1295,8 +1371,9 @@ pub fn handle_interrupt() {
         base: VirtAddr::new(base),
     };
     let intsts = regs.r32(reg::INTSTS);
+    // Test kernels: open the window (CP-119).
     #[cfg(feature = "neo-test")]
-    let enables_before = INTCTL_ENABLES.load(Ordering::SeqCst);
+    isr_window_open();
     // Mask first: nothing more arrives until the service re-enables. (The
     // control kernel `neo-test-audio-hda-isr-unmasked` leaves this out, so
     // the read-back below must catch it.)
@@ -1306,18 +1383,7 @@ pub fn handle_interrupt() {
         MASKS.fetch_add(1, Ordering::Relaxed);
     }
     #[cfg(feature = "neo-test")]
-    {
-        let read = regs.r32(reg::INTCTL);
-        let enables_after = INTCTL_ENABLES.load(Ordering::SeqCst);
-        let counter = if read == 0 {
-            &ISR_MASKED_READS
-        } else if enables_before % 2 == 1 || enables_after != enables_before {
-            &ISR_RACED_READS
-        } else {
-            &ISR_UNMASKED_READS
-        };
-        counter.fetch_add(1, Ordering::SeqCst);
-    }
+    isr_window_close(regs.r32(reg::INTCTL));
 
     let plan = logic::isr_plan(intsts, STREAMS.load(Ordering::Acquire));
     let mut streams = plan.streams;

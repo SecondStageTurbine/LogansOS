@@ -1116,6 +1116,47 @@ fn interrupt_handler_takes_no_lock_and_does_no_slow_work() {
 }
 
 #[test]
+fn the_window_protocol_is_test_only_and_its_waits_are_bounded() {
+    // CP-119: the handler's window helpers and the enabling writes' wait
+    // exist only in test kernels, and every wait in them is bounded.
+    for item in [
+        "fn isr_window_open() {",
+        "fn isr_window_close(read: u32) {",
+        "static ISR_WINDOW:",
+        "static INTCTL_ENABLES:",
+    ] {
+        let at = HDA_RS.find(item).unwrap_or_else(|| panic!("{item}"));
+        let before = &HDA_RS[..at];
+        let attr = before.rfind("#[cfg(").unwrap();
+        assert!(
+            before[attr..].starts_with("#[cfg(feature = \"neo-test\")]"),
+            "{item} is not test-only"
+        );
+    }
+    let open = fn_body("fn isr_window_open() {");
+    assert_eq!(open.matches("while ").count(), 1);
+    assert!(open.contains("if spins >= WINDOW_WAIT_SPINS {"));
+    // The outer loop only repeats after the inner wait saw the write land.
+    assert_eq!(open.matches("loop {").count(), 1);
+    let close = fn_body("fn isr_window_close(read: u32) {");
+    assert!(!close.contains("while ") && !close.contains("loop"));
+    // The handler calls them, test kernels only, around the mask.
+    let body = fn_body("pub fn handle_interrupt() {");
+    let open_at = body.find("isr_window_open();").unwrap();
+    let mask = body.find("regs.w32(reg::INTCTL, 0)").unwrap();
+    let close_at = body
+        .find("isr_window_close(regs.r32(reg::INTCTL));")
+        .unwrap();
+    assert!(open_at < mask && mask < close_at);
+    // The enabling writes' wait.
+    let mac = &HDA_RS[HDA_RS.find("macro_rules! intctl_enable {").unwrap()..];
+    let mac = &mac[..mac.find("\n}\n").unwrap()];
+    assert_eq!(mac.matches("while ").count(), 1);
+    assert!(mac.contains("if spins >= WINDOW_WAIT_SPINS {"));
+    assert_eq!(mac.matches("#[cfg(feature = \"neo-test\")]").count(), 2);
+}
+
+#[test]
 fn bus_mastering_is_set_in_one_place_behind_the_proof() {
     // I-14(c): exactly one call sets Bus Master Enable, inside
     // `grant_bus_master`, which cannot be called without an `Admitted`.

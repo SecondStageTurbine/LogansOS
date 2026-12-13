@@ -32425,74 +32425,75 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
 
     // The handler masks the controller on entry. The verdict is the
     // handler's own read-back of INTCTL right after its mask write
-    // (`hda::isr_mask_readbacks`): every read must be 0, except one that
-    // overlapped a re-enable from another CPU, and at least one must be 0.
-    // That doesn't depend on when this thread looks. The loop below is the
-    // old outside view (read INTCTL right after a verb's interrupt): it
-    // raced the service's re-arm (one miss in about 155 runs), so it now
-    // only prints what it saw.
-    let mut saw_masked = false;
-    let mut verbs = 0u32;
-    // Evidence for a failing run: tries where the IRQ count rose during the
-    // verb, and what INTCTL read then (0 = masked; anything else = already
-    // re-enabled by the service, or the IRQ hadn't landed yet).
-    let mut irq_rose = 0u32;
-    let mut reads = alloc::vec::Vec::new();
-    for _ in 0..50 {
+    // (`hda::isr_mask_readbacks`). The window protocol (CP-119) keeps every
+    // enabling write out of the span between the mask and the read-back, so
+    // a nonzero read means the mask did not take: every read must be 0, and
+    // no wait in the protocol may have run out.
+    //
+    // Each verb is tied to its own interrupt (Atlas, relay 903 item 6): with
+    // the controller armed, the verb's response interrupts, and the
+    // handler's read-back count must rise before the next verb. The old
+    // outside view (INTCTL read by this thread after the verb) raced the
+    // service's re-arm and is gone.
+    const VERBS: u32 = 4;
+    let control = cfg!(feature = "neo-test-audio-hda-isr-unmasked");
+    let mut per_verb = alloc::vec::Vec::new();
+    for verb in 0..VERBS {
         let armed = audio_hda_wait(|| {
             hda::report().is_some_and(|r| r.intctl_now == r.intctl_enabled && r.intctl_now != 0)
         });
         if !armed {
             fail("reason=audio_hda_never_rearmed");
         }
-        let irqs = hda::irqs();
+        let (m0, u0, _, _) = hda::isr_mask_readbacks();
         match hda::debug_read_vendor(0) {
-            Ok(v) if v == AUDIO_HDA_QEMU_CODEC => verbs += 1,
+            Ok(v) if v == AUDIO_HDA_QEMU_CODEC => {}
             Ok(v) => fail_with_hex("reason=audio_hda_vendor_reread got", v as u64),
             Err(stage) => fail(&format!("reason=audio_hda_verb stage={}", stage.label())),
         }
-        let now = hda::report().map(|r| r.intctl_now).unwrap_or(u32::MAX);
-        let rose = hda::irqs() > irqs;
-        irq_rose += u32::from(rose);
-        reads.push((rose, now));
-        if rose && now == 0 {
-            saw_masked = true;
-            break;
+        // The response's interrupt may land just after the verb returns;
+        // wait for the handler to read back (bounded: a missing interrupt
+        // fails, never passes).
+        let read_back = audio_hda_wait(|| {
+            let (m, u, _, _) = hda::isr_mask_readbacks();
+            m + u > m0 + u0
+        });
+        let (m1, u1, _, _) = hda::isr_mask_readbacks();
+        per_verb.push((m1 - m0, u1 - u0));
+        if !read_back {
+            fail(&format!(
+                "reason=audio_hda_verb_without_interrupt verb={} per_verb={:?}",
+                verb, per_verb
+            ));
+        }
+        let this_verb_ok = if control { u1 > u0 } else { m1 > m0 };
+        if !this_verb_ok {
+            fail(&format!(
+                "reason=audio_hda_verb_interrupt_not_masked verb={} per_verb={:?}",
+                verb, per_verb
+            ));
         }
     }
-    if saw_masked {
-        serial_println!(
-            "[ kernel ] audio-hda masked-read: seen after {} verb(s), irq_rose={}",
-            verbs,
-            irq_rose
-        );
-    } else {
-        serial_println!(
-            "[ kernel ] audio-hda masked-read evidence: not seen; verbs={} irq_rose={} rearms={} reads={:x?}",
-            verbs,
-            irq_rose,
-            hda::rearms(),
-            reads
-        );
-    }
-    let (masked, raced, unmasked) = hda::isr_mask_readbacks();
-    serial_println!(
-        "[ kernel ] audio-hda isr read-back: masked={} raced={} unmasked={} irqs={}",
-        masked,
-        raced,
-        unmasked,
-        hda::irqs()
-    );
+    let (masked, unmasked, retries, timeouts) = hda::isr_mask_readbacks();
     let readback = format!(
-        "masked={} raced={} unmasked={} irqs={}",
+        "masked={} unmasked={} window_retries={} window_timeouts={} irqs={} per_verb(masked,unmasked)={:?}",
         masked,
-        raced,
         unmasked,
-        hda::irqs()
+        retries,
+        timeouts,
+        hda::irqs(),
+        per_verb
     );
-    if cfg!(feature = "neo-test-audio-hda-isr-unmasked") {
+    serial_println!("[ kernel ] audio-hda isr read-back: {}", readback);
+    if timeouts != 0 {
+        fail(&format!(
+            "reason=audio_hda_window_wait_timeout {}",
+            readback
+        ));
+    }
+    if control {
         // Control: a handler that skips the mask must be caught by its own
-        // read-back, and nothing else here may be what failed.
+        // read-back, on every verb, and nothing else here may be what failed.
         if unmasked == 0 || masked != 0 {
             fail(&format!(
                 "reason=audio_hda_isr_unmasked_control_not_caught {}",
@@ -32503,14 +32504,22 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
             "[ kernel ] audio-hda isr-unmasked control: caught ({})",
             readback
         );
-    } else if unmasked != 0 || masked == 0 {
+    } else if unmasked != 0 || masked < u64::from(VERBS) {
         fail(&format!(
             "reason=audio_hda_irq_never_masked_intctl {}",
             readback
         ));
     }
-    if hda::rearms() == 0 || hda::pending() > 32 {
-        fail("reason=audio_hda_service_never_rearmed");
+    // The mask/re-arm cycle: the handler masks, the service re-enables. The
+    // control's handler never masks, so there is nothing to re-arm from and
+    // its re-arm and pending counts are timing (rearms 0 or 1, pending 0 or
+    // 32 in three runs): the control checks the catch above, not this cycle.
+    if !control && (hda::rearms() == 0 || hda::pending() > 32) {
+        fail(&format!(
+            "reason=audio_hda_service_never_rearmed rearms={} pending={}",
+            hda::rearms(),
+            hda::pending()
+        ));
     }
     if hda::recoveries() != 0 {
         fail("reason=audio_hda_unexpected_ring_recovery");
@@ -32548,7 +32557,7 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
         report.admitted.mode,
         report.admitted.source_id,
         AUDIO_HDA_QEMU_CODEC,
-        verbs,
+        VERBS,
         irqs,
         hda::masks(),
         hda::rearms()

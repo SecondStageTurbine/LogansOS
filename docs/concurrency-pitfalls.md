@@ -4989,3 +4989,52 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   waits out, without taking a lock the revoke's context can't safely spin on.
 - **Source.** Ours (design §3.3 asked for the linearization; the shape is the classic TOCTOU between capability check
   and use).
+
+### CP-119 — A counter shared by an interrupt handler and thread context that brackets an MMIO write
+
+- **Shape.** A thread-context writer brackets a device-register write with a shared counter: odd while the write is
+  in flight, as a seqlock does. An interrupt handler on another CPU samples the counter around its own access to the
+  same register and, when it sees the bracket overlap, treats what it read as unreliable. That only detects the
+  overlap. When the reader uses "overlapped" to excuse an unexpected value, an overlap can also hide a real fault
+  that produced the same value. A seqlock's reader retries; a handler that only classifies can't.
+- **Where it bit.** OT-126, the deterministic codec-identity check (relay 903, Atlas, 2026-12-13).
+  - The test kernel's HD Audio handler reads INTCTL back right after its mask write. Every enabling write (the
+    service's re-arm, stream start, init) was bracketed by `INTCTL_ENABLES`.
+  - A nonzero read that overlapped a bracket was filed as "raced" and excused. The verdict needed only one read of 0.
+  - A handler that failed to mask on one interrupt, with that interrupt's read overlapping a re-arm, passed:
+    masked=1 (an earlier interrupt), raced=1, unmasked=0.
+  - The overlap is real for a correct handler too. The handler counts itself (`IRQS`) on entry, before its mask, so
+    the service can see that count and re-arm on another CPU between this handler's mask and its read-back.
+- **Guard (HD Audio, test kernels only): exclude the overlap instead of classifying it.**
+  - The writer increments the counter (odd), then waits while the handler's `ISR_WINDOW` flag is set, then writes,
+    then increments again.
+  - The handler sets `ISR_WINDOW`, then loads the counter. If the counter is odd, it clears the window, waits for the
+    write to land, and starts again; it never waits with the window open.
+  - All of it is SeqCst: each side stores, then loads the other's variable, so at least one sees the other (Dekker).
+    Either the writer waits out the handler's window, or the handler lets the write land before its mask. No enabling
+    write can land between the mask and the read-back, so a nonzero read-back means the mask did not take.
+  - Both waits are bounded. A timeout is counted and fails the check: it can't pass one.
+  - In a non-test kernel the bracket expands to the bare write (a macro, so even unoptimised code is unchanged), and
+    the handler is the product handler.
+- **Discriminator.**
+  - `tools/audio-hda-logic-tests/src/window_model.rs` walks every interleaving of one handler and one enabling write:
+    - the old classification excuses a handler that never masked;
+    - with the window, a masking handler always reads 0 and a non-masking one always reads nonzero;
+    - removing either half of the protocol breaks it.
+  - In QEMU:
+    - `audio_hda_codec_identity` requires every read-back to be 0, no window timeout, and each verb's own interrupt
+      read back as masked;
+    - `audio_hda_isr_unmasked` (a handler that skips its mask) must be caught on every verb.
+- **How to find others.** A handler that reads a counter (or a generation, or a sequence number) that thread context
+  bumps around a register access, and then decides what its own read means: `rg -n "fetch_add" kernel/src/drivers`
+  next to a register write under a lock, with a load of the same atomic in an interrupt path. Ask: can the value the
+  handler excuses also come from the fault being tested? If so, exclude the overlap (a handshake or a retry), don't
+  classify it.
+- **The general rule.** Overlap detection tells you a read can't be trusted; it never tells you the read is fine. To
+  turn a read into a verdict, keep the writer out of the window, or retry until no write overlapped.
+- **Also found (product, not changed here).** The service can re-arm before a handler's mask lands: it re-arms on the
+  count the handler bumped at entry. The mask then lands after the re-arm, and the controller stays masked with that
+  interrupt already accounted for, so the next pass sees no new interrupt and doesn't re-arm. The driver keeps working
+  by polling every tick, but without interrupts until something else re-arms it. Reported for its own change.
+- **Source.** Ours. The handshake is Dekker's two-flag mutual exclusion, read for the principle; Linux's seqlock
+  readers retry rather than classify (`include/linux/seqlock.h`, principle only).
