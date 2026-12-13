@@ -10,6 +10,8 @@ default = []
 phase9-quantized-matmul = []
 # Kill-switch of the path-`mod`'d kernel `soft_f32.rs`: integer add/sub/mul only.
 soft-f32-only = []
+# Path-`mod`'d `dma_arena_logic.rs` gates `pick_low_block` on the kernel feature.
+usb-ehci = []
 phase9-avx2-matmul = ["phase9-quantized-matmul"]
 phase9-vnni-matmul = ["phase9-avx2-matmul"]
 phase9-real-quant = []
