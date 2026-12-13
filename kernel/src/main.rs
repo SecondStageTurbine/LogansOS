@@ -99,11 +99,11 @@ mod install_ui_logic;
 mod installer;
 #[cfg(feature = "installer")]
 mod installer_ui;
-#[cfg(any(feature = "installer", feature = "usb-persistence"))]
+#[cfg(any(feature = "installer", feature = "usb-persistence", feature = "vtd"))]
 mod limine_file_logic;
 // The boot medium: the kernel file, its disk's GPT GUID and (OT-100 R3) the
 // entry's command line. Shared by the installer and the persistence mount.
-#[cfg(any(feature = "installer", feature = "usb-persistence"))]
+#[cfg(any(feature = "installer", feature = "usb-persistence", feature = "vtd"))]
 #[allow(dead_code)] // each feature uses part of it
 mod boot_medium;
 // OT-100 R3: the persistence area's pure decisions (host-tested).
@@ -189,7 +189,7 @@ static EXECUTABLE_ADDRESS_REQUEST: ExecutableAddressRequest = ExecutableAddressR
 // (THINK §4.3 item 3, §2a). OT-100 R3 identifies the boot stick by that GUID.
 // Gated by `installer` / `usb-persistence`, so the request vanishes without
 // them.
-#[cfg(any(feature = "installer", feature = "usb-persistence"))]
+#[cfg(any(feature = "installer", feature = "usb-persistence", feature = "vtd"))]
 #[used]
 #[unsafe(link_section = ".requests")]
 static EXECUTABLE_FILE_REQUEST: limine::request::ExecutableFileRequest =
@@ -772,6 +772,12 @@ extern "C" fn _kernel_start() -> ! {
     // isolate devices from memory (an IOMMU we drive / none at all / one we
     // don't drive), and print the no-IOMMU notice once. Before any DMA-capable
     // driver starts. Gated by `dma-isolation` (the kill-switch).
+    // OT-132 gate seam: firmware left translation on (vtd_unreadable_active_storage).
+    #[cfg(any(
+        feature = "neo-test-vtd-unreadable-active-storage",
+        feature = "neo-test-vtd-off-firmware-te"
+    ))]
+    test_harness::ot132_seam_firmware_translation();
     #[cfg(feature = "dma-isolation")]
     drivers::dma_isolation::init(
         RSDP_REQUEST
@@ -803,6 +809,40 @@ extern "C" fn _kernel_start() -> ! {
             .unwrap_or(0),
     );
 
+    // OT-132 §2: VT-d comes up before any DMA driver starts. First every USB
+    // host controller is handed off from firmware, halted and stripped of bus
+    // mastering, so none needs firmware's DMA; then `iommu::init` puts every
+    // function in the identity domain and turns translation on, and the
+    // isolation state records what it did. Each connectivity driver fences
+    // itself at bind. Gated by `vtd` (off: today's order, none of this).
+    #[cfg(all(feature = "vtd", feature = "usb-host"))]
+    drivers::usb::quiesce::quiesce_all();
+    // Design §4.1 (relay 760 F6): EHCI and its companions are never driven
+    // on a boot where VT-d is being enabled; bus mastering off before VT-d's
+    // first write, whether or not the EHCI driver is built.
+    #[cfg(feature = "vtd")]
+    drivers::iommu::withhold_ehci();
+    #[cfg(feature = "vtd")]
+    {
+        drivers::iommu::set_usable_memory(
+            memmap
+                .iter()
+                .filter(|e| e.type_ == limine::memmap::MEMMAP_USABLE)
+                .map(|e| (e.base, e.base + e.length))
+                .collect(),
+        );
+        // Gate seam (vtd_fb_unknown): no framebuffer response.
+        let fb_response = FRAMEBUFFER_REQUEST.response();
+        #[cfg(feature = "neo-test-vtd-fb-unknown")]
+        let fb_response = fb_response.filter(|_| false);
+        if let Some(fb) = fb_response.and_then(|r| r.framebuffers().iter().next()) {
+            let start = (fb.address() as u64).wrapping_sub(hhdm_offset);
+            drivers::iommu::set_framebuffer(start, start + fb.pitch * fb.height);
+        }
+        drivers::iommu::init();
+        drivers::iommu::withheld_after_init();
+    }
+
     // Real AHCI/NVMe controllers can raise MSI/MSI-X as soon as the block
     // probe enables them. Initialize the BSP local APIC before block probing
     // so early storage interrupts can issue EOI without waiting for AP startup.
@@ -812,6 +852,9 @@ extern "C" fn _kernel_start() -> ! {
     // kernel page-table mutation, the frame allocator from mm::init, and a
     // BSP local APIC ready for any real-device MSI/MSI-X acknowledgement.
     // Keeping AP startup later still avoids cross-CPU scheduler ordering here.
+    // OT-132 §6: a VT-d image that won't run DMA says why, and holds it.
+    #[cfg(all(feature = "vtd", feature = "dma-isolation"))]
+    drivers::dma_isolation::hold_if_refusing();
     drivers::block::init();
     // The MT7601U bare-metal evidence sink must be durable before either
     // network stack or USB initialization can touch the dongle. This is a
@@ -858,14 +901,6 @@ extern "C" fn _kernel_start() -> ! {
             .unwrap_or(0),
     );
 
-    // Phase 7.5 BUILD-V (ISC-3): bring up VT-d after the device probes.
-    // Identity-domains every enumerated device (GPA==HPA — no regression) and
-    // enables translation; connectivity devices are narrowed to fence domains
-    // on demand (the arena lane / the (c2) proof). Gated by `vtd`; fails safe
-    // (DMA stays physical) if the platform doesn't expose VT-d.
-    #[cfg(feature = "vtd")]
-    drivers::iommu::init();
-
     // The RTL8125 (rung 1): after VT-d, so its DMA-containment decision sees
     // whether the device can be fenced; with no supported IOMMU it binds,
     // reports MAC and link, and leaves bus mastering off unless the separate
@@ -900,6 +935,14 @@ extern "C" fn _kernel_start() -> ! {
     ))]
     drivers::graphics_arena::arm_boot_containment();
 
+    // OT-132 §7: every function's domain and bus mastering, once the
+    // DMA drivers have bound.
+    #[cfg(feature = "vtd")]
+    drivers::iommu::census();
+    // OT-132 §8.2: the run image holds 30 s polling for faults.
+    #[cfg(all(feature = "vtd", feature = "boot-evidence-holds"))]
+    drivers::iommu::fault_hold();
+
     #[cfg(feature = "neo-test")]
     {
         initialize_framebuffer(false);
@@ -919,6 +962,10 @@ extern "C" fn _kernel_start() -> ! {
     // Phase 2 BUILD-3: start APs after memory is online but before the BSP
     // scheduler exists. APs construct their own per-CPU schedulers and idle in
     // local reaper loops; no work is routed to them yet.
+    // OT-132 §10: every VT-d context-entry writer runs on the BSP before
+    // this point; a re-point after it is refused.
+    #[cfg(feature = "vtd")]
+    drivers::iommu::note_aps_starting();
     arch::x86_64::smp::bring_up_aps();
 
     // Phase 1.2: bring up the cooperative scheduler and run the ping/pong

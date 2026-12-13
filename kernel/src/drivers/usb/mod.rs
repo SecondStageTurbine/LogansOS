@@ -66,9 +66,15 @@ pub mod msc_logic;
 pub mod mt7601u;
 #[cfg(feature = "mt7601u")]
 pub mod operation_budget_logic;
+/// OT-132: quiesce every USB host controller before VT-d turns on.
+#[cfg(feature = "vtd")]
+pub mod quiesce;
+#[cfg(feature = "vtd")]
+pub mod quiesce_logic;
 pub mod usb_parse;
 pub mod xhci;
-#[cfg(feature = "xhci-silicon")]
+#[cfg(any(feature = "xhci-silicon", feature = "vtd"))]
+#[cfg_attr(not(feature = "xhci-silicon"), allow(dead_code))]
 pub mod xhci_silicon_logic;
 
 pub use usb_parse::{UsbConfiguration, UsbEndpoint};

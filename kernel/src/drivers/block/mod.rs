@@ -792,6 +792,21 @@ static REGISTRY: Lazy<SwitchMutex<Registry>> = Lazy::new(|| {
 
 pub fn init() {
     serial_println!("[ kernel ] block: init (generic block-device substrate)");
+    // OT-132 §6, from the table: storage (and virtio-blk) on this state.
+    #[cfg(all(feature = "vtd", feature = "dma-isolation"))]
+    {
+        use crate::drivers::vtd_policy_logic::{Action, Class, action};
+        let state = crate::drivers::dma_isolation::state();
+        let a = action(state, Class::Storage);
+        if a == Action::Refuse {
+            serial_println!(
+                "[ kernel ] block: {} (isolation={})",
+                a.line(),
+                state.name()
+            );
+            return;
+        }
+    }
     let summary = crate::drivers::pci::scan_storage_devices();
     serial_println!(
         "[ kernel ] block: pci scan complete functions={} virtio_blk={} ahci={} ahci_ok={} nvme={} nvme_ok={} attached_devices={}",

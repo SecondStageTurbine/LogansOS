@@ -144,10 +144,12 @@ Before programming anything, for each unit (Linux and FreeBSD do the same; §11)
 
 For every function with class `0x0C`, subclass `0x03` and a **programming interface we quiesce**,
 bound later or not:
-- `0x30` xHCI and `0x20` EHCI: quiesced (the table below);
+- `0x30` xHCI: quiesced (the table below);
+- `0x20` EHCI, and `0x00` UHCI / `0x10` OHCI: **withheld**: taken from firmware in config space,
+  bus mastering off, not driven (below, "EHCI on a VT-d boot");
 - `0x40` USB4 host router: **skipped**, with a line (`quiesce: skip 0x40 usb4 <bdf>`). It isn't an
   xHCI operational-register interface, and §7 keeps it identity until its own design;
-- `0x00` UHCI, `0x10` OHCI, `0x80`, `0xFE`, anything else: skipped with a line. None is present on a
+- `0x80`, `0xFE`, anything else: skipped with a line. None is present on a
   target.
 
 | Step | Action | Pass condition, read back | On failure |
@@ -158,8 +160,162 @@ bound later or not:
 | Q4 | halt: clear `USBCMD.RS` and interrupt enables | `USBSTS.HCH = 1` within the spec's 16 ms (we wait 50 ms) | `quiesce: halt` |
 | Q5 | clear bus mastering, MSI enable and MSI-X enable; INTx off (COMMAND dword with a zero STATUS half, the R14 helper) | COMMAND `BME = 0`, MSI/MSI-X enable = 0 | `quiesce: bme` |
 
-EHCI follows the same shape with its own registers (USBLEGSUP in config space, `USBCMD.RS`,
-`USBSTS.HCHalted`).
+**EHCI on a VT-d boot (relay 760 F6, PM-proposed 2026-12-07; firmware ownership, relay 788 F6).**
+On a boot where VT-d is attempted (the machine-wide state is `Remapping` before `iommu::init`), EHCI
+and its UHCI/OHCI companions are **withheld**. Nothing touches their operational registers; all the
+work is in PCI configuration space.
+
+1. **Take it from firmware, before VT-d's first write** (`iommu::withhold_ehci`, the pure logic in
+   `usb_firmware_logic`, host KATs in `tools/dma-isolation-logic-tests`):
+   - **EHCI:** EECP comes from HCCPARAMS. That is one read of a read-only capability register
+     through BAR0, and only when the function already decodes memory; nothing is enabled to get it.
+     Then, on the USB Legacy Support capability:
+     - set the HC OS Owned Semaphore with a **one-byte write** to USBLEGSUP + 3
+       (`pci::config_write8`, Seat K's helper from #209), so the BIOS
+       semaphore in byte 2 is never written back;
+     - wait a bounded time for firmware to clear the HC BIOS Owned Semaphore: at least 1 s. The
+       timer isn't calibrated this early, so the bound is TSC cycles sized for a 10 GHz TSC, and on a
+       slower TSC it runs longer (about 4 s at 2.5 GHz; relay 843);
+     - write USBLEGCTLSTS to clear the SMI enables (15:0) and the change bits (31:29, write 1 to
+       clear), and read the enables back.
+
+     A timeout is reported (`firmware=KEPT`), never forced: forcing the BIOS bit off doesn't stop
+     firmware that kept it. A malformed capability chain, a legacy capability past 0xf8 (its eight
+     bytes must fit in config space, #209's extent rule), or an EECP that can't be read writes
+     nothing (`firmware=UNKNOWN`).
+   - **UHCI:** write LEGSUP (config 0xC0) to clear every enable: the port 60h/64h traps, USB SMI,
+     A20 pass-through, SMI at end of pass-through and PIRQ. Its status bits are cleared in the same
+     write. Read the enables back. UHCI has no ownership semaphore.
+   - **OHCI:** its ownership change (HcControl.IR, HcCommandStatus.OCR) and its legacy emulation
+     registers are all in MMIO, so config space alone can't take it. The boot says so
+     (`firmware=KEPT (OHCI's handoff is not in config space)`).
+2. **Clear bus mastering, then read it back** (a COMMAND dword with a zero STATUS half).
+3. **Block it in the first table VT-d enables.** `build_identity` places every withheld function in
+   the blocked domain (`DID_BLOCKED`, an empty second-level table) instead of identity, so the
+   block holds the moment translation comes on. There is no later re-point and no window after TE.
+   The block can't come earlier than our TE. Where firmware left translation on, §3.2 turns it off
+   before our tables exist: re-pointing a live root table would need firmware's tables copied
+   first, which this design doesn't do. That gap is covered only by steps 1 and 2.
+4. **Sample COMMAND a second time after `iommu::init`** (`iommu::withheld_after_init`), and again at
+   the census. One line per function:
+
+   `usb: <bdf> <kind> withheld (VT-d attempted at boot; isolation=<state>): <take> bme_early=<0|1> bme_now=<0|1> domain=<read back>[ (no unit covers it)][ vtd-unconfirmed] -> <verdict>`
+
+   Then one count: `usb: withheld <n>: contained (blocked domain in force) <c>, UNCONTAINED <u>,
+   firmware may still own <k>, not driven by this kernel <d>`.
+
+   **The blocked domain is in force** for a function only when all four hold, read from the live
+   VT-d state under its lock (`iommu::blocking`, the pure `usb_firmware_logic::Blocking`; relay 843
+   R4-1):
+   - translation is on: this kernel holds the VT-d state and every unit reports `GSTS.TES`, read
+     under the lock when the verdict is taken (relay 865), so the accessor holds at any time,
+     after `iommu::disable()` included (which clears TE and keeps the state);
+   - the context entry the hardware walks reads back `DID_BLOCKED`;
+   - a unit's scope covers the requester (it isn't a coverage gap: `build_identity` writes a blocked
+     entry for an uncovered requester too, and no unit walks it);
+   - no update for it is unconfirmed.
+
+   The verdicts are computed from exactly that, the take and the two samples:
+   - **contained (blocked domain in force):** the blocked domain is in force, the take completed,
+     and bus mastering read 0 at both samples;
+   - **UNCONTAINED:** bus mastering read 1 at a sample;
+   - **firmware may still own it:** bus mastering read 0, but the take didn't complete (or can't,
+     OHCI). The census row is `firmware-kept`. It is never counted as contained, in force or not;
+   - **not driven by this kernel:** the take completed and bus mastering read 0, but the blocked
+     domain is not in force (any of the four missing). It is not counted as contained.
+
+   The census applies the same rule: a stored blocked entry for an uncovered or unconfirmed
+   requester is read as "other", not "blocked", and the line is marked `vtd-uncovered` or
+   `vtd-unconfirmed`. Where any function is "not driven by this kernel" or "firmware may still own
+   it", on any state, the boot adds:
+   `NOTICE: <n> USB controller(s) are not driven by this kernel and not contained: firmware may
+   still own them`.
+5. **Nothing is released to a driver, on any outcome** (`iommu::ehci_withheld`; relay 843 R4-2). An
+   earlier revision released each EHCI to its driver on a boot that ended `NotDriven`/`NoIommu`. It
+   was withdrawn: E1's bring-up grants bus mastering before it halts and resets the controller, and
+   the withhold deliberately never halted a controller firmware may have left running with its own
+   schedule. So the first grant could let that schedule DMA on physical addresses before E1's halt.
+   Making the release safe would need E1 to keep bus mastering off through handoff, halt, reset and
+   its arena schedules on that path, plus a cell with a firmware-left running schedule, which QEMU's
+   firmware doesn't produce. Neither can be shown here, so the safer choice is taken (see the cost
+   below).
+
+*What it rests on, and what remains unproven.*
+- **The SMM argument, in its own words.** SMM is inside the trust boundary: firmware that runs in
+  SMM can already read and write all of memory without any device, so a device it re-enables adds
+  no reach it didn't have. On the fallback branch, an SMI-set bus master bit is today's boot, not
+  worse: an image without VT-d leaves these controllers to firmware entirely. So the requirement here
+  is honesty plus cheap hardening, not a proof against firmware. A withheld controller that firmware
+  still owns is **not driven by this kernel**; it is called contained only where the blocked domain
+  is in force.
+- **Ownership is taken only as far as config space reaches.** An SMI handler that ignores the
+  semaphore and the cleared enables can still run, entered from another SMI source (a timer, the
+  chipset), and set bus mastering again.
+  - **Nothing here can prevent that.** Bus mastering is sampled three times: at the clear, after
+    init and at the census. A bit that is set **when sampled** is reported UNCONTAINED; the
+    `usb_ehci_vtd` and `usb_ehci_vtd_fallback` cells inject exactly that.
+  - **Not every re-enable is seen** (relay 843 R4-3). A bit set and cleared again between two
+    samples reads 0 both times, and one set after the census has no later observer. Where the
+    blocked domain is in force, DMA from such a window faults. Elsewhere nothing stops it, and
+    nothing detects it.
+- **No in-flight DMA drain is claimed.** Clearing bus mastering stops new requests; it doesn't
+  recall one already issued.
+- **OHCI is never counted as contained.**
+
+*What it costs (Depak 789 item 5; relay 843 R4-2, R4-3).* The cut applies on **every boot that
+starts as `Remapping`**, including one that ends `NotDriven` or `NoIommu`: nothing is released on any
+outcome. It takes:
+- every port behind an EHCI on such a boot, **including the fallback boot**: a VT-d attempt that
+  fails leaves USB 2.0 behind an EHCI unusable until the next boot;
+- **every UHCI and OHCI port**, so USB 1.1 keyboards and mice on those ports;
+- **firmware's legacy keyboard emulation, where the SMI read-back shows it off.** What is lost
+  depends on the kind and the read-back. It is not a promise that every firmware service stopped.
+  Two results are kept apart (relay 865), because the code records them apart:
+  - **EHCI, two separate results.** Ownership is whether firmware cleared the BIOS semaphore within
+    the bound. SMI-off is whether USBLEGCTLSTS's enables read back 0 after the clear. The clear is
+    written whatever ownership says, so all four combinations can occur, each printed as it is
+    (`firmware=released|KEPT`, `smi=off|STILL-ON`):
+    - released, SMIs off: the take completed;
+    - **kept, SMIs off:** firmware still holds the semaphore, but its legacy SMI enables read back
+      0. This is not "untouched", and not "SMI still on". It is still not a completed take (firmware
+      may own the controller), so it is never counted as contained;
+    - released or kept, SMIs still on: the enables didn't clear; firmware's SMI emulation may go on;
+    - an unknown or malformed capability (`firmware=UNKNOWN`): nothing was written, so nothing is
+      known about its SMIs.
+  - **UHCI:** where its LEGSUP enables read back 0, its port 60h/64h traps and USB SMI are off. Where
+    they stayed on, they are on.
+  - **OHCI:** its legacy registers are MMIO and are not touched. Its SMIs are as firmware left them.
+
+  Where the SMIs aren't read back off, firmware may keep emulating through that controller,
+  CPU-driven, even with bus mastering off. An SMI-off read-back is a sample, not a lock (§4.1, what
+  remains unproven).
+
+No current target has both: the Zenbook has VT-d and no EHCI, and the Lenovo 80E3 and the AMD laptop
+have EHCI and no IOMMU we drive, so they never attempt VT-d and run E1's arena-only path, unchanged.
+Nothing in the boot lines says "VT-d is enabled" for a withheld function: they say VT-d was
+attempted and name the final state.
+
+It retires OT-123 E11/E12's deferred bind behind VT-d (relays 647/654/665), and with it the
+`usb_ehci_vtd_nofence` negative control, whose fence no longer exists. The pure E11 logic and its
+host tests stay in `ehci_logic`.
+
+*When to revisit.* When a target with both an EHCI and a driven IOMMU is named, the work is §4.1's
+full Q1–Q5 for EHCI before a fenced bind comes back. OHCI needs its MMIO ownership change if it is
+ever to count as contained.
+
+Cells (each sets bus mastering on before the withhold; each checks the take, bus mastering read 0
+before VT-d, the second read, the domain read back, and what bound):
+- `usb_ehci_vtd`: ich9 EHCI and three UHCI companions. The seam sets 1d.2's bus mastering again
+  after the first read, and it must be reported UNCONTAINED. Then the cell turns translation off
+  (`iommu::disable()`, which keeps the state), and no function may still count as contained
+  (relay 865).
+- `usb_ehci_vtd_five`: five EHCIs. The seam leaves the last one uncovered by any unit: its stored
+  blocked entry is not in force, so it must read "not driven by this kernel", and the census must
+  mark it `vtd-uncovered` (relay 843 R4-1, the production wiring).
+- `usb_ehci_vtd_fallback`: VT-d attempted, `NotDriven`. Nothing is bound; every function reads "not
+  driven by this kernel" (never "contained") except 1d.1, whose bus mastering is set again:
+  UNCONTAINED.
+- `vtd_ehci_no_driver`: no EHCI driver built.
 
 **Why this order.** The xHCI 1.2 specification (§4.22.1 handoff, §4.23.1 and §5.4.1 reset scope,
 §4.21.2 HCHalted before clearing bus mastering) has the controller halted before bus mastering is
@@ -287,6 +443,125 @@ fence orders our table writes; it is not a device or fabric drain, and the note 
 A host KAT feeds the completion predicate each register value and queue status, including an
 `IAIG = 0` (ignored) result and each `FSTS` error bit.
 
+### 4.5 Every exit and every grant, enumerated (relays 724/725)
+
+The reviewers kept finding paths one at a time, so this section lists all of them. The code is made
+to match it, and each row names its discriminator. "Blocked" holds only where the §6 table says
+`Blocked` for an unbound USB controller, which is on `Remapping`. On `NotDriven`/`NoIommu` no unit
+walks a context entry, so the condition is "halted, bus mastering 0", with no domain claimed.
+
+**A. The xHCI bind, under `vtd` (`xhci::init` → `bring_up`).** The failure guard
+(`vtd_bind::FailGuard`) is armed in `xhci::init` as soon as a quiesced controller is chosen, so every
+later exit runs it. On any exit the guard does the following, in order:
+1. Halt the controller: `USBCMD.RS` and `INTE` to 0. It counts as halted only if `USBSTS` is readable
+   (not all ones) and `HCH` is 1. That is the early Q4 predicate, `quiesce_logic::halted`.
+2. Turn bus mastering, MSI and MSI-X off and INTx off, then read COMMAND back.
+3. Where the table says `Blocked`, run the checked re-point to the blocked domain. It runs even when
+   bus mastering is stuck, since a fault is better than a reach.
+4. Read the context entry back and print `halted=`, `bme=`, `domain=` exactly as read.
+
+A stuck bit is `UNCONTAINED`, and every DMA buffer the controller was given is retained for the
+kernel's life.
+
+| # | Exit | Leaves (Remapping) | Leaves (NotDriven / NoIommu) | Line | Discriminator |
+|---|---|---|---|---|---|
+| A1 | no xHCI on the bus | — | — | `xhci: no controller` | — |
+| A2 | no quiesced controller to choose | every quiesced xHCI blocked, BME 0; failed ones identity, Q5's BME | quiesced ones halted, BME 0 | `xhci: no controller (none quiesced)` + per-controller `unbound … blocked=` | `vtd_quiesce_fail_*` |
+| A2b | without `xhci-silicon`: the controller picked by first PCI match (controller 0) failed its quiesce, and another (controller 1) quiesced (relay 788) | controller 1 blocked (A3, before `arm`); controller 0 not bound: `vtd_bind::arm` rejects it before arming, so no guard runs; it keeps identity and Q5's bus mastering (the quiesce-failed row). No USB on this boot (with `xhci-silicon`, `census_and_choose` picks controller 1 instead) | controller 1 halted, BME 0; controller 0 Q5's BME | `xhci: unbound … blocked=` + `xhci: <bdf> not bound: quiesce <outcome> (identity, as the quiesce left it)` | code read; `vtd_quiesce_fail_*` cover the one-controller case |
+| A3 | unbound quiesced controllers (the chosen one bound or not) | blocked, before the arena check; a failed re-point prints `isolation: partial (… domain=<read>)` | halted, BME 0 | `xhci: unbound … blocked=` | `vtd_unbound_usb_blocked` |
+| A4 | arena unavailable (guard armed) | guard: halted (Q4's), BME 0, blocked | guard: halted, BME 0 | `xhci: … bind failed: …` | `vtd_xhci_arena_fail` |
+| A5 | BAR map fails | as A4 | as A4 | as A4 | as A4 (same guard path, no op registers) |
+| A6 | `check_quiesced`: BME won't clear before the fence | guard: UNCONTAINED, blocked attempted | guard: UNCONTAINED | `… UNCONTAINED …` | host KAT (`quiesce_logic`) |
+| A7 | halt / reset / CNR timeout, or not halted after reset | guard | guard | `bind failed` | code read; the guard is common |
+| A8 | fence refused (table not `Fence`/`ArenaOnly`, or the checked re-point failed) | guard: BME 0, blocked (or identity with the reason printed) | n/a (`ArenaOnly`) | `xhci: dma refused (…)` + `bind failed` | `vtd_uncovered`, `vtd_remap_failed` |
+| A9 | grant refused (`vtd-unconfirmed`) | guard | — | as A8 | `vtd_invalidate_timeout*` |
+| A10 | DCBAA / scratchpad / ring / ERST allocation or fence fails after the grant | guard; buffers held until the readback | same | `bind failed` | `vtd_xhci_bind_fail` (injected after the rings, controller halted) |
+| A11 | the controller won't run (`run-timeout`), or fails after `RS` | guard halts a running controller | same | `bind failed: halted=…` | `vtd_xhci_bind_fail_running` (injected after `RS`) |
+| A12 | success | `DID_FENCE`, BME 1; guard disarmed | arena-only, BME 1 | `xhci: running` | `vtd_usb_fence` |
+
+**B. Every place that can set Bus Master Enable, on a `vtd` image.** "Table" means the site's
+decision is `vtd_policy_logic::action(state, class)`. A hardware proof (did the fence complete, is
+the sid unconfirmed) can only refuse on top of it, never grant.
+
+| Site | Class | Decision | On a refusing state |
+|---|---|---|---|
+| `block::init` → AHCI `ahci.rs`, NVMe `nvme.rs`, virtio-blk `virtio_blk.rs` | `Storage` (virtio-blk: `Paravirtual`, same column) | table, before any probe | no probe; the sweep cleared BME |
+| `net::init` → virtio-net `virtio_net.rs` | `Paravirtual` | table, before any probe | no probe |
+| xHCI `vtd_bind::grant` | `UsbBound` | table (`vtd_bind::fence`: `Fence` = checked re-point, `ArenaOnly`, else refuse); then refuses an unconfirmed sid | refused (A8) |
+| EHCI `bring_up` (E1 path only) | `UsbWithheld` on a boot where VT-d was attempted, else `UsbBound` | never on a boot where VT-d was attempted, on any outcome (`iommu::ehci_withheld`, §4.1; relay 843 R4-2); otherwise the table (`ArenaOnly` = E1's path, else refuse) | refused; `withhold_ehci` took it from firmware and cleared BME before VT-d |
+| RTL8125 `grant_bus_master` | `Rtl8125 { opt_in }` | table (`vtd_fence`), then the unconfirmed check | refused |
+| HD Audio `hda.rs` admission | `Audio` | table: `Fence` = remapped admission, `ArenaOnly` = arena mode, else the refusal named by state | refused |
+| Intel accel `accel_intel.rs` | `Gpu` (new row: new GPU work, separate from GOP scanout) | table: only `Fence` may grant, and only once `containment_armed` proves the graphics domain | refused |
+| virtio-accel `virtio_accel.rs` | `Paravirtual` | table | refused (`ProbeError::Dma`) |
+| BE211 probe `iwl/mod.rs` | `Wifi` | never sets BME (adds memory decode only, restores the firmware value) | — |
+| I2C touchpad `touchpad.rs` | PIO | never sets BME (clears decode bits, restores) | — |
+| xHCI `xhci.rs` `enable_memory_and_bus_mastering` | — | compiled only without `vtd` | — |
+| test seams (`dma_isolation` hold seams, quiesce-fail seam, harness pokes) | — | `neo-test` scenario features only | — |
+
+**C. The refusal sweep, completely.** On `Unreadable`, `RemapFailed` and an undecided state
+(`Unknown`), the sweep runs before block init. It clears bus mastering, and reads it back, on every
+function whose action says bus mastering off. It leaves alone, naming each:
+- display and USB4 (the §6 exceptions);
+- functions that are not DMA requesters: memory controllers, SMBus, an IOMMU function;
+- **bridges** (relay 761 N1).
+
+A bridge is not a requester, but it is not "non-DMA" either: its Bus Master Enable gates whether it
+forwards memory requests from functions below it. It is left as firmware set it for two reasons:
+- clearing every bridge would also cut the display and USB4 paths the design keeps;
+- every function below a bridge is enumerated at boot and swept on its own, so an unbound
+  downstream requester has its own bit cleared.
+
+What that doesn't cover:
+- **A function behind a bridge whose own bit won't clear.** It prints UNCONTAINED. The sweep doesn't
+  try to contain it at the bridge.
+- **A function that appears behind a bridge after the sweep.** This kernel has no PCI hotplug, so
+  none is enumerated on this boot. When hotplug arrives it must run the same sweep on each new
+  function before anything else does.
+- **Tunnels behind a USB4 router.** They are left as firmware set them, with the router.
+
+**D. EHCI on a VT-d boot (relays 760/788 F6; replaces relay 724's early Q1–Q5).** See §4.1, "EHCI
+on a VT-d boot". Before VT-d's first write, `iommu::withhold_ehci` does two things to every
+EHCI/UHCI/OHCI function, with no driver dependency and no cap:
+- takes it from firmware in config space (EHCI semaphore by a byte write, then SMI enables off; UHCI
+  LEGSUP enables off; OHCI can't be taken);
+- clears its bus mastering and reads it back.
+
+Its entry is the blocked domain from the first table VT-d enables, in force only as §4.1 defines.
+Its bus mastering is sampled again after init and at the census. It is never driven on a boot where
+VT-d was attempted, whatever the outcome (relay 843 R4-2). No operational register is touched.
+
+**E. Allocation under the VT-d state lock (relay 706 F9).** Nothing allocates while `STATE` is held:
+- the census enumerates PCI before it takes the lock;
+- the unconfirmed set is a fixed array (when full, every sid counts as unconfirmed, which fails
+  closed);
+- graphics sids are copied out of a fixed array;
+- `repoint` refuses a bus with no context table instead of allocating one.
+
+Every acquisition of `STATE` goes through `lock_state()` (relay 760 F9: `grant_allowed*` and
+`shutdown_plan`, whose unit list is copied into a fixed array under the lock and made a `Vec` after
+it).
+
+**What the `neo-test` guard sees, and what it doesn't.** `lock_state()` records the CPU holding
+`STATE`. On a `neo-test` `vtd` kernel two hooks count, rather than panic, when that CPU allocates.
+Every success exit (`debug_exit(EXIT_SUCCESS)`, which every cell reaches) fails on a nonzero count.
+
+It sees:
+- every global-heap allocation (`GlobalAlloc::alloc`) made by the holding CPU while it holds the
+  lock;
+- every **entry** into `mm::with_frame_alloc` made under the lock.
+
+It does not see:
+- several frame allocations inside one `with_frame_alloc` closure (counted once), or a frame
+  allocation from a closure entered before the lock was taken;
+- allocations served from a slab magazine already filled (`Box::from_raw` without the heap);
+- `dma_arena`/`graphics_arena` span allocations;
+- allocations by another CPU while one CPU holds the lock, which is deliberate: the rule is about
+  the holder;
+- an acquisition that bypasses `lock_state()`; there are none now, and the guard can't detect one.
+
+It is a detector for the code paths the cells exercise, not a proof that no path allocates. The
+sites named above are fixed in code, and the review keeps the rest.
+
 ## 5. RMRRs
 
 **What changes in the DMAR parse (§2 step 1).** `DmarInfo` keeps, for every DRHD, its segment,
@@ -304,9 +579,9 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
 |---|---|
 | every RMRR is a well-formed **inclusive** range: `base ≤ limit`, `base` page-aligned, and `limit + 1` (computed with an overflow check) page-aligned. So `[0x1000, 0x1fff]` is valid. This is the check Linux's `rmrr_sanity_check` makes on the exclusive end | a reversed, misaligned or overflowing range is ignored with a line; if its scope names a non-USB device, `NotDriven` (`unsupported:rmrr-range`) |
 | every RMRR whose scope names an identity-domained device lies inside the identity coverage (below 512 GiB) | `NotDriven` (`unsupported:rmrr-above-identity`) |
-| every RMRR is in memory the memory map marks reserved, or, if it's in usable RAM, none of its frames is allocated; those frames are then reserved | `Unreadable` (`rmrr-conflict`), refuse |
+| every RMRR is in memory the memory map marks reserved. **As built (deviation D2, relay 707 F10):** an RMRR that overlaps usable RAM at all is refused, because the kernel can't tell a free frame from an allocated one at this point in boot. This fails closed (no reach is added) but drops the reserve-and-continue branch this row first described: a machine whose firmware put an RMRR in free usable RAM boots `Unreadable` instead | `Unreadable` (`rmrr-conflict`), refuse |
 | no RMRR overlaps `dma_arena`, `graphics_arena`, `wifi_arena` (reserved later from the allocator, so excluded by the previous row) | same row |
-| every device scope is in segment 0 (we enumerate segment 0 only) | a scope in another segment: `NotDriven` (`unsupported:segment`) |
+| every device scope, and every DRHD unit, is in segment 0 (we enumerate segment 0 only; a unit elsewhere would get a root table built from segment 0's functions; relay 707 F6) | a scope or unit in another segment: `NotDriven` (`unsupported:segment`) |
 
 **Per device:**
 - **Identity-domained devices** (storage, iGPU, everything not fenced): identity maps every RMRR
@@ -320,11 +595,28 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
   which is why the read-backs are the condition. **Nothing is retired after a failed quiesce**: that
   controller keeps identity and its RMRR (§4.1). Retiring a mapping never frees the RMRR's frames:
   they stay reserved.
+- **A withheld EHCI/UHCI/OHCI (relay 788).** Its entry is the blocked domain (§4.1), which maps
+  nothing, so its RMRR is not mapped for it. That is effective only where the blocked domain is in
+  force (relay 843 R4-1): an uncovered requester's entry is never walked. The boot prints `vtd: rmrr <i> usb <bdf>: withheld: the
+  blocked domain once translation is on, the range not mapped for it`, per named controller, instead of
+  the earlier "kept … stays identity", which stopped being true when the block was added. What it means
+  for a firmware keyboard that relies on that RMRR:
+  - its DMA to the range faults once the blocked domain is in force;
+  - where its SMI enables read back 0 (an EHCI's USBLEGCTLSTS, whether or not firmware released the
+    semaphore, or a UHCI's LEGSUP), firmware's SMI-driven legacy emulation through it stops. A USB
+    keyboard there doesn't work at the firmware level on this boot, nor through the 8042 emulation;
+  - an OHCI (not touched), an EHCI with an unknown capability (nothing written), or a controller
+    whose enables stayed on keeps its SMIs. Firmware may still emulate through it CPU-driven, but its
+    DMA faults where the blocked domain is in force;
+  - it is part of the cost stated in §4.1.
+
+  On a boot that ends without translation, nothing translates, so the range is reachable physically
+  again. Nothing is released to a driver. The controllers stay withheld with bus mastering off;
+  their SMIs are off only where the take turned them off.
 - **An RMRR shared by USB and another function** is relaxed for the USB function only; the other
   function keeps it through identity, or through its own domain (the Wi-Fi rule, arena note §7).
 - **Governance and tensor memory** are never mapped for an RMRR's sake. They're allocator memory, and
-  the preflight's usable-RAM row reserves an RMRR's frames before anyone else can have them, or
-  refuses.
+  the preflight's usable-RAM row refuses any RMRR in usable RAM (D2), so none can name them.
 
 ## 6. What each device does, per state
 
@@ -334,13 +626,22 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
 | xHCI, unbound, quiesced | blocked domain, bus mastering off | halted, bus mastering off (no domain) | halted, bus mastering off |
 | any USB controller whose quiesce failed (§4.1) | identity; bus mastering off, or **uncontained**; not counted as contained | same, no domain | same |
 | USB4 router (`0x40`) | identity (not quiesced, §4.1) | as firmware left it | as firmware left it |
-| EHCI (OT-123) | as xHCI | as xHCI | as xHCI |
+| EHCI and UHCI/OHCI companions (OT-123) | **withheld** (§4.1): taken from firmware in config space, bus mastering off before VT-d, blocked entry from the first table; contained only where the blocked domain is in force, else not driven, firmware-kept or UNCONTAINED as §4.1's verdicts say | VT-d attempted: withheld, nothing released, not driven by this kernel; no VT-d attempted: E1's arena-only path | VT-d attempted: withheld, nothing released; otherwise refused |
 | RTL8125 | `DID_FENCE` at bind | today's table: arena-only only with the `rtl8125-dma-without-iommu` opt-in, else refused | refused |
 | BE211 (#176) | `DID_WIFI` | arena-only + notice (arena note §5 step 3), under J.c.'s rule; the device is not hardware-contained on this path | refused |
 | virtio-net, virtio-blk | identity (paravirtual exception, below) | physical | **refused** (below) |
 | AHCI, NVMe (incl. behind VMD) | identity | physical | **refused** (below) |
 | iGPU (GOP scanout) | identity, or `DID_GRAPHICS` when narrowing is on (default off) | physical | as firmware left it (we don't start or stop scanout) |
 | PS/2, I2C touchpad (PIO) | unaffected | unaffected | unaffected |
+| HD Audio (OT-126) | its own translated domain over the arena | arena-only + notice | refused |
+| any other DMA-capable function no driver binds | identity, bus mastering as firmware left it | as firmware left it | **bus mastering cleared** (refusal sweep) |
+
+**One table in code (relays 706/707).** This table is `kernel/src/drivers/vtd_policy_logic.rs`
+(`action(state, class)` and the line each action prints). Storage, network, the RTL8125, xHCI, EHCI,
+HD Audio, the refusal sweep and the census all read it, and
+`tools/dma-isolation-logic-tests` holds this section's rows cell by cell, so the two can't disagree.
+On `Unreadable`/`RemapFailed` (and an undecided state), a sweep before block init clears and reads back
+bus mastering on every function the table refuses; one whose bit won't clear prints `UNCONTAINED`.
 
 - **The RTL8125's consumer.** `vtd_fence` reads `dma_isolation::state() == Remapping` instead of
   `iommu::enabled()`, and takes `fence_source_id`'s `Result`. A machine where one unit failed is never
@@ -384,7 +685,7 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
 | xHCI, the other one | blocked | off (quiesced) | §4.1 |
 | USB4 routers `E333`/`E334` | identity | as firmware left it | no driver; class `0x0C`/`0x03`/progif `0x40`, see below |
 | iGPU Xe3 `8086:B0A0` | identity (or `DID_GRAPHICS`) | firmware (GOP) | OT-63 |
-| VMD `8086:B06F` (NVMe behind it) | identity | firmware | substrate; never written (the Zenbook rule) |
+| VMD `8086:B06F` (NVMe behind it) | identity | firmware | substrate. "Never written" means its disks: no block write reaches the internal NVMe (the Zenbook rule). On a refusing state the sweep does clear the VMD function's bus mastering in config space, as for every storage function (relay 761); that is not a disk write |
 | Wi-Fi BE211 `8086:E340` | identity until its bind, then `DID_WIFI` | off until its bind | OT-131 |
 | Bluetooth `8086:E376` | identity | as firmware left it | no driver |
 | Serial-IO I2C `E350`/`E351` | identity | never set by us (PIO) | touchpad |
@@ -436,7 +737,7 @@ any row below).
 already in image A. **Two extra boot menu entries**, built into this run's image only:
 - `vtd=preflight`: does everything up to, but not including, the first `TE` write, prints the
   preflight (§8.1), holds, and boots on with `NotDriven` (`preflight-only`).
-- `vtd=off`: skips `iommu::init` (`NotDriven`, `disabled-at-boot`), for comparison.
+- `vtd=off`: runs `iommu::init` only as far as reading every unit, turning firmware's `TE`/`QIE` off and proving every unit off, then stops (`NotDriven`, `disabled-at-boot`), for comparison (relay 706 F2). Only a kernel built with `vtd-boot-menu` (the `--vtd-menu` image) honours the token (relay 707 F11).
 
 **Holds** (each 30 s, `boot-evidence-holds`, before the compositor takes the screen): after the
 preflight, after the state line, after the census, and the fault hold (§8.2).
@@ -474,7 +775,7 @@ unpolled zero can't pass.
 
 | # | Screen shows | Meaning | Discriminator, and next |
 |---|---|---|---|
-| V1 | `isolation=no-iommu reason=no-iommu-table` | no DMAR: VT-d off in setup (or absent) | the ACPI table list line shows no DMAR; J.c. turns VT-d on in setup. A *damaged* DMAR reads `isolation=unreadable` instead, a different line, and that boot refuses storage and holds the reason on screen (§6) |
+| V1 | `dma: isolation=no-iommu notice=true dmar=false …` then `vtd: not started (isolation=no-iommu)` (relay 761: VT-d init stops at the isolation gate, so no `reason=` is recorded) | no DMAR: VT-d off in setup (or absent) | the ACPI table list line shows no DMAR; J.c. turns VT-d on in setup. A *damaged* DMAR reads `isolation=unreadable` instead, a different line, and that boot refuses storage and holds the reason on screen (§6) |
 | V2 | `reason=unsupported:<field>:<unit>` | the units lack, or disagree on, what identity needs | the per-unit cap line names the field; design change (4 KiB identity, or per-unit AGAW). USB runs arena-only + notice meanwhile (J.c.'s rule) |
 | V3 | `TES=0` on a unit after enabling | translation didn't start there | the line's `gsts`/`fsts` and the unit index; the run ends `startup-failed:te` or `remap-failed` |
 | V4 | the screen stops at a unit's `enabling` line | a device's DMA hung or the unit wedged when translation turned on | the last line names the unit. J.c. reboots into `vtd=preflight`: its framebuffer and RMRR lines (and the census, which it also prints) show what that unit covers. A bounded wait (`SPIN_MAX`) on every status bit turns a slow unit into `startup-failed:te` rather than a hang, so a true hang means the CPU itself stalled (a DMA write to something live); the preflight boot is the next-boot discriminator |
@@ -521,8 +822,8 @@ image A's feature list minus `vtd`.
 row's claim "full I-14 only on (c2) machines" becomes true on the Zenbook.
 
 **Concurrency (the pitfall bank, `docs/concurrency-pitfalls.md`).** Consulted; CP-77 (bus mastering
-after the DMA targets are fenced) applies and §4 enforces it. The bank has no VT-d entries, so the PR
-adds three (CP-114 to CP-116, numbered when it lands):
+after the DMA targets are fenced) applies and §4 enforces it. The bank had no VT-d entries, so the PR
+adds three, CP-118 to CP-120 (renumbered from the CP-114 to CP-116 first proposed here):
 
 | Class | Introduce / guard | Guard | Discriminator |
 |---|---|---|---|
@@ -601,7 +902,7 @@ Read for principle only: no code is copied. GPL sources are never copied into ou
 | T9 PCI config and the legacy capability survive HCRST | xHCI §4.23.1, §5.4.1 | §4.1 Q3, Q5 | read-backs on the Q lines |
 | T10 RMRR misaligned, reversed, overflowing, or above identity coverage | Linux `rmrr_sanity_check` (exclusive end); BUILD-V V2 | §5 preflight | the preflight lines; the oracle's `[0x1000,0x1fff]`, reversed and overflow cases; V8 |
 | T11 RMRR in usable RAM | Linux (warns `FW_BUG`) | §5 preflight | `rmrr-conflict` |
-| T12 a USB RMRR needed after the OS owns the controller | Linux `device_rmrr_is_relaxable` | §5 (relaxed after a passed quiesce only) | V5 |
+| T12 a USB RMRR needed after the OS owns the controller | Linux `device_rmrr_is_relaxable` | §5 (relaxed after a passed quiesce only; a withheld controller's entry is the blocked domain, which does not prove firmware emulation stopped: that holds per kind and read-back, §4.1 cost) | V5 |
 | T13 a device DMAing before any domain exists | our boot order | §2 | the census; the order is in code, checked by the scenarios |
 | T14 register-based invalidation rejected on newer units | VT-d §11.4.6.3 (major version 6 and later) | §4.4 (queued invalidation there) | the `inv=` field on the unit line; `vtd_invalidate_timeout`'s queued leg |
 | T15 an invalidation ignored, not completed (actual granularity 0, or a queue error) | VT-d §§11.4.6.1, 6.5 | §4.4 | the completion KAT; the round's failure line names the field |

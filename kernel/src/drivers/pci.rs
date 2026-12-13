@@ -978,7 +978,8 @@ pub fn write_power_management_csr(dev: Device, value: u16) {
 #[cfg(any(
     feature = "rtl8125",
     feature = "audio-hda",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "vtd"
 ))]
 pub fn config_read16(dev: Device, offset: u8) -> u16 {
     config_read_u16(dev.bus, dev.device, dev.function, offset)
@@ -991,10 +992,25 @@ pub fn config_read16(dev: Device, offset: u8) -> u16 {
     feature = "rtl8125",
     feature = "i2c-hid-touchpad",
     feature = "audio-hda",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "vtd"
 ))]
 pub fn config_write16(dev: Device, offset: u8, value: u16) {
     config_write_u16(dev.bus, dev.device, dev.function, offset, value)
+}
+
+/// Raw config access by bus, device and function: OT-132's second read of a
+/// withheld USB controller's COMMAND (design §4.1).
+#[cfg(feature = "vtd")]
+pub fn config_read16_bdf(bus: u8, device: u8, function: u8, offset: u8) -> u16 {
+    config_read_u16(bus, device, function, offset)
+}
+
+/// See [`config_read16_bdf`]. Also OT-132's RMRR preflight (bridge buses
+/// and class codes on a scope's path).
+#[cfg(feature = "vtd")]
+pub fn config_read32_bdf(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+    config_read_u32(bus, device, function, offset)
 }
 
 /// The config-space offset of `dev`'s capability `cap_id`, if listed and the
@@ -1012,7 +1028,8 @@ pub fn capability(dev: Device, cap_id: u8, extent: u8) -> Option<u8> {
     feature = "i2c-hid-touchpad",
     feature = "neo-test-audio-hda-off",
     feature = "usb-ehci",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "vtd"
 ))]
 pub fn config_read32(dev: Device, offset: u8) -> u32 {
     config_read_u32(dev.bus, dev.device, dev.function, offset)
@@ -1023,16 +1040,17 @@ pub fn config_read32(dev: Device, offset: u8) -> u32 {
 #[cfg(any(
     feature = "i2c-hid-touchpad",
     feature = "usb-ehci",
-    feature = "iwl-be211-probe"
+    feature = "iwl-be211-probe",
+    feature = "vtd"
 ))]
 pub fn config_write32(dev: Device, offset: u8, value: u32) {
     config_write_u32(dev.bus, dev.device, dev.function, offset, value)
 }
 
 /// Write one configuration byte of `dev` with a true 8-bit access (the EHCI
-/// handoff's USBLEGSUP semaphore bytes). The caller proves the offset lies
-/// inside configuration space.
-#[cfg(feature = "usb-ehci")]
+/// handoff's USBLEGSUP semaphore bytes; OT-132's take of a withheld EHCI from
+/// firmware). The caller proves the offset lies inside configuration space.
+#[cfg(any(feature = "usb-ehci", feature = "vtd"))]
 pub fn config_write8(dev: Device, offset: u8, value: u8) {
     config_write_u8(dev.bus, dev.device, dev.function, offset, value)
 }
@@ -1488,8 +1506,9 @@ fn log_misaligned(bus: u8, device: u8, function: u8, m: cap_logic::Misaligned) {
 }
 
 /// A true 8-bit configuration write (`cap_logic::write_u8`): the rest of the
-/// dword is not written. Feature-gated to its one user, the EHCI handoff.
-#[cfg(feature = "usb-ehci")]
+/// dword is not written. Feature-gated to its users, the EHCI handoff and
+/// OT-132's withheld-EHCI take.
+#[cfg(any(feature = "usb-ehci", feature = "vtd"))]
 fn config_write_u8(bus: u8, device: u8, function: u8, offset: u8, value: u8) {
     cap_logic::write_u8(
         &mut Mech1 {
@@ -1520,4 +1539,42 @@ fn config_write_u32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
         address_port.write(address);
         data_port.write(value);
     }
+}
+
+// ── OT-132: COMMAND and MSI control for the early USB quiesce and the bind ───────
+
+/// COMMAND, read (OT-132).
+#[cfg(feature = "vtd")]
+pub fn command(dev: Device) -> u16 {
+    config_read_u16(dev.bus, dev.device, dev.function, 0x04)
+}
+
+/// Write COMMAND as a whole dword with the STATUS half zero (trap R14: a
+/// 16-bit read-modify-write would write the write-one-to-clear STATUS bits
+/// back and clear them).
+#[cfg(feature = "vtd")]
+pub fn write_command_dword(dev: Device, command: u16) {
+    config_write_u32(dev.bus, dev.device, dev.function, 0x04, command as u32);
+}
+
+/// Clear MSI Enable and MSI-X Enable and read both back (OT-132 Q5).
+/// Returns `(msi_off, msix_off)`; an absent capability counts as off. The
+/// 16-bit write at `cap + 2` replays only the capability's read-only ID and
+/// next-pointer half.
+#[cfg(feature = "vtd")]
+pub fn msi_and_msix_off(dev: Device) -> (bool, bool) {
+    let mut out = [true, true];
+    for (i, (id, bit)) in [(PCI_CAP_ID_MSI, 1u16), (PCI_CAP_ID_MSIX, 1u16 << 15)]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(cap) = find_capability(dev, id, extent::HEADER_AND_CONTROL) {
+            let control = config_read_u16(dev.bus, dev.device, dev.function, cap + 2);
+            if control & bit != 0 {
+                config_write_u16(dev.bus, dev.device, dev.function, cap + 2, control & !bit);
+            }
+            out[i] = config_read_u16(dev.bus, dev.device, dev.function, cap + 2) & bit == 0;
+        }
+    }
+    (out[0], out[1])
 }

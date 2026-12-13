@@ -42,6 +42,17 @@ static REGISTRY: Lazy<IrqSafeMutex<Registry>> = Lazy::new(|| {
 
 pub fn init() {
     serial_println!("[ kernel ] net: init (generic link-device substrate)");
+    // OT-132 §6, from the table: virtio-net on this state.
+    #[cfg(all(feature = "vtd", feature = "dma-isolation"))]
+    {
+        use crate::drivers::vtd_policy_logic::{Action, Class, action};
+        let state = crate::drivers::dma_isolation::state();
+        let a = action(state, Class::Paravirtual);
+        if a == Action::Refuse {
+            serial_println!("[ kernel ] net: {} (isolation={})", a.line(), state.name());
+            return;
+        }
+    }
     let summary = crate::drivers::pci::scan_network_devices();
     serial_println!(
         "[ kernel ] net: pci scan complete functions={} virtio_net={} virtio_net_ok={} attached_devices={}",

@@ -196,3 +196,210 @@ pub fn rmrr_base_limit(s: &RemapStruct<'_>) -> Option<(u64, u64)> {
     let limit = rd_u64(s.bytes, 16)?;
     Some((base, limit))
 }
+
+// ── Device scopes (DMAR §8.3.1) ──────────────────────────────────────────────────
+// Each scope: type(0) length(1) flags(2) reserved(3) enumeration_id(4)
+// start_bus(5), then `(device, function)` pairs, one per hop from the start bus
+// down to the device. Layout per ACPICA `source/include/actbl1.h`
+// (`ACPI_DMAR_DEVICE_SCOPE`, `ACPI_DMAR_PCI_PATH`), read at acpica commit
+// ebd83588a2a3 (2026-12-06). Trap E12 (`docs/THINK-2026-12-06-ehci-e11-remapping.md`)
+// needs the RMRR scopes: which requesters an RMRR names.
+
+/// Scope entry type 1: a PCI endpoint device.
+pub const DMAR_SCOPE_ENDPOINT: u8 = 1;
+/// Scope entry type 2: a PCI sub-hierarchy (a bridge and everything below it).
+pub const DMAR_SCOPE_BRIDGE: u8 = 2;
+/// The fixed bytes of one device scope before its path.
+pub const DEVICE_SCOPE_HEADER_LEN: usize = 6;
+/// Where a DRHD's scopes start (after register_base).
+pub const DRHD_SCOPES_OFFSET: usize = 16;
+/// Where an RMRR's scopes start (after limit).
+pub const RMRR_SCOPES_OFFSET: usize = 24;
+
+/// One device scope entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceScope<'a> {
+    pub entry_type: u8,
+    pub start_bus: u8,
+    /// The raw `(device, function)` pairs, two bytes per hop; never empty and
+    /// always even (an entry that isn't ends the walk).
+    pub path: &'a [u8],
+}
+
+impl DeviceScope<'_> {
+    /// The hops, start bus first: `(device, function)`.
+    pub fn hops(&self) -> impl Iterator<Item = (u8, u8)> + '_ {
+        self.path.chunks_exact(2).map(|p| (p[0], p[1]))
+    }
+}
+
+/// Iterator over a DRHD's or RMRR's device scopes. Total, like the structure
+/// walk: a scope shorter than its header plus one hop, an odd path, or one
+/// that overruns the structure ends the walk, and [`DeviceScopes::malformed`]
+/// then says so, so a caller that must fail closed can tell a list cut short
+/// from one that ended. Any other structure type yields nothing.
+pub struct DeviceScopes<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+    malformed: bool,
+}
+
+impl DeviceScopes<'_> {
+    /// Whether the walk stopped at an entry it could not read, before the end
+    /// of the structure. Only meaningful once the iterator returned `None`.
+    pub fn malformed(&self) -> bool {
+        self.malformed
+    }
+}
+
+/// The device scopes of `s` (a DRHD or an RMRR).
+pub fn device_scopes<'a>(s: &RemapStruct<'a>) -> DeviceScopes<'a> {
+    let cursor = match s.kind {
+        DMAR_TYPE_DRHD => DRHD_SCOPES_OFFSET,
+        DMAR_TYPE_RMRR => RMRR_SCOPES_OFFSET,
+        _ => s.bytes.len(),
+    };
+    DeviceScopes {
+        bytes: s.bytes,
+        cursor,
+        malformed: false,
+    }
+}
+
+impl<'a> Iterator for DeviceScopes<'a> {
+    type Item = DeviceScope<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let at = self.cursor;
+        if at >= self.bytes.len() {
+            return None;
+        }
+        let (Some(entry_type), Some(length)) = (rd_u8(self.bytes, at), rd_u8(self.bytes, at + 1))
+        else {
+            self.cursor = self.bytes.len();
+            self.malformed = true;
+            return None;
+        };
+        let length = length as usize;
+        if length < DEVICE_SCOPE_HEADER_LEN + 2
+            || !(length - DEVICE_SCOPE_HEADER_LEN).is_multiple_of(2)
+            || at + length > self.bytes.len()
+        {
+            self.cursor = self.bytes.len();
+            self.malformed = true;
+            return None;
+        }
+        let start_bus = self.bytes[at + 5];
+        self.cursor = at + length;
+        Some(DeviceScope {
+            entry_type,
+            start_bus,
+            path: &self.bytes[at + DEVICE_SCOPE_HEADER_LEN..at + length],
+        })
+    }
+}
+
+/// The secondary bus behind a function, read through `read32(offset)` (its
+/// PCI configuration dwords), or `None` unless the function is present and
+/// is a PCI-to-PCI bridge: header type 1 (offset 0x0E, low 7 bits) and class
+/// 0x06, subclass 0x04 (offsets 0x0B, 0x0A). Only then is offset 0x19 the
+/// secondary bus; on a type-0 endpoint offset 0x18 is BAR4. A bridge whose
+/// secondary bus is still 0 is not configured, so it resolves nothing.
+/// Layout from the PCI-to-PCI Bridge Architecture spec as Linux v6.12
+/// names it, fetched raw (`pci_regs.h`: `PCI_HEADER_TYPE` 0x0e,
+/// `PCI_HEADER_TYPE_MASK` 0x7f, `PCI_HEADER_TYPE_BRIDGE` 1,
+/// `PCI_SECONDARY_BUS` 0x19; `pci_ids.h`: `PCI_CLASS_BRIDGE_PCI` 0x0604),
+/// read for the values only.
+pub fn pci_bridge_secondary_bus(mut read32: impl FnMut(u8) -> u32) -> Option<u8> {
+    if read32(0x00) & 0xffff == 0xffff {
+        return None;
+    }
+    let header_type = (read32(0x0c) >> 16) & 0x7f;
+    let class = read32(0x08) >> 16;
+    if header_type != 1 || class != 0x0604 {
+        return None;
+    }
+    match ((read32(0x18) >> 8) & 0xff) as u8 {
+        0 => None,
+        bus => Some(bus),
+    }
+}
+
+/// The source-id (`bus << 8 | device << 3 | function`) a PCI scope names,
+/// walking its path: every hop but the last is a bridge, and
+/// `secondary_bus(bus, device, function)` gives the bus behind it. The
+/// resolver must return `None` for a function that is not a PCI-to-PCI
+/// bridge ([`pci_bridge_secondary_bus`] does that check), or the walk reads
+/// an endpoint's BAR as a bus number. `None` for a non-PCI scope, an out-of-range device or function, or a
+/// bridge `secondary_bus` can't read.
+pub fn scope_source_id(
+    scope: &DeviceScope<'_>,
+    mut secondary_bus: impl FnMut(u8, u8, u8) -> Option<u8>,
+) -> Option<u16> {
+    if scope.entry_type != DMAR_SCOPE_ENDPOINT && scope.entry_type != DMAR_SCOPE_BRIDGE {
+        return None;
+    }
+    let hops = scope.path.len() / 2;
+    let mut bus = scope.start_bus;
+    for (i, (device, function)) in scope.hops().enumerate() {
+        if device > 31 || function > 7 {
+            return None;
+        }
+        if i + 1 == hops {
+            return Some(((bus as u16) << 8) | ((device as u16) << 3) | function as u16);
+        }
+        bus = secondary_bus(bus, device, function)?;
+    }
+    None
+}
+
+/// What a list of device scopes says about one requester.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeMatch {
+    /// A PCI endpoint scope resolves to the requester.
+    Names,
+    /// Every scope resolved, and none is the requester.
+    Absent,
+    /// None names the requester, but one could not be resolved: a bridge
+    /// scope (its sub-hierarchy is not walked here), a path through a bridge
+    /// `secondary_bus` could not read, an out-of-range device or function, or
+    /// (through [`ScopeMatch::cut_short`]) a list the parser stopped early.
+    /// Callers fail closed on it.
+    Unresolved,
+}
+
+impl ScopeMatch {
+    /// Fold in [`DeviceScopes::malformed`]: a list cut short is `Unresolved`
+    /// unless a scope before the break already named the requester.
+    pub fn cut_short(self, malformed: bool) -> Self {
+        match self {
+            ScopeMatch::Names => ScopeMatch::Names,
+            _ if malformed => ScopeMatch::Unresolved,
+            other => other,
+        }
+    }
+}
+
+/// Whether `scopes` name requester `sid` (`bus << 8 | device << 3 |
+/// function`). Non-PCI scopes (I/O APIC, HPET, namespace) are skipped.
+/// `secondary_bus` is as for [`scope_source_id`]; pass `|_, _, _| None` to
+/// resolve one-hop endpoints only.
+pub fn scope_match<'a>(
+    scopes: impl IntoIterator<Item = DeviceScope<'a>>,
+    sid: u16,
+    mut secondary_bus: impl FnMut(u8, u8, u8) -> Option<u8>,
+) -> ScopeMatch {
+    let mut out = ScopeMatch::Absent;
+    for scope in scopes {
+        match scope.entry_type {
+            DMAR_SCOPE_ENDPOINT => match scope_source_id(&scope, &mut secondary_bus) {
+                Some(named) if named == sid => return ScopeMatch::Names,
+                Some(_) => {}
+                None => out = ScopeMatch::Unresolved,
+            },
+            DMAR_SCOPE_BRIDGE => out = ScopeMatch::Unresolved,
+            _ => {}
+        }
+    }
+    out
+}

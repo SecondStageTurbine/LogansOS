@@ -57,6 +57,11 @@ pub enum Isolation {
     /// The ACPI root could not be read: "no table" would not mean "no
     /// IOMMU", so treat it as ambiguous and refuse.
     Unreadable,
+    /// OT-132: VT-d init failed and some unit is not proven off: it may still
+    /// translate with tables we don't vouch for. Every DMA driver, storage
+    /// included, refuses.
+    #[cfg(feature = "vtd")]
+    RemapFailed,
 }
 
 /// One child table of the ACPI root, as the walk found it.
@@ -165,6 +170,8 @@ impl Isolation {
             Isolation::NoIommu => "no-iommu",
             Isolation::NotDriven => "iommu-not-driven",
             Isolation::Unreadable => "tables-unreadable",
+            #[cfg(feature = "vtd")]
+            Isolation::RemapFailed => "remap-failed",
         }
     }
 
@@ -176,6 +183,8 @@ impl Isolation {
             Isolation::NoIommu => 2,
             Isolation::NotDriven => 3,
             Isolation::Unreadable => 4,
+            #[cfg(feature = "vtd")]
+            Isolation::RemapFailed => 5,
         }
     }
 
@@ -186,11 +195,20 @@ impl Isolation {
             2 => Isolation::NoIommu,
             3 => Isolation::NotDriven,
             4 => Isolation::Unreadable,
+            #[cfg(feature = "vtd")]
+            5 => Isolation::RemapFailed,
             _ => Isolation::Unknown,
         }
     }
 }
 
 /// The notice, as J.c. worded the Settings text, for the boot log.
+#[cfg(not(feature = "vtd"))]
 pub const NOTICE: &str = "this machine can't isolate devices from memory (no IOMMU that \
 this system drives): device DMA runs in the fenced arena only";
+/// On a VT-d image the notice says what the arena covers, exactly (relay
+/// 725 residual): J.c.'s first clause, then the drivers' actual scope.
+#[cfg(feature = "vtd")]
+pub const NOTICE: &str = "this machine can't isolate devices from memory (no IOMMU that \
+this system drives): USB, physical network and audio DMA run in the fenced arena only; \
+storage, graphics and paravirtual (virtio) DMA are not isolated";
