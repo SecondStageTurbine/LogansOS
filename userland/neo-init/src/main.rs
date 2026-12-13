@@ -9330,11 +9330,25 @@ mod socket_lineage_tests {
         // T12-T14: a worker's read or send is parked by a kernel seam while
         // neo-init revokes the worker's dial capability.
         let t12 = in_flight(b'r', READ_PORT)?;
+        // T13's peer ACKs the 4 bytes, and an ACK reaching the connection
+        // after K1 closed it draws the stack's own RST; so the peer's `rst`
+        // alone doesn't show K1 sent one. K1 must have queued exactly one
+        // RST for this leg (none without K1).
+        // SAFETY: a test syscall taking two integers.
+        let sent_before = unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 4, 0, 0) };
         let t13 = alloc::format!(
             "{}/{}",
             in_flight(b'w', WRITE_PORT)?,
             peer.ask(WRITE_PORT, 1)?
         );
+        // SAFETY: as above.
+        let sent = unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 4, 0, 0) } - sent_before;
+        if sent != i64::from(K1) {
+            let msg =
+                alloc::format!("[ neo-init ] net_socket_lineage FAILED T13 resets_sent={sent}\n");
+            let _ = sys_write(1, msg.as_ptr(), msg.len());
+            return Err(135);
+        }
         let t14 = alloc::format!(
             "{}/{}",
             in_flight(b'w', PREPARE_PORT)?,

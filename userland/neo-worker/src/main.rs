@@ -2758,6 +2758,25 @@ mod socket_lineage {
         let Some(socket) = dial_with(cap, port) else {
             return 76;
         };
+        // Wait for the peer's greeting byte before the send that init's
+        // revoke lands in: one arriving after the connection closed would be
+        // answered with the stack's own RST, and the peer would read `rst`
+        // for a reset K1 never sent (the T6d control's finding).
+        let mut greeted = false;
+        for _ in 0..RST_WAIT {
+            match probe(socket) {
+                Ok((_, unread)) if unread > 0 => {
+                    greeted = true;
+                    break;
+                }
+                Ok(_) => sys_sched_yield(),
+                Err(_) => return 81,
+            }
+        }
+        if !greeted {
+            say(b"[ neo-worker ] socket lineage FAILED greeting\n");
+            return 81;
+        }
         let mut r = EAGAIN;
         for _ in 0..4096 {
             r = sys_tcp_send(socket, b"data");

@@ -510,6 +510,8 @@ impl TcpSocket {
                 && !drop_reset_for_test()
             {
                 let _ = enqueue_tcp_segment(self.tuple, TcpFlags::RST, parts.seq, parts.ack, &[]);
+                #[cfg(feature = "neo-test-net-socket-lineage")]
+                RESETS_SENT.fetch_add(1, Ordering::SeqCst);
             }
             drop(guard);
             if parts.is_some() {
@@ -948,6 +950,13 @@ struct ClosedParts {
 #[cfg(feature = "neo-test-net-socket-lineage")]
 pub static DROP_NEXT_RESET: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+/// K1 test-only (`SYS_TEST_LINEAGE_SEAM` op 4): RSTs K1's resets have
+/// queued. A leg whose peer can also be reset by the stack (an ACK of data
+/// sent just before the close reaches a connection already gone) checks this
+/// count instead of the peer's view alone.
+#[cfg(feature = "neo-test-net-socket-lineage")]
+pub static RESETS_SENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Whether this reset's RST is dropped (consumes the test flag). Always
 /// false outside the K1 scenario kernel.
