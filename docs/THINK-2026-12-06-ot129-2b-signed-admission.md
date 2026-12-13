@@ -781,3 +781,75 @@ release is ever newer, and rotating that key out does not lower it. The recommen
 resets `good_sequence` to the newly good release's sequence when the chain moves to a root with a higher
 `release_key_version`. If accepted, 4.5's "the floors only rise" gains that one exception. It is not in 4.5 yet.
 
+
+## 19. A proposal, not a rule: sequence floors per release key (for J.c.'s decision)
+
+*Written 2026-12-13 after relay 824 (Jarvis). Nothing here is built, and section 4 is unchanged until J.c.
+decides. This section is what he would be approving.*
+
+**The problem.** `good_sequence` only rises (4.5). A holder of the release key can sign a release with a sequence
+near the top of the 64-bit range. Once a device marks it good, no honest release is ever above the floor, and the
+root rotating that key out does not lower it: the device can never update again.
+
+**The proposal.** Sequences are ordered within one release key version, not globally. The security order becomes
+the pair (release key version, sequence). `good_sequence` means the floor of the **current committed** release key
+version. When mark good moves the chain to a root with a strictly higher release key version, the floor becomes
+that newly good release's own sequence, even if it is lower.
+
+**Why it is safe, in the reviewer's terms.** A holder of only the old release key cannot make the root
+authorisation the reset needs: a rotation needs both root pairs' signatures, consecutive root versions, and a
+release-pair change that matches a higher key version (rung 2a's `advance`). A release is bound to the exact pair
+and version its root authorises. The new pair must be fresh; re-authorising a compromised pair under a higher
+version recovers nothing. Someone who controls one slot's artifacts cannot change the floor, the chain, a slot's
+state or its recorded manifest hash.
+
+**The three changes the reviewer requires beyond `good`** (relay 824, section 6):
+
+1. **Admission must be able to reach the new release.** Today both the verifier and `placed` refuse a sequence at
+   or below `good_sequence`, so a correct release under key version 2 at sequence 1 is refused while the floor is
+   near the top. The comparison is made within the release key version the release is authenticated under. For a
+   strictly newer version, any sequence from 1 is accepted, and the stored floor does not move until mark good.
+2. **Rule 5 of the record compares within a version too.** Each live slot's sequence is compared with the floor
+   only when the slot's admitted root has the committed chain tip's release key version. A candidate under a
+   newer version is not held to the old floor. After a reset, the old good slot keeps its signed sequence; it is
+   not rewritten, and it is not bootable under the new pair.
+3. **`min_installed_sequence` gets a stated meaning across versions.** It is "this release may be applied over
+   installed sequence N or later", and N is a sequence of the same release key version. Proposed rule: the
+   release that crosses to a new key version must carry `min_installed_sequence` 0, and the verifier refuses a
+   crossing release with any other value; within a version it works as today. 4.3's table row changes to say so.
+
+**What `check_step` rule 2 would say.** The policy epoch never falls. With the release key version unchanged,
+`good_sequence` never falls. It may fall in exactly one transition: a mark good that, in the same record, appends
+the pending rotations to the chain, makes the trial slot good, and reaches a strictly higher release key version;
+the new floor is that release's sequence, not zero. In that transition the base does not move and the other
+slot's entry is unchanged. `check_step` checks this from the records' layout only. That the rotations are
+authentic is the verifier's precondition, as it is for every change; `check_step` must not be read as
+authenticating two version numbers.
+
+**What stays as it is.** `policy_epoch`, the root version, the release key version, the minimum release key
+version, the base and the generation only rise. A release key rotation does not undo a policy revocation.
+
+**The byte layout needs nothing.** The committed root carries its release key version, and a slot's admitted root
+version identifies its version. The meaning of the `good_sequence` field changes from "the highest sequence ever
+marked good" to "the floor of the current committed release key version".
+
+**A limit this does not remove, found in the same read.** The release signer can also fast-forward the **policy
+epoch**. The verifier requires a manifest's epoch to be at least the root's and the floor, not equal to the
+root's, and mark good stores the manifest's epoch. The reviewer signed an old-key release at the maximum epoch,
+marked it good, and a legitimate release under key version 2 at epoch 2 was then refused. No root key was needed.
+Keeping the epoch floor is right for revocation, so the reset above is not a full recovery: after such an attack
+every later release must carry that maximum epoch and can never raise it. Closing this means either that only
+the root may set the epoch (a manifest's epoch must equal its root's), or a root-authorised recovery of the
+epoch. **That is a second decision, separate from this one.** I recommend the first: the epoch is the revocation
+counter, and the plan already says revocation is the root's act (4.3). It would change rung 2a's verifier rule
+from "at least the root's" to "equal to the root's".
+
+**A limit neither changes.** Whoever can write one copy of the trust record can already roll the record back, by
+resealing an older record with a winning generation. That is the plan's limit for whoever has the disk (4.6).
+
+**What the prior-art read supports, and what it does not** (relay 824, section 5). TUF and Uptane delete trusted
+timestamp and snapshot metadata when those keys rotate. Neither says to reset an installed image's release
+counter when its signing key rotates. So they support the idea of a counter that belongs to the key that signs
+it; they are not a proof of this proposal. Android Verified Boot, read by the reviewer at source, advances its
+stored floors only from slots that booted successfully, which supports moving at mark good; it has no rule for a
+reset on key rotation.
