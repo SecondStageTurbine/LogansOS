@@ -131,7 +131,9 @@ const SERVICE_TICKS: u64 = 1;
 static MMIO: AtomicU64 = AtomicU64::new(0);
 /// Stream descriptors the controller has.
 static STREAMS: AtomicU8 = AtomicU8::new(0);
-/// Interrupt entries, and how many of them masked the controller.
+/// Interrupt entries, and how many of them masked the controller. The
+/// service re-arms on `MASKS`, which the handler publishes (Release) only
+/// once its mask write has completed; `IRQS` counts every entry.
 static IRQS: AtomicU64 = AtomicU64::new(0);
 static MASKS: AtomicU64 = AtomicU64::new(0);
 /// Events left for the service, at most [`logic::PENDING_MAX`].
@@ -579,6 +581,8 @@ struct Controller {
     /// INTCTL when the controller may interrupt.
     intctl: u32,
     gate: logic::StormGate,
+    /// The re-arm count the last service pass saw (`MASKS`; `IRQS` in the
+    /// off mode).
     seen_irqs: u64,
     seen_answered: u32,
     /// One ring recovery is allowed; a second failure quarantines.
@@ -1229,7 +1233,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
 // --- interrupt and service -----------------------------------------------------------------
 
 /// The interrupt body (IF=0). No lock. Bounded: one summary read, one mask
-/// write, at most 30 stream status bytes and the RIRB status byte.
+/// write and its read-back, at most 30 stream status bytes and the RIRB status byte.
 ///
 /// **After stop.** The vector's IDT entry is installed once at boot and is
 /// never removed (the vector is reserved for this driver, and rewriting a
@@ -1251,8 +1255,25 @@ pub fn handle_interrupt() {
         base: VirtAddr::new(base),
     };
     let intsts = regs.r32(reg::INTSTS);
+    // The re-arm race cell's seam: hold here, between the entry count and
+    // the mask, until the service has finished a pass (the race, made
+    // certain; test kernels only, bounded).
+    #[cfg(feature = "neo-test-audio-hda-rearm-race")]
+    debug_rearm_race_hold();
     // Mask first: nothing more arrives until the service re-enables.
     regs.w32(reg::INTCTL, 0);
+    // The service re-arms on `MASKS`, a count published only after the mask
+    // has reached the controller: the read-back is non-posted, so it can't
+    // complete before the mask write has, and the Release orders both before
+    // the count (OT-126 re-arm race; CP-124's product finding). Built with
+    // `audio-hda-rearm-on-entry` (the off mode), this is today's code: no
+    // read-back, a Relaxed count, and the service re-arms on `IRQS`.
+    #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
+    {
+        let _ = regs.r32(reg::INTCTL);
+        MASKS.fetch_add(1, Ordering::Release);
+    }
+    #[cfg(feature = "audio-hda-rearm-on-entry")]
     MASKS.fetch_add(1, Ordering::Relaxed);
 
     let plan = logic::isr_plan(intsts, STREAMS.load(Ordering::Acquire));
@@ -1285,6 +1306,11 @@ fn nap(ticks: u64) {
 /// then decide whether the controller may interrupt again.
 fn service_pass(ctrl: &mut Controller) {
     SERVICE_PASSES.fetch_add(1, Ordering::Relaxed);
+    // Re-arm on interrupts whose mask has landed (see `handle_interrupt`).
+    // The off mode re-arms on the entry count, as before.
+    #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
+    let irqs = MASKS.load(Ordering::Acquire);
+    #[cfg(feature = "audio-hda-rearm-on-entry")]
     let irqs = IRQS.load(Ordering::Relaxed);
     let delta = irqs.wrapping_sub(ctrl.seen_irqs);
     ctrl.seen_irqs = irqs;
@@ -2529,6 +2555,85 @@ pub fn debug_read_vendor(cad: u8) -> Result<u32, Stage> {
     let word = logic::verb12(cad, 0, logic::VERB_GET_PARAMETER, logic::PARAM_VENDOR_ID)
         .ok_or(Stage::Verb(logic::VerbError::BadField))?;
     ctrl.verb(word).map_err(Stage::Verb)
+}
+
+/// The re-arm race cell's seam (test kernels only): armed once per verb by
+/// the cell; the next handler entry holds between its entry count and its
+/// mask until a service pass has started and finished after the entry, so
+/// that pass saw the entry count first. Bounded: a hold that runs out is
+/// counted and fails the cell.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+static DEBUG_REARM_RACE_ARM: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+static DEBUG_REARM_RACE_ENTERED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+static DEBUG_REARM_RACE_HELD: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+static DEBUG_REARM_RACE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+fn debug_rearm_race_hold() {
+    if !DEBUG_REARM_RACE_ARM.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    DEBUG_REARM_RACE_CPU.store(
+        crate::arch::x86_64::per_cpu::current_cpu_id() as u64,
+        Ordering::Release,
+    );
+    DEBUG_REARM_RACE_ENTERED.fetch_add(1, Ordering::Release);
+    // A pass that starts after this point has read the entry count already
+    // bumped above; two starts mean one such pass has completed.
+    let start = SERVICE_PASSES.load(Ordering::Acquire);
+    for _ in 0..50_000_000u64 {
+        if SERVICE_PASSES.load(Ordering::Acquire) >= start + 2 {
+            DEBUG_REARM_RACE_HELD.fetch_add(1, Ordering::Release);
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    DEBUG_REARM_RACE_TIMEOUTS.fetch_add(1, Ordering::Release);
+}
+
+/// Take the controller's interrupt on `cpu` instead of the BSP. The service
+/// thread lives on the BSP (spawned there at boot; token wakes keep it
+/// there) and its pass holds the driver lock with interrupts off, so with
+/// the interrupt also on the BSP the handler and a pass can't overlap and
+/// the race can't occur. On another CPU they can.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+pub fn debug_retarget_msi(cpu: u32) -> bool {
+    let guard = CTRL.lock();
+    let Some(ctrl) = guard.as_ref() else {
+        return false;
+    };
+    let Some(address) = crate::arch::x86_64::apic::msi_address_for_cpu(cpu) else {
+        return false;
+    };
+    pci::set_msi_address_for_test(ctrl.dev, address)
+}
+
+/// The CPU the last held handler entry ran on.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+static DEBUG_REARM_RACE_CPU: AtomicU64 = AtomicU64::new(u64::MAX);
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+pub fn debug_rearm_race_cpu() -> u64 {
+    DEBUG_REARM_RACE_CPU.load(Ordering::Acquire)
+}
+
+/// Arm the seam for the next handler entry.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+pub fn debug_arm_rearm_race() {
+    DEBUG_REARM_RACE_ARM.store(true, Ordering::Release);
+}
+
+/// (holds entered, holds that saw a service pass, holds that ran out)
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+pub fn debug_rearm_race_counts() -> (u64, u64, u64) {
+    (
+        DEBUG_REARM_RACE_ENTERED.load(Ordering::Acquire),
+        DEBUG_REARM_RACE_HELD.load(Ordering::Acquire),
+        DEBUG_REARM_RACE_TIMEOUTS.load(Ordering::Acquire),
+    )
 }
 
 /// The storm seam: one interrupt-handler pass, callable in a tight loop.

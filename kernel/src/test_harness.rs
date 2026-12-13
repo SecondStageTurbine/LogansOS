@@ -958,6 +958,13 @@ const SCENARIO: &str = "rtl8125_vtd";
 #[cfg(feature = "neo-test-audio-hda-codec-identity")]
 const SCENARIO: &str = "audio_hda_codec_identity";
 #[cfg(all(
+    feature = "neo-test-audio-hda-rearm-race",
+    not(feature = "neo-test-audio-hda-rearm-race-off")
+))]
+const SCENARIO: &str = "audio_hda_rearm_race";
+#[cfg(feature = "neo-test-audio-hda-rearm-race-off")]
+const SCENARIO: &str = "audio_hda_rearm_race_off";
+#[cfg(all(
     feature = "neo-test-audio-hda-playback",
     not(feature = "neo-test-audio-hda-playback-arena")
 ))]
@@ -1840,6 +1847,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-rtl8125-absent",
     feature = "neo-test-rtl8125-vtd",
     feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-rearm-race",
     feature = "neo-test-audio-hda-no-iommu",
     feature = "neo-test-audio-hda-no-vtd",
     feature = "neo-test-audio-hda-amd-iommu",
@@ -2273,6 +2281,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-rtl8125-absent",
         feature = "neo-test-rtl8125-vtd",
         feature = "neo-test-audio-hda-codec-identity",
+        feature = "neo-test-audio-hda-rearm-race",
         feature = "neo-test-audio-hda-no-iommu",
         feature = "neo-test-audio-hda-no-vtd",
         feature = "neo-test-audio-hda-amd-iommu",
@@ -6560,6 +6569,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_rtl8125_vtd();
     #[cfg(feature = "neo-test-audio-hda-codec-identity")]
     run_audio_hda_codec_identity();
+    #[cfg(feature = "neo-test-audio-hda-rearm-race")]
+    run_audio_hda_rearm_race();
     #[cfg(feature = "neo-test-audio-hda-no-iommu")]
     run_audio_hda_no_iommu();
     #[cfg(feature = "neo-test-audio-hda-no-vtd")]
@@ -32308,6 +32319,7 @@ fn run_rtl8125_vtd() -> ! {
 /// 0x22 with the mixer).
 #[cfg(any(
     feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-rearm-race",
     feature = "neo-test-audio-hda-no-iommu",
     feature = "neo-test-audio-hda-no-vtd",
     feature = "neo-test-audio-hda-amd-iommu",
@@ -32320,6 +32332,7 @@ const AUDIO_HDA_QEMU_CODEC: u32 = 0x1af4_0022;
 /// The running controller's report, or a named failure.
 #[cfg(any(
     feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-rearm-race",
     feature = "neo-test-audio-hda-no-iommu",
     feature = "neo-test-audio-hda-no-vtd",
     feature = "neo-test-audio-hda-amd-iommu",
@@ -32364,6 +32377,7 @@ fn audio_hda_running() -> crate::drivers::audio::hda::Report {
 /// Wait (bounded) until `check` holds, yielding.
 #[cfg(any(
     feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-rearm-race",
     feature = "neo-test-audio-hda-no-iommu",
     feature = "neo-test-audio-hda-no-vtd",
     feature = "neo-test-audio-hda-amd-iommu",
@@ -32519,6 +32533,148 @@ fn run_audio_hda_codec_identity() -> ! {
     audio_hda_transport_irq_and_stop(&report);
     pass(
         "audio_hda=codec_identity dma=iommu admitted=context_readback notice=none vendor=0x1af40022 transport=corb_rirb_dma irq=msi_counted intctl=masked_by_handler rearm=service bus_master=granted_once_after_admission stop=clean spans=released",
+    );
+}
+
+/// Wait a little (bounded) until `check` holds, yielding.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+fn audio_hda_wait_short(mut check: impl FnMut() -> bool) -> bool {
+    for _ in 0..20_000u64 {
+        if check() {
+            return true;
+        }
+        crate::sched::yield_now();
+    }
+    false
+}
+
+/// The re-arm race (OT-126), made certain by the handler seam: the next
+/// interrupt holds between its entry count and its mask until a whole
+/// service pass has run. With the fix the service re-arms on the mask
+/// count, which that pass can't yet see, so the pass after the mask
+/// re-enables the controller. In the off mode (`_off`, the control) the pass
+/// re-arms on the entry count before the mask lands, the mask then wins,
+/// and the controller stays masked with nothing left to re-enable it.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+fn run_audio_hda_rearm_race() -> ! {
+    use crate::drivers::audio::hda;
+    use alloc::format;
+
+    const WANT_HELD: u64 = 4;
+    // Not every verb's response interrupts (the verb's own polling can
+    // acknowledge RINTFL first); a verb that doesn't leaves the seam armed
+    // for the next one.
+    const ATTEMPTS: u32 = 200;
+    let off = cfg!(feature = "neo-test-audio-hda-rearm-race-off");
+    let report = audio_hda_running();
+    if report.irq_mode != hda::IrqMode::Msi {
+        fail("reason=audio_hda_irq_polled");
+    }
+    // The interrupt goes to CPU 1, away from the service thread's CPU (see
+    // `debug_retarget_msi`); the gate runs NEO_SMP=4.
+    if !hda::debug_retarget_msi(1) {
+        fail("reason=audio_hda_msi_retarget_failed");
+    }
+    let enabled = report.intctl_enabled;
+    let intctl = || hda::report().map(|r| r.intctl_now).unwrap_or(u32::MAX);
+    let mut attempts = 0u32;
+    let mut rearmed = 0u64;
+    let mut left_masked = 0u64;
+    while attempts < ATTEMPTS {
+        let (entered, held, timeouts) = hda::debug_rearm_race_counts();
+        if held >= WANT_HELD || left_masked > 0 {
+            break;
+        }
+        attempts += 1;
+        if !audio_hda_wait(|| intctl() == enabled) {
+            fail("reason=audio_hda_never_rearmed_before_verb");
+        }
+        hda::debug_arm_rearm_race();
+        match hda::debug_read_vendor(0) {
+            Ok(v) if v == AUDIO_HDA_QEMU_CODEC => {}
+            Ok(v) => fail_with_hex("reason=audio_hda_vendor_reread got", v as u64),
+            Err(stage) => fail(&format!("reason=audio_hda_verb stage={}", stage.label())),
+        }
+        // Did this verb's interrupt take the seam? Look for a while.
+        if !audio_hda_wait_short(|| hda::debug_rearm_race_counts().0 > entered) {
+            continue;
+        }
+        // The held interrupt finishes either way, counted.
+        if !audio_hda_wait(|| {
+            let (_, h, t) = hda::debug_rearm_race_counts();
+            h > held || t > timeouts
+        }) {
+            fail("reason=audio_hda_seam_never_finished");
+        }
+        if hda::debug_rearm_race_counts().1 == held {
+            // The hold ran out: no service pass ran while the handler was
+            // held (the service thread was on the held CPU). Counted and
+            // reported, not a race run; the next verb tries again.
+            continue;
+        }
+        // Give the service ten whole passes after the mask.
+        let passes = hda::service_passes();
+        if !audio_hda_wait(|| hda::service_passes() >= passes + 10 || intctl() == enabled) {
+            fail("reason=audio_hda_service_stalled");
+        }
+        if intctl() == enabled {
+            rearmed += 1;
+            continue;
+        }
+        let passes = hda::service_passes();
+        audio_hda_wait(|| hda::service_passes() >= passes + 10);
+        if intctl() == 0 {
+            left_masked += 1;
+        } else {
+            fail(&format!(
+                "reason=audio_hda_intctl_unexpected got={:#x}",
+                intctl()
+            ));
+        }
+    }
+    let (entered, held, timeouts) = hda::debug_rearm_race_counts();
+    serial_println!(
+        "[ kernel ] audio-hda rearm race: off={} irq_cpu={} attempts={} entered={} held={} timeouts={} rearmed={} left_masked={} irqs={} masks={} rearms={}",
+        off,
+        hda::debug_rearm_race_cpu(),
+        attempts,
+        entered,
+        held,
+        timeouts,
+        rearmed,
+        left_masked,
+        hda::irqs(),
+        hda::masks(),
+        hda::rearms()
+    );
+    if held > 0 && hda::debug_rearm_race_cpu() != 1 {
+        fail(&format!(
+            "reason=audio_hda_irq_not_on_cpu1 cpu={}",
+            hda::debug_rearm_race_cpu()
+        ));
+    }
+    if off {
+        if left_masked == 0 {
+            fail(&format!(
+                "reason=audio_hda_control_race_not_reproduced held={} timeouts={} rearmed={}",
+                held, timeouts, rearmed
+            ));
+        }
+        pass(
+            "audio_hda=rearm_race_off seam=held_entry_to_mask service=rearmed_on_entry_count intctl=left_masked control=race_reproduced",
+        );
+    }
+    if left_masked != 0 {
+        fail("reason=audio_hda_left_masked");
+    }
+    if held < WANT_HELD {
+        fail(&format!(
+            "reason=audio_hda_too_few_held_races held={} timeouts={} attempts={}",
+            held, timeouts, attempts
+        ));
+    }
+    pass(
+        "audio_hda=rearm_race seam=held_entry_to_mask service=rearmed_on_mask_count held=4 intctl=rearmed_after_every_held_irq",
     );
 }
 

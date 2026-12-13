@@ -6912,6 +6912,23 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // The re-arm race, held open by a handler seam: re-armed after every
+    // held interrupt with the fix; left masked in the off mode (`_off`, the
+    // control).
+    TestScenario {
+        name: "audio_hda_rearm_race",
+        feature: "neo-test-audio-hda-rearm-race",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_rearm_race_off",
+        feature: "neo-test-audio-hda-rearm-race-off",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "audio_hda_no_iommu",
         feature: "neo-test-audio-hda-no-iommu",
@@ -21436,6 +21453,8 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
     matches!(
         scenario_name,
         "audio_hda_codec_identity"
+            | "audio_hda_rearm_race"
+            | "audio_hda_rearm_race_off"
             | "audio_hda_playback"
             | "audio_hda_recovery"
             | "audio_hda_revoke"
