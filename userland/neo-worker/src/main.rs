@@ -2362,10 +2362,11 @@ mod socket_lineage {
     //! With a `NetDial` at handle 1 (the root, from neo-init) this is the TCP
     //! peer. Otherwise neo-init's first message on handle 0 names the role:
     //! `g` the grant receiver, `r` the in-flight reader (T12), `w` the
-    //! in-flight writer (T13, T14), each with its port.
+    //! in-flight writer (T13, T14), `a` the acceptor (T11i), each with its
+    //! port.
     use libneo::handle_info::HandleKind;
     use libneo::{
-        CapRights, EAGAIN, EBADF, ENOTCONN, Handle, NetDialCap, SockAddr, SockAddrIn6,
+        CapRights, EACCES, EAGAIN, EBADF, ENOTCONN, Handle, NetDialCap, SockAddr, SockAddrIn6,
         TcpListenerHandle, TcpSocketHandle, meta_rights, net_dial_rights, sys_handle_info,
         sys_net_accept_tcp, sys_net_dial, sys_net_listen_tcp_with_cap, sys_recv, sys_recv_grant,
         sys_sched_yield, sys_send, sys_tcp_recv, sys_tcp_send, sys_try_recv, sys_write,
@@ -2399,6 +2400,7 @@ mod socket_lineage {
             b'g' => receiver(),
             b'r' => reader(port),
             b'w' => writer(port),
+            b'a' => acceptor(port),
             _ => 71,
         }
     }
@@ -2622,6 +2624,38 @@ mod socket_lineage {
             1 => report(b"byte"),
             ENOTCONN => report(b"ENOTCONN"),
             _ => report(b"other"),
+        }
+    }
+
+    /// T11i: listen on `port` with a granted LISTEN-bearing, GRANT-less
+    /// child of neo-init's root, say `l`, wait for `go` (the peer has dialled
+    /// in by then), and accept once. The kernel's seam parks the accept after
+    /// its listener lookup until neo-init's revoke has removed the handles.
+    /// Reports `installed`, `refused` (EAGAIN, EACCES or ENOTCONN) or
+    /// `other`.
+    fn acceptor(port: u16) -> i32 {
+        let max = CapRights::new(
+            meta_rights::USE | meta_rights::DERIVE | meta_rights::REVOKE,
+            net_dial_rights::DIAL | net_dial_rights::NON_PUBLIC | net_dial_rights::LISTEN,
+        );
+        let Ok(cap) = sys_recv_grant(CONTROL, max) else {
+            return 77;
+        };
+        let addr = SockAddr::Inet6(SockAddrIn6::new_loopback(port));
+        let Ok(listener) = sys_net_listen_tcp_with_cap(NetDialCap(cap), &addr, 4) else {
+            return 78;
+        };
+        if sys_send(CONTROL, b"l") != 1 {
+            return 79;
+        }
+        let mut go = [0u8; 2];
+        if sys_recv(CONTROL, &mut go) != 2 || &go != b"go" {
+            return 80;
+        }
+        match sys_net_accept_tcp(listener) {
+            Ok(_) => report(b"installed"),
+            Err(EAGAIN | EACCES | ENOTCONN) => report(b"refused"),
+            Err(_) => report(b"other"),
         }
     }
 

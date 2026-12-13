@@ -4043,6 +4043,8 @@ pub mod lineage_seam {
     pub const PREPARE_PORT: u16 = 4440;
     /// T11a: an accept revokes its own listener between the dequeue and the install.
     pub const ACCEPT_PORT: u16 = 4442;
+    /// T11i: an accept parks after its listener lookup, until a revoke's walk.
+    pub const ACCEPT_LOOKUP_PORT: u16 = 4444;
 
     pub enum Until {
         Walk,

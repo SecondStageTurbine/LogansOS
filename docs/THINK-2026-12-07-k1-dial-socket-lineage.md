@@ -142,6 +142,12 @@ forever on one CPU for an owner that can't run. So:
 - **Every acquisition of `tx` is `try_lock`, and on contention it calls `yield_now` and retries.** That applies to
   every taker: a send, a shutdown's FIN, a close, a revoke's or refusal's reset, and a listener close resetting its
   queued connections. There is no plain `lock()` of `tx` anywhere.
+  - **The one path that needed a change for this:** `sys_net_shutdown_tcp_impl` called `shutdown_write` with the
+    process's handle lock held, and a revoke's walk takes that lock.
+  - **Under the feature it now:**
+    1. checks rights and clones the socket under the handle lock;
+    2. sends the FIN after releasing it;
+    3. narrows the rights afterwards, only if the slot still holds the same cap id.
 - **A taker yields holding nothing the owner needs:** no `inner`, no `OUTBOUND`, no `CAP_GRAPH`, no handle table, no
   `CONNECTIONS` or `LISTENERS`. Every path takes `tx` first, before any of those. The revoke's reset runs after the
   `CAP_GRAPH` section, from the released handles.

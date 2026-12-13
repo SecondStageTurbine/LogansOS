@@ -6157,6 +6157,18 @@ fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
             Ok(v) => v,
             Err(e) => return e,
         };
+    // K1 T11i (both scenario kernels): parked after the listener lookup until
+    // a revoke's graph removal, then the dequeue races the listener's close.
+    #[cfg(any(
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
+    if listener.local().port == crate::sched::process::lineage_seam::ACCEPT_LOOKUP_PORT {
+        crate::sched::process::lineage_seam::park(
+            "accept_after_lookup",
+            crate::sched::process::lineage_seam::Until::Walk,
+        );
+    }
     let socket = match listener.dequeue_accept() {
         Ok(socket) => socket,
         Err(e) => return tcp_errno(e),
@@ -6222,6 +6234,18 @@ fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
             );
         }
     }
+    // K1 T11i (both scenario kernels): parked after the listener lookup until
+    // a revoke's graph removal, then the dequeue races the listener's close.
+    #[cfg(any(
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
+    if listener.local().port == crate::sched::process::lineage_seam::ACCEPT_LOOKUP_PORT {
+        crate::sched::process::lineage_seam::park(
+            "accept_after_lookup",
+            crate::sched::process::lineage_seam::Until::Walk,
+        );
+    }
     let socket = match listener.dequeue_accept() {
         Ok(socket) => socket,
         Err(e) => return tcp_errno(e),
@@ -6245,6 +6269,69 @@ fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
     }
 }
 
+/// K1 (THINK r4 §3a): the shutdown's FIN takes the socket's `tx`, which may
+/// yield, so it must not hold the handle lock while it does (a revoke's walk
+/// takes that lock). Rights are checked and the socket cloned under the
+/// lock; the FIN goes out after it; the rights are narrowed afterwards, on
+/// the same capability only (the slot may have been revoked meanwhile).
+#[cfg(feature = "net-socket-lineage")]
+fn sys_net_shutdown_tcp_impl(h: u32, dir: u32) -> i64 {
+    if dir == 0 || (dir & !(TCP_SHUTDOWN_READ | TCP_SHUTDOWN_WRITE)) != 0 {
+        return EINVAL;
+    }
+    let checked = crate::arch::x86_64::without_interrupts(|| {
+        let proc = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
+        let handle = proc.handles.lock().get(h).ok_or(EBADF)?;
+        match handle {
+            Handle::TcpSocket {
+                socket,
+                rights,
+                cap_id,
+            } => {
+                if !rights.has_meta(meta_rights::USE) {
+                    return Err(EPERM);
+                }
+                if (dir & TCP_SHUTDOWN_READ) != 0 && !rights.has_semantic(socket_rights::READ) {
+                    return Err(EPERM);
+                }
+                if (dir & TCP_SHUTDOWN_WRITE) != 0 && !rights.has_semantic(socket_rights::WRITE) {
+                    return Err(EPERM);
+                }
+                Ok((proc, socket, cap_id))
+            }
+            _ => Err(EBADF),
+        }
+    });
+    let (proc, socket, cap_id) = match checked {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if (dir & TCP_SHUTDOWN_WRITE) != 0
+        && let Err(e) = socket.shutdown_write()
+    {
+        return tcp_errno(e);
+    }
+    crate::arch::x86_64::without_interrupts(|| {
+        let mut handles = proc.handles.lock();
+        if let Some(Handle::TcpSocket {
+            rights,
+            cap_id: now,
+            ..
+        }) = handles.get_mut(h)
+            && *now == cap_id
+        {
+            if (dir & TCP_SHUTDOWN_READ) != 0 {
+                rights.semantic &= !socket_rights::READ;
+            }
+            if (dir & TCP_SHUTDOWN_WRITE) != 0 {
+                rights.semantic &= !socket_rights::WRITE;
+            }
+        }
+    });
+    0
+}
+
+#[cfg(not(feature = "net-socket-lineage"))]
 fn sys_net_shutdown_tcp_impl(h: u32, dir: u32) -> i64 {
     if dir == 0 || (dir & !(TCP_SHUTDOWN_READ | TCP_SHUTDOWN_WRITE)) != 0 {
         return EINVAL;

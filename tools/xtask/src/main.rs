@@ -7181,6 +7181,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // K1 r4 (810 §1): the on-scenario again at `-smp 1`
+        // (`k1_scenario_smp`), the one-CPU discriminator for the `tx` wait.
+        name: "net_socket_lineage_up",
+        feature: "neo-test-net-socket-lineage",
+        user_feature: Some("net-socket-lineage-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // K1's control: the same legs on a kernel without K1, where every
         // transfer succeeds and the socket survives the revokes.
         name: "net_socket_lineage_off",
@@ -18448,6 +18457,13 @@ fn nul_trimmed_ascii_xtask(bytes: &[u8]) -> String {
         .to_string()
 }
 
+/// K1 (THINK r4 §6): `net_socket_lineage_up` runs the on-scenario on one CPU,
+/// where every overlap goes through `yield_now`; a `tx` taker that spun
+/// instead of yielding would hang its T13.
+fn k1_scenario_smp(scenario_name: &str) -> Option<&'static str> {
+    (scenario_name == "net_socket_lineage_up").then_some("1")
+}
+
 fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
     matches!(
         scenario_name,
@@ -18458,6 +18474,7 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "net_dial_cap_kill_switch"
             | "net_socket_lineage"
             | "net_socket_lineage_off"
+            | "net_socket_lineage_up"
             | "arthur_memory_encrypted"
             | "arthur_memory_delegation"
             | "arthur_memory_forgetting"
@@ -18614,6 +18631,7 @@ fn run_qemu_test_invocation(
     .arg("-smp")
     .arg(
         persist_scenarios::scenario_smp(scenario.name)
+            .or_else(|| k1_scenario_smp(scenario.name))
             .map(str::to_string)
             .unwrap_or_else(smp_count),
     )
@@ -27250,8 +27268,11 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     }
     // K1: every leg's result, exactly; the kernel's refusal lines (on only);
     // and every seam's lines (both kernels).
-    if scenario.name == "net_socket_lineage" || scenario.name == "net_socket_lineage_off" {
-        let on = scenario.name == "net_socket_lineage";
+    if matches!(
+        scenario.name,
+        "net_socket_lineage" | "net_socket_lineage_up" | "net_socket_lineage_off"
+    ) {
+        let on = scenario.name != "net_socket_lineage_off";
         let (line, why) = if on {
             (
                 NET_SOCKET_LINEAGE_ON,
@@ -27272,6 +27293,12 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "each K1 seam must be reached and released, in both kernels",
             )?;
         }
+        require_serial_absent(
+            scenario,
+            observed,
+            "lineage seam accept_after_lookup TIMEOUT",
+            "no K1 seam may time out",
+        )?;
         require_serial_absent(
             scenario,
             observed,
@@ -27496,14 +27523,16 @@ fn require_observed_terminal_pass(
 }
 
 /// K1's summary line, K1 on (neo-init's `socket_lineage_tests::WANT_ON`).
-const NET_SOCKET_LINEAGE_ON: &str = "[ neo-init ] net_socket_lineage rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM accepted=no_grant/EPERM accept_lineage=closed/closed mid_accept=parent_gone/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
+const NET_SOCKET_LINEAGE_ON: &str = "[ neo-init ] net_socket_lineage rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM accepted=no_grant/EPERM accept_lineage=closed/closed mid_accept=parent_gone/rst:0 mid_accept_lookup=refused/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
 /// K1's summary line, K1 off (the control; neo-init's `WANT_OFF`).
-const NET_SOCKET_LINEAGE_OFF: &str = "[ neo-init ] net_socket_lineage rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open/open:0 tls_revoke=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok accepted=grant/ok accept_lineage=open/open mid_accept=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
+const NET_SOCKET_LINEAGE_OFF: &str = "[ neo-init ] net_socket_lineage rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open/open:0 tls_revoke=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok accepted=grant/ok accept_lineage=open/open mid_accept=installed/open:0 mid_accept_lookup=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
 /// K1's seam lines, required in both kernels (THINK §6).
-const NET_SOCKET_LINEAGE_SEAM_LINES: [&str; 9] = [
+const NET_SOCKET_LINEAGE_SEAM_LINES: [&str; 11] = [
     "[ kernel ] lineage seam dial revoked_own_cap ok=true",
     "[ kernel ] lineage seam dial slot_reused=true",
     "[ kernel ] lineage seam accept revoked_own_listener ok=true",
+    "[ kernel ] lineage seam accept_after_lookup reached",
+    "[ kernel ] lineage seam accept_after_lookup released",
     "[ kernel ] lineage seam read reached",
     "[ kernel ] lineage seam read released",
     "[ kernel ] lineage seam send_prepared reached",
@@ -34631,5 +34660,36 @@ mod net_socket_lineage_line_tests {
                 "neo-init's {name} differs from xtask's line"
             );
         }
+    }
+
+    /// K1 r4 (810 §1): every acquisition of a socket's `tx` goes through
+    /// `lock_tx` (try_lock plus yield_now); nothing else locks it.
+    #[test]
+    fn tcp_tx_is_taken_only_by_the_yielding_loop() {
+        let tcp = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../kernel/src/net/tcp.rs"
+        ))
+        .expect("tcp.rs");
+        let start = tcp.find("fn lock_tx(").expect("lock_tx");
+        let end = start + tcp[start..].find("\n    }\n").expect("lock_tx end");
+        let body = &tcp[start..end];
+        assert!(
+            body.contains("self.tx.try_lock()") && body.contains("yield_now()"),
+            "lock_tx must retry try_lock with a yield"
+        );
+        let outside = format!("{}{}", &tcp[..start], &tcp[end..]);
+        for taker in [".tx.lock(", ".tx.try_lock(", "tx.lock()"] {
+            assert!(
+                !outside.contains(taker),
+                "`{taker}` outside lock_tx: every tx acquisition must yield"
+            );
+        }
+    }
+
+    #[test]
+    fn net_socket_lineage_up_runs_on_one_cpu() {
+        assert_eq!(super::k1_scenario_smp("net_socket_lineage_up"), Some("1"));
+        assert_eq!(super::k1_scenario_smp("net_socket_lineage"), None);
     }
 }

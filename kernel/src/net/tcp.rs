@@ -666,6 +666,10 @@ impl TcpSocket {
     }
 
     pub fn shutdown_write(&self) -> Result<(), TcpError> {
+        // K1 (§3a): the FIN is queued under `tx`, like a send's data, so it
+        // never jumps ahead of a prepared send, and a revoke's RST follows it.
+        #[cfg(feature = "net-socket-lineage")]
+        let _tx = self.lock_tx();
         let (flags, seq, ack) = {
             let mut inner = self.inner.lock();
             match inner.state {

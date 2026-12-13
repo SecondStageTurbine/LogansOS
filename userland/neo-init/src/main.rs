@@ -8984,6 +8984,8 @@ mod socket_lineage_tests {
     /// T11's listener, and T10's (no seam on either).
     const LISTEN_PORT: u16 = 4441;
     const NO_LISTEN_PORT: u16 = 4443;
+    /// T11i's listener (the kernel's `lineage_seam::ACCEPT_LOOKUP_PORT`).
+    const ACCEPT_LOOKUP_PORT: u16 = 4444;
     /// Whether the kernel has K1 (`net-socket-lineage`).
     const K1: bool = !cfg!(feature = "net-socket-lineage-control");
     /// The kernel's `socket_rights::READ | WRITE`.
@@ -8993,9 +8995,9 @@ mod socket_lineage_tests {
     const READY: &[u8] = b"ready";
 
     /// The legs' expected summary, K1 on. xtask requires the same line.
-    const WANT_ON: &str = "rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM accepted=no_grant/EPERM accept_lineage=closed/closed mid_accept=parent_gone/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
+    const WANT_ON: &str = "rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM accepted=no_grant/EPERM accept_lineage=closed/closed mid_accept=parent_gone/rst:0 mid_accept_lookup=refused/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
     /// The same, K1 off (the control).
-    const WANT_OFF: &str = "rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open/open:0 tls_revoke=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok accepted=grant/ok accept_lineage=open/open mid_accept=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
+    const WANT_OFF: &str = "rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open/open:0 tls_revoke=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok accepted=grant/ok accept_lineage=open/open mid_accept=installed/open:0 mid_accept_lookup=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
 
     pub fn run() -> i32 {
         match legs() {
@@ -9246,6 +9248,10 @@ mod socket_lineage_tests {
         );
         let _ = sys_close(FileHandle(listener_a.0));
         let _ = sys_revoke(la.0);
+        // T11i: a worker's accept is parked after its listener lookup until
+        // neo-init's revoke has removed the handles; then it races the
+        // listener's deferred close. Any refusal is right; an install isn't.
+        let t11i = accept_in_flight(&mut peer)?;
         // T12-T14: a worker's read or send is parked by a kernel seam while
         // neo-init revokes the worker's dial capability.
         let t12 = in_flight(b'r', READ_PORT)?;
@@ -9261,7 +9267,7 @@ mod socket_lineage_tests {
         );
 
         let got = alloc::format!(
-            "rights={t1} grant={t2} try_grant={t3} spawn={t4} root={t5} revoke={t6} tls_revoke={t6t} mid_dial={t7} slot_reuse={t7b} ancestor_revoke={t8} close_then_ancestor={t9} no_listen={t10} listener={t11l} accepted={t11s} accept_lineage={t11r} mid_accept={t11a} read_in_flight={t12} write_in_flight={t13} write_before_prepare={t14}"
+            "rights={t1} grant={t2} try_grant={t3} spawn={t4} root={t5} revoke={t6} tls_revoke={t6t} mid_dial={t7} slot_reuse={t7b} ancestor_revoke={t8} close_then_ancestor={t9} no_listen={t10} listener={t11l} accepted={t11s} accept_lineage={t11r} mid_accept={t11a} mid_accept_lookup={t11i} read_in_flight={t12} write_in_flight={t13} write_before_prepare={t14}"
         );
         let line = alloc::format!("[ neo-init ] net_socket_lineage {got}\n");
         let _ = sys_write(1, line.as_ptr(), line.len());
@@ -9410,18 +9416,7 @@ mod socket_lineage_tests {
         if sys_grant(local, x.0, rights) != 0 {
             return Err(88);
         }
-        let mut parked = false;
-        for _ in 0..1_000_000 {
-            // SAFETY: a test syscall taking two integers.
-            if unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 0, 0, 0) } == 1 {
-                parked = true;
-                break;
-            }
-            sys_sched_yield();
-        }
-        if !parked {
-            return Err(89);
-        }
+        wait_parked()?;
         if sys_revoke(x.0) != 0 {
             return Err(95);
         }
@@ -9434,6 +9429,75 @@ mod socket_lineage_tests {
             return Err(97);
         }
         String::from_utf8(buf[..n as usize].to_vec()).map_err(|_| 98)
+    }
+
+    /// T11i. A worker gets a GRANT-less, LISTEN-bearing child of a fresh
+    /// root-pattern x, listens on 4444, and the peer dials in. The worker's
+    /// accept parks at the kernel's seam; once it is parked, neo-init
+    /// revokes x. Returns the worker's report and the peer's view.
+    fn accept_in_flight(peer: &mut Peer) -> Result<String, i32> {
+        let x = derive(
+            ROOT,
+            meta_rights::USE | meta_rights::DERIVE | meta_rights::GRANT | meta_rights::REVOKE,
+            0xff,
+        )
+        .ok_or(100)?;
+        let have = sys_handle_info(x.0.0).map_err(|_| 101)?.cap_semantic;
+        let (local, remote) = sys_chan_create().map_err(|_| 102)?;
+        let (_pid, worker) = sys_spawn("worker", &[remote]).map_err(|_| 103)?;
+        let [lo, hi] = ACCEPT_LOOKUP_PORT.to_le_bytes();
+        if sys_send(local, &[b'a', lo, hi]) != 3 {
+            return Err(104);
+        }
+        let rights = CapRights::new(
+            meta_rights::USE | meta_rights::DERIVE | meta_rights::REVOKE,
+            have,
+        );
+        if sys_grant(local, x.0, rights) != 0 {
+            return Err(105);
+        }
+        let mut l = [0u8; 1];
+        if sys_recv(local, &mut l) != 1 || l[0] != b'l' {
+            return Err(106);
+        }
+        let nth = peer.dial_in(ACCEPT_LOOKUP_PORT)?;
+        // Let the handshake's last ACK queue the connection before the
+        // accept runs.
+        for _ in 0..2048 {
+            sys_sched_yield();
+        }
+        if sys_send(local, b"go") != 2 {
+            return Err(107);
+        }
+        wait_parked()?;
+        if sys_revoke(x.0) != 0 {
+            return Err(108);
+        }
+        let mut buf = [0u8; 16];
+        let n = sys_recv(local, &mut buf);
+        if n <= 0 {
+            return Err(109);
+        }
+        if sys_wait(worker, 0) != Ok(0) {
+            return Err(110);
+        }
+        let got = String::from_utf8(buf[..n as usize].to_vec()).map_err(|_| 111)?;
+        Ok(alloc::format!(
+            "{got}/{}",
+            peer.ask(ACCEPT_LOOKUP_PORT, nth)?
+        ))
+    }
+
+    /// Wait (bounded) until one kernel seam is parked.
+    fn wait_parked() -> Result<(), i32> {
+        for _ in 0..1_000_000 {
+            // SAFETY: a test syscall taking two integers.
+            if unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 0, 0, 0) } == 1 {
+                return Ok(());
+            }
+            sys_sched_yield();
+        }
+        Err(89)
     }
 
     /// After a revoke: `closed` if the socket's handle went with it (a read
