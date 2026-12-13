@@ -592,6 +592,12 @@ fn model_bytes(backend: &SyscallBackend) -> Option<u64> {
         return Some(0);
     }
     let path = backend.active_model_entry().path;
+    // The pinned boot module: its size is the pin's (the kernel builds it only
+    // if its digest matches). Any other path: the stat, as before.
+    #[cfg(feature = "arthur-pinned-size")]
+    if let Some(bytes) = libneo::arthur_ready::pinned_model_bytes(path) {
+        return Some(bytes);
+    }
     let (dir, name) = path.rsplit_once('/')?;
     let dir =
         libneo::sys_open(dir, libneo::OPEN_ROOT_TEMPORARY, libneo::FileRights::LOOKUP).ok()?;

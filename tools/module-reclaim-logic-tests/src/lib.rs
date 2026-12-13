@@ -245,6 +245,14 @@ mod pin_tests {
         verdict,
     };
 
+    /// OT-133 (a): the pinned size the kernel's heap tier and Arthur's `G`
+    /// both read is this file's own oracle for the real module.
+    #[test]
+    fn the_pinned_size_is_the_real_module_s() {
+        // The model-pin workflow's measurement, written by hand.
+        assert_eq!(super::boot_model_logic::QWEN25_05B_BYTES, 669_799_936);
+    }
+
     #[test]
     fn vocab_pairs_its_model_only() {
         use super::boot_model_logic::vocab_pairs_model;

@@ -51,6 +51,17 @@ pub const fn ready_bound_ns(reported: Option<u64>) -> u64 {
     })
 }
 
+/// The size of the model a `/boot/models/` path names, when that path is the
+/// one a product kernel pins ([`super::boot_model_logic::QWEN25_05B`]): the
+/// kernel builds that module only if its digest matches the pin, so its size
+/// is the pinned file's. Any other path: `None` (the caller keeps its stat or
+/// sends a bare `G`). A test kernel also accepts a small fixture under the same
+/// name, so only the product Arthur (`arthur-pinned-size`) asks.
+pub fn pinned_model_bytes(path: &str) -> Option<u64> {
+    use super::boot_model_logic::{QWEN25_05B, QWEN25_05B_BYTES, module_suffix};
+    (module_suffix(path)? == QWEN25_05B.module).then_some(QWEN25_05B_BYTES)
+}
+
 /// `G` with the model's size.
 pub const fn encode_ready(size: u64) -> [u8; READY_SIZED_LEN] {
     let s = size.to_le_bytes();
