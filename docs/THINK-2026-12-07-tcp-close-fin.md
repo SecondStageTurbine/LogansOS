@@ -149,7 +149,8 @@ data is pending at the close, or arrives after it. "Unread" below means `rx_queu
     TIME-WAIT entry when it inserts a connection on it. A peer's SYN can't do that, since the input rule refuses it
     before any insert; only our own active open can.
   - **A per-listener or per-peer share: not now, and when.** Today no remotely reachable listener ships: listening
-    needs the root dial pattern and, with K1, `LISTEN`, and only init's fixtures hold that, on loopback. So the
+    needs the root dial pattern and, with K1, `LISTEN`. Init and the shell hold the root, and no shipped program
+    listens; only init's test fixtures do, on loopback. So the
     inbound case is a test-only shape. The outbound case is bounded by what our own processes dial, which the broker
     mediates. A share would only move which tuples lose TIME-WAIT at the cap, not prevent it. **The rule recorded:**
     before a remotely reachable listener ships, it gets a per-listener share of the table (a quarter of the cap),
