@@ -369,7 +369,7 @@ fn stop_and_hide(ctrl: &mut Controller, cap: &mut Capture) -> bool {
         if let Some(slot) = cap.slot.as_mut() {
             slot.queue.fail();
         }
-        ctrl.quarantine("capture-stop-timeout");
+        ctrl.quarantine(reason!("capture-stop-timeout"));
         false
     }
 }
@@ -468,7 +468,7 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
         if let Some(slot) = cap.slot.as_mut() {
             slot.queue.fail();
         }
-        ctrl.quarantine("capture-descriptor-error");
+        ctrl.quarantine(reason!("capture-descriptor-error"));
         return false;
     }
     if sdsts & (bit::SD_STS_BCIS | bit::SD_STS_FIFOE) != 0 {
@@ -518,7 +518,7 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
         }
         slot.queue.lap_lost();
         if !hw_stop_keep_staging(ctrl, cap) {
-            ctrl.quarantine("capture-stop-timeout");
+            ctrl.quarantine(reason!("capture-stop-timeout"));
         }
         return true;
     }
@@ -555,7 +555,7 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
                     slot.staging.clear();
                 }
                 if !hw_stop_keep_staging(ctrl, cap) {
-                    ctrl.quarantine("capture-stop-timeout");
+                    ctrl.quarantine(reason!("capture-stop-timeout"));
                 }
                 return true;
             }
@@ -855,7 +855,7 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
                     slot.queue.fail();
                 }
                 if state() == State::Running {
-                    ctrl.quarantine("capture-start-failed");
+                    ctrl.quarantine(reason!("capture-start-failed"));
                 }
                 return Err(CallError::NoDevice);
             }

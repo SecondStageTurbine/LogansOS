@@ -32,11 +32,23 @@
 //! (laps lost, restarts, overruns, quarantine and its reason) is also a
 //! counter in the report, so a drop loses detail, never a verdict.
 //!
-//! **Flushes.** The `hda-log` thread, every tick; its last flush when the
-//! controller is quarantined or stopped (it sees the state within a tick);
-//! a stream's STOP, after the driver lock is released (`hda::control`); a
-//! test harness before it reads the driver's state; and the panic handler,
-//! which never waits for the queue lock ([`panic_flush`]).
+//! **Queueing never stops once it starts (relay 911).** `start_service` turns
+//! queueing on before it spawns any thread that can log under the driver
+//! lock, and nothing turns it off: the `hda-log` thread never exits. So
+//! there is no shutdown to race. A line queued after a quarantine or a stop
+//! (even one formatted while the controller was being stopped) is drained
+//! within a tick, like any other, and nothing prints under the driver lock
+//! after the probe. Lines print directly only before `start_service`, from
+//! the boot probe, which builds the controller in a local and publishes it
+//! to the driver lock only at its end, so it prints with no driver lock
+//! held (the screen still gets the probe's lines).
+//!
+//! **Flushes.** The `hda-log` thread, every tick, forever; a stream's STOP,
+//! after the driver lock is released (`hda::control`); a test harness
+//! before it reads the driver's state (never waiting for the queue lock);
+//! and the panic handler ([`panic_flush`]): it never waits for the queue
+//! lock and never prints with it held, and the bounded log-sink flush runs
+//! after it (`panic.rs`), so its lines reach the sink.
 
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,8 +57,9 @@ use crate::sync::irqsafe_mutex::IrqSafeMutex;
 
 /// Lines kept between flushes.
 pub const CAP: usize = 64;
-/// Bytes kept of one line.
-pub const LINE: usize = 160;
+/// Bytes kept of one line. The longest line the driver writes is the
+/// register snapshot (about 260 bytes); a longer one is cut and ends in `~`.
+pub const LINE: usize = 320;
 
 /// One line, formatted on the stack. Longer text is cut and ends in `~`.
 pub struct LineBuf {
@@ -104,7 +117,7 @@ impl Write for LineBuf {
 
 struct Ring {
     lines: [[u8; LINE]; CAP],
-    lens: [u8; CAP],
+    lens: [u16; CAP],
     head: usize,
     count: usize,
 }
@@ -125,7 +138,7 @@ impl Ring {
         }
         let at = (self.head + self.count) % CAP;
         self.lines[at][..line.len].copy_from_slice(&line.buf[..line.len]);
-        self.lens[at] = line.len as u8;
+        self.lens[at] = line.len as u16;
         self.count += 1;
         true
     }
@@ -143,7 +156,7 @@ impl Ring {
     }
 }
 
-const _: () = assert!(LINE <= u8::MAX as usize);
+const _: () = assert!(LINE <= u16::MAX as usize);
 
 static QUEUE: IrqSafeMutex<Ring> =
     IrqSafeMutex::new_ordered(Ring::new(), crate::sync::lock_order::AUDIO_LOG);
@@ -151,8 +164,11 @@ static QUEUE: IrqSafeMutex<Ring> =
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Dropped since boot (the report's `QUERY_LOG_DROPPED`).
 static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
-/// The `hda-log` thread is running.
+/// Lines are queued (set once by `start_service`, never cleared).
 static LOGGER: AtomicBool = AtomicBool::new(false);
+/// Ordinary flushes in progress (`debug_hold` waits them out).
+#[cfg(feature = "neo-test")]
+static FLUSHERS: AtomicU64 = AtomicU64::new(0);
 /// neo-test only: flushes other than the panic handler's print nothing
 /// (`audio_hda_log_panic` must see its line printed by the panic flush).
 #[cfg(feature = "neo-test")]
@@ -160,25 +176,27 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// neo-test only: the panic flush printed the cell's marker line.
 #[cfg(feature = "neo-test")]
 static PANIC_MARKER: AtomicBool = AtomicBool::new(false);
+/// neo-test only: an ordinary flush printed a quarantine's line
+/// (`audio_hda_storm` waits for it: relay 911 item 3).
+#[cfg(feature = "neo-test")]
+static QUARANTINE_LINE: AtomicBool = AtomicBool::new(false);
 /// neo-test only: the marker `audio_hda_log_panic` queues.
 #[cfg(feature = "neo-test")]
 pub const PANIC_MARKER_LINE: &str = "audio-hda: log-panic cell marker (printed by the panic flush)";
 
-/// The `hda-log` thread started: from now on lines are queued. Says so
-/// first, printed as before (so it reaches the screen too): an operator
-/// reading a screen-only machine sees where the driver's lines stop.
+/// From now on lines are queued, never printed by the caller. Called by
+/// `start_service` before it spawns the service, strip or log thread, so no
+/// thread that logs under the driver lock can run before it. Never undone.
+/// Says so first, printed as before (screen included): an operator reading
+/// a screen-only machine sees where the driver's lines stop.
 pub fn start() {
+    if LOGGER.load(Ordering::Acquire) {
+        return;
+    }
     crate::serial_println!(
         "audio-hda: further driver lines go to serial and the log sink only (not the screen); each audio leg's verdict line carries the driver's counters"
     );
     LOGGER.store(true, Ordering::Release);
-}
-
-/// The `hda-log` thread is exiting: print what is queued, then print
-/// directly again.
-pub fn stop() {
-    LOGGER.store(false, Ordering::Release);
-    flush();
 }
 
 /// Lines dropped since boot because the queue was full.
@@ -186,8 +204,8 @@ pub fn dropped_total() -> u64 {
     DROPPED_TOTAL.load(Ordering::Relaxed)
 }
 
-/// Queue the line for the `hda-log` thread, or print it if that thread
-/// isn't running.
+/// Queue the line for the `hda-log` thread. Before `start` (the boot probe
+/// only, with no driver lock held), print it at once.
 pub fn push(args: fmt::Arguments) {
     if !LOGGER.load(Ordering::Acquire) {
         flush();
@@ -208,14 +226,28 @@ pub fn push(args: fmt::Arguments) {
 /// held: printing is what that lock must not wait on.
 pub fn flush() {
     #[cfg(feature = "neo-test")]
-    if HOLD.load(Ordering::Acquire) {
-        return;
+    {
+        FLUSHERS.fetch_add(1, Ordering::SeqCst);
+        if HOLD.load(Ordering::SeqCst) {
+            FLUSHERS.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
     }
+    flush_unheld();
+    #[cfg(feature = "neo-test")]
+    FLUSHERS.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn flush_unheld() {
     let mut line = LineBuf::new();
     loop {
         let got = QUEUE.lock().pop(&mut line);
         if !got {
             break;
+        }
+        #[cfg(feature = "neo-test")]
+        if line.as_str().starts_with("audio-hda: quarantined ") {
+            QUARANTINE_LINE.store(true, Ordering::Release);
         }
         out(format_args!("{}\n", line.as_str()));
     }
@@ -260,22 +292,28 @@ pub fn flush_if_free() {
     }
 }
 
-/// The panic handler's flush: never waits for the queue lock (this CPU may
-/// hold it), prints with the panic path's own serial printing.
+/// The panic handler's flush. It never waits for the queue lock (this CPU
+/// may hold it) and never prints with it held: each line is copied out
+/// under a `try_lock`, the guard dropped, then the line printed with the
+/// panic path's own serial printing.
 pub fn panic_flush() {
-    let Some(mut q) = QUEUE.try_lock() else {
-        crate::serial_println!("audio-hda: queued log lines not printed (queue lock held)");
-        return;
-    };
     let mut line = LineBuf::new();
-    while q.pop(&mut line) {
+    loop {
+        let Some(mut q) = QUEUE.try_lock() else {
+            crate::serial_println!("audio-hda: queued log lines not printed (queue lock held)");
+            break;
+        };
+        let got = q.pop(&mut line);
+        drop(q);
+        if !got {
+            break;
+        }
         crate::serial_println!("{}", line.as_str());
         #[cfg(feature = "neo-test")]
         if line.as_str() == PANIC_MARKER_LINE {
             PANIC_MARKER.store(true, Ordering::Release);
         }
     }
-    drop(q);
     let dropped = DROPPED.swap(0, Ordering::Relaxed);
     if dropped != 0 {
         crate::serial_println!(
@@ -286,7 +324,7 @@ pub fn panic_flush() {
     }
 }
 
-/// The `hda-log` thread is running (lines are queued, not printed).
+/// Lines are being queued, not printed (`start` has run).
 #[allow(dead_code)] // gate-consumed
 pub fn logger_running() -> bool {
     LOGGER.load(Ordering::Acquire)
@@ -296,7 +334,21 @@ pub fn logger_running() -> bool {
 #[cfg(feature = "neo-test")]
 #[allow(dead_code)] // one cell's seam
 pub fn debug_hold() {
-    HOLD.store(true, Ordering::Release);
+    HOLD.store(true, Ordering::SeqCst);
+    // An ordinary flush that started before the hold could still take the
+    // cell's marker: wait it out. Each side stores then loads the other's
+    // variable (SeqCst), so a flush either sees the hold or is counted here.
+    while FLUSHERS.load(Ordering::SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// neo-test only: an ordinary flush (the log thread's, or a STOP's) has
+/// printed a quarantine's line.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's check
+pub fn quarantine_line_printed() -> bool {
+    QUARANTINE_LINE.load(Ordering::Acquire)
 }
 
 /// neo-test only: the panic flush printed [`PANIC_MARKER_LINE`].

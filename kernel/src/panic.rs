@@ -48,14 +48,16 @@ fn on_panic(info: &PanicInfo) -> ! {
     serial_println!("!!  KERNEL PANIC  !!");
     serial_println!("{}", info);
     serial_println!("================================================");
+    // The audio driver's queued log lines (never waits for their lock, never
+    // prints with it held), before the sink flush below so they reach the
+    // sink (relay 911 item 3).
+    #[cfg(feature = "audio-hda")]
+    crate::drivers::audio::deferred_log::panic_flush();
+
     // The bare-metal log sink, if any: one bounded attempt to write the
     // panic out (R1 pass 2: never a blocking lock, never a wait).
     #[cfg(feature = "fb-progress-console")]
     crate::log::panic_flush();
-
-    // The audio driver's queued log lines (never waits for their lock).
-    #[cfg(feature = "audio-hda")]
-    crate::drivers::audio::deferred_log::panic_flush();
 
     #[cfg(feature = "neo-test")]
     crate::test_harness::panic_failed(info);

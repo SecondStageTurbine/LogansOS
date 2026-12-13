@@ -139,6 +139,19 @@ static PENDING: AtomicU32 = AtomicU32::new(0);
 static IRQ_RIRBSTS: AtomicU8 = AtomicU8::new(0);
 static IRQ_SDSTS: AtomicU8 = AtomicU8::new(0);
 
+/// A quarantine reason's code, checked at compile time: a literal missing
+/// from `abi::QUARANTINE_REASONS` does not build (relay 911 item 6).
+macro_rules! reason {
+    ($why:literal) => {{
+        const CODE: u8 = $crate::drivers::audio::abi_logic::quarantine_reason($why);
+        const _: () = assert!(
+            CODE != u8::MAX,
+            "quarantine reason missing from QUARANTINE_REASONS"
+        );
+        CODE
+    }};
+}
+
 /// Rung 3: capture (the microphone) and its indicator ordering.
 #[cfg(feature = "audio-capture")]
 mod capture;
@@ -199,6 +212,12 @@ static SERVICE_PASSES: AtomicU64 = AtomicU64::new(0);
 static REARMS: AtomicU64 = AtomicU64::new(0);
 /// Why the controller was quarantined (`abi::quarantine_reason`; 0 = not).
 static QUARANTINE_REASON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// A failed stage's quarantine code. Every `Stage` label is in the table
+/// (host test `every_stage_has_a_quarantine_code`).
+fn stage_reason(stage: Stage) -> u8 {
+    abi::quarantine_reason(stage.label())
+}
 
 /// Why DMA was last refused.
 static LAST_REFUSAL: SwitchMutex<Option<Refusal>> = SwitchMutex::new(None);
@@ -622,7 +641,7 @@ impl Controller {
             Err(logic::VerbError::BadField) => Err(logic::VerbError::BadField),
             Err(first) => {
                 if self.recovered {
-                    self.quarantine(Stage::Verb(first).label());
+                    self.quarantine(stage_reason(Stage::Verb(first)));
                     return Err(first);
                 }
                 self.recovered = true;
@@ -635,7 +654,7 @@ impl Controller {
                 match start_rings(self.regs, self.corb_addr, self.rirb_addr, self.gcap.ok64) {
                     Ok(t) => self.transport = t,
                     Err(stage) => {
-                        self.quarantine(stage.label());
+                        self.quarantine(stage_reason(stage));
                         return Err(first);
                     }
                 }
@@ -656,14 +675,14 @@ impl Controller {
                 };
                 let (known, n) = logic::fence_known(vendor, revision);
                 if let Err(e) = logic::resync(&mut bus, &mut self.transport, cad, &known[..n]) {
-                    self.quarantine(Stage::Verb(e).label());
+                    self.quarantine(stage_reason(Stage::Verb(e)));
                     return Err(e);
                 }
                 let second = logic::send_verb(&mut bus, &mut self.transport, word);
                 if let Err(again) = second
                     && again != logic::VerbError::BadField
                 {
-                    self.quarantine(Stage::Verb(again).label());
+                    self.quarantine(stage_reason(Stage::Verb(again)));
                 }
                 second
             }
@@ -748,7 +767,7 @@ impl Controller {
     }
 
     /// Stop for good and keep the spans: they may still be reachable.
-    fn quarantine(&mut self, why: &'static str) {
+    fn quarantine(&mut self, why: u8) {
         if state() == State::Quarantined {
             return;
         }
@@ -761,12 +780,12 @@ impl Controller {
         capture::controller_stopped(self, stopped);
         let held = self.held_pages();
         QUARANTINED_PAGES.store(held, Ordering::Release);
-        QUARANTINE_REASON.store(abi::quarantine_reason(why), Ordering::Release);
+        QUARANTINE_REASON.store(why, Ordering::Release);
         set_state(State::Quarantined);
         self.snapshot("quarantined");
         crate::hda_log!(
             "audio-hda: quarantined reason={} engines_stopped={} bus_master={} pages_held={}",
-            why,
+            abi::quarantine_label(why).unwrap_or("unknown"),
             stopped,
             bus_master_set(self.dev),
             held
@@ -1179,7 +1198,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
                 ctrl.codecs.push(id);
             }
             Err(stage) => {
-                ctrl.quarantine(stage.label());
+                ctrl.quarantine(stage_reason(stage));
                 *CTRL.lock() = Some(ctrl);
                 return Ok(());
             }
@@ -1324,7 +1343,7 @@ fn service_pass(ctrl: &mut Controller) {
             REARMS.fetch_add(1, Ordering::Relaxed);
             ctrl.regs.w32(reg::INTCTL, ctrl.intctl);
         }
-        logic::ServiceVerdict::Quarantine => ctrl.quarantine("irq-storm"),
+        logic::ServiceVerdict::Quarantine => ctrl.quarantine(reason!("irq-storm")),
     }
 }
 
@@ -1336,6 +1355,9 @@ pub fn start_service() {
     if state() != State::Running || STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
+    // Queueing starts before any thread that logs under the driver lock can
+    // run, and never stops (`deferred_log`, relay 911).
+    super::deferred_log::start();
     crate::sched::spawn("hda-service", service_thread);
     // The driver's deferred log lines are printed off the service thread.
     crate::sched::spawn("hda-log", log_thread);
@@ -1348,17 +1370,13 @@ pub fn start_service() {
 }
 
 /// Print the driver's queued log lines every tick, outside the driver lock
-/// (`super::deferred_log`). Exits with the service thread's rule, after a
-/// last flush.
+/// (`super::deferred_log`). It never exits: a line queued after a
+/// quarantine or a stop (the one that says why) is printed within a tick
+/// like any other, with no shutdown to race (relay 911 item 3).
 extern "C" fn log_thread() -> ! {
-    super::deferred_log::start();
     loop {
         nap(SERVICE_TICKS);
         super::deferred_log::flush();
-        if matches!(state(), State::Quarantined | State::Stopped) {
-            super::deferred_log::stop();
-            crate::sched::exit();
-        }
     }
 }
 
@@ -1477,7 +1495,7 @@ pub fn stop() -> State {
             bus_master_set(ctrl.dev)
         );
     } else {
-        ctrl.quarantine("stop-incomplete");
+        ctrl.quarantine(reason!("stop-incomplete"));
     }
     state()
 }
@@ -1547,7 +1565,19 @@ impl codec::CodecIo for Io<'_> {
     }
 }
 
+/// The last setting that did not read back (`abi::readback_word`).
+static LAST_READBACK: AtomicU64 = AtomicU64::new(0);
+
 fn report_mismatch(e: &codec::Expect, got: u32) {
+    LAST_READBACK.store(
+        abi::readback_word(
+            abi::readback_kind(e.what),
+            e.nid,
+            got & e.mask,
+            e.value & e.mask,
+        ),
+        Ordering::Relaxed,
+    );
     crate::hda_log!(
         "audio-hda: readback {} nid={:#04x} got={:#x} want={:#x} mask={:#x}",
         e.what,
@@ -1883,7 +1913,7 @@ impl Controller {
             }
             _ => {
                 self.track_eapd(cad, &play.route.clone());
-                self.quarantine("route-switch-failed");
+                self.quarantine(reason!("route-switch-failed"));
             }
         }
     }
@@ -2051,7 +2081,7 @@ impl Controller {
         );
         if !stopped {
             // The ring may still be reachable: keep every span.
-            self.quarantine("stream-stop-timeout");
+            self.quarantine(reason!("stream-stop-timeout"));
         }
     }
 
@@ -2091,7 +2121,7 @@ fn stop_or_quarantine(ctrl: &mut Controller, play: &mut Playback) -> bool {
         slot.queue.fail();
         slot.staging.clear();
     }
-    ctrl.quarantine("stream-stop-timeout");
+    ctrl.quarantine(reason!("stream-stop-timeout"));
     false
 }
 
@@ -2156,7 +2186,7 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
     let sdsts = IRQ_SDSTS.swap(0, Ordering::AcqRel) | ctrl.regs.r8(play.sd + reg::SD_STS);
     if sdsts & bit::SD_STS_DESE != 0 {
         // The controller could not fetch a descriptor: never guess.
-        ctrl.quarantine("stream-descriptor-error");
+        ctrl.quarantine(reason!("stream-descriptor-error"));
         return false;
     }
     let Some(slot) = play.slot.as_mut() else {
@@ -2421,7 +2451,7 @@ fn playback_control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
                     slot.staging.clear();
                 }
                 if state() == State::Running {
-                    ctrl.quarantine("stream-start-failed");
+                    ctrl.quarantine(reason!("stream-start-failed"));
                 }
                 return Err(CallError::NoDevice);
             }
@@ -2462,15 +2492,28 @@ pub fn debug_log_under_driver_lock() {
 pub fn query(obj: &AudioStream, selector: u64) -> Result<u64, CallError> {
     // The controller's own counters, answered for any live stream handle:
     // the stream's STATE query checks the handle first.
-    if selector == abi::QUERY_CONTROLLER || selector == abi::QUERY_LOG_DROPPED {
+    if matches!(
+        selector,
+        abi::QUERY_CONTROLLER
+            | abi::QUERY_LOG_DROPPED
+            | abi::QUERY_READBACK_MISMATCHES
+            | abi::QUERY_LAST_READBACK
+    ) {
         stream_query(obj, abi::QUERY_STATE)?;
-        return Ok(if selector == abi::QUERY_CONTROLLER {
-            abi::controller_word(
-                STATE.load(Ordering::Acquire),
-                QUARANTINE_REASON.load(Ordering::Acquire),
-            )
-        } else {
-            super::deferred_log::dropped_total()
+        return Ok(match selector {
+            // The state and the reason, read together under the driver lock:
+            // a quarantine stores both under it, so this can't pair a
+            // running state with a quarantine reason (relay 911 item 6).
+            abi::QUERY_CONTROLLER => {
+                let _guard = CTRL.lock();
+                abi::controller_word(
+                    STATE.load(Ordering::Acquire),
+                    QUARANTINE_REASON.load(Ordering::Acquire),
+                )
+            }
+            abi::QUERY_LOG_DROPPED => super::deferred_log::dropped_total(),
+            abi::QUERY_READBACK_MISMATCHES => READBACK_MISMATCHES.load(Ordering::Relaxed),
+            _ => LAST_READBACK.load(Ordering::Relaxed),
         });
     }
     stream_query(obj, selector)

@@ -641,6 +641,8 @@ const SCENARIO: &str = "desktop_apps_fault_boot";
 const SCENARIO: &str = "desktop_terminal_shell_boot";
 #[cfg(feature = "neo-test-desktop-launch-chip-boot")]
 const SCENARIO: &str = "desktop_launch_chip_boot";
+#[cfg(feature = "neo-test-desktop-park-latch-boot")]
+const SCENARIO: &str = "desktop_park_latch_boot";
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
 const SCENARIO: &str = "desktop_launch_home_boot";
 #[cfg(feature = "neo-test-desktop-terminal-echo-boot")]
@@ -769,6 +771,9 @@ const DESKTOP_PASS: &str = "desktop_windows_minimise_boot=ok view=home clients=a
 const DESKTOP_PASS: &str = "desktop_windows_raise_boot=ok view=home clients=arthur,probe_app raise=click_consumed keys=front_client_only";
 #[cfg(feature = "neo-test-desktop-windows-two-boot")]
 const DESKTOP_PASS: &str = "desktop_windows_two_boot=ok view=home clients=arthur,probe_app windows=both_shown front=launch_then_sak_tab keys=front_client_only";
+#[cfg(feature = "neo-test-desktop-park-latch-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_park_latch_boot=ok view=home clients=arthur latch=not_run_after_yield";
 #[cfg(feature = "neo-test-desktop-launch-chip-boot")]
 const DESKTOP_PASS: &str = "desktop_launch_chip_boot=ok view=home clients=arthur,terminal chips=launch_switch_unavailable looks=capture_digests";
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
@@ -33057,6 +33062,13 @@ fn run_audio_hda_storm() -> ! {
             hda::state(),
             hda::service_passes()
         ));
+    }
+    // The line that says why was logged under the driver lock as the
+    // controller quarantined, after which the service thread exits. The log
+    // thread must still print it (relay 911 item 3: it used to stop on the
+    // same state, so a line queued after its last pass was never printed).
+    if !audio_hda_wait(crate::drivers::audio::deferred_log::quarantine_line_printed) {
+        fail("reason=audio_hda_storm_quarantine_line_not_printed");
     }
     // The storm goes on against the quarantined controller; inference still
     // matches.

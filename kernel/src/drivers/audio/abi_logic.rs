@@ -245,6 +245,46 @@ pub const QUERY_LAPS_LOST: u64 = 6;
 pub const QUERY_CONTROLLER: u64 = 7;
 /// The driver's log lines dropped since boot (its queue was full).
 pub const QUERY_LOG_DROPPED: u64 = 8;
+/// Settings that did not read back as written, since boot (a nonfatal
+/// warning: the route stays up, so a verdict can be ok with this set).
+pub const QUERY_READBACK_MISMATCHES: u64 = 9;
+/// The last of those, as [`readback_word`] (0 if none).
+pub const QUERY_LAST_READBACK: u64 = 10;
+
+/// The kinds of setting a route reads back, by code (index + 1).
+pub const READBACK_KINDS: [&str; 8] = [
+    "power",
+    "select",
+    "pin-control",
+    "eapd",
+    "format",
+    "stream",
+    "amp-left",
+    "amp-right",
+];
+
+/// The code of a read-back kind (255 if unknown).
+pub const fn readback_kind(what: &str) -> u8 {
+    let mut i = 0;
+    while i < READBACK_KINDS.len() {
+        if eq_str(READBACK_KINDS[i], what) {
+            return i as u8 + 1;
+        }
+        i += 1;
+    }
+    u8::MAX
+}
+
+/// `audio_query(LAST_READBACK)`: bits 0-15 the value wanted, bits 16-31 the
+/// value read (both under the setting's mask, low 16 bits), bits 32-39 the
+/// node, bits 40-47 the kind ([`READBACK_KINDS`]). Worked example: pin
+/// control on node 0x17 wanted 0x40, read 0x00 is `0x0000_0317_0000_0040`.
+pub const fn readback_word(kind: u8, nid: u8, got: u32, want: u32) -> u64 {
+    ((kind as u64) << 40)
+        | ((nid as u64) << 32)
+        | (((got & 0xffff) as u64) << 16)
+        | ((want & 0xffff) as u64)
+}
 
 /// `audio_query(CONTROLLER)`: bits 0-7 the controller state (0 absent,
 /// 1 unsupported, 2 refused, 3 failed, 4 running, 5 quarantined,
@@ -255,9 +295,15 @@ pub const fn controller_word(state: u8, reason: u8) -> u64 {
     (state as u64) | ((reason as u64) << 8)
 }
 
-/// The quarantine reasons, by code. Code 0 is "none"; a reason this table
-/// doesn't know reads 255.
-pub const QUARANTINE_REASONS: [&str; 9] = [
+/// The quarantine reasons, by code: index + 1 (code 0 is "none", 255 a
+/// reason this table doesn't know, which the driver can't produce: every
+/// literal reason is checked at compile time by `hda::reason!`, and every
+/// `Stage` label by a host test that walks every `Stage`). The first nine
+/// are the driver's own; the rest are `hda_logic::Stage::label()`, the
+/// transport and ring failures a runtime verb or recovery can quarantine
+/// with (Chad, relay 911 item 6). Append only: a code, once given, keeps
+/// its meaning.
+pub const QUARANTINE_REASONS: [&str; 29] = [
     "irq-storm",
     "stop-incomplete",
     "stream-start-failed",
@@ -267,10 +313,32 @@ pub const QUARANTINE_REASONS: [&str; 9] = [
     "stream-stop-timeout",
     "capture-stop-timeout",
     "capture-descriptor-error",
+    "bad-capabilities",
+    "bar-too-short",
+    "quiesce-timeout",
+    "reset-enter-timeout",
+    "reset-exit-timeout",
+    "no-codec",
+    "ring-size-unsupported",
+    "ring-base-invalid",
+    "corb-reset-timeout",
+    "ring-start-timeout",
+    "stream-reset-timeout",
+    "stream-busy",
+    "stream-setup-invalid",
+    "verb-timeout",
+    "verb-rirb-overrun",
+    "verb-unexpected-response",
+    "verb-transport-invalid",
+    "verb-bad-field",
+    "verb-recovery-unfenced",
+    "malformed-codec",
 ];
 
-/// The code `audio_query(CONTROLLER)` reports for a quarantine reason.
-pub fn quarantine_reason(why: &str) -> u8 {
+/// The code `audio_query(CONTROLLER)` reports for a quarantine reason
+/// (255 if the table doesn't have it). `const`, so a literal can be
+/// checked at compile time.
+pub const fn quarantine_reason(why: &str) -> u8 {
     let mut i = 0;
     while i < QUARANTINE_REASONS.len() {
         if eq_str(QUARANTINE_REASONS[i], why) {
@@ -281,8 +349,27 @@ pub fn quarantine_reason(why: &str) -> u8 {
     u8::MAX
 }
 
-fn eq_str(a: &str, b: &str) -> bool {
-    a.as_bytes() == b.as_bytes()
+/// The label for a code (`None` for 0, 255 or an unknown code).
+pub fn quarantine_label(code: u8) -> Option<&'static str> {
+    match code {
+        0 => None,
+        c => QUARANTINE_REASONS.get(usize::from(c) - 1).copied(),
+    }
+}
+
+const fn eq_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Stream states as `audio_query(STATE)` reports them.

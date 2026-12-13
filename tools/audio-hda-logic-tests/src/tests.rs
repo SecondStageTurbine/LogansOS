@@ -1362,7 +1362,7 @@ fn the_driver_recovers_only_through_resync() {
         .find("let second = logic::send_verb(&mut bus, &mut self.transport, word);")
         .expect("resend");
     assert!(resync_at < resend_at);
-    assert!(body[resync_at..resend_at].contains("self.quarantine(Stage::Verb(e).label());"));
+    assert!(body[resync_at..resend_at].contains("self.quarantine(stage_reason(Stage::Verb(e)));"));
     assert!(!body.contains("vendor_query"));
     assert!(!body.contains("logic::fence("));
     assert!(body.contains("None => match self.identifying {"));
@@ -1510,7 +1510,7 @@ fn the_driver_fails_closed_around_the_route_transitions() {
         .unwrap();
     let commit = switch.find("play.route = next;").unwrap();
     let fail_arm = switch
-        .find("self.quarantine(\"route-switch-failed\");")
+        .find("self.quarantine(reason!(\"route-switch-failed\"));")
         .unwrap();
     assert!(ok_arm < commit && commit < fail_arm);
     assert_eq!(switch.matches("play.route = ").count(), 1);

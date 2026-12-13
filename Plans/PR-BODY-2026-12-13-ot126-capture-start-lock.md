@@ -3,6 +3,39 @@
 
 On #231's head. Follow-up 2 from #231's "Found on the way": capture START held the controller lock long enough to starve the playback service. Default off: everything is behind `audio-hda`.
 
+### Relay 911 (Chad: FAIL on items 1, 2, 3, 6, 9, 10): what changed
+- **Item 1: nothing prints under the driver lock after the probe.** Queueing turns on in `start_service`, before
+  any thread that logs under the driver lock is spawned, and is never turned off. The `hda-log` thread never exits.
+  This removes the shutdown path that printed directly (counterexample B). The only direct prints left are the boot
+  probe's: it builds the controller in a local and publishes it to the driver lock at its end, so it prints with no
+  driver lock held.
+- **Item 2: the panic flush is a leaf.** Each line is copied out under a `try_lock`, the guard is dropped, then the
+  line is printed (counterexample A). It still never waits for the queue lock.
+- **Item 3: no line is lost at shutdown.** With the logger never stopping, a line queued after a quarantine (even
+  one formatted while the controller was being stopped) is printed within a tick, so the reviewer's sequence can't
+  occur.
+  - `audio_hda_storm` now waits for the log thread itself to print the quarantine's line, after the service thread
+    has exited.
+  - The panic handler flushes audio's lines **before** the bounded log-sink flush, so they reach the sink.
+  - The panic cell's hold waits out a flush already in progress (a store-then-load handshake), so an ordinary flush
+    can't take its marker.
+- **Item 6: every quarantine reason has a code.**
+  - `quarantine()` takes a code. Literal reasons go through `reason!("...")`, which does not build if the reason is
+    missing from `abi::QUARANTINE_REASONS`.
+  - Stage failures go through `stage_reason(stage)`. The table now holds every `Stage` label, so a runtime verb
+    timeout reads `verb-timeout(23)`, not `unknown(255)`.
+  - Host tests: every `.quarantine(` call passes `reason!` or `stage_reason`; every `Stage` (an exhaustive match)
+    has a code that maps back to its label; codes are unique.
+  - The controller word is read under the driver lock, so it can't pair a running state with a reason.
+- **Item 9: a read-back mismatch shows on screen.** New selectors: `QUERY_READBACK_MISMATCHES` (9) and
+  `QUERY_LAST_READBACK` (10), a word of kind, node, got and want (worked example host-tested as a literal:
+  `0x0000_0317_0000_0040`). Each leg's verdict line ends
+  `readback_mismatches=N last=pin-control@nid0x17:got=0x0,want=0x40`. It stays a warning: a mismatch doesn't fail
+  the leg, as before. Lines are now kept up to 320 bytes (the register snapshot is about 260).
+- **Item 10: the docs no longer claim what isn't so.** The Lenovo runbook's read-back row, its "silent" advice, its
+  example line and its list of what the screen no longer shows are corrected. The pitfall table and these notes
+  match the code.
+
 ### What was measured (QEMU, SMP 4, TSC cycles; one tick about 21 M)
 - A capture START held the driver lock **16–51 M**. Programming the stream took 0.3–0.4 M and the route's verbs 0.5–1.0 M; **one `serial_println!` took 17–19 M (99%)**.
 - A service pass that handled a capture lap loss held it **72–82 M**: two log lines and the stop.
@@ -26,7 +59,7 @@ On #231's head. Follow-up 2 from #231's "Found on the way": capture START held t
   - **Terminal flushes (PM condition):**
     - **panic:** `panic_flush` from the panic handler. It never waits for the queue lock; if the lock is held, it
       says so in a line.
-    - **quarantine and controller stop:** the `hda-log` thread sees either state within a tick, flushes and exits.
+    - **quarantine and controller stop:** the `hda-log` thread, which never exits, prints the line within a tick.
       The quarantine itself runs under the driver lock, where printing is what must not happen.
     - **stream STOP:** `hda::control` flushes after the driver lock is released.
     - **test harness:** before `debug_exit`, as before.
@@ -93,8 +126,9 @@ On #231's head. Follow-up 2 from #231's "Found on the way": capture START held t
   - the line saying where driver lines go from then on;
   - neo-init's per-leg verdict lines with the driver's counters.
 - Lost from those two screens: the per-START readback lines, jack and route-switch changes, the indicator on/off
-  lines and `capture running`. A failed readback still shows as a FAIL verdict with `controller=quarantined` and its
-  reason.
+  lines and `capture running`. A read-back that answers with the wrong value is a warning, not a failure: it shows on the verdict line as
+  `readback_mismatches=N last=...`; one that gets no answer quarantines the controller, and the
+  verdict line names the reason.
 
 ### Scenarios that match driver log text (PM condition)
 None:

@@ -11500,7 +11500,11 @@ mod audio_playback_tests {
     fn stream_refusals(cap: u32, s: u32) -> Result<(), i32> {
         expect(30, sys_audio_open(cap, &config()), EBUSY)?;
         expect(31, sys_audio_query(s, abi::QUERY_STATE), 0)?;
-        expect(32, sys_audio_query(s, 9), EINVAL)?;
+        // The first selector past the defined ones is refused (9 and 10 are
+        // the driver's read-back count and last mismatch since relay 911).
+        expect(32, sys_audio_query(s, 11), EINVAL)?;
+        expect(32, sys_audio_query(s, abi::QUERY_READBACK_MISMATCHES), 0)?;
+        expect(32, sys_audio_query(s, abi::QUERY_LAST_READBACK), 0)?;
         expect(33, sys_audio_control(s, 9), EINVAL)?;
         expect(34, sys_audio_control(s, abi::ACTION_START), EAGAIN)?;
         // The cap is not a stream, and a stream is not a cap.
@@ -12374,7 +12378,30 @@ mod audio_bringup {
             c if c <= abi::QUARANTINE_REASONS.len() => abi::QUARANTINE_REASONS[c - 1],
             _ => "unknown",
         };
-        alloc::format!("controller={state} quarantine={reason}({code}) log_dropped={dropped}")
+        // A setting that did not read back as written is a warning, not a
+        // failure (the route stays up), so the verdict can read ok with it:
+        // the count and the last one are here so the screen shows it (relay
+        // 911 item 9).
+        let mismatches = sys_audio_query(s, abi::QUERY_READBACK_MISMATCHES);
+        let last = sys_audio_query(s, abi::QUERY_LAST_READBACK);
+        let readback = if mismatches > 0 && last > 0 {
+            let kind = ((last >> 40) & 0xff) as usize;
+            let kind = match kind {
+                k if k >= 1 && k <= abi::READBACK_KINDS.len() => abi::READBACK_KINDS[k - 1],
+                _ => "unknown",
+            };
+            alloc::format!(
+                " readback_mismatches={mismatches} last={kind}@nid{:#04x}:got={:#x},want={:#x}",
+                (last >> 32) & 0xff,
+                (last >> 16) & 0xffff,
+                last & 0xffff
+            )
+        } else {
+            alloc::format!(" readback_mismatches={mismatches}")
+        };
+        alloc::format!(
+            "controller={state} quarantine={reason}({code}) log_dropped={dropped}{readback}"
+        )
     }
 
     /// One leg's verdict line, on screen and serial.

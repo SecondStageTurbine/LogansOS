@@ -332,7 +332,11 @@ fn a_failed_stream_takes_nothing_and_cannot_start() {
 #[test]
 fn queries_and_actions_reject_unknown_values() {
     let q = Queue::new(supported());
-    assert_eq!(q.query(9), Err(AbiError::Invalid));
+    assert_eq!(q.query(11), Err(AbiError::Invalid));
+    // 7-10 are the driver's, never a queue's.
+    for sel in 7..=10 {
+        assert_eq!(q.query(sel), Err(AbiError::Invalid), "{sel}");
+    }
     // 5 and 6 are the stream's; 7 and 8 the driver's, never a queue's.
     assert_eq!(q.query(QUERY_CONTROLLER), Err(AbiError::Invalid));
     assert_eq!(q.query(u64::MAX), Err(AbiError::Invalid));
@@ -434,27 +438,137 @@ fn controller_word_layout_and_reason_codes() {
     );
 }
 
-/// Every reason the driver quarantines with has a code: a new
-/// `quarantine("...")` call site without a table entry fails here.
+/// Every reason the driver quarantines with has a code (relay 911 item 6).
+/// Literal reasons go through `reason!`, which refuses to build without a
+/// code; this also checks that no `quarantine(` call passes anything but
+/// `reason!(...)` or `stage_reason(...)`, and that every `Stage` label has
+/// a code (the match below fails to build when a `Stage` is added).
 #[test]
 fn every_quarantine_call_site_has_a_reason_code() {
     let sources = [
         include_str!("../../../kernel/src/drivers/audio/hda.rs"),
         include_str!("../../../kernel/src/drivers/audio/hda/capture.rs"),
     ];
-    let mut seen = 0;
+    let mut literals = 0;
+    let mut stages = 0;
     for src in sources {
-        for (i, _) in src.match_indices("quarantine(\"") {
-            let rest = &src[i + "quarantine(\"".len()..];
-            let why = &rest[..rest.find('"').unwrap()];
-            assert_ne!(quarantine_reason(why), 255, "no code for {why}");
-            seen += 1;
+        for (i, _) in src.match_indices(".quarantine(") {
+            let rest = &src[i + ".quarantine(".len()..];
+            if let Some(lit) = rest.strip_prefix("reason!(\"") {
+                let why = &lit[..lit.find('"').unwrap()];
+                assert_ne!(quarantine_reason(why), 255, "no code for {why}");
+                literals += 1;
+            } else {
+                assert!(
+                    rest.starts_with("stage_reason("),
+                    "a quarantine call passes something else: {}",
+                    &rest[..rest.find(')').unwrap_or(rest.len())]
+                );
+                stages += 1;
+            }
         }
     }
     assert!(
-        seen >= QUARANTINE_REASONS.len(),
-        "only {seen} call sites found"
+        literals >= 9 && stages >= 5,
+        "{literals} literal and {stages} stage call sites"
     );
+}
+
+#[test]
+fn every_stage_has_a_quarantine_code() {
+    use super::hda_logic::{Stage, VerbError};
+    let all = [
+        Stage::BadCapabilities,
+        Stage::BarTooShort,
+        Stage::QuiesceTimeout,
+        Stage::ResetEnterTimeout,
+        Stage::ResetExitTimeout,
+        Stage::NoCodec,
+        Stage::RingSizeUnsupported,
+        Stage::RingBaseInvalid,
+        Stage::CorbResetTimeout,
+        Stage::RingStartTimeout,
+        Stage::StreamResetTimeout,
+        Stage::StreamBusy,
+        Stage::StreamSetupInvalid,
+        Stage::Verb(VerbError::Timeout),
+        Stage::Verb(VerbError::Overrun),
+        Stage::Verb(VerbError::Unexpected),
+        Stage::Verb(VerbError::Invalid),
+        Stage::Verb(VerbError::BadField),
+        Stage::Verb(VerbError::Unfenced),
+        Stage::MalformedCodec,
+    ];
+    for stage in all {
+        // Exhaustive: a new `Stage` or `VerbError` breaks this match, so it
+        // can't be left out of the list above.
+        match stage {
+            Stage::BadCapabilities
+            | Stage::BarTooShort
+            | Stage::QuiesceTimeout
+            | Stage::ResetEnterTimeout
+            | Stage::ResetExitTimeout
+            | Stage::NoCodec
+            | Stage::RingSizeUnsupported
+            | Stage::RingBaseInvalid
+            | Stage::CorbResetTimeout
+            | Stage::RingStartTimeout
+            | Stage::StreamResetTimeout
+            | Stage::StreamBusy
+            | Stage::StreamSetupInvalid
+            | Stage::MalformedCodec
+            | Stage::Verb(
+                VerbError::Timeout
+                | VerbError::Overrun
+                | VerbError::Unexpected
+                | VerbError::Invalid
+                | VerbError::BadField
+                | VerbError::Unfenced,
+            ) => {}
+        }
+        let code = quarantine_reason(stage.label());
+        assert_ne!(code, 255, "no code for {}", stage.label());
+        assert_eq!(quarantine_label(code), Some(stage.label()));
+    }
+    // Chad's case: a runtime verb timeout quarantines as code 23, not 255.
+    assert_eq!(quarantine_reason("verb-timeout"), 23);
+    assert_eq!(controller_word(5, 23), 0x0000_0000_0000_1705);
+    // Codes are unique.
+    for (i, a) in QUARANTINE_REASONS.iter().enumerate() {
+        assert_eq!(quarantine_reason(a), i as u8 + 1, "{a} listed twice");
+    }
+}
+
+/// The last read-back word, laid out by hand.
+#[test]
+fn readback_word_layout_and_kinds() {
+    // Pin control (3) on node 0x17: wanted 0x40, read 0x00.
+    assert_eq!(readback_word(3, 0x17, 0x00, 0x40), 0x0000_0317_0000_0040);
+    // Format (5) on node 0x02: wanted 0x0011, read 0x4011.
+    assert_eq!(
+        readback_word(5, 0x02, 0x4011, 0x0011),
+        0x0000_0502_4011_0011
+    );
+    assert_eq!(readback_kind("pin-control"), 3);
+    assert_eq!(readback_kind("nothing"), 255);
+    assert_eq!((QUERY_READBACK_MISMATCHES, QUERY_LAST_READBACK), (9, 10));
+    // Every kind the route reads back has a code.
+    let codec = include_str!("../../../kernel/src/drivers/audio/codec_logic.rs");
+    let mut seen = 0;
+    for (i, _) in codec.match_indices("what: ") {
+        let rest = &codec[i + "what: ".len()..];
+        for (j, _) in rest[..rest.find(',').unwrap()].match_indices('"') {
+            let lit = &rest[j + 1..];
+            if let Some(end) = lit.find('"') {
+                let w = &lit[..end];
+                if !w.is_empty() && !w.contains(' ') {
+                    assert_ne!(readback_kind(w), 255, "no code for {w}");
+                    seen += 1;
+                }
+            }
+        }
+    }
+    assert!(seen >= READBACK_KINDS.len(), "only {seen} kinds found");
 }
 
 #[test]
