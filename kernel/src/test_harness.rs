@@ -51942,10 +51942,17 @@ mod tcp_close_fin {
         Ok(format!("{passive}/{}/{gone}/{}", tw(&c)?, orphans()))
     }
 
+    /// Where the legs are, one line each, so a stall names its leg (K1's
+    /// first boot stalled with nothing printed).
+    fn mark(leg: &str) {
+        crate::serial_println!("[ kernel ] tcp_close_fin at={}", leg);
+    }
+
     pub fn legs() -> R<String> {
         drain();
         let conns = tcp::connection_count();
 
+        mark("C1");
         // C1: the explicit close (`SYS_SOCKET_CLOSE`'s body) on the last
         // handle: the handle's release and the object's close both run, and
         // the connection takes one orphan slot, not two (relay 874 item 1).
@@ -51960,6 +51967,7 @@ mod tcp_close_fin {
         let c1 = format!("{}:{held}/{}:{}", words(&out), orphans(), tw(&c)?);
         process::unregister_for_test(proc.pid);
 
+        mark("C1b");
         // C1b: the explicit close with a second handle open: the object
         // closes (one slot); the second handle's release takes no other.
         let c = connect(41012)?;
@@ -51982,6 +51990,7 @@ mod tcp_close_fin {
         );
         process::unregister_for_test(proc.pid);
 
+        mark("C2");
         // C2: close with unread data: a RST, deleted.
         let c = connect(41002)?;
         peer(
@@ -51996,6 +52005,7 @@ mod tcp_close_fin {
         drop_last(&c);
         let c2 = words(&drain());
 
+        mark("C3");
         // C3: data, then close: the FIN follows the data, numbered after it.
         let c = connect(41003)?;
         c.socket.send_stream(b"abc").map_err(|_| "reason=c3_send")?;
@@ -52010,12 +52020,14 @@ mod tcp_close_fin {
         finish_if_fin(&c, &out);
         let c3 = format!("{data}/{after}");
 
+        mark("C4");
         // C4: a process holding the only handle exits; C5: one is killed.
         // `early`: the socket was released by teardown's `close_net`, not by
         // the `Detached` drop that would release it anyway (relay 885 item 6).
         let c4 = holder_leg(41004, false)?;
         let c5 = holder_leg(41005, true)?;
 
+        mark("C6");
         // C6: a silent peer. Every FIN retransmission before the deadline,
         // and the tick the deadline ends it on: a RST, the slot released,
         // the tuple held in TIME-WAIT.
@@ -52046,6 +52058,7 @@ mod tcp_close_fin {
             tw(&c)?
         );
 
+        mark("C7");
         // C7: one owner's share. 20 closes by one owner (pid 99): 16 FINs,
         // then RSTs; the deadline ends the 16.
         let close_all = |conns: &[Conn]| {
@@ -52078,6 +52091,7 @@ mod tcp_close_fin {
         let c7 = format!("{fins}fin+{rsts}rst:{at_cap}/expired:{}", orphans());
         drop(held);
 
+        mark("C7g");
         // C7g: the global cap. 68 closes spread over five owners (at most 14
         // each, under the share): 64 FINs, then RSTs.
         let mut held = Vec::new();
@@ -52090,6 +52104,7 @@ mod tcp_close_fin {
         let c7g = format!("{fins}fin+{rsts}rst:{at_cap}/expired:{}", orphans());
         drop(held);
 
+        mark("C8");
         // C8: a revoke above the socket goes through K1's routing: a RST.
         let c = connect(41008)?;
         let proc = registered("close-revoke")?;
@@ -52117,6 +52132,7 @@ mod tcp_close_fin {
         let c8 = words(&drain());
         process::unregister_for_test(proc.pid);
 
+        mark("C9");
         // C9: data reaching an orphan in FIN-WAIT-1: a RST, deleted.
         let c = connect(41009)?;
         drop_last(&c);
@@ -52132,6 +52148,7 @@ mod tcp_close_fin {
         let back = drain();
         let c9 = format!("{}/{}:{}", words(&out), words(&back), orphans());
 
+        mark("C9b");
         // C9b: the same in FIN-WAIT-2 (the peer ACKed our FIN first).
         let c = connect(41013)?;
         drop_last(&c);
@@ -52159,6 +52176,7 @@ mod tcp_close_fin {
         let back = drain();
         let c9b = format!("{}/{mid:?}/{}:{}", words(&out), words(&back), orphans());
 
+        mark("C9c");
         // C9c: the peer's RST ends an orphan: nothing sent back, deleted.
         let c = connect(41014)?;
         drop_last(&c);
@@ -52174,6 +52192,7 @@ mod tcp_close_fin {
             if gone { "gone" } else { "kept" }
         );
 
+        mark("C10");
         // C10: the TIME-WAIT input rule, on an accepted connection.
         let (lp, rp) = (lo(41010), lo(51010));
         let listener = Arc::new(
@@ -52243,6 +52262,7 @@ mod tcp_close_fin {
         drain();
         let c10 = format!("{closed}/{exchange}/{reack}/{held_tw}/{other}/{syn}");
 
+        mark("C11");
         // C11: a simultaneous close: CLOSING, then TIME-WAIT, and gone.
         let c = connect(41011)?;
         drop_last(&c);
@@ -52268,6 +52288,7 @@ mod tcp_close_fin {
         let w3 = words(&drain());
         let c11 = format!("{w1}/{w2}/{mid:?}/{w3}/{:?}", c.socket.state());
 
+        mark("C12");
         // C12: our own new connection on a tuple still in TIME-WAIT (C11's)
         // supersedes the entry, and its handshake completes.
         let before = tw(&c)?;
@@ -52277,6 +52298,7 @@ mod tcp_close_fin {
         let out = drain();
         finish_if_fin(&again, &out);
 
+        mark("C13, C14");
         // C13, C14 (with the feature): the TIME-WAIT cap and length.
         #[cfg(feature = "tcp-close-fin")]
         let (c13, c14) = {
@@ -52312,6 +52334,7 @@ mod tcp_close_fin {
         #[cfg(not(feature = "tcp-close-fin"))]
         let (c13, c14) = (String::from("n/a"), String::from("n/a"));
 
+        mark("C15, C16");
         // C15, C16 (with the feature; relay 885 items 2, 3).
         #[cfg(feature = "tcp-close-fin")]
         let (c15, c16) = {
@@ -52377,6 +52400,7 @@ mod tcp_close_fin {
         #[cfg(not(feature = "tcp-close-fin"))]
         let (c15, c16) = (String::from("n/a"), String::from("n/a"));
 
+        mark("C15b, C17-C19");
         // C15b, C17-C19 (with the feature; relay 896).
         #[cfg(feature = "tcp-close-fin")]
         let (c15b, c17, c18, c19, c20) = (
