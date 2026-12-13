@@ -124,6 +124,93 @@ fn wait_ms(ms: u64, mut done: impl FnMut() -> bool) -> bool {
     }
 }
 
+/// A recovery attempt's two-clock deadline (B-23 §3.6), carried into the
+/// waits it reaches: a control transfer, the `CMD_LOCK` admission, a hub's
+/// lock. `None` everywhere else: the waits are exactly as before.
+#[cfg(feature = "usb-halt-recovery")]
+type Until<'a> = Option<&'a super::halt_logic::Deadline>;
+#[cfg(not(feature = "usb-halt-recovery"))]
+type Until<'a> = Option<&'a core::convert::Infallible>;
+
+/// Whether `until` has passed, in the timer tick or in TSC cycles from the
+/// attempt's start. `None` never has.
+fn until_passed(until: Until<'_>) -> bool {
+    #[cfg(feature = "usb-halt-recovery")]
+    {
+        until.is_some_and(|d| {
+            d.passed(
+                crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed),
+                rdtsc(),
+            )
+        })
+    }
+    #[cfg(not(feature = "usb-halt-recovery"))]
+    {
+        let _ = until;
+        false
+    }
+}
+
+/// Between two polls of a bounded wait: a recovery wait yields to any ready
+/// thread (governance threads keep running, §3.6 item 5); an unbounded one
+/// spins, as before.
+fn pause(until: Until<'_>) {
+    #[cfg(feature = "usb-halt-recovery")]
+    if until.is_some() && super::halt::scheduler_ready() {
+        crate::sched::yield_now();
+        return;
+    }
+    let _ = until;
+    core::hint::spin_loop();
+}
+
+/// Polls in one bounded wait at most (B-23 H16): it ends a wait whose clocks
+/// have both stopped.
+const WAIT_CAP: u64 = 1_000_000;
+
+/// [`wait_ms`], also ending once `until` has passed, and after [`WAIT_CAP`]
+/// polls when `until` is given. With `until` `None` it is [`wait_ms`].
+fn wait_ms_until(ms: u64, until: Until<'_>, mut done: impl FnMut() -> bool) -> bool {
+    if until.is_none() {
+        return wait_ms(ms, done);
+    }
+    let start = rdtsc();
+    let n = cycles(ms);
+    let mut polls = 0u64;
+    loop {
+        if done() {
+            return true;
+        }
+        if until_passed(until) || rdtsc().wrapping_sub(start) > n {
+            return done();
+        }
+        polls += 1;
+        if polls >= WAIT_CAP {
+            return done();
+        }
+        pause(until);
+    }
+}
+
+/// Take `CMD_LOCK`, trying only until `until` has passed when it is given
+/// (§3.6: deadline admission, bounded tries). `None` waits for it.
+fn cmd_lock(until: Until<'_>) -> Option<spin::MutexGuard<'static, ()>> {
+    if until.is_none() {
+        return Some(CMD_LOCK.lock());
+    }
+    let mut tries = 0u64;
+    loop {
+        if until_passed(until) || tries >= WAIT_CAP {
+            return None;
+        }
+        if let Some(g) = CMD_LOCK.try_lock() {
+            return Some(g);
+        }
+        tries += 1;
+        pause(until);
+    }
+}
+
 // --- MMIO and DMA words ---------------------------------------------------------
 
 fn mmio_read32(base: VirtAddr, offset: usize) -> u32 {
@@ -761,10 +848,19 @@ impl Queue {
     /// on #168). If the pause isn't confirmed, the controller is stopped and
     /// nothing is rewritten.
     fn reset(&mut self) -> Result<(), &'static str> {
+        self.reset_until(None)
+    }
+
+    /// [`Self::reset`], `CMD_LOCK` admitted by `until` (B-23 §3.3 EHCI step
+    /// 2). A lock not admitted in time is `"cmd lock not admitted"`, and
+    /// nothing is touched.
+    fn reset_until(&mut self, until: Until<'_>) -> Result<(), &'static str> {
         if !healthy(self.ctrl, self.op) {
             return Err("controller stopped");
         }
-        let cmd = CMD_LOCK.lock();
+        let Some(cmd) = cmd_lock(until) else {
+            return Err("cmd lock not admitted");
+        };
         let mut regs = Mmio(self.op);
         if !logic::pause(&mut regs, self.schedule) {
             drop(cmd);
@@ -836,6 +932,10 @@ fn link(queue: &Queue) {
 pub struct Device {
     ctrl: usize,
     pub address: u8,
+    /// The root port it hangs from, and the hub address and port it sits on
+    /// if any: recovery's admission reads them (B-23 H4).
+    root_port: u8,
+    parent: Option<(u8, u8)>,
     ep0: Queue,
     data: Arc<DmaBuffer>,
     data_addr: FencedDmaAddr,
@@ -863,6 +963,8 @@ impl Device {
         Ok(Device {
             ctrl,
             address: 0,
+            root_port: 0,
+            parent: None,
             ep0,
             data,
             data_addr,
@@ -879,6 +981,21 @@ impl Device {
         len: usize,
         out: Option<&[u8]>,
     ) -> Result<usize, &'static str> {
+        self.control_until(setup, len, out, None)
+    }
+
+    /// [`Self::control`], its wait also ending once `until` has passed (B-23
+    /// §3.6: a recovery's device clear never outlives the attempt).
+    fn control_until(
+        &mut self,
+        setup: [u8; 8],
+        len: usize,
+        out: Option<&[u8]>,
+        until: Until<'_>,
+    ) -> Result<usize, &'static str> {
+        if until_passed(until) {
+            return Err("control transfer: deadline passed before submission");
+        }
         if len > CONTROL_MAX {
             return Err("control transfer too long");
         }
@@ -902,7 +1019,7 @@ impl Device {
             }
         }
         if self.ep0.in_flight() != 0 {
-            self.ep0.reset()?;
+            self.ep0.reset_until(until)?;
         }
         let base = self.data_addr.phys();
         self.ep0
@@ -926,7 +1043,7 @@ impl Device {
         let at = self.ep0.qtd_offset(status);
         let page = self.ep0.page.clone();
         let (ctrl, op) = (self.ctrl, self.ep0.op);
-        let finished = wait_ms(CONTROL_TIMEOUT_MS, || {
+        let finished = wait_ms_until(CONTROL_TIMEOUT_MS, until, || {
             let t = dma_read32(&page, at + logic::QTD_TOKEN);
             // Done when the status stage retired, anything halted, or the
             // controller failed.
@@ -952,10 +1069,10 @@ impl Device {
             result.is_err(),
         );
         if end.reset_queue {
-            self.ep0.reset()?;
+            self.ep0.reset_until(until)?;
         }
         if end.recover_tt {
-            recover_tt(&self.ep0, true, dir_in);
+            recover_tt(&self.ep0, true, dir_in, until);
         }
         if end.reset_queue {
             return Err(if finished {
@@ -1146,7 +1263,7 @@ impl Pipe {
     /// controller nothing is rewritten; the next transfer fails the same way.
     pub fn requeue(&mut self) {
         if self.queue.reset().is_ok() {
-            recover_tt(&self.queue, false, matches!(self.pid, Pid::In));
+            recover_tt(&self.queue, false, matches!(self.pid, Pid::In), None);
         }
     }
 }
@@ -1220,6 +1337,8 @@ fn enumerate_device(
 ) -> Result<(), &'static str> {
     let port = root_port;
     let mut dev = Device::new(ctrl, target)?;
+    dev.root_port = root_port;
+    dev.parent = parent;
     let mut desc = [0u8; 18];
     if target.split() {
         // Below high speed EP0 starts at 8 bytes: read the first 8 of the
@@ -1334,7 +1453,20 @@ fn speed_name(speed: Eps) -> &'static str {
 
 /// Hubs on EHCI, kept for the system's lifetime: their control queues stay
 /// linked, and nothing polls their status-change endpoint (no hotplug yet).
-static HUBS: Mutex<Vec<Device>> = Mutex::new(Vec::new());
+/// Each hub has its own lock (its EP0, B-23 §3.5), so the list lock is held
+/// only to copy a hub's handle out, never across a request (§3.6 item 2).
+/// Keyed by (controller, USB address), which never change once registered.
+type HubEntry = (usize, u8, Arc<Mutex<Device>>);
+static HUBS: Mutex<Vec<HubEntry>> = Mutex::new(Vec::new());
+
+/// Hub `address` on controller `ctrl`: its handle, copied out under the list
+/// lock and nothing more.
+fn find_hub(ctrl: usize, address: u8) -> Option<Arc<Mutex<Device>>> {
+    HUBS.lock()
+        .iter()
+        .find(|(c, a, _)| *c == ctrl && *a == address)
+        .map(|(_, _, h)| h.clone())
+}
 
 /// Send one hub-class request; `out` receives an IN data stage.
 fn hub_request(
@@ -1342,17 +1474,33 @@ fn hub_request(
     req: hub_logic::Request,
     out: &mut [u8],
 ) -> Result<(), &'static str> {
+    hub_request_until(dev, req, out, None)
+}
+
+/// [`hub_request`] under a recovery attempt's deadline.
+fn hub_request_until(
+    dev: &mut Device,
+    req: hub_logic::Request,
+    out: &mut [u8],
+    until: Until<'_>,
+) -> Result<(), &'static str> {
+    let setup = setup_packet(
+        req.bm_request_type,
+        req.b_request,
+        req.w_value,
+        req.w_index,
+        req.w_length,
+    );
     if req.bm_request_type & 0x80 != 0 {
-        dev.control_read(
-            req.bm_request_type,
-            req.b_request,
-            req.w_value,
-            req.w_index,
-            req.w_length,
-            out,
-        )
+        let len = req.w_length as usize;
+        let got = dev.control_until(setup, len, None, until)?;
+        for (i, b) in out.iter_mut().enumerate().take(got.min(len)) {
+            // SAFETY: CONTROL_DATA + i < 4096.
+            *b = unsafe { core::ptr::read_volatile(dev.data.as_mut_ptr().add(CONTROL_DATA + i)) };
+        }
+        Ok(())
     } else {
-        dev.control_no_data(req.bm_request_type, req.b_request, req.w_value, req.w_index)
+        dev.control_until(setup, 0, None, until).map(|_| ())
     }
 }
 
@@ -1360,19 +1508,31 @@ fn hub_request(
 /// port walk's transport, and TT recovery's). The lock is held for one
 /// request at a time, never across a child's enumeration, so a child's TT
 /// recovery can reach its parent hub mid-walk.
-struct HubRef {
+struct HubRef<'a> {
     ctrl: usize,
     address: u8,
+    until: Until<'a>,
 }
 
-impl hub_logic::HubTransport for HubRef {
+impl hub_logic::HubTransport for HubRef<'_> {
     fn request(&mut self, req: hub_logic::Request, data: &mut [u8]) -> Result<(), &'static str> {
-        let mut hubs = HUBS.lock();
-        let hub = hubs
-            .iter_mut()
-            .find(|h| h.ctrl == self.ctrl && h.address == self.address)
-            .ok_or("hub not registered")?;
-        hub_request(hub, req, data)
+        let hub = find_hub(self.ctrl, self.address).ok_or("hub not registered")?;
+        let mut dev = if self.until.is_none() {
+            hub.lock()
+        } else {
+            let mut tries = 0u64;
+            loop {
+                if until_passed(self.until) || tries >= WAIT_CAP {
+                    return Err("hub busy past the deadline");
+                }
+                if let Some(g) = hub.try_lock() {
+                    break g;
+                }
+                tries += 1;
+                pause(self.until);
+            }
+        };
+        hub_request_until(&mut dev, req, data, self.until)
     }
     fn delay_ms(&mut self, ms: u64) {
         spin_ms(ms);
@@ -1394,12 +1554,19 @@ fn tt_blocked(ctrl: usize, hub: Option<u8>) -> bool {
 /// hub doesn't accept it, the translator is blocked: every later transfer
 /// through it is refused. Interrupt (periodic) queues and high-speed queues
 /// have no TT buffer to clear.
-fn recover_tt(q: &Queue, control: bool, dir_in: bool) {
+fn recover_tt(q: &Queue, control: bool, dir_in: bool, until: Until<'_>) {
+    let _ = recover_tt_checked(q, control, dir_in, until);
+}
+
+/// [`recover_tt`], reporting whether the hub accepted every clear (true when
+/// there was nothing to clear). Fail-closed as before: a refused clear blocks
+/// the translator.
+fn recover_tt_checked(q: &Queue, control: bool, dir_in: bool, until: Until<'_>) -> bool {
     let Some(hub) = q.tt_hub else {
-        return;
+        return true;
     };
     if !matches!(q.schedule, logic::Schedule::Async) {
-        return;
+        return true;
     }
     let chars = dma_read32(&q.page, logic::QH_CHARS);
     let (address, endpoint) = ((chars & 0x7f) as u8, ((chars >> 8) & 0xf) as u8);
@@ -1410,6 +1577,7 @@ fn recover_tt(q: &Queue, control: bool, dir_in: bool) {
         &mut HubRef {
             ctrl: q.ctrl,
             address: hub,
+            until,
         },
         &values[..n],
     );
@@ -1428,6 +1596,7 @@ fn recover_tt(q: &Queue, control: bool, dir_in: bool) {
             "clear failed - translator blocked"
         }
     );
+    cleared
 }
 
 /// Log one port's outcome from the walk.
@@ -1547,9 +1716,13 @@ fn drive_hub(
     // port's device is reset to the default address.
     // Registered before the walk, so a child's TT recovery can reach it
     // (relay 649 B1).
-    HUBS.lock().push(hub);
+    HUBS.lock().push((ctrl, address, Arc::new(Mutex::new(hub))));
     let walk = hub_logic::walk_ports(
-        &mut HubRef { ctrl, address },
+        &mut HubRef {
+            ctrl,
+            address,
+            until: None,
+        },
         desc.ports,
         |_, p, speed| {
             let target = match hub_logic::ehci_child_plan(speed) {
@@ -1576,4 +1749,129 @@ fn drive_hub(
         );
     }
     Ok(())
+}
+
+// --- B-23: halted-endpoint recovery ------------------------------------------
+
+/// The EHCI half of halted-endpoint recovery
+/// (`docs/THINK-2026-12-13-usb-halt-recovery.md` §3.3): the operations
+/// `halt_logic::run_ehci` sequences on one device and one of its pipes. Each
+/// device's control transfers complete in its own EP0 queue head, so no other
+/// device can take this one's status (§3.5); the exclusion points are
+/// `CMD_LOCK` and each hub's own lock, both admitted by the deadline.
+#[cfg(feature = "usb-halt-recovery")]
+pub(crate) mod halt {
+    use super::super::halt_logic::{self as hl, Admission, ClearResult, Deadline, PauseResult};
+    use super::*;
+
+    struct Steps<'a> {
+        dev: &'a mut Device,
+        pipe: &'a mut Pipe,
+        deadline: &'a Deadline,
+    }
+
+    impl hl::EhciSteps for Steps<'_> {
+        fn now(&mut self) -> (u64, u64) {
+            (
+                crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed),
+                rdtsc(),
+            )
+        }
+
+        fn admitted(&mut self) -> Admission {
+            if DEAD[self.dev.ctrl].load(Ordering::SeqCst) {
+                return Admission::Gone;
+            }
+            let sc = mmio_read32(self.pipe.queue.op, logic::op_portsc(self.dev.root_port));
+            if logic::port_state(sc) != logic::PortState::Enabled {
+                return Admission::Gone;
+            }
+            let Some((hub, port)) = self.dev.parent else {
+                return Admission::Yes;
+            };
+            let mut t = HubRef {
+                ctrl: self.dev.ctrl,
+                address: hub,
+                until: Some(self.deadline),
+            };
+            match hub_logic::port_status(&mut t, port) {
+                // PORT_CONNECTION (bit 0) and PORT_ENABLE (bit 1).
+                Ok(st) if st.status & 0b11 == 0b11 => Admission::Yes,
+                Ok(_) => Admission::Gone,
+                Err(_) => Admission::Unknown,
+            }
+        }
+
+        fn requeue_empty(&mut self, _: &Deadline) -> PauseResult {
+            // `Queue::reset` pauses the pipe's schedule under CMD_LOCK and
+            // confirms it, zeroes every qTD token, sets tail=head and the
+            // overlay token to 0 (DATA0), then resumes and confirms; a pause or
+            // resume that doesn't confirm kills the controller, as before.
+            match self.pipe.queue.reset_until(Some(self.deadline)) {
+                Ok(()) => PauseResult::Paused,
+                Err("cmd lock not admitted") => PauseResult::NotAdmitted,
+                Err(_) => PauseResult::ControllerKilled,
+            }
+        }
+
+        fn drain_stale(&mut self) {
+            // The reset set tail=head under a confirmed pause: nothing the old
+            // queue held can be reported any more.
+        }
+
+        fn clear_halt(&mut self, _: &Deadline) -> ClearResult {
+            let addr = endpoint_address(self.pipe);
+            match self.dev.control_until(
+                setup_packet(0x02, 0x01, 0, u16::from(addr), 0),
+                0,
+                None,
+                Some(self.deadline),
+            ) {
+                Ok(_) => ClearResult::Ok,
+                Err("control transfer halted") => ClearResult::Ep0Stalled,
+                Err(_) => ClearResult::Failed,
+            }
+        }
+
+        fn clear_tt(&mut self, _: &Deadline) -> bool {
+            recover_tt_checked(
+                &self.pipe.queue,
+                false,
+                matches!(self.pipe.pid, Pid::In),
+                Some(self.deadline),
+            )
+        }
+    }
+
+    /// The USB endpoint address behind `pipe` (number, and bit 7 for IN).
+    pub(crate) fn endpoint_address(pipe: &Pipe) -> u8 {
+        let ep = ((dma_read32(&pipe.queue.page, logic::QH_CHARS) >> 8) & 0xf) as u8;
+        ep | if matches!(pipe.pid, Pid::In) { 0x80 } else { 0 }
+    }
+
+    /// Whether `pipe` runs split transactions through a hub's TT, and whether
+    /// it is on the periodic (interrupt) schedule.
+    pub(crate) fn split(pipe: &Pipe) -> bool {
+        pipe.queue.tt_hub.is_some()
+    }
+
+    /// The device's USB address, for the log lines.
+    pub(crate) fn address(dev: &Device) -> u8 {
+        dev.address
+    }
+
+    /// Run one hard-path attempt on `pipe` (§3.3, EHCI).
+    pub(crate) fn attempt(
+        dev: &mut Device,
+        pipe: &mut Pipe,
+        deadline: &Deadline,
+        tt: bool,
+    ) -> hl::Outcome {
+        let mut steps = Steps {
+            dev,
+            pipe,
+            deadline,
+        };
+        hl::run_ehci(&mut steps, deadline, tt)
+    }
 }
