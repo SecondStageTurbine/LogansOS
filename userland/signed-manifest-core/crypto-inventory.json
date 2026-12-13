@@ -1,0 +1,183 @@
+{
+  "inventory_version": 1,
+  "crate": "signed-manifest-core",
+  "scope": "What userland/signed-manifest-core adds on top of pq-core's inventory (userland/pq-core/crypto-inventory.json), resolved for an x86-64 host. tools/signed-manifest-tests fails when the crate's linked closure is not exactly pq-core's list plus this one. A new entry, or a version change, is a re-qualification.",
+  "builds_on": "userland/pq-core/crypto-inventory.json",
+  "algorithms": [
+    {
+      "name": "Ed25519",
+      "standard": "RFC 8032",
+      "purpose": "signature, verified with verify_strict; signing only in the host signer",
+      "status": "offered",
+      "suite_id": "0x0101",
+      "sizes": {
+        "private_seed": 32,
+        "public_key": 32,
+        "signature": 64
+      }
+    },
+    {
+      "name": "SHA-512",
+      "standard": "FIPS 180-4",
+      "purpose": "artifact digests, key identifiers, and inside Ed25519",
+      "status": "offered",
+      "suite_id": "0x0401",
+      "sizes": {
+        "digest": 64,
+        "key_identifier": 32
+      }
+    },
+    {
+      "name": "ML-DSA-87",
+      "standard": "FIPS 204",
+      "purpose": "signature",
+      "status": "from pq-core",
+      "suite_id": "0x0102"
+    },
+    {
+      "name": "Curve25519 group arithmetic",
+      "standard": "RFC 7748 / RFC 8032",
+      "purpose": "under Ed25519",
+      "status": "internal"
+    },
+    {
+      "name": "X25519",
+      "standard": "RFC 7748",
+      "purpose": "none",
+      "status": "in the backend's source, not used"
+    },
+    {
+      "name": "Ristretto255",
+      "standard": "RFC 9496",
+      "purpose": "none",
+      "status": "in the backend's source, not used"
+    },
+    {
+      "name": "SHA-384",
+      "standard": "FIPS 180-4",
+      "purpose": "none",
+      "status": "in the backend's source, not used"
+    },
+    {
+      "name": "SHA-256",
+      "standard": "FIPS 180-4",
+      "purpose": "none",
+      "status": "in the backend's source, not used"
+    },
+    {
+      "name": "SHA-224",
+      "standard": "FIPS 180-4",
+      "purpose": "none",
+      "status": "in the backend's source, not used"
+    }
+  ],
+  "linked": [
+    {
+      "name": "ed25519-dalek",
+      "version": "2.2.0",
+      "role": "primitive",
+      "provides": [
+        "Ed25519"
+      ]
+    },
+    {
+      "name": "curve25519-dalek",
+      "version": "4.1.3",
+      "role": "primitive",
+      "provides": [
+        "Curve25519 group arithmetic",
+        "X25519",
+        "Ristretto255"
+      ]
+    },
+    {
+      "name": "ed25519",
+      "version": "2.2.3",
+      "role": "trait",
+      "provides": []
+    },
+    {
+      "name": "signature",
+      "version": "2.2.0",
+      "role": "trait",
+      "provides": []
+    },
+    {
+      "name": "sha2",
+      "version": "0.10.9",
+      "role": "hash",
+      "provides": [
+        "SHA-512",
+        "SHA-384",
+        "SHA-256",
+        "SHA-224"
+      ]
+    },
+    {
+      "name": "digest",
+      "version": "0.10.7",
+      "role": "trait",
+      "provides": []
+    },
+    {
+      "name": "crypto-common",
+      "version": "0.1.7",
+      "role": "trait",
+      "provides": []
+    },
+    {
+      "name": "block-buffer",
+      "version": "0.10.4",
+      "role": "hash-support",
+      "provides": []
+    },
+    {
+      "name": "generic-array",
+      "version": "0.14.7",
+      "role": "support",
+      "provides": []
+    },
+    {
+      "name": "subtle",
+      "version": "2.6.1",
+      "role": "constant-time",
+      "provides": []
+    },
+    {
+      "name": "cpufeatures",
+      "version": "0.2.17",
+      "role": "run-time CPU feature detection (curve25519-dalek picks its AVX2 backend with it; sha2 its SHA extensions)",
+      "provides": []
+    },
+    {
+      "name": "curve25519-dalek-derive",
+      "version": "0.1.1",
+      "role": "build-time proc-macro",
+      "provides": []
+    },
+    {
+      "name": "proc-macro2",
+      "version": "1.0.106",
+      "role": "build-time proc-macro",
+      "provides": []
+    },
+    {
+      "name": "quote",
+      "version": "1.0.45",
+      "role": "build-time proc-macro",
+      "provides": []
+    },
+    {
+      "name": "syn",
+      "version": "2.0.117",
+      "role": "build-time proc-macro",
+      "provides": []
+    },
+    {
+      "name": "unicode-ident",
+      "version": "1.0.24",
+      "role": "build-time proc-macro",
+      "provides": []
+    }
+  ]
+}

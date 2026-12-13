@@ -12,6 +12,8 @@ build-std-features = ["compiler-builtins-mem"]
 # are gcc driver flags — rust-lld rejects them. Don't add them back.
 [target.x86_64-neoplutarch]
 rustflags = [
+    # OT-129: one curve25519 backend on every image (see tools/xtask/src/serial_pin_tests.rs).
+    "--cfg", 'curve25519_dalek_backend="serial"',
     "-C", "relocation-model=pic",
     "-C", "link-arg=-pie",
     "-C", "link-arg=-no-dynamic-linker",

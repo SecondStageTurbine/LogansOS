@@ -27,6 +27,8 @@ members = [
     # OT-129 rung 0b: post-quantum primitives behind the off-by-default `pq`
     # feature. No image depends on it.
     "userland/pq-core",
+    # OT-129 rung 2a: the signed-manifest contract. No image depends on it.
+    "userland/signed-manifest-core",
     "userland/arthur-view-core",
     "userland/picker-core",
     "userland/template-app",
@@ -71,6 +73,10 @@ members = [
     "tools/pipe-logic-tests",
     # OT-129 rung 0b: host KATs, oracle and inventory check for userland/pq-core.
     "tools/pq-logic-tests",
+    # OT-129 rung 2a: host tests and the byte oracle for signed-manifest-core.
+    "tools/signed-manifest-tests",
+    # OT-129 rung 2a: the host signer for signed-manifest-core.
+    "tools/neo-sign",
     "tools/lapic-timer-logic-tests",
     "tools/acpi-timer-logic-tests",
     "tools/dma-isolation-logic-tests",
@@ -110,6 +116,9 @@ members = [
     "tools/xtask",
 ]
 exclude = [
+    # OT-129 rung 2b.0: a measurement probe built for the image targets by
+    # its own script (tools/pq-probe/measure.sh).
+    "tools/pq-probe",
     # Std-only benchmark harness; keep it out of the no_std workspace graph.
     "tools/bench-harness",
     # Host-only inference timing (Arthur latency NOTE); a measurement tool.

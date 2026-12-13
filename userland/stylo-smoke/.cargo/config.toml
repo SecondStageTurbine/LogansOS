@@ -11,6 +11,8 @@ build-std-features = ["compiler-builtins-mem"]
 
 [target.x86_64-unknown-neoplutarch]
 rustflags = [
+    # OT-129: one curve25519 backend on every image (see tools/xtask/src/serial_pin_tests.rs).
+    "--cfg", 'curve25519_dalek_backend="serial"',
     # The vendored crates come in through [patch] as path dependencies, which
     # cargo treats as local, so their own `#![deny(...)]` lints stay errors
     # (crates.io dependencies get --cap-lints automatically). serde_core denies
