@@ -55,6 +55,9 @@ link to the **Lenovo run image** workflow run, and the firmware is already set (
 
 **Send back**
 - [ ] Every photo and video, named or noted by boot (boot 1 rung 1, boot 2 rung 2, …).
+- [ ] At least once: a sharp photo (or a clear video frame) of the `pci: network …` lines from early in the boot.
+      They name both network chips, and the Wi-Fi card's `subsys=0x17aa:0x….` tells whether it has one antenna or
+      two (OT-131). They come just after `build: id=`; if the video is blurred there, say so.
 - [ ] For each boot: which socket held the stick, which held the adapter, whether the hub was used, whether the
       adapter's link light was on, and which router port.
 - [ ] The `main commit` and `ISO SHA-256` from `RUN-IMAGE.txt`, and the firmware settings as you found them.
