@@ -65,6 +65,8 @@ fn slot(scene: &Scene) -> Rect {
 }
 
 fn show(scene: &mut Scene, rows: Vec<String>) -> Result<(), i32> {
+    // OT-127 I4b: a view over the whole screen (a `view` cut).
+    spring_guard!(scene, scene.geo.screen, b"view");
     // The old card's slot and the new one's: a shorter card leaves none of
     // the longer one behind.
     scene.chrome.set_card(rows);

@@ -561,6 +561,8 @@ const SCENARIO: &str = "login_settings_cut";
 const SCENARIO: &str = "login_lock_session";
 #[cfg(feature = "neo-test-lock-idle")]
 const SCENARIO: &str = "login_lock_idle";
+#[cfg(feature = "neo-test-lock-spring")]
+const SCENARIO: &str = "login_spring_lock";
 #[cfg(feature = "neo-test-lock-stall")]
 const SCENARIO: &str = "login_lock_stall";
 #[cfg(feature = "neo-test-lock-park")]
@@ -698,8 +700,20 @@ const SCENARIO: &str = "desktop_apps_arthur_yield_hang_boot";
 const SCENARIO: &str = "desktop_apps_grab_boot";
 /// DL-1: every desktop feature on — the Lens docked to a window that moves
 /// and resizes (same oracle, same Home end view).
-#[cfg(feature = "neo-test-desktop-full-boot")]
+#[cfg(all(
+    feature = "neo-test-desktop-full-boot",
+    not(feature = "neo-test-desktop-spring-lens-boot"),
+    not(feature = "neo-test-desktop-spring-esc-boot"),
+    not(feature = "neo-test-desktop-spring-rm-boot")
+))]
 const SCENARIO: &str = "desktop_full_boot";
+/// OT-127 I4b: desktop_full_boot's session with the Lens bloom on a spring.
+#[cfg(feature = "neo-test-desktop-spring-lens-boot")]
+const SCENARIO: &str = "desktop_spring_lens_boot";
+#[cfg(feature = "neo-test-desktop-spring-esc-boot")]
+const SCENARIO: &str = "desktop_spring_esc_boot";
+#[cfg(feature = "neo-test-desktop-spring-rm-boot")]
+const SCENARIO: &str = "desktop_spring_rm_boot";
 /// The first-boot intro: the intro and help cards, then DS-1's round (the
 /// Home end view with the hint).
 #[cfg(all(
@@ -856,7 +870,19 @@ const DESKTOP_PASS: &str = "desktop_clock_boot=ok view=home_with_hint_and_clock 
     not(feature = "neo-test-desktop-clock-boot")
 ))]
 const DESKTOP_PASS: &str = "desktop_intro_boot=ok view=home_with_hint scene=independent_oracle_digest intro=card_then_key help=typed_and_clicked hint_words=exact_area_pattern";
-#[cfg(feature = "neo-test-desktop-full-boot")]
+#[cfg(feature = "neo-test-desktop-spring-lens-boot")]
+const DESKTOP_PASS: &str = "desktop_spring_lens_boot=ok view=home scene=independent_oracle_digest bloom=spring close=from_mid_bloom";
+#[cfg(feature = "neo-test-desktop-spring-esc-boot")]
+const DESKTOP_PASS: &str = "desktop_spring_esc_boot=ok view=home scene=independent_oracle_digest bloom=spring esc=view_cut";
+#[cfg(feature = "neo-test-desktop-spring-rm-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_spring_rm_boot=ok view=home scene=independent_oracle_digest bloom=dm1_reduced";
+#[cfg(all(
+    feature = "neo-test-desktop-full-boot",
+    not(feature = "neo-test-desktop-spring-lens-boot"),
+    not(feature = "neo-test-desktop-spring-esc-boot"),
+    not(feature = "neo-test-desktop-spring-rm-boot")
+))]
 const DESKTOP_PASS: &str = "desktop_full_boot=ok view=home scene=independent_oracle_digest lens=docked move=group_clamped resize=lens_follows bloom=slides_window";
 #[cfg(feature = "neo-test-desktop-resize-boot")]
 const DESKTOP_PASS: &str = "desktop_resize_boot=ok view=home scene=independent_oracle_digest sprite=hidden_on_home resize=configure_mailbox_ack client_size=760x460";

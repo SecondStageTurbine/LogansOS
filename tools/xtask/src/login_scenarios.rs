@@ -49,6 +49,8 @@ pub const LOGIN_BACKOFF_REBOOT_SCENARIO: &str = "login_backoff_reboot";
 pub const LOGIN_BELOW_FLOOR_SCENARIO: &str = "login_below_floor";
 pub const LOGIN_LOCK_SESSION_SCENARIO: &str = "login_lock_session";
 pub const LOGIN_LOCK_IDLE_SCENARIO: &str = "login_lock_idle";
+/// OT-127 I4b: the lock over a Lens bloom held mid-flight.
+pub const LOGIN_SPRING_LOCK_SCENARIO: &str = "login_spring_lock";
 pub const LOGIN_LOCK_STALL_SCENARIO: &str = "login_lock_stall";
 pub const LOGIN_LOCK_PARK_SCENARIO: &str = "login_lock_park";
 pub const LOGIN_TERMINAL_LOCK_SCENARIO: &str = "login_terminal_lock";
@@ -100,6 +102,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | LOGIN_CUT_SCENARIO
             | LOGIN_LOCK_SESSION_SCENARIO
             | LOGIN_LOCK_IDLE_SCENARIO
+            | LOGIN_SPRING_LOCK_SCENARIO
             | LOGIN_LOCK_STALL_SCENARIO
             | LOGIN_LOCK_PARK_SCENARIO
             | LOGIN_TERMINAL_LOCK_SCENARIO
@@ -526,6 +529,46 @@ const LOCK_IDLE: &[SerialScriptStep] = &[
         ],
     ),
     step(b"LOCK prompt=password", P1),
+];
+
+/// `login_spring_lock` (OT-127 I4b, design §3.5 and §6a): Arthur, launched
+/// from Home, yields; `list /` from Home resumes him and blooms the Lens on a
+/// spring, held at frame 4 (`desktop-spring-hold-test`). Super+L at the hold;
+/// the lock screen is captured twice, 2 s apart; then the password.
+const SPRING_LOCK: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(
+        b"LOGIN session started view=home",
+        &[PAUSE, b'h', b'i', b'\n'],
+    ),
+    step(b"DESKTOP arthur answer composited round=1", b"\x1b"),
+    step(b"DESKTOP home hold client=arthur", b"list /"),
+    step(b"DESKTOP home keystroke ascii=47\n", b"\n"),
+    step(b"DESKTOP spring hold kind=bloom", &[HMP_SUPER_L]),
+    step(
+        b"LOCK prompt=password",
+        &[
+            PAUSE,
+            cap(0),
+            PAUSE,
+            PAUSE,
+            cap(1),
+            b'f',
+            b'i',
+            b'r',
+            b's',
+            b't',
+            b'-',
+            b'p',
+            b'a',
+            b's',
+            b's',
+            b'\n',
+        ],
+    ),
 ];
 
 /// `login_lock_stall` (AAG F3): Arthur, launched from Home, stalls 8 s
@@ -1069,6 +1112,7 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         }
         LOGIN_LOCK_SESSION_SCENARIO
         | LOGIN_LOCK_IDLE_SCENARIO
+        | LOGIN_SPRING_LOCK_SCENARIO
         | LOGIN_LOCK_STALL_SCENARIO
         | LOGIN_LOCK_PARK_SCENARIO
         | LOGIN_TERMINAL_LOCK_SCENARIO
@@ -1576,6 +1620,7 @@ fn lock(
     let switch = scenario.name == LOGIN_SWITCH_LOCK_SCENARIO;
     let grants = scenario.name == LOGIN_GRANTS_OWED_SCENARIO;
     let view = scenario.name == LOGIN_GRANTS_VIEW_SCENARIO;
+    let spring = scenario.name == LOGIN_SPRING_LOCK_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
     let observed = boot(
         scenario,
@@ -1603,6 +1648,8 @@ fn lock(
             GRANTS_OWED
         } else if view {
             GRANTS_VIEW
+        } else if spring {
+            SPRING_LOCK
         } else {
             LOCK_IDLE
         }),
@@ -1630,6 +1677,8 @@ fn lock(
         grants_owed_checks(scenario, &observed)
     } else if view {
         grants_view_checks(scenario, &observed)
+    } else if spring {
+        spring_lock_checks(scenario, &observed, dir)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -2480,6 +2529,82 @@ fn lock_session_checks(
     }
     eprintln!(
         "[xtask] neo-test: `{}` locked frames unchanged (cap0 = cap1, cap3 = cap4), no probe pixels while locked, {shown} after unlock",
+        scenario.name
+    );
+    Ok(())
+}
+
+/// `login_spring_lock` (OT-127 I4b, §3.5 and §6a): the spring is cut for the
+/// lock before any frame can follow the key, and nothing is drawn over the
+/// lock:
+/// - after the hold line, the next spring line is `cut reason=lock`, and it
+///   comes before `LOCK locked`;
+/// - no spring frame line after the hold, through the unlock;
+/// - the locked screen is the same 2 s apart (cap0 = cap1): only the lock is
+///   composited, no spring frame over it.
+fn spring_lock_checks(
+    scenario: TestScenario,
+    observed: &ObservedTest,
+    dir: &Path,
+) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "LOGIN session started view=home",
+            "DESKTOP spring start kind=bloom from=0",
+            "DESKTOP spring hold kind=bloom frame=4",
+            "DESKTOP spring cut reason=lock",
+            "LOCK locked reason=sak",
+            "LOCK unlocked failures=0",
+            "LOCK boot test done",
+        ],
+        "Super+L at a held bloom must cut the spring before the lock engages, and the lock must engage and unlock",
+    )?;
+    let serial = read_serial(observed)?;
+    let lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("DESKTOP spring") || l.starts_with("LOCK "))
+        .collect();
+    let hold = lines
+        .iter()
+        .position(|l| l.starts_with("DESKTOP spring hold"))
+        .ok_or("no hold")?;
+    let next = lines[hold + 1..]
+        .iter()
+        .find(|l| l.starts_with("DESKTOP spring"))
+        .ok_or("no spring line after the hold")?;
+    if !next.starts_with("DESKTOP spring cut reason=lock") {
+        return Err(format!(
+            "`{}`: after the hold the spring must be cut for the lock first: {next}",
+            scenario.name
+        ));
+    }
+    let unlocked = lines
+        .iter()
+        .position(|l| l.starts_with("LOCK unlocked"))
+        .ok_or("no unlock")?;
+    if let Some(f) = lines[hold..unlocked]
+        .iter()
+        .find(|l| l.starts_with("DESKTOP spring frame"))
+    {
+        return Err(format!(
+            "`{}`: a spring frame was drawn after the hold, before the unlock: {f}",
+            scenario.name
+        ));
+    }
+    let capture = |n: usize| -> Result<Vec<u8>, String> {
+        let path = dir.join(format!("cap{n}.ppm"));
+        fs::read(&path).map_err(|e| format!("`{}`: capture {}: {e}", scenario.name, path.display()))
+    };
+    if capture(0)? != capture(1)? {
+        return Err(format!(
+            "`{}`: the locked screen changed (cap0 != cap1): something was drawn over the lock",
+            scenario.name
+        ));
+    }
+    eprintln!(
+        "[xtask] neo-test: `{}` spring cut for the lock, no frame after the hold, locked frame unchanged over 2 s",
         scenario.name
     );
     Ok(())

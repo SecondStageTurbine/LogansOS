@@ -194,6 +194,19 @@ reduce-motion = ["desktop-motion"]
 # mid frame until a key (the scenario's mid-transition capture).
 desktop-motion-boot-test = ["desktop-motion", "desktop-lens-boot-test"]
 desktop-motion-rm-boot-test = ["desktop-motion-boot-test", "reduce-motion"]
+# OT-127 I4b: the Lens bloom on a spring (`desktop_session/lens_spring.rs`):
+# profile Full in the window view, every request a retarget from where it is.
+# Needs the pointer's polling loop (the spring steps in `pointer_tick`,
+# `serve_wait` and `park`). Off: DM-1's bloom, bit for bit.
+desktop-lens-spring = ["desktop-lens-pointer", "desktop-motion", "neo-atrium/spring"]
+# Boot tests: desktop_full_boot's session with the spring (and park), the
+# bloom held at frame 4 until the pointer moves; the kill variant then kills
+# the Lens (the close from mid-bloom); the RM twin under Reduce Motion.
+# The hold and the frame lines alone, for any session (relay 981 follow-up).
+desktop-spring-hold-test = ["desktop-lens-spring"]
+desktop-spring-boot-test = ["desktop-spring-hold-test", "desktop-full-boot-test", "desktop-park"]
+desktop-spring-kill-test = ["desktop-spring-boot-test"]
+desktop-spring-rm-boot-test = ["desktop-lens-spring", "desktop-full-boot-test", "desktop-park", "reduce-motion"]
 # OT-22 rung 1 (kernel `wait-multiplex`): every WM loop that polled in a
 # spin (the session loop, Home, the Lens view, the proof wait) parks in
 # SYS_WAIT_ANY on its channel, input route, SAK latch and focus instead.
@@ -434,6 +447,8 @@ login-attempts-per-boot-control = ["login-backoff-test"]
 lock-spawn-test = ["lock-boot-test"]
 # `lock_idle`: the idle time is 6 s instead of 10 min.
 lock-idle-test = ["lock-boot-test"]
+# OT-127 I4b: `login_spring_lock`: a bloom held mid-flight, then Super+L.
+lock-spring-test = ["lock-boot-test", "desktop-spring-hold-test"]
 # `lock_stall` (AAG F3): Arthur stalls in its handshake; Super+L must lock.
 lock-stall-test = ["lock-boot-test"]
 # `lock_park` (L2b): Arthur never receives the WM's reply; Super+L must lock.

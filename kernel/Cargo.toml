@@ -1296,6 +1296,8 @@ neo-test-login-cut = ["neo-test-login"]
 neo-test-lock-session = ["neo-test-login", "sak-lock-route"]
 # The idle lock (6 s idle in the boot test's WM).
 neo-test-lock-idle = ["neo-test-login", "sak-lock-route"]
+# OT-127 I4b: `login_spring_lock`, the lock over a held Lens bloom.
+neo-test-lock-spring = ["neo-test-login", "sak-lock-route"]
 # Arthur stalls in its handshake; Super+L still locks (AAG F3).
 neo-test-lock-stall = ["neo-test-login", "sak-lock-route"]
 # Arthur never receives the WM's reply, so the WM parks in its send; Super+L
@@ -1464,6 +1466,12 @@ neo-test-desktop-resize-boot = ["neo-test-desktop-pointer"]
 # DL-1: every desktop feature on (the Lens docked to a moving, resizing
 # window); kernel-identical to desktop_pointer_boot.
 neo-test-desktop-full-boot = ["neo-test-desktop-pointer"]
+# OT-127 I4b: desktop_full_boot's session with the Lens bloom on a spring
+# (the WM's `desktop-lens-spring`): the close from mid-bloom, Esc mid-bloom,
+# and the Reduce Motion twin. Same kernel, same Home end view.
+neo-test-desktop-spring-lens-boot = ["neo-test-desktop-full-boot"]
+neo-test-desktop-spring-esc-boot = ["neo-test-desktop-full-boot"]
+neo-test-desktop-spring-rm-boot = ["neo-test-desktop-full-boot"]
 # Arthur's first-boot intro (neo-init `desktop-intro`, on `desktop-full`):
 # the intro card at session start, `help` typed and the hint clicked (the
 # help card), then DS-1's round; the final Home is read back with the hint
