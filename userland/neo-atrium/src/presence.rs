@@ -372,3 +372,82 @@ fn isqrt(n: usize) -> usize {
     }
     x
 }
+
+/// OT-127 I3b-1: the light's target with Arthur's measured token rate:
+/// working in the window view, at least the waiting level, brighter as the
+/// rate rises; nothing otherwise. `per_s` is the WM's own measurement of the
+/// kernel's decode counter ([`RateMeter`]); at 0 this is I3b-0's target.
+pub fn wm_target(inputs: WmInputs, per_s: u32) -> u32 {
+    match wm_sample(inputs) {
+        None => 0,
+        Some(waiting) => target(Some(waiting)).max(target(Some(Sample::Tokens { per_s }))),
+    }
+}
+
+/// OT-127 I3b-1: one WM frame of the light with the measured rate. Home or
+/// Reduce Motion puts it out at once, as [`advance`] does.
+pub fn advance_rate(light: &mut Presence, inputs: WmInputs, per_s: u32) -> u32 {
+    if inputs.home || inputs.reduce_motion {
+        light.level = 0;
+        return 0;
+    }
+    let t = wm_target(inputs, per_s);
+    light.level = light.level.min(FULL);
+    light.level = if t > light.level {
+        (light.level + ATTACK).min(t)
+    } else {
+        light.level.saturating_sub(DECAY).max(t)
+    };
+    light.level
+}
+
+/// How long the meter waits between rate measurements.
+pub const RATE_WINDOW_NS: u64 = 250_000_000;
+/// With no new token for this long, the rate is 0.
+pub const RATE_STALE_NS: u64 = 1_000_000_000;
+
+/// OT-127 I3b-1: tokens per second, measured by the WM from the kernel's
+/// decode counter and its own clock: a count difference over the observer's
+/// time, never a rate anyone reports.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RateMeter {
+    /// The counter and the instant of the last measurement.
+    last: Option<(u64, u64)>,
+    /// The instant the counter last moved.
+    moved_ns: u64,
+    per_s: u32,
+}
+
+impl RateMeter {
+    /// Read `decoded` at `now_ns`; returns the rate. A counter that went
+    /// backwards (another process behind the same handle, or a fault) starts
+    /// the meter over at 0.
+    pub fn observe(&mut self, decoded: u64, now_ns: u64) -> u32 {
+        let Some((d0, t0)) = self.last else {
+            self.last = Some((decoded, now_ns));
+            self.moved_ns = now_ns;
+            return 0;
+        };
+        if decoded < d0 || now_ns < t0 {
+            *self = Self::default();
+            return self.observe(decoded, now_ns);
+        }
+        if decoded > d0 {
+            self.moved_ns = now_ns;
+        }
+        if now_ns.saturating_sub(self.moved_ns) >= RATE_STALE_NS {
+            self.per_s = 0;
+        }
+        let dt = now_ns - t0;
+        if dt >= RATE_WINDOW_NS {
+            let per_s = (decoded - d0).saturating_mul(1_000_000_000) / dt;
+            self.per_s = per_s.min(u64::from(u32::MAX)) as u32;
+            self.last = Some((decoded, now_ns));
+        }
+        self.per_s
+    }
+
+    pub fn per_s(&self) -> u32 {
+        self.per_s
+    }
+}

@@ -243,6 +243,12 @@ desktop-busy-boot-test = ["desktop-busy", "desktop-session-boot-test"]
 # Off: no light, the session as before (the busy emblem stays).
 desktop-presence = ["desktop-busy", "neo-atrium/presence"]
 desktop-presence-boot-test = ["desktop-busy-boot-test", "desktop-presence"]
+# OT-127 I3b-1: the light follows Arthur's measured token rate, read from
+# the kernel's decode counter (`SYS_INSPECT` v2; with the kernel's
+# `inference-progress`). Off, or on a kernel without it (every read zero):
+# I3b-0's light exactly.
+desktop-presence-rate = ["desktop-presence"]
+desktop-presence-rate-boot-test = ["desktop-presence-boot-test", "desktop-presence-rate"]
 # The Spine chips draw their app icons (assets/icons, J.c.'s set of
 # 2026-10-29) instead of letters; each keeps its name below the icon. Off =
 # today's lettered chips, bit for bit (the kill-switch). Not yet in the

@@ -2299,6 +2299,9 @@ fn arthur_session(
         broker,
         &mut serving,
     );
+    // OT-127 I3b-1: his session is over; his handle is no longer read.
+    #[cfg(feature = "desktop-presence-rate")]
+    scene.presence_watch(None);
     #[cfg(not(any(feature = "atrium-apps", feature = "arthur-contained")))]
     let _ = serving;
     // PR #15 review item 3: a session that ended early (his channel failing,
@@ -2591,6 +2594,9 @@ fn arthur_session_turns(
         #[cfg(not(feature = "arthur-contained"))]
         Err(code) => return code,
     };
+    // OT-127 I3b-1: the light reads his decode counter while he works.
+    #[cfg(feature = "desktop-presence-rate")]
+    scene.presence_watch(Some(arthur.process));
     // OT-88 A1a: the clients beside Arthur, and which one is in front.
     // PR #15 review item 3: every exit from this session, an error return
     // included, ends and reaps the other clients (`apps::Session`'s drop).

@@ -44,9 +44,53 @@ pub struct State {
     next_ns: u64,
     frames: u64,
     was_working: bool,
+    /// OT-127 I3b-1: Arthur's process (the WM's handle, with INSPECT), while
+    /// his session lasts; the kernel's decode counter is read through it.
+    #[cfg(feature = "desktop-presence-rate")]
+    arthur: Option<libneo::ProcessHandle>,
+    /// OT-127 I3b-1: his token rate, measured with the WM's clock.
+    #[cfg(feature = "desktop-presence-rate")]
+    meter: light::RateMeter,
+    /// The counter at the last read (for the log).
+    #[cfg(feature = "desktop-presence-rate")]
+    decoded: u64,
 }
 
+/// OT-127 I3b-1: while Arthur works, the counter is read this often even
+/// when the light holds (a steady light takes no other frames).
+#[cfg(feature = "desktop-presence-rate")]
+const RATE_READ_NS: u64 = light::RATE_WINDOW_NS;
+
 impl Scene {
+    /// OT-127 I3b-1: whose decode counter the light reads: Arthur's process
+    /// from his `connect` to his session's end (`None`).
+    #[cfg(feature = "desktop-presence-rate")]
+    pub(super) fn presence_watch(&mut self, arthur: Option<libneo::ProcessHandle>) {
+        self.presence.arthur = arthur;
+        self.presence.meter = light::RateMeter::default();
+    }
+
+    /// OT-127 I3b-1: Arthur's token rate now, read from the kernel's counter
+    /// (`SYS_INSPECT` v2) while he works; 0 otherwise, or when the read
+    /// fails (no handle, a kernel without `inference-progress` reads 0).
+    #[cfg(feature = "desktop-presence-rate")]
+    fn presence_rate(&mut self, working: bool, now: u64) -> u32 {
+        let read = match (working, self.presence.arthur) {
+            (true, Some(h)) => libneo::sys_inspect_v2(h).ok(),
+            _ => None,
+        };
+        match read {
+            Some(snap) => {
+                self.presence.decoded = snap.decoded;
+                self.presence.meter.observe(snap.decoded, now)
+            }
+            None => {
+                self.presence.meter = light::RateMeter::default();
+                0
+            }
+        }
+    }
+
     /// This frame's inputs, from the WM's own state.
     fn presence_inputs(&self) -> WmInputs {
         WmInputs {
@@ -141,7 +185,11 @@ impl Scene {
         }
         let turn = self.presence_turn();
         let before = self.presence.light.level;
-        let level = light::advance(&mut self.presence.light, inputs);
+        #[cfg(feature = "desktop-presence-rate")]
+        let per_s = self.presence_rate(inputs.working, now);
+        #[cfg(not(feature = "desktop-presence-rate"))]
+        let per_s = 0;
+        let level = light::advance_rate(&mut self.presence.light, inputs, per_s);
         let bounds = if level == 0 { Rect::default() } else { laid };
         let damage = if level == before && bounds == self.presence.bounds {
             Rect::default()
@@ -152,16 +200,18 @@ impl Scene {
         self.presence.frames += 1;
         let changed = inputs.working != self.presence.was_working;
         self.presence.was_working = inputs.working;
-        let goal = if inputs.home || inputs.reduce_motion {
-            0
-        } else {
-            light::target(light::wm_sample(inputs))
-        };
+        let goal = light::wm_target(inputs, per_s);
         self.presence.next_ns = if level != goal {
             now.saturating_add(FRAME_NS)
         } else {
             u64::MAX
         };
+        // OT-127 I3b-1: while Arthur works, the counter is read even when the
+        // light holds, so a change of rate moves it.
+        #[cfg(feature = "desktop-presence-rate")]
+        if inputs.working && self.presence.arthur.is_some() {
+            self.presence.next_ns = self.presence.next_ns.min(now.saturating_add(RATE_READ_NS));
+        }
         if !damage.is_empty() && self.home.is_none() {
             self.present(true, damage).map_err(|code| 130 + code)?;
         }
@@ -172,9 +222,11 @@ impl Scene {
                 .s(b"\n")
                 .emit();
         } else if level > 0
-            && (changed || level == goal || self.presence.frames.is_multiple_of(LOG_EVERY))
+            && (changed
+                || (level == goal && level != before)
+                || self.presence.frames.is_multiple_of(LOG_EVERY))
         {
-            Line::new()
+            let line = Line::new()
                 .s(b"PRESENCE frame turn=")
                 .n(turn)
                 .s(b" working=")
@@ -182,9 +234,14 @@ impl Scene {
                 .s(b" level=")
                 .n(u64::from(level))
                 .s(b" lit_px=")
-                .n(self.presence_lit_px())
-                .s(b"\n")
-                .emit();
+                .n(self.presence_lit_px());
+            #[cfg(feature = "desktop-presence-rate")]
+            let line = line
+                .s(b" decoded=")
+                .n(self.presence.decoded)
+                .s(b" per_s=")
+                .n(u64::from(per_s));
+            line.s(b"\n").emit();
         }
         Ok(())
     }

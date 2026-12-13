@@ -530,3 +530,87 @@ fn the_bounds_hold_every_pixel_the_light_changes() {
         }
     }
 }
+
+// OT-127 I3b-1: the measured rate.
+
+use crate::presence::{RATE_STALE_NS, RATE_WINDOW_NS, RateMeter, advance_rate, wm_target};
+
+/// THINK-2026-12-13 §3 (relay 846 item 5): with every progress read at zero
+/// (the kernel's switch off), the light is I3b-0's light, frame for frame,
+/// for every run of up to 8 frames over all the WM inputs.
+#[test]
+fn presence_progress_off_is_i3b0() {
+    for bits in 0u32..(1 << 24) {
+        if bits % 7 != 0 {
+            continue; // a spread sample of the 2^24 runs, all input bits move
+        }
+        let (mut a, mut b) = (Presence::default(), Presence::default());
+        let mut meter = RateMeter::default();
+        for f in 0..8 {
+            let inputs = WmInputs {
+                working: bits >> (3 * f) & 1 == 1,
+                home: bits >> (3 * f + 1) & 1 == 1,
+                reduce_motion: bits >> (3 * f + 2) & 1 == 1,
+            };
+            let per_s = meter.observe(0, f as u64 * 33_333_333);
+            assert_eq!(per_s, 0);
+            assert_eq!(
+                advance_rate(&mut a, inputs, per_s),
+                advance(&mut b, inputs),
+                "bits={bits:#x} f={f}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_rate_only_brightens_the_light_and_only_while_arthur_works() {
+    let working = WmInputs {
+        working: true,
+        ..WmInputs::default()
+    };
+    assert_eq!(wm_target(working, 0), 63);
+    assert_eq!(
+        wm_target(working, 1),
+        63,
+        "a slow rate never dims below waiting"
+    );
+    assert_eq!(wm_target(working, 32), FULL);
+    assert_eq!(wm_target(working, 8), 127);
+    for per_s in [0, 1, 32, 1000] {
+        assert_eq!(wm_target(WmInputs::default(), per_s), 0);
+        assert_eq!(
+            wm_target(
+                WmInputs {
+                    home: true,
+                    ..working
+                },
+                per_s
+            ),
+            0
+        );
+    }
+}
+
+#[test]
+fn the_meter_measures_with_the_observers_clock() {
+    let mut m = RateMeter::default();
+    assert_eq!(m.observe(100, 0), 0);
+    // Inside the window: no new measurement yet.
+    assert_eq!(m.observe(102, RATE_WINDOW_NS / 2), 0);
+    // 8 tokens over 0.5 s: 16 a second.
+    assert_eq!(m.observe(108, 2 * RATE_WINDOW_NS), 16);
+    // The counter stops: the rate holds until it is stale, then 0.
+    let t = 2 * RATE_WINDOW_NS;
+    assert_eq!(
+        m.observe(108, t + RATE_WINDOW_NS),
+        0,
+        "no tokens in a whole window"
+    );
+    assert_eq!(m.observe(108, t + RATE_STALE_NS), 0);
+    // Backwards: start over.
+    let mut m = RateMeter::default();
+    m.observe(500, 0);
+    assert_eq!(m.observe(10, RATE_WINDOW_NS), 0);
+    assert_eq!(m.observe(14, 2 * RATE_WINDOW_NS), 16);
+}
