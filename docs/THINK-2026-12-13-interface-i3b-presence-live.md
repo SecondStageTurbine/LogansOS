@@ -44,7 +44,7 @@ kernel** measures, never from a message Arthur sends.
 | A turn is in flight: the WM handed Arthur an intent and hasn't had his done | The WM (I0 already numbers turns at hand-off) | The waiting level, and the pool's place (that turn's Workfield) |
 | A picker or confirm of the turn is up | The WM (it owns the trusted panels) | The waiting level; the thread runs to the panel |
 | Tokens decoded so far by Arthur's process | **The kernel**, in the decode loop | The rate, so the level, measured with the WM's own clock |
-| Prefill or decode phase | **The kernel** | Prefill reads as waiting, decode as rate |
+| Prefill or decode phase | **The kernel** | Logged and checked by the boot test only. The light doesn't use it: prefill has no tokens, so the rate already reads as waiting (relay 890 (9)) |
 | The surface the turn most recently opened (a stand-in for the one Arthur touches) | The WM (the turn's Workfield members, newest first) | The thread's end |
 
 ### 2.1 The kernel counter (the one kernel-touching part)
@@ -57,9 +57,16 @@ has a per-step hook (`watchdog::set_step`).
 **Proposal: a per-process decode counter, read through `SYS_INSPECT`.**
 - The process struct gains two fields:
   - `decoded`, an `AtomicU64` count of tokens this process has decoded, ever (monotone, never reset);
-  - `infer_phase`, an `AtomicU8`: idle, prefill or decode.
-- The generate paths store them: the phase at prefill start, at decode start and at the end; `decoded` gets one
-  `fetch_add` per token, beside `set_step`. They are written only by the generating thread.
+  - `infer_state`, an `AtomicU64` holding the phase (idle, prefill or decode) and the id of the thread that set it,
+    in one word (`owner_tid << 8 | phase`), so the two never tear (relay 890 (3)).
+- The generate paths store them, and only the generation syscalls do (`SYS_GENERATE`, `SYS_GENERATE_CONSTRAINED`,
+  `SYS_GENERATE_MASKED`, and `SYS_INFER`'s inventory route): the phase at prefill start and at decode start (the
+  constrained loop and the masked step set decode); `decoded` gets one `fetch_add` per token, after the token
+  exists. All of them run inside `inference_syscall`, which returns the phase to idle on every exit, a result, an
+  early error, a cancel and a kill alike. It clears through the process `Arc` taken at entry, so a killed caller
+  leaves no phase behind, and only the thread that owns the phase can clear it: a sibling thread's generation,
+  started since, keeps its phase. Graph inference (`SYS_INFER`'s graph route) bypasses that wrapper and never sets
+  a phase, so the light doesn't show it.
 - `SYS_INSPECT` grows a v2 snapshot: `ProcessSnapshotV2`, 88 bytes. It is the v1 layout, then four explicit
   fields, so there is no implicit padding (an implicit pad byte the kernel never writes would copy kernel stack to
   userland). The caller's buffer size picks the version, as the call already passes `size_of` the struct:
@@ -141,13 +148,26 @@ relay 846 laid out the same tail (offsets 68 to 87) independently, from the prop
 
 | CP | Touched? | How it is handled | Discriminator |
 |---|---|---|---|
-| CP-11, wrong `Ordering` | Introduced: a counter written on one CPU, read on another | `decoded` is a pure counter whose value orders nothing else: `Relaxed` on both sides is enough. The reader needs only monotonicity, which a single atomic location gives under any ordering (coherence). `infer_phase` is advisory (it picks the waiting or the rate level), so `Relaxed` too. | A host test: a reader thread asserts `decoded` never goes backwards across 10⁶ writer increments. A comment states why `Relaxed` is enough. |
-| CP-13, torn multi-word read | Introduced: the snapshot is several fields | Each field is its own atomic; the WM never needs `decoded` and `infer_phase` to agree with each other. A phase read that is one step stale costs one frame of the wrong level, which the next frame fixes. Nothing is derived from the pair. | Stated in the ABI doc; the scenario asserts the level follows the phase within two frames. |
-| CP-14, lost wakeup | Introduced on the WM side: the light must keep animating while the WM would otherwise park | While the level is above 0 or a turn is in flight, the park rule's deadline is the next frame (Seat J's `park_rule::deadline` gains one input, the same shape as `GrantsRequested`). At level 0 with no turn in flight, nothing is pending and the WM parks as today. | `desktop_presence_boot` logs every frame's level; a frame gap longer than 2 frame periods while the level is above 0 fails the scenario. |
-| CP-66, force-kill inside a queue | Left N/A: the counters are fields of the process, freed with it | The WM's handle to a dead Arthur makes `SYS_INSPECT` fail (it does today), and the WM treats a failure as level 0. | The existing containment scenarios, with presence on. |
+| CP-11, wrong `Ordering` | Introduced: a counter written on one CPU, read on another | `decoded` is a pure counter whose value orders nothing else: `Relaxed` on both sides is enough. The reader needs only monotonicity, which a single atomic location gives under any ordering (coherence). The phase word is advisory and orders nothing, so `Relaxed` too. | A comment in `ai/progress.rs` states why `Relaxed` is enough. Both rate scenarios fail if the counter read through v2 ever goes back between frame lines. (r1 promised a host test of 10⁶ increments; it isn't built, and the claim is dropped: such a test would check Rust's atomics, not our code.) |
+| CP-13, torn multi-word read | Introduced: the snapshot is several fields | The phase and its owner share one atomic word, so they never tear. `decoded` and the phase are separate atomics, and nothing is derived from the pair: the light uses the rate alone, and the phase is only logged. | The boot test checks the phase it logged: in progress (1 or 2) while Arthur worked, and 0 inside each of Arthur's holds. |
+| CP-14, lost wakeup | Introduced on the WM side: the light must keep animating while the WM would otherwise park | While the level is moving, the park rule's deadline is the light's next frame. At rest nothing is pending and the WM parks as today. | The WM measures how far any park overslept the light's deadline while the level moved (`max_overslept_ms` on each `PRESENCE rest` line). All three presence scenarios fail if it exceeds one frame period. The longest frame gap is reported, not bounded: under TCG the WM goes unscheduled for about 0.5 s as a generation starts, with no park involved (relay 889). |
+| CP-66, force-kill inside a queue | Left N/A for the counters: they are fields of the process, freed with it | When Arthur is killed or exits, `SYS_INSPECT` on the WM's handle either fails or returns the process's last snapshot (`inspect_process` can return a completed one), with the counter frozen. A failed read resets the meter (rate 0); a frozen counter reads as rate 0 within `RATE_STALE_NS`. Either way the light falls to the waiting level, not to 0, while the WM's own state says a turn is in flight; it goes out when that turn ends. A generation killed mid-syscall still leaves the phase idle (the wrapper's clear, above). | The host KAT `a_stopped_counter_settles_the_light_to_waiting` (a counter that stops). No scenario kills Arthur mid-generation with the light on; `inference_kill` exercises the wrapper's kill path, without reading the phase. |
 
 Nothing here touches the scheduler, the SMP core, interrupts or locks: two atomics in the process struct, written
-by their own thread. Under OT-58 the PR is kernel-touching but not SMP-core.
+by the generating thread. Under OT-58 the PR is kernel-touching but not SMP-core.
+
+### 2.3 What the channel tells, and its limits
+
+- **What an INSPECT holder learns.** A holder of the INSPECT right on Arthur's process can infer whether and when
+  generation starts, how long prefill takes, the token throughput, pauses, completion, and the cumulative generated
+  length, though not token IDs or text. The WM holds that right already (it spawned Arthur); anything else that is
+  given INSPECT on Arthur learns the same.
+- **With `inference-progress` off,** v1 is unchanged and v2 returns a zero tail (`decoded`, `infer_phase` and the
+  padding all zero).
+- **The rate's constants are provisional:** `RATE_WINDOW_NS` (250 ms), `RATE_STALE_NS` (1 s) and `HOLD_NS` (1 s).
+  They are to be tuned against the Zenbook's measured rate. `HOLD_NS` replaced r1's level step (`HOLD_STEP`, 24),
+  which could keep the light one rate step above waiting once the rate fell to 0 (relay 890 (6)).
+- **What the light shows:** generation syscalls only. Graph inference is not shown (§2.1).
 
 ## 3. The WM side
 
@@ -156,18 +176,19 @@ by their own thread. Under OT-58 the PR is kernel-touching but not SMP-core.
   in prefill, or a panel up, gives the waiting level; decode gives the level from the rate.
 - **Drawing:** an additive layer over the base plane, outside every glass rect (the host half's contract, so cached
   blurs are never recomputed). Damage is the pool's bounding rect and the thread's, never the whole screen.
-- **Log lines** (stable, for the scenario): `PRESENCE frame turn=T phase=P decoded=N level=L` while the level is
-  above 0 (rate-limited to one line per 8 frames, plus every change of phase), and `PRESENCE rest turn=T` when it
-  reaches 0.
+- **Log lines** (stable, for the scenario): `PRESENCE frame turn=T working=W level=L lit_px=N`, then with the rate
+  feature `v2=ok|err decoded=N phase=P tail0=0|1 v1eq=0|1 per_s=R`, while the level is above 0 (on a change and
+  every 8 frames). `v1eq` says whether the v2 read's v1 part equals a v1 read of the same process. `PRESENCE rest
+  turn=T max_gap_ms=G max_overslept_ms=O` when it reaches 0.
 - **Kill-switches.**
   - `desktop-presence` (neo-init), off: no reads, no light, the busy emblem as today. The witness is
     `desktop_home_boot` and `desktop_workfield_boot` unchanged and passing.
-  - `inference-progress` (kernel), off: the fields aren't written, and v2 reads them as zero. On or off, a v1 caller
-    gets v1 bytes (the oracle). Two named tests prove the off mode:
-    - **`inspect_progress_off`** (kernel boot test, built without `inference-progress`): Arthur's stand-in runs
-      `sys_generate` for at least 4 tokens; then `SYS_INSPECT` v2 must return `decoded == 0`, `infer_phase == 0`
-      and `_align == _pad == 0`, and the 68-byte read must equal the same process's v1 bytes from before the
-      generate, apart from the counts that legitimately changed (none in this test: it opens and closes nothing).
+  - `inference-progress` (kernel), off: v1 unchanged; v2 returns a zero tail. On or off, a v1 caller gets v1 bytes
+    (the oracle). Two named tests prove the off mode:
+    - **`desktop_presence_rate_off_boot`** (boot scenario, a kernel built without `inference-progress`; it replaces
+      r1's planned `inspect_progress_off`): while Arthur generates real answers, every v2 read the WM logs must
+      succeed with `decoded == 0`, `infer_phase == 0` and a zero tail, its v1 part must equal a v1 read of the same
+      process, and the light must stay at I3b-0's levels.
     - **`presence_progress_off_is_i3b0`** (WM host KAT): the WM's per-frame target function, fed a recorded
       sequence of frames (turn starts, panel up and down, turn ends) with every progress read at zero (the off
       mode), gives exactly the I3b-0 target sequence for the same frames, frame for frame. So with the kernel
@@ -181,11 +202,13 @@ Each claim names what would prove it wrong.
 1. **The light is measured, not timed.** Scenario `desktop_presence_boot`, on the smallest fixture model that
    `sys_generate` runs in the gate image:
    - type an intent; the log must show the level rise only after `decoded` grows, and fall to `rest` after the done;
-   - a second leg pauses Arthur (a test feature that holds his done) after the reply: `decoded` stops growing, so
-     the level must fall to the waiting level and hold there while the turn is in flight, never rising on its own.
+   - a second leg pauses Arthur after each generation (`arthur-presence-hold-test` holds the finished answer 3 s,
+     in `desktop_presence_rate_boot`): `decoded` stops growing, so the level must fall to the waiting level and
+     hold there while the turn is in flight, never rising on its own.
 
-   **Falsified by** any frame whose level is above the waiting level while Δ`decoded` over the previous 8 frames is
-   0.
+   **Falsified by** a hold whose frame lines never show the light at the waiting level with rate 0 and phase 0, a
+   rise above waiting with no measured rate, or an answer whose counter didn't grow. `check_presence_rate` checks
+   each of these on its own.
 2. **v1 callers see no change.** The v2 byte oracle, hand-laid, plus the existing v1 oracle unchanged. **Falsified
    by** any v1 byte that differs with `inference-progress` on.
 3. **Off is today.** `desktop-presence` off: the existing desktop scenarios pass unchanged and their screendumps
@@ -248,7 +271,7 @@ either, it records the last commit date and SHA from the raw repository first, a
 
 - **Seat J (park rule, `f47fd4a52`, cleared and waiting to land):** one more `PendingWork` input (`PresenceAnimating`) and its row in the pinned list
   `the_list_is_the_reviewed_one`, reviewed like `GrantsRequested`.
-- **Arthur's owner:** no change to Arthur at all. The counter lives in the kernel's generate paths, and every
+- **Arthur's owner:** no change to the product's Arthur. The boot test's Arthur gains one test-only feature, the hold. The counter lives in the kernel's generate paths, and every
   generate path (`sys_generate`, the constrained and masked-step calls, the real-LM greedy path) must bump it.
   Missing one makes the light under-report, which is the safe direction; the scenario covers the path the gate
   image uses.
