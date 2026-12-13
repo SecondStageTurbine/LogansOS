@@ -208,7 +208,7 @@ static REARMS: AtomicU64 = AtomicU64::new(0);
 static ISR_MASKED_READS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "neo-test")]
 static ISR_UNMASKED_READS: AtomicU64 = AtomicU64::new(0);
-/// Test kernels only, the window protocol (CP-119). Every enabling INTCTL
+/// Test kernels only, the window protocol (CP-124). Every enabling INTCTL
 /// write is bracketed by `INTCTL_ENABLES` (odd while one is in flight) and,
 /// before writing, waits for `ISR_WINDOW` to clear. The handler sets
 /// `ISR_WINDOW` before its mask write and clears it after its read-back; if
@@ -274,7 +274,7 @@ pub fn isr_mask_readbacks() -> (u64, u64, u64, u64) {
 }
 
 /// Test kernels only: the handler opens its window before its mask write
-/// (CP-119). An enabling write already in flight lands first; the handler
+/// (CP-124). An enabling write already in flight lands first; the handler
 /// never waits with the window open. Both waits are bounded; running one
 /// out is counted (and fails the check) and the window is opened anyway.
 #[cfg(feature = "neo-test")]
@@ -1371,7 +1371,7 @@ pub fn handle_interrupt() {
         base: VirtAddr::new(base),
     };
     let intsts = regs.r32(reg::INTSTS);
-    // Test kernels: open the window (CP-119).
+    // Test kernels: open the window (CP-124).
     #[cfg(feature = "neo-test")]
     isr_window_open();
     // Mask first: nothing more arrives until the service re-enables. (The

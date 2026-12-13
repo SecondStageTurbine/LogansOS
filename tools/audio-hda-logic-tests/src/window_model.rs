@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! A model of the test kernel's INTCTL read-back and its window protocol
 //! (`kernel/src/drivers/audio/hda.rs`, `intctl_enable!` and
-//! `handle_interrupt`; CP-119), checked over every interleaving of one
+//! `handle_interrupt`; CP-124), checked over every interleaving of one
 //! interrupt handler and one enabling write (the service's re-arm) on
 //! another CPU. The steps are written out here from the driver's code; this
 //! is a model, not the driver's code compiled for the host. SeqCst atomics

@@ -32430,7 +32430,7 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
 
     // The handler masks the controller on entry. The verdict is the
     // handler's own read-back of INTCTL right after its mask write
-    // (`hda::isr_mask_readbacks`). The window protocol (CP-119) keeps every
+    // (`hda::isr_mask_readbacks`). The window protocol (CP-124) keeps every
     // enabling write out of the span between the mask and the read-back, so
     // a nonzero read means the mask did not take: every read must be 0, and
     // no wait in the protocol may have run out.

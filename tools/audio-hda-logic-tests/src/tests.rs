@@ -1117,7 +1117,7 @@ fn interrupt_handler_takes_no_lock_and_does_no_slow_work() {
 
 #[test]
 fn the_window_protocol_is_test_only_and_its_waits_are_bounded() {
-    // CP-119: the handler's window helpers and the enabling writes' wait
+    // CP-124: the handler's window helpers and the enabling writes' wait
     // exist only in test kernels, and every wait in them is bounded.
     for item in [
         "fn isr_window_open() {",
