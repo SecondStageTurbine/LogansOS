@@ -1823,44 +1823,58 @@ impl Capture16k {
     /// written (0 is possible: a read too short to complete a sample);
     /// `Err(EAGAIN)` with nothing staged, or the read's errno.
     ///
-    /// **An overrun is reported, never hidden** (relay 802). When capture
-    /// overran or lost a lap, the kernel stopped the stream (XRUN) and kept
-    /// what was staged before the gap. Those samples are returned first;
-    /// then, instead of `EAGAIN`, one read returns `Err(EPIPE)` (ALSA's
-    /// convention for an xrun): the 16 kHz output has a gap at that point.
+    /// **An overrun is reported before any sample after it** (relays 802,
+    /// 832, 845). Each read first asks the kernel how many overruns (and
+    /// lost laps) the stream has had. While any is unreported, the read
+    /// returns `Err(EPIPE)` (ALSA's error for an xrun) and delivers no
+    /// samples: it first discards everything the kernel has staged, because
+    /// a START after an XRUN keeps the frames staged before the gap and the
+    /// client can't tell them from the frames after it. So every sample
+    /// returned before an `EPIPE` is from before that gap, and every sample
+    /// after it is from after. The filter history is reset at each `EPIPE`,
+    /// so no output sample mixes the two sides. Call
+    /// [`Capture16k::start`] to capture again.
+    ///
     /// **One `EPIPE` per overrun:** if the stream overran more than once
     /// between reads (the caller restarted it without reading), each read
     /// returns `EPIPE` until every overrun has been reported, so
-    /// [`Capture16k::overruns`] always equals the kernel's count once the
-    /// `EPIPE`s are taken. ALSA has no count here: its `-EPIPE` reports the
-    /// XRUN *state*, and a second xrun can only follow a `prepare`, so it
-    /// never meets this case; we report each one so the caller can't
-    /// undercount.
-    /// The filter history is reset, so no output sample mixes audio from
-    /// both sides of the gap. Call [`Capture16k::start`] to capture again.
+    /// [`Capture16k::overruns`] equals the kernel's count once the `EPIPE`s
+    /// are taken. ALSA has no count here: its `-EPIPE` reports the XRUN
+    /// *state*, and a second xrun can only follow a `prepare`, so it never
+    /// meets this case; we report each one so the caller can't undercount.
+    /// Like ALSA, the frames staged before an overrun are dropped, not
+    /// delivered (up to 40 ms).
+    ///
+    /// The kernel's count saturates at `COUNTER_MAX` (`i64::MAX`) rather
+    /// than wrapping; overruns past that ceiling can't be told apart and
+    /// are not reported one by one.
     pub fn read(&mut self, out: &mut [i16]) -> Result<usize, i64> {
         let mut buf = [0u8; 1920];
-        let frames = self.dec.frames_fitting(out.len()).min(480);
-        let r = sys_audio_read(self.stream, &mut buf[..frames * 4]);
-        let res = if r == EAGAIN {
-            match sys_audio_query(self.stream, audio_abi::QUERY_OVERRUNS) {
-                q if q < 0 => Err(q),
-                q if q as u64 > self.overruns_seen => {
-                    // One EPIPE per overrun (relay 832): two between reads
-                    // are two gaps, and the count the caller sees matches
-                    // the kernel's.
-                    self.overruns_seen += 1;
-                    self.dec.reset();
-                    Err(EPIPE)
+        let q = sys_audio_query(self.stream, audio_abi::QUERY_OVERRUNS);
+        let res = if q < 0 {
+            Err(q)
+        } else if q as u64 > self.overruns_seen {
+            // Drop what is staged: some of it is from before the gap. The
+            // staging holds at most 40 ms, so a bounded drain always gets
+            // past it; anything left after the bound is from after the gap.
+            for _ in 0..64 {
+                if sys_audio_read(self.stream, &mut buf) <= 0 {
+                    break;
                 }
-                _ => Err(EAGAIN),
             }
-        } else if r < 0 {
-            Err(r)
+            self.overruns_seen += 1;
+            self.dec.reset();
+            Err(EPIPE)
         } else {
-            let (n, dropped) = self.dec.process(&buf[..r as usize * 4], out);
-            debug_assert_eq!(dropped, 0);
-            Ok(n)
+            let frames = self.dec.frames_fitting(out.len()).min(480);
+            let r = sys_audio_read(self.stream, &mut buf[..frames * 4]);
+            if r < 0 {
+                Err(r)
+            } else {
+                let (n, dropped) = self.dec.process(&buf[..r as usize * 4], out);
+                debug_assert_eq!(dropped, 0);
+                Ok(n)
+            }
         };
         // The buffer held microphone samples.
         for b in buf.iter_mut() {
