@@ -8962,7 +8962,7 @@ mod socket_lineage_tests {
     //! xtask checks exactly.
     use alloc::string::String;
     use libneo::{
-        CapRights, EACCES, EAGAIN, EBADF, ENOTCONN, EPERM, FileHandle, Handle, NetDialCap,
+        CapRights, EACCES, EAGAIN, EBADF, EINVAL, ENOTCONN, EPERM, FileHandle, Handle, NetDialCap,
         SockAddr, SockAddrIn6, TLS_KEY_MATERIAL_LEN, TcpListenerHandle, TcpSocketHandle,
         meta_rights, net_dial_rights, sys_chan_create, sys_close, sys_derive, sys_grant,
         sys_handle_info, sys_kill, sys_net_accept_tcp, sys_net_dial, sys_net_dial_cap_derive,
@@ -8995,9 +8995,9 @@ mod socket_lineage_tests {
     const READY: &[u8] = b"ready";
 
     /// The legs' expected summary, K1 on. xtask requires the same line.
-    const WANT_ON: &str = "rights=no_grant grant=EPERM try_grant=EPERM spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM accepted=no_grant/EPERM accept_lineage=closed/closed mid_accept=parent_gone/rst:0 mid_accept_lookup=refused/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
+    const WANT_ON: &str = "rights=USE|DERIVE|REVOKE;CLOSE|READ|WRITE grant=EPERM/err try_grant=EPERM/err spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM/err accepted=no_grant/EPERM/err accept_lineage=closed/closed mid_accept=parent_gone/rst:0 mid_accept_lookup=refused/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
     /// The same, K1 off (the control).
-    const WANT_OFF: &str = "rights=grant grant=ok try_grant=ok spawn=ok root=grant revoke=open/open:0 tls_revoke=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok accepted=grant/ok accept_lineage=open/open mid_accept=installed/open:0 mid_accept_lookup=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
+    const WANT_OFF: &str = "rights=USE|DERIVE|GRANT|REVOKE;CLOSE|READ|WRITE grant=ok/got:tcp try_grant=ok/got:tcp spawn=ok/got:tcp root=grant revoke=open/open:0 tls_revoke=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok/got:listener accepted=grant/ok/got:tcp accept_lineage=open/open mid_accept=EINVAL/open:0 mid_accept_lookup=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
 
     pub fn run() -> i32 {
         match legs() {
@@ -9082,24 +9082,18 @@ mod socket_lineage_tests {
         let y = no_grant(x).ok_or(8)?;
         let s1 = dial(&mut peer, y, PORT)?;
 
-        // T1: the socket's own rights.
-        let t1 = grant_word(s1.0)?;
-        // T2: SYS_GRANT to the receiver, parked in SYS_RECV_GRANT. Without
-        // K1 it completes; with K1 it is refused before it parks.
+        // T1: the socket's own rights, all of them (842 T1).
+        let t1 = rights_word(s1.0)?;
+        // T2: SYS_GRANT to the receiver, proved parked in SYS_RECV_GRANT
+        // first. Without K1 it completes and the receiver reports the
+        // socket; with K1 it is refused and the refusal wakes the receiver
+        // (`err`).
         let offered = CapRights::new(meta_rights::USE, SOCKET_READ_WRITE);
-        let t2 = errno_word(sys_grant(recv_local, Handle(s1.0), offered));
-        // T3: SYS_TRY_GRANT. EAGAIN means the rights check passed and the
-        // receiver isn't parked yet: retry, bounded.
-        let t3 = errno_word(try_grant(recv_local, Handle(s1.0), offered));
-        // T4: spawn inheritance.
-        let t4 = match sys_spawn("worker", &[Handle(s1.0)]) {
-            Ok((_pid, child)) => {
-                let _ = sys_kill(child);
-                let _ = sys_wait(child, 0);
-                "ok"
-            }
-            Err(e) => errno_word(e),
-        };
+        let t2 = offer(recv_local, s1.0, offered, Grant::Blocking)?;
+        // T3: SYS_TRY_GRANT, the receiver re-parked and proved so first.
+        let t3 = offer(recv_local, s1.0, offered, Grant::Try)?;
+        // T4: spawn inheritance; the child reports what it got (842 T4).
+        let t4 = spawn_child(s1)?;
         // T5: init's own root has GRANT, so its socket keeps it.
         let s2 = dial(&mut peer, ROOT, PORT)?;
         let t5 = grant_word(s2.0)?;
@@ -9196,12 +9190,12 @@ mod socket_lineage_tests {
         let t11l = alloc::format!(
             "{}/{}",
             grant_word(listener.0)?,
-            errno_word(try_grant(recv_local, Handle(listener.0), offered))
+            offer(recv_local, listener.0, offered, Grant::Try)?
         );
         let t11s = alloc::format!(
             "{}/{}",
             grant_word(accepted.0)?,
-            errno_word(try_grant(recv_local, Handle(accepted.0), offered))
+            offer(recv_local, accepted.0, offered, Grant::Try)?
         );
         // T11r: revoke L1; then at once accept again, and read the accepted
         // socket.
@@ -9219,7 +9213,10 @@ mod socket_lineage_tests {
         let t11r = alloc::format!("{}/{}", again, gone_or_open(accepted));
         let _ = sys_close(FileHandle(listener.0));
         // T11a: an inline seam between the accept's dequeue and its install
-        // revokes the listener's own handle.
+        // revokes the listener's own handle. Both kernels parent an accepted
+        // socket to its listener, so both refuse the install; K1 answers
+        // EACCES and resets the connection, the kernel without it EINVAL and
+        // a silent close (842 F7: the control shows the baseline as it is).
         let la = no_grant_listen(ROOT).ok_or(32)?;
         let listener_a = listen(la, ACCEPT_PORT).map_err(|_| 33)?;
         let nth = peer.dial_in(ACCEPT_PORT)?;
@@ -9388,6 +9385,111 @@ mod socket_lineage_tests {
         r
     }
 
+    #[derive(Clone, Copy)]
+    enum Grant {
+        Blocking,
+        Try,
+    }
+
+    /// T2, T3, T11: wait until the receiver is parked in SYS_RECV_GRANT,
+    /// offer `source`, and read the receiver's receipt. `<errno>/<receipt>`.
+    fn offer(recv: Handle, source: u32, offered: CapRights, how: Grant) -> Result<String, i32> {
+        wait_receiver_parked(recv)?;
+        let r = match how {
+            Grant::Blocking => sys_grant(recv, Handle(source), offered),
+            Grant::Try => try_grant(recv, Handle(source), offered),
+        };
+        let mut buf = [0u8; 16];
+        let n = sys_recv(recv, &mut buf);
+        if n <= 0 {
+            return Err(110);
+        }
+        let receipt = core::str::from_utf8(&buf[..n as usize]).map_err(|_| 111)?;
+        Ok(alloc::format!("{}/{receipt}", errno_word(r)))
+    }
+
+    fn wait_receiver_parked(recv: Handle) -> Result<(), i32> {
+        for _ in 0..1_000_000 {
+            // SAFETY: a test syscall taking two integers.
+            if unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 2, u64::from(recv.0), 0) } == 1 {
+                return Ok(());
+            }
+            sys_sched_yield();
+        }
+        Err(112)
+    }
+
+    /// T4: spawn a worker with `[control, socket]` in the child role. With
+    /// K1 the spawn is refused; without it the child reports `got:tcp`.
+    fn spawn_child(socket: TcpSocketHandle) -> Result<String, i32> {
+        let (local, remote) = sys_chan_create().map_err(|_| 113)?;
+        let word = match sys_spawn("worker", &[remote, Handle(socket.0)]) {
+            Ok((_pid, child)) => {
+                if sys_send(local, b"c\0\0") != 3 {
+                    return Err(114);
+                }
+                let mut buf = [0u8; 16];
+                let n = sys_recv(local, &mut buf);
+                if n <= 0 {
+                    return Err(115);
+                }
+                if sys_wait(child, 0) != Ok(0) {
+                    return Err(116);
+                }
+                let receipt = core::str::from_utf8(&buf[..n as usize]).map_err(|_| 117)?;
+                alloc::format!("ok/{receipt}")
+            }
+            Err(e) => String::from(errno_word(e)),
+        };
+        let _ = sys_close(FileHandle(local.0));
+        let _ = sys_close(FileHandle(remote.0));
+        Ok(word)
+    }
+
+    /// T1: a handle's meta and semantic rights by name, `meta;semantic`.
+    fn rights_word(h: u32) -> Result<String, i32> {
+        let info = sys_handle_info(h).map_err(|_| 83)?;
+        let names = |bits: u8, table: &[(u8, &str)]| {
+            let mut out = String::new();
+            let mut rest = bits;
+            for &(bit, name) in table {
+                if bits & bit != 0 {
+                    if !out.is_empty() {
+                        out.push('|');
+                    }
+                    out.push_str(name);
+                    rest &= !bit;
+                }
+            }
+            if rest != 0 {
+                out.push_str(&alloc::format!("|0x{rest:02x}"));
+            }
+            out
+        };
+        let meta = names(
+            info.cap_meta,
+            &[
+                (meta_rights::USE, "USE"),
+                (meta_rights::DERIVE, "DERIVE"),
+                (meta_rights::GRANT, "GRANT"),
+                (meta_rights::REVOKE, "REVOKE"),
+            ],
+        );
+        // The kernel's `socket_rights`.
+        let semantic = names(
+            info.cap_semantic,
+            &[
+                (1 << 0, "SEND"),
+                (1 << 1, "RECV"),
+                (1 << 2, "BIND"),
+                (1 << 3, "CLOSE"),
+                (1 << 4, "READ"),
+                (1 << 5, "WRITE"),
+            ],
+        );
+        Ok(alloc::format!("{meta};{semantic}"))
+    }
+
     fn grant_word(h: u32) -> Result<&'static str, i32> {
         let meta = sys_handle_info(h).map_err(|_| 83)?.cap_meta;
         Ok(if meta & meta_rights::GRANT == 0 {
@@ -9522,6 +9624,7 @@ mod socket_lineage_tests {
             EBADF => "EBADF",
             EACCES => "EACCES",
             EAGAIN => "EAGAIN",
+            EINVAL => "EINVAL",
             ENOTCONN => "ENOTCONN",
             _ => "other",
         }

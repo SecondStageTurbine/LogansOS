@@ -545,6 +545,9 @@ pub const SYS_TEST_PIPE_PARKED: u64 = 0xF0B;
 /// - `SYS_TEST_LINEAGE_SEAM(1, h)` → the caller's TCP socket `h`:
 ///   `closed << 32 | unread bytes`. The peer's view of a RST, in both
 ///   kernels.
+/// - `SYS_TEST_LINEAGE_SEAM(2, h)` → 1 if the other end of the caller's
+///   channel `h` is parked in `SYS_RECV_GRANT`, else 0. The grant legs
+///   (T2, T3, T11) wait for 1 before each offer (842 T2/T3).
 #[cfg(any(
     feature = "neo-test-net-socket-lineage",
     feature = "neo-test-net-socket-lineage-off"
@@ -1526,6 +1529,12 @@ extern "C" fn syscall_dispatch(
                 Ok(socket) => {
                     let (closed, unread) = socket.probe_for_test();
                     (i64::from(closed) << 32) | unread as i64
+                }
+                Err(e) => e,
+            },
+            2 => match channel_lookup(a1 as u32, 0) {
+                Ok((channel, side)) => {
+                    i64::from(channel.debug_endpoint_is_recv_grant_blocked(side.other()))
                 }
                 Err(e) => e,
             },

@@ -2361,15 +2361,16 @@ mod socket_lineage {
     //! K1's helpers (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §6).
     //! With a `NetDial` at handle 1 (the root, from neo-init) this is the TCP
     //! peer. Otherwise neo-init's first message on handle 0 names the role:
-    //! `g` the grant receiver, `r` the in-flight reader (T12), `w` the
-    //! in-flight writer (T13, T14), `a` the acceptor (T11i), each with its
-    //! port.
+    //! `g` the grant receiver, `c` the spawned child (T4), `r` the in-flight
+    //! reader (T12), `w` the in-flight writer (T13, T14), `a` the acceptor
+    //! (T11i), each with its port.
     use libneo::handle_info::HandleKind;
     use libneo::{
-        CapRights, EACCES, EAGAIN, EBADF, ENOTCONN, Handle, NetDialCap, SockAddr, SockAddrIn6,
-        TcpListenerHandle, TcpSocketHandle, meta_rights, net_dial_rights, sys_handle_info,
-        sys_net_accept_tcp, sys_net_dial, sys_net_listen_tcp_with_cap, sys_recv, sys_recv_grant,
-        sys_sched_yield, sys_send, sys_tcp_recv, sys_tcp_send, sys_try_recv, sys_write,
+        CapRights, EACCES, EAGAIN, EBADF, ENOTCONN, FileHandle, Handle, NetDialCap, SockAddr,
+        SockAddrIn6, TcpListenerHandle, TcpSocketHandle, meta_rights, net_dial_rights, sys_close,
+        sys_handle_info, sys_net_accept_tcp, sys_net_dial, sys_net_listen_tcp_with_cap, sys_recv,
+        sys_recv_grant, sys_sched_yield, sys_send, sys_tcp_recv, sys_tcp_send, sys_try_recv,
+        sys_write,
     };
 
     const CONTROL: Handle = Handle(0);
@@ -2398,6 +2399,7 @@ mod socket_lineage {
         let port = u16::from_le_bytes([role[1], role[2]]);
         match role[0] {
             b'g' => receiver(),
+            b'c' => child(),
             b'r' => reader(port),
             b'w' => writer(port),
             b'a' => acceptor(port),
@@ -2553,20 +2555,44 @@ mod socket_lineage {
         None
     }
 
-    /// Parked in SYS_RECV_GRANT for the grant legs. A grant refused at the
-    /// donor can wake this receive with an error (with K1 on, the grant legs
-    /// are refused), so it parks again, a bounded number of times; neo-init
-    /// kills this process when its legs are done.
+    /// Parked in SYS_RECV_GRANT for the grant legs (T2, T3, T11). neo-init
+    /// waits until this end is parked before each offer, then reads this
+    /// receipt: `got:tcp` or `got:listener` (the handle is closed again), or
+    /// `err` when the donor's refusal woke the receive (842 T2/T3). Then it
+    /// parks again; neo-init kills this process when its legs are done.
     fn receiver() -> i32 {
         let max = CapRights::new(meta_rights::USE, SOCKET_READ_WRITE);
-        for _ in 0..1024 {
-            match sys_recv_grant(CONTROL, max) {
-                Ok(_) => say(b"[ neo-worker ] socket lineage receiver got a handle\n"),
+        for _ in 0..64 {
+            let receipt: &[u8] = match sys_recv_grant(CONTROL, max) {
+                Ok(h) => {
+                    let kind = sys_handle_info(h.0).map(|info| info.kind);
+                    let _ = sys_close(FileHandle(h.0));
+                    match kind {
+                        Ok(HandleKind::TcpSocket) => b"got:tcp",
+                        Ok(HandleKind::TcpListener) => b"got:listener",
+                        _ => b"got:other",
+                    }
+                }
                 Err(EBADF) => return 66,
-                Err(_) => sys_sched_yield(),
+                Err(_) => b"err",
+            };
+            if sys_send(CONTROL, receipt) != receipt.len() as i64 {
+                return 67;
             }
         }
         0
+    }
+
+    /// T4: spawned with `[control, socket]`; reports what handle 1 is
+    /// (`got:tcp`), closes it and exits.
+    fn child() -> i32 {
+        let receipt: &[u8] = match sys_handle_info(1) {
+            Ok(info) if info.kind == HandleKind::TcpSocket => b"got:tcp",
+            Ok(_) => b"got:other",
+            Err(_) => b"none",
+        };
+        let _ = sys_close(FileHandle(1));
+        report(receipt)
     }
 
     /// The GRANT-less dial capability neo-init grants an in-flight worker.
@@ -2600,7 +2626,8 @@ mod socket_lineage {
     /// T12: dial `port`, wait for the peer's byte, then read once. The
     /// kernel's read seam parks the read before the socket lock until
     /// neo-init's revoke has released its handles. Reports `byte`,
-    /// `ENOTCONN` or `other`.
+    /// `ENOTCONN` (nothing copied: the buffer still holds its 0xAA
+    /// sentinel), `ENOTCONN:copied` or `other` (842 T12).
     fn reader(port: u16) -> i32 {
         let Some(cap) = granted_dial_cap() else {
             return 72;
@@ -2619,10 +2646,11 @@ mod socket_lineage {
         if !arrived {
             return 74;
         }
-        let mut buf = [0u8; 1];
+        let mut buf = [0xAAu8; 1];
         match sys_tcp_recv(socket, &mut buf) {
             1 => report(b"byte"),
-            ENOTCONN => report(b"ENOTCONN"),
+            ENOTCONN if buf[0] == 0xAA => report(b"ENOTCONN"),
+            ENOTCONN => report(b"ENOTCONN:copied"),
             _ => report(b"other"),
         }
     }
