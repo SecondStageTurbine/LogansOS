@@ -313,6 +313,52 @@ pub fn find_module_by_path_suffix(suffix: &str) -> Option<&'static [u8]> {
     }
 }
 
+/// The directory and prefix every spawnable user module is staged under:
+/// `sys_spawn("worker")` loads exactly `/modules/neo-worker`.
+pub const SPAWN_MODULE_PREFIX: &str = "/modules/neo-";
+
+/// Whether a Limine module `path` is exactly the spawnable module `name`
+/// (`/modules/neo-<name>`). Exact, not a suffix: `/modules/x/neo-shell` is
+/// not `shell`, so the module a spawn loads is the one its name says.
+pub fn is_spawn_module_path(path: &str, name: &str) -> bool {
+    path.strip_prefix(SPAWN_MODULE_PREFIX) == Some(name)
+}
+
+/// The spawnable user module `name`, by exact path (`/modules/neo-<name>`).
+/// Used for every spawn by name and for init, so a module staged elsewhere
+/// with the same file name can never stand in for it. Module data lives for
+/// the kernel's lifetime (Limine), hence `'static`.
+pub fn find_spawn_module(name: &str) -> Option<&'static [u8]> {
+    #[cfg(feature = "model-boot-module")]
+    {
+        boot_modules::find_spawn(name)
+    }
+    #[cfg(not(feature = "model-boot-module"))]
+    {
+        let response = MODULE_REQUEST.response()?;
+        let module = response
+            .modules()
+            .iter()
+            .find(|m| is_spawn_module_path(m.path(), name))?;
+        let slice = module.data();
+        // SAFETY: Limine documents that module data lives for the kernel's
+        // entire lifetime in HHDM-mapped memory.
+        Some(unsafe { core::slice::from_raw_parts(slice.as_ptr(), slice.len()) })
+    }
+}
+
+/// The path of the Limine module whose data is `bytes` (test-only: the
+/// `spawn_exact_lookup` scenario names which module each lookup found).
+#[cfg(feature = "neo-test-spawn-exact-lookup")]
+pub fn module_path_of(bytes: &[u8]) -> Option<&'static str> {
+    MODULE_REQUEST
+        .response()?
+        .modules()
+        .iter()
+        .find(|m| m.data().as_ptr() == bytes.as_ptr())
+        .map(|m| m.path())
+}
+
 /// OT-61 browser C0.5: spawn the **real-`std`-linked** smoke ELF (built for
 /// `x86_64-unknown-neoplutarch` with `-Z build-std=std` against the rust-src
 /// overlay, staged as `/neo-std-real-smoke`) through the SAME ELF-loader /
@@ -371,7 +417,7 @@ fn spawn_neo_init() -> i32 {
     // be borrowed as neo-init.
     #[cfg(feature = "model-boot-module")]
     let bytes: &'static [u8] =
-        boot_modules::find("/neo-init").expect("limine: no module ending with /neo-init found");
+        boot_modules::find_spawn("init").expect("limine: no module /modules/neo-init found");
     #[cfg(not(feature = "model-boot-module"))]
     let response = MODULE_REQUEST
         .response()
@@ -381,8 +427,8 @@ fn spawn_neo_init() -> i32 {
     let module = response
         .modules()
         .iter()
-        .find(|m| m.path().ends_with("/neo-init"))
-        .expect("limine: no module ending with /neo-init found");
+        .find(|m| is_spawn_module_path(m.path(), "init"))
+        .expect("limine: no module /modules/neo-init found");
 
     // limine 0.6 File::data() returns the bytes as a slice. The lifetime is
     // tied to the module reference (and therefore to MODULE_REQUEST's static
