@@ -146,10 +146,11 @@ mod capture;
 #[cfg(all(feature = "audio-capture", feature = "neo-test"))]
 #[allow(unused_imports)]
 pub use capture::{
-    CANARY, debug_canary, debug_canary_left, debug_canary_period, debug_capture_lose_laps,
-    debug_double_run, debug_empty_overrun, debug_engines_stuck, debug_fill, debug_filled_periods,
-    debug_hide_indicator, debug_lose_period, debug_phantom_overrun, debug_scrub_counts,
-    debug_staging_is_zero, debug_stop_fails, mic_quiet,
+    CANARY, debug_canary, debug_canary_left, debug_canary_period, debug_capture_churn,
+    debug_capture_lose_laps, debug_double_run, debug_empty_overrun, debug_engines_stuck,
+    debug_fill, debug_filled_periods, debug_hide_indicator, debug_lose_period,
+    debug_phantom_overrun, debug_scrub_counts, debug_staging_is_zero, debug_start_hold_max,
+    debug_start_parts_max, debug_stop_fails, mic_quiet,
 };
 #[cfg(feature = "audio-capture")]
 #[allow(unused_imports)] // gate-consumed
@@ -1365,6 +1366,13 @@ fn tsc() -> u64 {
     // SAFETY: RDTSC has no side effects.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
+/// neo-test only: one tick in TSC cycles, as the service thread's last
+/// one-tick nap measured it (0 before the first pass).
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn loop_nap_tsc() -> u64 {
+    LOOP_TSC[0].load(Ordering::Relaxed)
+}
 #[cfg(feature = "neo-test")]
 pub(crate) fn loop_timing() -> [u64; 4] {
     core::array::from_fn(|i| LOOP_TSC[i].load(Ordering::Relaxed))
@@ -2170,6 +2178,17 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
             elapsed,
             if forced { ", injected" } else { "" }
         );
+        #[cfg(feature = "neo-test")]
+        {
+            let [nap, wait, pass, rest] = loop_timing();
+            serial_println!(
+                "audio-hda: last service loop (TSC cycles; nap is one tick): nap={} lock_wait={} pass={} rest={}",
+                nap,
+                wait,
+                pass,
+                rest
+            );
+        }
         slot.queue.lap_lost();
         slot.lap_lost = true;
         LAPS_LOST.fetch_add(1, Ordering::Relaxed);

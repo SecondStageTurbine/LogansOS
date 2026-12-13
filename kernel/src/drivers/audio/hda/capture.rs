@@ -133,6 +133,24 @@ static DEBUG_EMPTY_OVERRUN: core::sync::atomic::AtomicBool =
 #[cfg(feature = "neo-test")]
 static DEBUG_CAPTURE_LOSE_LAPS: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
+/// neo-test only, the START-lock control: force the next `n` service
+/// passes to see a lost lap even while playback runs (rapid capture
+/// restarts under a playing stream).
+#[cfg(feature = "neo-test")]
+static DEBUG_CAPTURE_CHURN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// neo-test only: the longest a capture START held the driver lock, in TSC
+/// cycles.
+#[cfg(feature = "neo-test")]
+static START_HOLD_MAX: AtomicU64 = AtomicU64::new(0);
+/// neo-test only: a START's longest parts, in TSC cycles: programming the
+/// stream, the canary and status writes, the route's verbs, RUN and after.
+#[cfg(feature = "neo-test")]
+static START_PART_MAX: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(feature = "neo-test")]
+fn tsc_now() -> u64 {
+    // SAFETY: RDTSC has no side effects.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
 #[cfg(feature = "neo-test")]
 static DEBUG_CANARY_PERIOD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -465,8 +483,11 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
     // The injected laps fire only while no playback stream is open (the
     // bring-up's quiet leg), so the controls test capture's handling alone.
     #[cfg(feature = "neo-test")]
-    let forced = ctrl.play.as_ref().is_none_or(|p| p.slot.is_none())
+    let forced = (ctrl.play.as_ref().is_none_or(|p| p.slot.is_none())
         && DEBUG_CAPTURE_LOSE_LAPS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok())
+        || DEBUG_CAPTURE_CHURN
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             .is_ok();
     #[cfg(not(feature = "neo-test"))]
@@ -711,6 +732,28 @@ pub(super) fn read(obj: &AudioStream, frames: u64, out: &mut [u8]) -> Result<u32
 /// CP-37), then checks under the lock that it is still visibly on. On the
 /// way out the strip is brought in line with the state ([`indicator::sync`]):
 /// a STOP's clear lands here, a failed START's too.
+/// neo-test only: times a START's hold of the driver lock (from inside the
+/// locked closure to its end) into `START_HOLD_MAX`.
+#[cfg(feature = "neo-test")]
+struct HoldTimer(Option<u64>);
+#[cfg(feature = "neo-test")]
+impl HoldTimer {
+    fn new(on: bool) -> Self {
+        // SAFETY: RDTSC has no side effects.
+        Self(on.then(|| unsafe { core::arch::x86_64::_rdtsc() }))
+    }
+}
+#[cfg(feature = "neo-test")]
+impl Drop for HoldTimer {
+    fn drop(&mut self) {
+        if let Some(t0) = self.0 {
+            // SAFETY: as above.
+            let d = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0);
+            START_HOLD_MAX.fetch_max(d, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(super) fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
     abi::control_action(action).map_err(CallError::Abi)?;
     let shown = action == abi::ACTION_START
@@ -734,7 +777,14 @@ fn settle_indicator() {
 }
 
 fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), CallError> {
-    with_slot(obj, |ctrl, cap| {
+    // Logged after the driver lock is dropped: printing takes the serial
+    // lock and writes COM1 byte by byte, which held this lock for 20-35 ms
+    // on QEMU and starved the other stream's service (capture START lock,
+    // 2026-12-13).
+    let mut started: Option<u64> = None;
+    let r = with_slot(obj, |ctrl, cap| {
+        #[cfg(feature = "neo-test")]
+        let _hold = HoldTimer::new(action == abi::ACTION_START);
         let slot = cap.slot.as_mut().ok_or(CallError::Gone)?;
         if action == abi::ACTION_START {
             if slot.queue.hardware_running() {
@@ -761,6 +811,8 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
                 return Err(CallError::NoDevice);
             }
             slot.queue.start().map_err(CallError::Abi)?;
+            #[cfg(feature = "neo-test")]
+            let p0 = tsc_now();
             if program(ctrl, cap.sd).is_err() {
                 if let Some(slot) = cap.slot.as_mut() {
                     slot.queue.fail();
@@ -777,12 +829,18 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
                 unsafe { core::ptr::write_bytes(pcm.as_mut_ptr(), CANARY, PCM_BYTES) };
                 fence(Ordering::Release);
             }
+            #[cfg(feature = "neo-test")]
+            let p1 = tsc_now();
             let regs = ctrl.regs;
             regs.w8(cap.sd + reg::SD_STS, bit::SD_STS_RW1C);
+            #[cfg(feature = "neo-test")]
+            let p2 = tsc_now();
             let opened = match codec::amp_verbs(cap.cad, &cap.amps, false) {
                 Some(words) => ctrl.send_all(&words).is_ok(),
                 None => false,
             };
+            #[cfg(feature = "neo-test")]
+            let p3 = tsc_now();
             if !opened || state() != State::Running {
                 if let Some(slot) = cap.slot.as_mut() {
                     slot.queue.fail();
@@ -807,7 +865,14 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
                 slot.last_tick = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
             }
             CAPTURE_STARTS.fetch_add(1, Ordering::Relaxed);
-            serial_println!("audio-hda: capture gen={} running", slot_generation(cap));
+            started = Some(slot_generation(cap));
+            #[cfg(feature = "neo-test")]
+            {
+                let p4 = tsc_now();
+                for (i, d) in [p1 - p0, p2 - p1, p3 - p2, p4 - p3].into_iter().enumerate() {
+                    START_PART_MAX[i].fetch_max(d, Ordering::Relaxed);
+                }
+            }
         } else {
             slot.queue.stop();
             if !stop_and_hide(ctrl, cap) {
@@ -815,7 +880,11 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
             }
         }
         Ok(())
-    })
+    });
+    if let Some(generation) = started {
+        serial_println!("audio-hda: capture gen={} running", generation);
+    }
+    r
 }
 
 pub(super) fn query(obj: &AudioStream, selector: u64) -> Result<u64, CallError> {
@@ -912,6 +981,24 @@ pub fn report() -> CaptureReport {
 #[allow(dead_code)]
 pub fn debug_capture_lose_laps(n: u32) {
     DEBUG_CAPTURE_LOSE_LAPS.store(n, Ordering::Release);
+}
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_capture_churn(n: u32) {
+    DEBUG_CAPTURE_CHURN.store(n, Ordering::Release);
+}
+/// The longest a capture START held the driver lock (TSC cycles).
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_start_hold_max() -> u64 {
+    START_HOLD_MAX.load(Ordering::Relaxed)
+}
+/// A START's longest parts (TSC cycles): program, canary+status, verbs,
+/// RUN and after.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_start_parts_max() -> [u64; 4] {
+    core::array::from_fn(|i| START_PART_MAX[i].load(Ordering::Relaxed))
 }
 #[cfg(feature = "neo-test")]
 #[allow(dead_code)]

@@ -971,6 +971,8 @@ const SCENARIO: &str = "audio_hda_bringup_capture_lose";
 const SCENARIO: &str = "audio_hda_bringup_capture_phantom";
 #[cfg(feature = "neo-test-audio-hda-bringup-capture-lap")]
 const SCENARIO: &str = "audio_hda_bringup_capture_lap";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-churn")]
+const SCENARIO: &str = "audio_hda_bringup_capture_churn";
 #[cfg(feature = "neo-test-audio-hda-bringup-capture-overbound")]
 const SCENARIO: &str = "audio_hda_bringup_capture_overbound";
 #[cfg(feature = "neo-test-audio-hda-bringup-capture-canary")]
@@ -1855,6 +1857,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-bringup-capture-lose",
     feature = "neo-test-audio-hda-bringup-capture-phantom",
     feature = "neo-test-audio-hda-bringup-capture-lap",
+    feature = "neo-test-audio-hda-bringup-capture-churn",
     feature = "neo-test-audio-hda-bringup-capture-overbound",
     feature = "neo-test-audio-hda-bringup-capture-canary",
     feature = "neo-test-audio-hda-bringup-capture-order",
@@ -5151,6 +5154,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-audio-hda-bringup-capture-lose",
         feature = "neo-test-audio-hda-bringup-capture-phantom",
         feature = "neo-test-audio-hda-bringup-capture-lap",
+        feature = "neo-test-audio-hda-bringup-capture-churn",
         feature = "neo-test-audio-hda-bringup-capture-overbound",
         feature = "neo-test-audio-hda-bringup-capture-canary",
         feature = "neo-test-audio-hda-bringup-capture-order"
@@ -5160,6 +5164,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         hda::debug_canary(true);
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-lap")]
         hda::debug_capture_lose_laps(1);
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-churn")]
+        hda::debug_capture_churn(4);
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-overbound")]
         hda::debug_capture_lose_laps(6);
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-canary")]
@@ -5231,6 +5237,33 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         // One injected capture lap: the driver stops the stream as an
         // overrun, neo-init restarts it, every counter agrees and the ledger
         // balances; the strict cell above would fail this run.
+        // Rapid capture restarts under a playing stream: capture recovers
+        // four times with every counter agreeing, and playback loses no lap
+        // and never restarts (the START path must not starve its service).
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-churn")]
+        let ok = {
+            serial_println!(
+                "[ kernel ] audio-bringup-capture: start_hold_max_tsc={} tick_tsc={} parts(program,status,verbs,run)={:?} play_laps_lost={}",
+                hda::debug_start_hold_max(),
+                hda::loop_nap_tsc(),
+                hda::debug_start_parts_max(),
+                play.laps_lost
+            );
+            // A START holds the driver lock for under half a tick (one tick
+            // measured as the service thread's last one-tick nap), so the
+            // playback service it shares the lock with is never held off
+            // anywhere near a lap.
+            let tick = hda::loop_nap_tsc();
+            exit_code == 0
+                && ledger_ok
+                && clean
+                && cap_restarts == 4
+                && cap.overruns == 4
+                && play.laps_lost == 0
+                && play_restarts == 0
+                && tick > 0
+                && hda::debug_start_hold_max() < tick / 2
+        };
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-lap")]
         let ok = exit_code == 0
             && ledger_ok
