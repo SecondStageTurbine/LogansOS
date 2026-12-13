@@ -261,7 +261,7 @@ sequence for being older.
 |---|---|---|
 | Signatures | both | both, re-checked from the signed manifest object kept in the slot (4.4), which must first match the record's hash of it |
 | Root used | the current root advanced by the rotations that came with the update | a `good` slot: the current root. A `placed` or `trial` slot: the current root advanced by the pending rotations |
-| Release key version, epoch | current for that root; epoch at or above the floor | the same |
+| Release key version, epoch | current for that root. The manifest's epoch **equals the root's**, and the root's is at or above the floor (decided 2026-12-13: the root sets the epoch, the release signer cannot raise it) | the same |
 | Sequence | under the committed release key version: strictly above `good_sequence`. Under a higher one (reached by the rotations that came with the update): any sequence from 1. Under a lower one: refused | **not compared** |
 | `min_installed_sequence` | under the committed release key version: met by `good_sequence`. On the release that crosses to a higher key version it **must be 0** (the installed sequence is in the old numbering); within the new version it works as before | **not checked**: it is a rule about the upgrade path, already applied at admission |
 | Product, platform | checked | checked |
@@ -845,7 +845,10 @@ marked it good, and a legitimate release under key version 2 at epoch 2 was then
 Keeping the epoch floor is right for revocation, so the reset above is not a full recovery: after such an attack
 every later release must carry that maximum epoch and can never raise it. Closing this means either that only
 the root may set the epoch (a manifest's epoch must equal its root's), or a root-authorised recovery of the
-epoch. **That is a second decision, separate from this one, and it is still open.** I recommend the first: the epoch is the revocation
+epoch. **That was a second decision, and the PM took the first option on 2026-12-13** (relay 847, item 9): a
+manifest's epoch must equal its authenticated root's, through admission and mark-good, with no recovery path for
+an already poisoned floor, because nothing is installed. It is built on `claude/ot129-pq-2b-1`; the layout note's
+section 3b is the rule. What I had written: I recommend the first: the epoch is the revocation
 counter, and the plan already says revocation is the root's act (4.3). It would change rung 2a's verifier rule
 from "at least the root's" to "equal to the root's".
 
