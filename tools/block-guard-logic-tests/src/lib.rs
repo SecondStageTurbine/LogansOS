@@ -29,7 +29,7 @@ mod legacy_write_guard_logic;
 #[cfg(test)]
 mod gate_tests;
 #[cfg(test)]
-mod r2_model;
+mod guard_model;
 
 #[cfg(test)]
 mod tests {
