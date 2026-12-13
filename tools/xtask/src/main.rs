@@ -17848,6 +17848,14 @@ fn check_presence_frame_pace(serial: &str) -> Result<(), String> {
 /// values, on the line the capture was taken at; the captured pixel there
 /// is the lit value, not the base.
 fn check_presence_probe(serial: &str, raster: &[u8]) -> Result<(), String> {
+    // Relay 889: in this scenario's layout the WM has a probe point whenever
+    // the light is lit, so every lit frame line must carry it (a line without
+    // one is a probe the WM failed to log, not a point that doesn't exist).
+    if let Some(bare) = serial.lines().find(|l| {
+        l.contains("PRESENCE frame turn=") && !l.contains(" level=0 ") && !l.contains(" probe=")
+    }) {
+        return Err(format!("a lit frame line carries no probe: {bare}"));
+    }
     let line = serial
         .lines()
         .find(|l| l.contains(std::str::from_utf8(DESKTOP_PRESENCE_MID_PROMPT).unwrap()))
@@ -33043,6 +33051,12 @@ mod tests {
             check_presence_probe(&line(0x12_3456, 0x12_3499), &raster),
             Ok(())
         );
+        // A lit frame line without its probe fails, wherever it is.
+        let bare = format!(
+            "PRESENCE frame turn=0 working=1 level=32 lit_px=9\n{}",
+            line(0x12_3456, 0x12_3499)
+        );
+        assert!(check_presence_probe(&bare, &raster).is_err());
         // The capture shows the base, not the light.
         assert!(check_presence_probe(&line(0x12_3499, 0x12_34AA), &raster).is_err());
         // An unlit probe proves nothing.
