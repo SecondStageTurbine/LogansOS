@@ -244,10 +244,12 @@ cover.
   - QEMU 10.2.3: 44/44;
   - QEMU 8.2.2: 43/43. `vtd_virtio_accel_refused` needs `vhost-user-test-device-pci`, which 8.2
     lacks.
-- Kill-switch recipe against `0e9223e1d`: `.text`, `.rodata` and `.requests` byte-identical;
-  relocations identical; every `.data` difference is in a panic-location line/column field.
+- Kill-switch recipe against `69f4fb4e9` (#209's head): `.text`, `.rodata` and `.requests`
+  byte-identical; the complete relocation tables identical (2194 entries); every `.data` difference
+  is in a panic-location line/column field.
 - Host tests pass with and without `vtd`.
-- `scripts/worker-close-gate.sh` satisfied.
+- `scripts/worker-close-gate.sh` satisfied, with `CLOSE_GATE_MAIN_REF` set to #209's branch (the base
+  this lane is stacked on).
 
 **Not proven in QEMU (the Zenbook run, §8):**
 - real firmware-left TE/PMR;
