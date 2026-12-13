@@ -39,8 +39,11 @@ const BLOCK: u64 = 4096;
 /// What a read-only mount verified: the superblock copy it selected, and
 /// the blocks of its tree. **Every byte of every block in `blocks` has been
 /// checked:** it is under a hash the tree carries, or it was read and is
-/// zero. (Block 0 is the exception: its first sector is the superblock and
-/// the rest is rule V's own check.)
+/// zero, or it is a pointer slot in use (a block number checked for range
+/// and for a single owner, leading to content under a hash). Block 0 is
+/// the one exception: its first sector is the superblock and the rest is
+/// rule V's own check. A secondary copy slot that is neither a sealed copy
+/// nor all zero is NOT in the set.
 #[derive(Clone)]
 pub struct Witness {
     pub superblock: [u8; 512],
@@ -56,7 +59,15 @@ struct Walk<'a> {
     disk: &'a dyn Disk,
     base: u64,
     total: u64,
+    /// The witnessed set.
     blocks: BTreeSet<u64>,
+    /// The copy slots: ours by position, so no inode, data, pointer or map
+    /// block may be one of them, whether or not the slot is witnessed.
+    slots: BTreeSet<u64>,
+}
+
+fn all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
 }
 
 impl Walk<'_> {
@@ -66,13 +77,16 @@ impl Walk<'_> {
             .then_some(bytes)
     }
 
-    /// Account for a block. A block named twice, or outside the volume, ends
-    /// the walk.
+    /// Account for a block of the tree. A block named twice, a copy slot,
+    /// or a block outside the volume ends the walk.
     fn take(&mut self, index: u64) -> Option<()> {
-        (index != 0 && index < self.total && self.blocks.insert(index)).then_some(())
+        (index < self.total && !self.slots.contains(&index) && self.blocks.insert(index))
+            .then_some(())
     }
 
-    /// An inode and everything below it.
+    /// An inode and everything below it. The field rules are the kernel
+    /// parser's (`kernel/src/fs/neofs/format.rs`, `parse_inode` and
+    /// `parse_directory_entries`), plus the zero rule.
     fn inode(&mut self, index: u64, expect_kind: Option<u8>, depth: usize) -> Option<()> {
         if depth > 16 {
             return None;
@@ -82,9 +96,14 @@ impl Walk<'_> {
         let (inode, padding) = bytes.split_at(256);
         // The inode's checksum covers its first 224 bytes; the rest of its
         // block must be zero.
-        if &inode[..8] != b"NEOFSINO"
-            || seal(&inode[..224]) != inode[224..]
-            || padding.iter().any(|&b| b != 0)
+        if &inode[..8] != b"NEOFSINO" || seal(&inode[..224]) != inode[224..] || !all_zero(padding) {
+            return None;
+        }
+        // type_version 1, flags 0, the reserved field zero, a generation.
+        if inode[9] != 1
+            || inode[10..12] != [0, 0]
+            || !all_zero(&inode[160..224])
+            || inode[12..16] == [0; 4]
         {
             return None;
         }
@@ -128,17 +147,35 @@ impl Walk<'_> {
         }
         let mut content = Vec::new();
         for pointer in data {
+            // Block 0 is the superblock's: never a data block.
+            if pointer == 0 {
+                return None;
+            }
             self.take(pointer)?;
             content.extend(self.block(pointer)?);
         }
         // The hash covers `size` bytes; what follows in the last block must
         // be zero, or it is not ours to vouch for.
         let (hashed, slack) = content.split_at(size as usize);
-        if seal(hashed) != inode[104..136] || slack.iter().any(|&b| b != 0) {
+        if seal(hashed) != inode[104..136] || !all_zero(slack) {
             return None;
         }
         if kind == 1 {
+            // The entry count times 64 is the directory's length.
+            let entries = u32::from_le_bytes(inode[156..160].try_into().unwrap()) as u64;
+            if entries * 64 != size {
+                return None;
+            }
             for entry in hashed.chunks_exact(64) {
+                // A name ends in NUL with zeros after it; the reserved
+                // bytes are zero; the name is UTF-8.
+                let end = entry[..48].iter().position(|&b| b == 0)?;
+                if !all_zero(&entry[end + 1..48])
+                    || !all_zero(&entry[57..64])
+                    || std::str::from_utf8(&entry[..end]).is_err()
+                {
+                    return None;
+                }
                 let child = u64_at(entry, 48);
                 if child != 0 {
                     self.inode(child, Some(entry[56]), depth + 1)?;
@@ -149,8 +186,29 @@ impl Walk<'_> {
     }
 }
 
+/// The kernel parser's rules for a superblock's fields
+/// (`parse_superblock`), after the seal and the versions.
+fn superblock_fields_valid(sb: &[u8; 512]) -> bool {
+    let (total, next_free, generation, root) = (
+        u64_at(sb, 16),
+        u64_at(sb, 24),
+        u64_at(sb, 32),
+        u64_at(sb, 40),
+    );
+    all_zero(&sb[13..16])
+        && u32::from_le_bytes(sb[80..84].try_into().unwrap()) == 256
+        && generation != 0
+        && total != 0
+        && root != 0
+        && root < total
+        && next_free <= total
+}
+
 /// Verify the tree one superblock copy names.
 fn verify(disk: &dyn Disk, base: u64, sb: &[u8; 512]) -> Option<BTreeSet<u64>> {
+    if !superblock_fields_valid(sb) {
+        return None;
+    }
     let total = u64_at(sb, 16);
     let next_free = u64_at(sb, 24);
     let mut walk = Walk {
@@ -158,44 +216,60 @@ fn verify(disk: &dyn Disk, base: u64, sb: &[u8; 512]) -> Option<BTreeSet<u64>> {
         base,
         total,
         blocks: BTreeSet::new(),
+        slots: BTreeSet::new(),
     };
-    // The copy slots are ours by position. A secondary's block holds only
-    // its 512 bytes.
+    // Block 0: the primary. (Its remainder is rule V's own check.)
+    walk.slots.insert(0);
     walk.blocks.insert(0);
+    // A secondary slot is witnessed only when every byte of its block is
+    // accounted for: a sealed copy with zeros after it, or a block that is
+    // zero throughout. Otherwise the slot stays ours by position, but its
+    // bytes are not vouched for and the guard's probes see them.
     for offset in &NEOFS_SUPERBLOCK_OFFSETS[1..] {
         let index = offset / BLOCK;
         if index < total {
-            walk.take(index)?;
-            if walk.block(index)?[512..].iter().any(|&b| b != 0) {
-                return None;
+            walk.slots.insert(index);
+            let bytes = walk.block(index)?;
+            let copy: &[u8; 512] = bytes[..512].try_into().unwrap();
+            if all_zero(&bytes[512..]) && (sealed(copy) || all_zero(copy)) {
+                walk.blocks.insert(index);
             }
         }
     }
-    // The free map: its blocks, and its hash over all of their bytes.
-    let (start, count) = (u64_at(sb, 88), u64_at(sb, 96));
-    if count != total.div_ceil(32_768) {
-        return None;
-    }
-    let mut map = Vec::new();
-    for index in start..start.checked_add(count)? {
-        walk.take(index)?;
-        map.extend(walk.block(index)?);
-    }
-    if seal(&map) != sb[104..136] {
-        return None;
-    }
+    // The free map: its blocks, and its hash over all of their bytes. An
+    // all-zero extension is the legacy format with no map, which mounts.
+    let map = if all_zero(&sb[88..480]) {
+        None
+    } else {
+        let (start, count) = (u64_at(sb, 88), u64_at(sb, 96));
+        if !all_zero(&sb[136..480]) || start == 0 || count != total.div_ceil(32_768) {
+            return None;
+        }
+        let mut map = Vec::new();
+        for index in start..start.checked_add(count)? {
+            walk.take(index)?;
+            map.extend(walk.block(index)?);
+        }
+        if seal(&map) != sb[104..136] {
+            return None;
+        }
+        Some(map)
+    };
     // The root, by the superblock's hash of its 256 bytes.
     let root = u64_at(sb, 40);
     if seal(&walk.block(root)?[..256]) != sb[48..80] {
         return None;
     }
     walk.inode(root, Some(1), 0)?;
-    // The free map against what was reached: nothing reachable is free,
-    // and nothing past the high-water mark is free.
-    for index in 0..total {
-        let free = map[(index / 8) as usize] & (1 << (index % 8)) != 0;
-        if free && (walk.blocks.contains(&index) || index >= next_free) {
-            return None;
+    // The free map against what was reached: nothing reachable, and no
+    // copy slot, is free; nothing past the high-water mark is free.
+    if let Some(map) = map {
+        for index in 0..total {
+            let free = map[(index / 8) as usize] & (1 << (index % 8)) != 0;
+            let ours = walk.blocks.contains(&index) || walk.slots.contains(&index);
+            if free && (ours || index >= next_free) {
+                return None;
+            }
         }
     }
     Some(walk.blocks)
@@ -588,9 +662,11 @@ fn model_the_walk_reads_a_real_mkfs_volume() {
 /// | 3 | the entry: name `a.txt`, child block 4, kind 0 |
 /// | 4 | the file's inode: 5 bytes, data in block 5 |
 /// | 5 | `hello` |
-fn hand_laid_volume() -> Vec<u8> {
+/// `total` is the volume's block count (the first six blocks are returned;
+/// the rest are zero); `map` false lays the legacy format with no free map.
+fn hand_laid_blocks(total: u64, map: bool) -> Vec<u8> {
     let block = BLOCK as usize;
-    let mut v = vec![0u8; 64 * block];
+    let mut v = vec![0u8; 6 * block];
     let inode = |kind: u8, size: u64, data: u64, entries: u32, hash: [u8; 32]| {
         let mut i = [0u8; 256];
         i[0..8].copy_from_slice(b"NEOFSINO");
@@ -624,20 +700,43 @@ fn hand_laid_volume() -> Vec<u8> {
     sb[8..10].copy_from_slice(&1u16.to_le_bytes()); // format_version
     sb[10..12].copy_from_slice(&12u16.to_le_bytes()); // block_size_log2
     sb[12] = 1; // type_version
-    sb[16..24].copy_from_slice(&64u64.to_le_bytes()); // total_blocks
+    sb[16..24].copy_from_slice(&total.to_le_bytes()); // total_blocks
     sb[24..32].copy_from_slice(&6u64.to_le_bytes()); // next_free_block
     sb[32..40].copy_from_slice(&1u64.to_le_bytes()); // generation
     sb[40..48].copy_from_slice(&2u64.to_le_bytes()); // root_inode_block
     sb[48..80].copy_from_slice(&seal(&root));
     sb[80..84].copy_from_slice(&256u32.to_le_bytes()); // inode_size_bytes
     sb[84..88].copy_from_slice(&2u32.to_le_bytes()); // next_generation
-    sb[88..96].copy_from_slice(&1u64.to_le_bytes()); // free_map_start_block
-    sb[96..104].copy_from_slice(&1u64.to_le_bytes()); // free_map_block_count
-    sb[104..136].copy_from_slice(&seal(&vec![0u8; block]));
+    if map {
+        sb[88..96].copy_from_slice(&1u64.to_le_bytes()); // free_map_start_block
+        sb[96..104].copy_from_slice(&1u64.to_le_bytes()); // free_map_block_count
+        sb[104..136].copy_from_slice(&seal(&vec![0u8; block]));
+    }
     let checksum = seal(&sb[..480]);
     sb[480..512].copy_from_slice(&checksum);
     v[..512].copy_from_slice(&sb);
     v
+}
+
+/// The 64-block hand-laid volume, whole.
+fn hand_laid_volume() -> Vec<u8> {
+    let mut v = hand_laid_blocks(64, true);
+    v.resize(64 * BLOCK as usize, 0);
+    v
+}
+
+/// A hand-laid volume of `total` blocks on a disk of exactly that size,
+/// with the primary repeated at each secondary slot the volume has.
+fn compact_disk(total: u64) -> Sparse {
+    let first = hand_laid_blocks(total, true);
+    let mut img = Sparse::new(total * BLOCK, 512);
+    img.put(0, &first);
+    for offset in &NEOFS_SUPERBLOCK_OFFSETS[1..] {
+        if offset / BLOCK < total {
+            img.put(*offset, &first[..512]);
+        }
+    }
+    img
 }
 
 /// The walk's own byte fixture (the PM's caution, relay 945's dispatch):
@@ -699,6 +798,159 @@ fn model_the_walk_reads_a_hand_laid_volume() {
     }
 }
 
+/// The kernel parser's field rules, one at a time (relay 947, item 8).
+/// Each edit is re-sealed along the chain it sits under, so the field's own
+/// rule is what refuses and not a checksum. `main`'s guard reads none of
+/// these fields, so it arms every one of these disks.
+#[test]
+fn model_the_walk_keeps_the_kernel_parsers_field_rules() {
+    // Superblock fields, set in all three copies and re-sealed.
+    let superblock_edits: [(&str, fn(&mut [u8])); 6] = [
+        ("generation zero", |sb| sb[32..40].fill(0)),
+        ("a reserved flag byte", |sb| sb[13] = 1),
+        ("inode size not 256", |sb| {
+            sb[80..84].copy_from_slice(&512u32.to_le_bytes())
+        }),
+        ("root block zero", |sb| sb[40..48].fill(0)),
+        ("root block past the end", |sb| {
+            sb[40..48].copy_from_slice(&(VOLUME / BLOCK).to_le_bytes())
+        }),
+        ("high-water mark past the end", |sb| {
+            sb[24..32].copy_from_slice(&(VOLUME / BLOCK + 1).to_le_bytes())
+        }),
+    ];
+    for (what, edit) in superblock_edits {
+        let mut img = volume_disk(VOLUME);
+        edit_copies(&mut img, 0, edit);
+        assert!(walk(&img, 0, VOLUME).is_none(), "{what}");
+        let (old, new) = both(&img);
+        assert!(old.allows(0, VOLUME), "{what}: main");
+        assert!(new.claims.is_empty(), "{what}");
+    }
+
+    // Inode fields, on `hello.txt`'s inode, re-sealed. (The directory does
+    // not hash its children's inodes, so nothing above needs updating.)
+    let inode_edits: [(&str, fn(&mut [u8])); 4] = [
+        ("type version", |i| i[9] = 2),
+        ("flags", |i| i[10] = 1),
+        ("the reserved field", |i| i[200] = 1),
+        ("generation zero", |i| i[12..16].fill(0)),
+    ];
+    for (what, edit) in inode_edits {
+        let mut img = volume_disk(VOLUME);
+        let at = child(&img, 0, "hello.txt") * BLOCK;
+        let mut inode = get(&img, at, 256);
+        edit(&mut inode);
+        let h = seal(&inode[..224]);
+        inode[224..].copy_from_slice(&h);
+        img.put(at, &inode);
+        assert!(walk(&img, 0, VOLUME).is_none(), "{what}");
+    }
+
+    // Directory entry fields, on the hand-laid volume: the entry is
+    // changed, then the root's content hash, the root's checksum and the
+    // superblock's root hash are redone, so every hash above it holds.
+    let entry_edits: [(&str, fn(&mut [u8])); 3] = [
+        ("a reserved entry byte", |e| e[60] = 1),
+        ("bytes after the name's end", |e| e[20] = b'x'),
+        ("a name with no end", |e| e[..48].fill(b'a')),
+    ];
+    let block = BLOCK as usize;
+    for (what, edit) in entry_edits {
+        let mut v = hand_laid_volume();
+        edit(&mut v[3 * block..3 * block + 64]);
+        let content = seal(&v[3 * block..3 * block + 64]);
+        v[2 * block + 104..2 * block + 136].copy_from_slice(&content);
+        let checksum = seal(&v[2 * block..2 * block + 224]);
+        v[2 * block + 224..2 * block + 256].copy_from_slice(&checksum);
+        let root = seal(&v[2 * block..2 * block + 256]);
+        v[48..80].copy_from_slice(&root);
+        let sb = seal(&v[..480]);
+        v[480..512].copy_from_slice(&sb);
+        let mut img = Sparse::new(v.len() as u64, 512);
+        img.put(0, &v);
+        assert!(walk(&img, 0, v.len() as u64).is_none(), "{what}");
+    }
+    // The control for that chain: the same re-sealing with no edit.
+    let v = hand_laid_volume();
+    let mut img = Sparse::new(v.len() as u64, 512);
+    img.put(0, &v);
+    assert!(walk(&img, 0, v.len() as u64).is_some());
+
+    // The legacy format with no free map still mounts (format spec 3.3);
+    // the witnessed set is the tree without a map block.
+    let mut v = hand_laid_blocks(64, false);
+    v.resize(64 * block, 0);
+    let mut img = Sparse::new(v.len() as u64, 512);
+    img.put(0, &v);
+    let witness = walk(&img, 0, v.len() as u64).expect("the legacy volume verifies");
+    assert_eq!(witness.blocks, BTreeSet::from([0, 2, 3, 4, 5]));
+
+    // The zero-root forgery, isolated: the whole volume is intact, bitmap
+    // included; only the root block is zeroed, and every copy names it
+    // with the hash of 256 zero bytes. The hash holds; it is not an inode.
+    let mut img = volume_disk(VOLUME);
+    img.put(root_block() * BLOCK, &vec![0u8; block]);
+    let zeros = seal(&[0u8; 256]);
+    edit_copies(&mut img, 0, |sb| sb[48..80].copy_from_slice(&zeros));
+    assert!(walk(&img, 0, VOLUME).is_none());
+}
+
+/// Relay 947's hole: a secondary copy slot is in the witnessed set only
+/// when every byte of its block is accounted for. A slot that holds
+/// anything else is ours by position and nothing more: the probes see it.
+#[test]
+fn model_an_unverified_copy_slot_is_not_witnessed() {
+    // On the fresh volume: sealed with zeros after it, witnessed.
+    let img = volume_disk(VOLUME);
+    assert!(walk(&img, 0, VOLUME).unwrap().blocks.contains(&COPY_2));
+    // Zero throughout: witnessed.
+    let mut img = volume_disk(VOLUME);
+    img.put(COPY_2 * BLOCK, &vec![0u8; BLOCK as usize]);
+    assert!(walk(&img, 0, VOLUME).unwrap().blocks.contains(&COPY_2));
+    // Unsealed (a damaged copy); a sealed copy with a byte after it: the
+    // volume still verifies, and the slot is not witnessed.
+    let mut damaged = volume_disk(VOLUME);
+    unseal(&mut damaged, COPY_2 * BLOCK);
+    let mut tail = volume_disk(VOLUME);
+    tail.put(COPY_2 * BLOCK + 600, &[7]);
+    for img in [&damaged, &tail] {
+        let witness = walk(img, 0, VOLUME).expect("the tree verifies");
+        assert!(!witness.blocks.contains(&COPY_2));
+        assert!(witness.blocks.contains(&COPY_1));
+        // Two counted copies, nothing recognised in the slot: it arms.
+        assert!(both_with(img, Some(&witness)).1.allows(0, VOLUME));
+    }
+
+    // The reviewer's layout. A volume of 64 MiB + 8,192 bytes (16,386
+    // blocks), so that md 1.0's place at the end of the disk is exactly the
+    // 64 MiB copy slot. Valid copies at 0 and 1 MiB, a valid tree and map.
+    let total = 16_386u64;
+    let cap = total * BLOCK;
+    assert_eq!((cap & !0xfff) - 0x2000, 64 * MIB);
+    // The control: the third copy in place. Armed.
+    let clean = compact_disk(total);
+    let (old, new) = both(&clean);
+    assert!(old.allows(0, cap));
+    assert_eq!(new.claims, old.claims);
+    // The slot holds an md 1.0 superblock's magic instead: refused.
+    let mut md = compact_disk(total);
+    let mut sector = [0u8; 512];
+    sector[..4].copy_from_slice(&[0xfc, 0x4e, 0x2b, 0xa9]);
+    md.put(64 * MIB, &sector);
+    let witness = walk(&md, 0, cap).expect("two copies and a tree");
+    assert!(!witness.blocks.contains(&COPY_2));
+    let (old, new) = both_with(&md, Some(&witness));
+    assert!(old.allows(0, cap), "main");
+    assert!(new.claims.is_empty(), "{new:?}");
+    // The slot holds other bytes that are no signature: armed. So it is
+    // the signature that refuses, and a damaged copy is still tolerated.
+    let mut junk = compact_disk(total);
+    sector[..4].copy_from_slice(b"junk");
+    junk.put(64 * MIB, &sector);
+    assert!(both(&junk).1.allows(0, cap));
+}
+
 /// What the walk refuses that a looser reader accepts. Each case changes
 /// one thing on a volume that otherwise verifies.
 #[test]
@@ -738,13 +990,40 @@ fn model_the_walk_refuses_what_a_mount_must() {
     img.put(data * BLOCK, &byte);
     assert!(walk(&img, 0, VOLUME).is_none());
 
-    // A non-zero byte in an inode block's padding, and in a secondary
-    // copy's block after its 512 bytes.
-    for at in [hello * BLOCK + 300, COPY_1 * BLOCK + 600] {
-        let mut img = volume_disk(VOLUME);
-        img.put(at, &[7]);
-        assert!(walk(&img, 0, VOLUME).is_none(), "{at}");
-    }
+    // A non-zero byte in an inode block's padding.
+    let mut img = volume_disk(VOLUME);
+    img.put(hello * BLOCK + 300, &[7]);
+    assert!(walk(&img, 0, VOLUME).is_none());
+
+    // A data pointer that names a copy slot: the slots are never the
+    // tree's, witnessed or not.
+    let mut img = volume_disk(VOLUME);
+    let mut inode = get(&img, hello * BLOCK, 256);
+    inode[32..40].copy_from_slice(&COPY_1.to_le_bytes());
+    let h = seal(&inode[..224]);
+    inode[224..].copy_from_slice(&h);
+    img.put(hello * BLOCK, &inode);
+    assert!(walk(&img, 0, VOLUME).is_none(), "a file in a copy slot");
+
+    // The same with the slot unwitnessed (its copy damaged) and the file
+    // made to match the slot's bytes exactly, so that every hash holds and
+    // only "a copy slot is never the tree's" refuses it.
+    let mut img = volume_disk(VOLUME);
+    unseal(&mut img, COPY_1 * BLOCK);
+    let slot = get(&img, COPY_1 * BLOCK, BLOCK as usize);
+    let mut inode = get(&img, hello * BLOCK, 256);
+    inode[16..24].copy_from_slice(&BLOCK.to_le_bytes());
+    inode[24..32].copy_from_slice(&1u64.to_le_bytes());
+    inode[32..96].fill(0);
+    inode[32..40].copy_from_slice(&COPY_1.to_le_bytes());
+    inode[104..136].copy_from_slice(&seal(&slot));
+    let h = seal(&inode[..224]);
+    inode[224..].copy_from_slice(&h);
+    img.put(hello * BLOCK, &inode);
+    assert!(
+        walk(&img, 0, VOLUME).is_none(),
+        "a file made of a copy slot"
+    );
 
     // An inode field changed without re-sealing the inode.
     let mut img = volume_disk(VOLUME);
@@ -755,7 +1034,7 @@ fn model_the_walk_refuses_what_a_mount_must() {
     // not the one the superblock's hash names.
     let mut img = volume_disk(VOLUME);
     let mut inode = get(&img, root * BLOCK, 256);
-    inode[12] ^= 1;
+    inode[12] = 5; // another generation: still a valid inode
     let h = seal(&inode[..224]);
     inode[224..].copy_from_slice(&h);
     img.put(root * BLOCK, &inode);
