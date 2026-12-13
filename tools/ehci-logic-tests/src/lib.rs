@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Host KATs for `kernel/src/drivers/usb/ehci_logic.rs` (OT-123 E1) and,
-//! in `hub_tests`, for the shared hub class `hub_logic.rs` (E2).
+//! in `hub_tests`, for the shared hub class `hub_logic.rs` (E2), and in
+//! `halt_tests` for halted-endpoint recovery's `halt_logic.rs` (B-23).
 //!
 //! The real module is mounted through `#[path]`, so these tests exercise the
 //! exact code the kernel runs. Every expected word is laid out by hand from
@@ -27,6 +28,11 @@ mod hub_logic;
 
 #[cfg(test)]
 mod hub_tests;
+
+#[path = "../../../kernel/src/drivers/usb/halt_logic.rs"]
+mod halt_logic;
+#[cfg(test)]
+mod halt_tests;
 
 #[cfg(test)]
 mod tests {
