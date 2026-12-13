@@ -1248,6 +1248,14 @@ pub struct Mt7601uDev {
     cur_channel: u8,
     /// The scan list (deduplicated BSSIDs).
     bss: Vec<rx_logic::Bss>,
+    /// OT-131 step 2: the scan table the list mirrors, and the frames it
+    /// dropped as malformed. Boxed: 64 entries are several KiB.
+    #[cfg(feature = "mt7601u-scan-logic")]
+    scan_table: alloc::boxed::Box<crate::net::wifi::scan_logic::BssTable<MAX_BSS>>,
+    #[cfg(feature = "mt7601u-scan-logic")]
+    scan_malformed: u32,
+    #[cfg(feature = "mt7601u-scan-logic")]
+    scan_seq: u32,
     /// Successful targeted operating-channel tunes this boot. Zero selects the
     /// one-shot CAL_BW deferral; failed tunes do not advance it.
     successful_targeted_tunes: u8,
@@ -2485,6 +2493,14 @@ impl Mt7601uDev {
                 break;
             }
             let seg = &bytes[off..off + seg_len];
+            #[cfg(feature = "mt7601u-scan-logic")]
+            if rx_logic::rxwi_zero_ok(seg)
+                && let Some(frame) = rx_logic::segment_frame(seg)
+                && self.record_frame(frame)
+            {
+                added += 1;
+            }
+            #[cfg(not(feature = "mt7601u-scan-logic"))]
             if rx_logic::rxwi_zero_ok(seg)
                 && let Some(frame) = rx_logic::segment_frame(seg)
                 && let Some(mut bss) = rx_logic::frame_bssid(frame)
@@ -2510,6 +2526,58 @@ impl Mt7601uDev {
         added
     }
 
+    /// OT-131 step 2: parse one received frame with `scan_logic` and record
+    /// it in the table. A malformed beacon is dropped and counted (relay 886
+    /// item 8); a frame that isn't a beacon or probe response is ignored, as
+    /// before. The `bss` list then mirrors the table, so the scan's serial
+    /// lines and `BSS_COUNT` keep their meaning. Returns whether a network
+    /// was added.
+    #[cfg(feature = "mt7601u-scan-logic")]
+    fn record_frame(&mut self, frame: &[u8]) -> bool {
+        use crate::net::wifi::scan_logic::{Insert, ParseError, parse_bss};
+        let info = match parse_bss(frame, self.cur_channel, None) {
+            Ok(info) => info,
+            Err(ParseError::NotBeacon) => return false,
+            Err(_) => {
+                self.scan_malformed = self.scan_malformed.saturating_add(1);
+                return false;
+            }
+        };
+        let before = self.bss.len();
+        self.scan_seq = self.scan_seq.wrapping_add(1);
+        if self.scan_table.insert(info, self.scan_seq) == Insert::Full {
+            return false;
+        }
+        self.bss.clear();
+        for e in self.scan_table.iter() {
+            let i = &e.info;
+            let mut b = rx_logic::Bss {
+                bssid: i.bssid,
+                is_probe_resp: i.is_probe_resp,
+                channel: i.channel,
+                ssid: [0u8; 32],
+                ssid_len: i.ssid_len,
+            };
+            b.ssid[..i.ssid_len as usize].copy_from_slice(i.ssid());
+            self.bss.push(b);
+        }
+        BSS_COUNT.store(self.bss.len(), Ordering::Relaxed);
+        self.bss.len() > before
+    }
+
+    /// The counter line step 2 adds after each scan (note §4a).
+    #[cfg(feature = "mt7601u-scan-logic")]
+    fn log_scan_drops(&self) {
+        crate::serial_println!(
+            "mt7601u: scan frames dropped malformed={} table_full={} evicted={} replaced={}",
+            self.scan_malformed,
+            self.scan_table.dropped(),
+            self.scan_table.evicted(),
+            self.scan_table.replaced(),
+        );
+    }
+
+    #[cfg(not(feature = "mt7601u-scan-logic"))]
     fn record_bss(&mut self, bss: rx_logic::Bss) -> bool {
         if self.bss.iter().any(|b| b.bssid == bss.bssid) {
             return false;
@@ -3200,6 +3268,11 @@ impl Mt7601uDev {
         // call it per-channel). `None` ⇒ no target ⇒ full survey hop below
         // (default / W1 scan scenario), kill-switch preserved bit-for-bit.
         let assoc_target = TARGET.lock().clone().or_else(configured_target);
+        // OT-131 step 2: the target's networks are kept when the table fills.
+        #[cfg(feature = "mt7601u-scan-logic")]
+        if let Some(t) = assoc_target.as_ref() {
+            self.scan_table.set_wanted(&t.ssid[..t.ssid_len as usize]);
+        }
 
         // ── Linux-faithful targeted connect (PL directive: "make it work like Ubuntu
         // — connect to ch11"). A station joining a KNOWN AP parks on that AP's channel;
@@ -3248,6 +3321,8 @@ impl Mt7601uDev {
                 self.bss.len() - before,
             );
             self.drain_channel_response_slot(ch, wedge_logic::TunePath::Targeted);
+            #[cfg(feature = "mt7601u-scan-logic")]
+            self.log_scan_drops();
             return Ok(self.bss.len());
         }
 
@@ -3301,6 +3376,8 @@ impl Mt7601uDev {
             channels_completed,
             self.ee.reg_num,
         );
+        #[cfg(feature = "mt7601u-scan-logic")]
+        self.log_scan_drops();
         Ok(self.bss.len())
     }
 
@@ -4083,6 +4160,7 @@ impl Mt7601uDev {
         // we go straight to the ch11 node (6c:63:f8) Ubuntu uses. base.channel == 0
         // (full-sweep / W1 scan path) keeps the old any-channel behavior.
         let stay_ch = base.channel;
+        #[cfg(not(feature = "mt7601u-scan-logic"))]
         let mut candidates: alloc::vec::Vec<([u8; 6], u8)> = self
             .bss
             .iter()
@@ -4090,6 +4168,27 @@ impl Mt7601uDev {
             .filter(|b| stay_ch == 0 || b.channel == stay_ch)
             .map(|b| (b.bssid, b.channel))
             .collect();
+        // OT-131 step 2: `scan_logic::candidates` adds the security check (an
+        // open twin of a WPA2 network, a TKIP group, MFP required or SAE only
+        // are not tried) and never matches a hidden network; same order (by
+        // channel, then as heard).
+        #[cfg(feature = "mt7601u-scan-logic")]
+        let mut candidates: alloc::vec::Vec<([u8; 6], u8)> = {
+            use crate::net::wifi::scan_logic::{Handshake, Order, Security, Target, candidates};
+            let target = Target {
+                ssid: want,
+                security: if base.open {
+                    Security::Open
+                } else {
+                    Security::Wpa2Psk
+                },
+                handshake: Handshake::DEFAULT,
+                channel: stay_ch,
+            };
+            let mut out = [([0u8; 6], 0u8); MAX_BSS];
+            let n = candidates(&self.scan_table, &target, Order::ByChannel, &mut out);
+            out[..n.min(MAX_BSS)].to_vec()
+        };
         if candidates.is_empty() {
             crate::serial_println!(
                 "mt7601u: assoc target SSID not found in scan on ch={} (bss={})",
@@ -5051,6 +5150,12 @@ fn bind_inner(
         mac_init_command_path_unusable: false,
         cur_channel: 0,
         bss: Vec::new(),
+        #[cfg(feature = "mt7601u-scan-logic")]
+        scan_table: alloc::boxed::Box::new(crate::net::wifi::scan_logic::BssTable::new()),
+        #[cfg(feature = "mt7601u-scan-logic")]
+        scan_malformed: 0,
+        #[cfg(feature = "mt7601u-scan-logic")]
+        scan_seq: 0,
         successful_targeted_tunes: 0,
         deferred_cal_pending: false,
         channel_hops_completed: 0,

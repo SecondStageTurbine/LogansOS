@@ -405,6 +405,13 @@ wifi = ["dep:aes", "dep:ccm", "dep:cmac", "dep:sha1", "dep:sha2", "dep:hmac", "d
 # blob are not compiled and the kernel is bit-for-bit today (the Rule-1
 # kill-switch, ISC-6). W2 (the on-air supplicant) will extend this feature.
 mt7601u = ["wifi", "usb-host"]
+# OT-131 scan layer, step 2 (Plans/NOTE-2026-12-13-wifi-scan-bss-layer.md §4a):
+# the MT7601U scan records networks in `net::wifi::scan_logic`'s table and picks
+# candidates with its security check, instead of its inline code. OFF by default
+# ⇒ `scan_logic` is not compiled and the driver's scan path is today's, bit for
+# bit (the kill-switch); the host replay in `tools/wifi-scan-logic-tests` is the
+# proof of what changes when it is on.
+mt7601u-scan-logic = ["mt7601u"]
 # Phase 7.5 CB-5a: the WPA3-SAE on-air connect path (SAE dragonfly + full
 # 802.11w PMF + SAE-PMK 4-way + group-key handshake), built as the
 # `net::wifi::sae_connect` orchestrator over an abstract TX/RX seam. Extends the

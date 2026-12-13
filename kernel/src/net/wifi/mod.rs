@@ -12,3 +12,10 @@ pub mod mlme_logic;
 /// abstract TX/RX seam. Default-off behind `wpa3-sae` (off ≡ CB-2/WPA2).
 #[cfg(feature = "wpa3-sae")]
 pub mod sae_connect;
+/// OT-131 step 2: the chip-independent scan and BSS layer, host-tested in
+/// `tools/wifi-scan-logic-tests`. Compiled only under `mt7601u-scan-logic`
+/// (off ≡ the MT7601U's inline scan code). Parts of it (the scan plan, RSSI
+/// order) wait for step 3's second radio.
+#[cfg(feature = "mt7601u-scan-logic")]
+#[allow(dead_code)]
+pub mod scan_logic;

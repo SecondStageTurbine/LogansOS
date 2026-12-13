@@ -289,6 +289,31 @@ afterwards):
   matches the detailed counts and prints no name or address.
 - The kernel switch-over waits for the PM's word and a runner window.
 
+**The switch-over branch** (`claude/ot131-wifi-scan-switchover`, stacked on this note's branch; no PR until the PM
+says so):
+- **The feature:** `mt7601u-scan-logic = ["mt7601u"]`, off by default and in no image list. It mounts
+  `net::wifi::scan_logic` (with `allow(dead_code)`: the scan plan and RSSI order wait for step 3).
+- **Three touches in `mt7601u/mod.rs`, each with today's code kept under `cfg(not(...))`:**
+  - `parse_rx` hands each frame to `record_frame`: `parse_bss(frame, cur_channel, None)`; a malformed beacon is
+    dropped and counted, a non-beacon ignored; then `BssTable<64>::insert`, and the `bss` list is rebuilt as a
+    mirror of the table so every serial line, `bss total` and `BSS_COUNT` keep their meaning;
+  - `scan()` marks the target's SSID wanted, and prints the counter line
+    `mt7601u: scan frames dropped malformed=… table_full=… evicted=… replaced=…` after both the targeted and the
+    survey scan;
+  - `maybe_associate` takes its candidates from `scan_logic::candidates` (by channel), with `Security::Open` for an
+    open target and `Security::Wpa2Psk` otherwise, `Handshake::DEFAULT`. The open-twin defect goes with it (D2).
+  - The table is boxed (64 entries are several KiB). The insert's age is a per-frame counter, as the replay's
+    step index is, so eviction picks the same victim.
+- **Off is today's path:** release kernels built from the base (`9be3561b1`) and the branch with `mt7601u`, and with
+  `neo-test-mt7601u-scan-baremetal`, have identical `.text`, `.rodata` and `.requests`. `.data` differs in 8 words,
+  every one a panic-location line number in `mt7601u/mod.rs`, shifted by exactly the lines inserted above it.
+- **On:** the replay above is the behavioural proof. Kernel clippy with the feature on adds no warning in the
+  touched files (the feature combination's 33 dead-code warnings elsewhere are on the base too); the default
+  kernel clippy is clean.
+- **No QEMU cell runs the scan path** either way (`mt7601u_scan_baremetal` and `mt7601u_assoc_baremetal` are
+  bare-metal only). The acceptance run builds `mt7601u_assoc_baremetal` with `mt7601u-scan-logic` added. Whether
+  that becomes its own scenario entry is the PM's call: it touches xtask, which makes the PR full-alone.
+
 ## 5. Traps to carry into step 1's bank (from the MT7601U lane)
 
 - **The tuned channel is not the AP's channel.** A strong AP on an overlapping channel is heard while tuned
