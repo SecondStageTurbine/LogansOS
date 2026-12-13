@@ -1079,6 +1079,30 @@ fn wait_event_match(matches: impl Fn(&Trb) -> bool, bound: Bound) -> Option<Trb>
     }
 }
 
+/// B-23 H15 seam: queue a successful EP0 Transfer Event for `slot`, as if
+/// another device's status stage had completed and its waiter hadn't taken it
+/// yet. The identity-routed waits must leave it alone.
+#[allow(dead_code)] // gate seam — feature-gated scenario consumer
+#[cfg(feature = "neo-test")]
+pub fn debug_push_foreign_ep0_event(slot: u8) {
+    PENDING.lock().push(Trb {
+        parameter: 0xDEAD_0000,
+        status: 1 << 24,
+        control: ring::control_for(
+            TrbType::TransferEvent,
+            true,
+            ((slot as u32) << 24) | (1 << 16),
+        ),
+    });
+}
+
+/// B-23 H15 seam: how many EP0 events for `slot` are still pending.
+#[allow(dead_code)] // gate seam — feature-gated scenario consumer
+#[cfg(feature = "neo-test")]
+pub fn debug_pending_ep0_events(slot: u8) -> usize {
+    PENDING.lock().iter().filter(|t| ep0_event(slot)(t)).count()
+}
+
 /// The I-14(b) simulated-storm seam: one bounded ISR-equivalent pass, callable
 /// in a tight loop by the storm scenario. Returns the burst size (≤ cap).
 #[allow(dead_code)] // I-14(b) storm-gate seam — feature-consumed
@@ -2338,6 +2362,15 @@ impl ClaimedDevice {
             read_dma_u32(&self.out_ctx, 12),
         );
         (address, (hub != 0).then_some((hub, port)))
+    }
+
+    /// Endpoint `dci`'s EP State (xHCI §6.2.3) from the Output Device
+    /// Context, for the scenarios (B-23 QEMU A's controls: the pipe halted).
+    #[allow(dead_code)] // gate seam — feature-gated scenario consumer
+    #[cfg(feature = "neo-test")]
+    pub fn debug_ep_state(&self, dci: u8) -> u8 {
+        let off = (dci as usize) * ctx_stride(self.csz64);
+        (read_dma_u32(&self.out_ctx, off) & 0x7) as u8
     }
 
     /// CB-2: read endpoint `dci`'s current EP State (xHCI §6.2.3) from the

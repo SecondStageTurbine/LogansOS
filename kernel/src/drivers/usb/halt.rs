@@ -41,6 +41,9 @@ pub static GIVE_UPS: AtomicU64 = AtomicU64::new(0);
 pub static GONE: AtomicU64 = AtomicU64::new(0);
 pub static UNCLASSIFIED: AtomicU64 = AtomicU64::new(0);
 pub static TX_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Device clears answered with a STALL and accepted after the EP0 repair
+/// (Linux usbnet's -EPIPE rule; QEMU's usb-net never implements the request).
+pub static CLEAR_STALLED: AtomicU64 = AtomicU64::new(0);
 
 /// Pipes now Halted (waiting for an attempt): the service thread runs every
 /// tick while this is non-zero.
@@ -52,7 +55,7 @@ static HALTED: AtomicUsize = AtomicUsize::new(0);
 pub static SUPPRESS_RECORD: AtomicBool = AtomicBool::new(false);
 
 /// The counters, in the order the summary prints them.
-pub fn counters() -> [u64; 7] {
+pub fn counters() -> [u64; 8] {
     [
         HALTS.load(Ordering::Relaxed),
         ATTEMPTS.load(Ordering::Relaxed),
@@ -61,6 +64,7 @@ pub fn counters() -> [u64; 7] {
         GONE.load(Ordering::Relaxed),
         UNCLASSIFIED.load(Ordering::Relaxed),
         TX_DROPPED.load(Ordering::Relaxed),
+        CLEAR_STALLED.load(Ordering::Relaxed),
     ]
 }
 
@@ -74,16 +78,18 @@ pub fn log_summary() {
         gone,
         unclassified,
         tx_dropped,
+        clear_stalled,
     ] = counters();
     crate::serial_println!(
-        "usb-summary: halt halts={} attempts={} recovered={} gave_up={} gone={} unclassified={} tx_dropped={}",
+        "usb-summary: halt halts={} attempts={} recovered={} gave_up={} gone={} unclassified={} tx_dropped={} clear_stalled={}",
         halts,
         attempts,
         recoveries,
         give_ups,
         gone,
         unclassified,
-        tx_dropped
+        tx_dropped,
+        clear_stalled
     );
 }
 

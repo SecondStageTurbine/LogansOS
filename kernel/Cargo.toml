@@ -2511,6 +2511,14 @@ neo-test-usb-storage-unplug = ["neo-test", "usb-storage", "usb-hotplug", "tick-s
 neo-test-usb-storm = ["neo-test", "usb-host", "accel-sim"]
 neo-test-usb-baremetal-probe = ["neo-test", "usb-host"]
 neo-test-usb-ethernet = ["neo-test", "usb-host"]
+# B-23 QEMU A (docs/THINK-2026-12-13-usb-halt-recovery.md §4): a real STALL on
+# the CDC-ECM notification pipe (usb-net stalls an IN shorter than 8 bytes),
+# recovered by usb-service; injected twice (ring partly full, ring wrapped),
+# the second time beside a hot-added keyboard. Controls: the same injection
+# with recovery off, and with recovery on but the record step suppressed.
+neo-test-usb-halt-ecm = ["neo-test", "usb-host", "usb-halt-recovery", "usb-hid", "usb-hotplug", "tick-sleep"]
+neo-test-usb-halt-ecm-off = ["neo-test", "usb-host"]
+neo-test-usb-halt-ecm-norecord = ["neo-test", "usb-host", "usb-halt-recovery"]
 neo-test-usb-ethernet-baremetal = ["neo-test", "usb-host"]
 # Phase 7.5 BUILD-W1: the MT7601U scan bring-up on bare metal (Stage B — the
 # conclusive gate). Enumerate 148f:7601 → firmware load → eFUSE → MAC/PHY →
