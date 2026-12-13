@@ -1378,6 +1378,13 @@ const SCENARIO: &str = "accel_intel_blur_silicon";
 const SCENARIO: &str = "accel_intel_blur_silicon_narrowed";
 #[cfg(feature = "neo-test-kernel-rng-selftest")]
 const SCENARIO: &str = "kernel_rng_selftest";
+#[cfg(all(
+    feature = "neo-test-irq-window",
+    not(feature = "neo-test-irq-window-count-off-control")
+))]
+const SCENARIO: &str = "irq_window_primitive";
+#[cfg(feature = "neo-test-irq-window-count-off-control")]
+const SCENARIO: &str = "irq_window_count_off_control";
 #[cfg(feature = "neo-test-dma-isolation-none")]
 const SCENARIO: &str = "dma_isolation_none";
 #[cfg(feature = "neo-test-dma-isolation-dmar")]
@@ -2049,6 +2056,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-accel-intel-blur-silicon-narrowed",
     feature = "neo-test-ai-latency-oracle",
     feature = "neo-test-kernel-rng-selftest",
+    feature = "neo-test-irq-window",
     feature = "neo-test-ot90-s5-exits-qemu",
     feature = "neo-test-ot90-restart-second-boot",
     feature = "neo-test-ot90-restart-fallback-i8042",
@@ -6304,6 +6312,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     {
         run_kernel_rng_selftest();
     }
+
+    #[cfg(feature = "neo-test-irq-window")]
+    run_irq_window_primitive();
 
     #[cfg(any(
         feature = "neo-test-dma-isolation-none",
@@ -46026,6 +46037,226 @@ fn run_ot90_restart(neutral_step1: bool) -> ! {
 #[cfg(feature = "neo-test-ot90-kill-switch-off")]
 fn run_ot90_kill_switch_off() -> ! {
     pass("power_control=off");
+}
+
+#[cfg(feature = "neo-test-irq-window")]
+static IRQWIN_SWITCH_LOCK: crate::sync::SwitchMutex<u32> = crate::sync::SwitchMutex::new(0);
+#[cfg(feature = "neo-test-irq-window")]
+static IRQWIN_HOLDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test-irq-window")]
+static IRQWIN_RELEASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "neo-test-irq-window")]
+static IRQWIN_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `irq_window_primitive`'s second thread, on the same CPU: it holds a lock
+/// across switches, so the main thread can check that the charge is this
+/// thread's, not whichever thread the CPU runs.
+#[cfg(feature = "neo-test-irq-window")]
+extern "C" fn irq_window_holder() -> ! {
+    let guard = IRQWIN_SWITCH_LOCK.lock();
+    IRQWIN_HOLDING.store(
+        crate::sync::held::thread_count().unwrap_or(u32::MAX),
+        Ordering::Release,
+    );
+    while !IRQWIN_RELEASE.load(Ordering::Acquire) {
+        crate::sched::yield_now();
+    }
+    drop(guard);
+    let after = crate::sync::held::thread_count().unwrap_or(u32::MAX);
+    IRQWIN_HOLDING.store(after, Ordering::Release);
+    IRQWIN_DONE.store(true, Ordering::Release);
+    crate::sched::exit();
+}
+
+/// THINK long-IF=0 §7: the interrupt-window primitive's own acceptance,
+/// before any syscall uses it. Every step reports a line; the pass line
+/// sums them up.
+#[cfg(feature = "neo-test-irq-window")]
+fn run_irq_window_primitive() -> ! {
+    use crate::arch::x86_64 as arch;
+    use crate::arch::x86_64::irq_window as win;
+    use crate::arch::x86_64::timer::TICKS;
+    use crate::sync::held;
+    use crate::sync::spin::{Lazy, Once};
+    use crate::sync::ticket_mutex::TicketMutex;
+    use crate::sync::{IrqSafeMutex, SwitchMutex};
+
+    static SW: SwitchMutex<u32> = SwitchMutex::new(0);
+    static TK: TicketMutex<u32> = TicketMutex::new(0);
+    static IS: IrqSafeMutex<u32> = IrqSafeMutex::new(0);
+    static ONCE: Once<u32> = Once::new();
+    static LAZY: Lazy<u32> = Lazy::new(|| held::thread_count().unwrap_or(999));
+    let count = || held::thread_count().unwrap_or_else(|| fail("reason=count_not_per_thread"));
+    let want = |what: &str, got: u32, expected: u32| {
+        if got != expected {
+            serial_println!("irq_window {} count={} expected={}", what, got, expected);
+            fail("reason=count_wrong");
+        }
+    };
+
+    if arch::per_cpu::current_cpu_id() != 0 {
+        fail("reason=not_on_bsp");
+    }
+    #[cfg(not(feature = "neo-test-irq-window-count-off-control"))]
+    {
+        // 1. Every lock kind counts once, a failed try counts nothing, and
+        //    each release balances.
+        want("start", count(), 0);
+        {
+            let _a = SW.lock();
+            want("switch", count(), 1);
+            if SW.try_lock().is_some() {
+                fail("reason=switch_try_lock_succeeded_on_held");
+            }
+            want("switch_try_failed", count(), 1);
+            let _b = TK.lock();
+            want("switch+ticket", count(), 2);
+            if TK.try_lock().is_some() {
+                fail("reason=ticket_try_lock_succeeded_on_held");
+            }
+            want("ticket_try_failed", count(), 2);
+        }
+        want("released", count(), 0);
+        arch::enable_interrupts();
+        {
+            let _g = IS.lock();
+            want("irqsafe", count(), 1);
+            let if_before = arch::interrupts_enabled();
+            if IS.try_lock().is_some() {
+                fail("reason=irqsafe_try_lock_succeeded_on_held");
+            }
+            if arch::interrupts_enabled() != if_before {
+                fail("reason=failed_try_lock_changed_if");
+            }
+            want("irqsafe_try_failed", count(), 1);
+        }
+        if !arch::interrupts_enabled() {
+            fail("reason=irqsafe_guard_did_not_restore_if");
+        }
+        want("irqsafe_released", count(), 0);
+        let in_once = *ONCE.call_once(|| held::thread_count().unwrap_or(999));
+        want("once_initializer", in_once, 1);
+        want("once_done", count(), 0);
+        want("lazy_initializer", *LAZY, 1);
+        want("lazy_done", count(), 0);
+        serial_println!(
+            "irq_window counts switch=1 ticket=1 irqsafe=1 once=1 lazy=1 failed_try=0 if_restored=true balanced=true"
+        );
+
+        // 2. A window at count 0 takes the tick pending while IF was off.
+        arch::disable_interrupts();
+        let ticks0 = TICKS.load(Ordering::Acquire);
+        while !arch::pic::irq0_pending_for_test() {
+            core::hint::spin_loop();
+        }
+        if TICKS.load(Ordering::Acquire) != ticks0 {
+            fail("reason=tick_taken_with_if_off");
+        }
+        let opened = win::irq_window();
+        let ticks1 = TICKS.load(Ordering::Acquire);
+        if !opened || ticks1 == ticks0 {
+            serial_println!(
+                "irq_window take opened={} ticks={}",
+                opened,
+                ticks1 - ticks0
+            );
+            fail("reason=window_did_not_take_pending_tick");
+        }
+        if arch::interrupts_enabled() {
+            fail("reason=window_left_if_on");
+        }
+        serial_println!("irq_window take opened=true tick_taken=true if_after=off");
+    }
+
+    // 3. A window under a lock is skipped: counted, nothing opens, and the
+    //    pending tick stays pending. (The control counts nothing, so it opens.)
+    arch::disable_interrupts();
+    let skipped0 = win::skipped();
+    let guard = SW.lock();
+    while !arch::pic::irq0_pending_for_test() {
+        core::hint::spin_loop();
+    }
+    let ticks0 = TICKS.load(Ordering::Acquire);
+    win::expect_skips_for_test(1);
+    let opened = win::irq_window();
+    let ticks1 = TICKS.load(Ordering::Acquire);
+    drop(guard);
+    #[cfg(feature = "neo-test-irq-window-count-off-control")]
+    {
+        if opened && ticks1 != ticks0 {
+            pass("irq_window_count_off_control=expected window_opened_under_lock tick_taken=true");
+        }
+        fail("reason=control_did_not_open_under_lock");
+    }
+    #[cfg(not(feature = "neo-test-irq-window-count-off-control"))]
+    {
+        if opened || ticks1 != ticks0 || win::skipped() != skipped0 + 1 {
+            serial_println!(
+                "irq_window skip opened={} ticks={} skipped={}",
+                opened,
+                ticks1 - ticks0,
+                win::skipped() - skipped0
+            );
+            fail("reason=window_opened_under_lock");
+        }
+        serial_println!("irq_window skip opened=false tick_pending=true skipped=1");
+
+        // 4. The IF-on stretch: on at count 0; under a lock, skipped, and its
+        //    closure runs once at the caller's IF.
+        let on = win::with_irqs_on(arch::interrupts_enabled);
+        if !on || arch::interrupts_enabled() {
+            fail("reason=with_irqs_on_not_on_or_not_restored");
+        }
+        let guard = SW.lock();
+        win::expect_skips_for_test(1);
+        let mut runs = 0;
+        let on_under_lock = win::with_irqs_on(|| {
+            runs += 1;
+            arch::interrupts_enabled()
+        });
+        drop(guard);
+        if on_under_lock || runs != 1 || win::skipped() != skipped0 + 2 {
+            fail("reason=with_irqs_on_under_lock_not_skipped_once");
+        }
+        serial_println!("irq_window stretch on=true under_lock=skipped runs=1 if_restored=off");
+
+        // 5. Per-thread attribution across switches: a thread on this CPU
+        //    holds a lock across yields; this thread's count stays 0.
+        arch::enable_interrupts();
+        let holder = crate::sched::thread::Thread::new("irq-window-holder", irq_window_holder);
+        if crate::sched::scheduler::place_thread_on_cpu(holder, 0).is_err() {
+            fail("reason=place_holder_failed");
+        }
+        while IRQWIN_HOLDING.load(Ordering::Acquire) == 0 {
+            crate::sched::yield_now();
+        }
+        let holder_count = IRQWIN_HOLDING.load(Ordering::Acquire);
+        for _ in 0..100 {
+            crate::sched::yield_now();
+        }
+        want("main_while_holder_holds", count(), 0);
+        IRQWIN_RELEASE.store(true, Ordering::Release);
+        while !IRQWIN_DONE.load(Ordering::Acquire) {
+            crate::sched::yield_now();
+        }
+        want(
+            "holder_after_release",
+            IRQWIN_HOLDING.load(Ordering::Acquire),
+            0,
+        );
+        want("main_after", count(), 0);
+        if holder_count != 1 {
+            fail_with_hex("reason=holder_count holder", u64::from(holder_count));
+        }
+        serial_println!("irq_window switch holder=1 main=0 holder_after=0");
+        for _ in 0..1_000 {
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        pass(
+            "irq_window_primitive=ok counts=balanced window=tick skip=forced stretch=checked switch=per_thread",
+        );
+    }
 }
 
 #[cfg(feature = "neo-test-kernel-rng-selftest")]
