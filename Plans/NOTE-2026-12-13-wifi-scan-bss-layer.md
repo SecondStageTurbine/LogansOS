@@ -302,11 +302,19 @@ says so):
     survey scan;
   - `maybe_associate` takes its candidates from `scan_logic::candidates` (by channel), with `Security::Open` for an
     open target and `Security::Wpa2Psk` otherwise, `Handshake::DEFAULT`. The open-twin defect goes with it (D2).
-  - The table is boxed (64 entries are several KiB). The insert's age is a per-frame counter, as the replay's
-    step index is, so eviction picks the same victim.
+  - The table is boxed (64 entries are several KiB). **The insert's age is exactly the replay's step index**
+    (relay 936 item 3): the driver numbers every frame handed to `record_frame` since bind, rejected and
+    non-beacon frames included, and the replay numbers every step. A host test pins it with the reviewer's
+    sequence (ages 0 and 3 across a malformed beacon and a short data frame).
+  - **`parse_bss` decides the type before the length** (relay 936 item 2): a short frame of another type, the
+    one-byte `[0x08]` included, is `NotBeacon` and ignored, never counted malformed; an empty frame has no type
+    and is ignored too, as the old path ignores anything under 24 bytes. Only a beacon or probe response under
+    36 bytes is `TooShort`. The replay's frozen old path doesn't change, and no designed sequence's class counts
+    moved.
 - **Off is today's path:** release kernels built from the base (`9be3561b1`) and the branch with `mt7601u`, and with
   `neo-test-mt7601u-scan-baremetal`, have identical `.text`, `.rodata` and `.requests`. `.data` differs in 8 words,
-  every one a panic-location line number in `mt7601u/mod.rs`, shifted by exactly the lines inserted above it.
+  every one a panic-location line number in `mt7601u/mod.rs`, shifted by exactly the lines inserted above it
+  (+10 and +105 after the relay-936 fixes; re-checked at that commit).
 - **On:** the replay above is the behavioural proof. Kernel clippy with the feature on adds no warning in the
   touched files (the feature combination's 33 dead-code warnings elsewhere are on the base too); the default
   kernel clippy is clean.

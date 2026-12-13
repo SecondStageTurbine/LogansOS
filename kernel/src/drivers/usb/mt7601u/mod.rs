@@ -1249,7 +1249,9 @@ pub struct Mt7601uDev {
     /// The scan list (deduplicated BSSIDs).
     bss: Vec<rx_logic::Bss>,
     /// OT-131 step 2: the scan table the list mirrors, and the frames it
-    /// dropped as malformed. Boxed: 64 entries are several KiB.
+    /// dropped as malformed, and the index of the next frame handed to the
+    /// table (every frame, rejected ones included). Boxed: 64 entries are
+    /// several KiB.
     #[cfg(feature = "mt7601u-scan-logic")]
     scan_table: alloc::boxed::Box<crate::net::wifi::scan_logic::BssTable<MAX_BSS>>,
     #[cfg(feature = "mt7601u-scan-logic")]
@@ -2535,6 +2537,11 @@ impl Mt7601uDev {
     #[cfg(feature = "mt7601u-scan-logic")]
     fn record_frame(&mut self, frame: &[u8]) -> bool {
         use crate::net::wifi::scan_logic::{Insert, ParseError, parse_bss};
+        // The insert's age is this frame's index among every frame handed
+        // here since bind, rejected ones included: exactly the replay's step
+        // index (relay 936 item 3).
+        let age = self.scan_seq;
+        self.scan_seq = self.scan_seq.wrapping_add(1);
         let info = match parse_bss(frame, self.cur_channel, None) {
             Ok(info) => info,
             Err(ParseError::NotBeacon) => return false,
@@ -2544,8 +2551,7 @@ impl Mt7601uDev {
             }
         };
         let before = self.bss.len();
-        self.scan_seq = self.scan_seq.wrapping_add(1);
-        if self.scan_table.insert(info, self.scan_seq) == Insert::Full {
+        if self.scan_table.insert(info, age) == Insert::Full {
             return false;
         }
         self.bss.clear();

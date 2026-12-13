@@ -291,3 +291,44 @@ fn the_count_only_result_holds_no_address_or_name() {
         );
     }
 }
+
+/// Relay 936 items 2 and 3, the reviewer's sequence plus a short data frame:
+/// a good A, a malformed beacon, the one-byte data frame `[0x08]`, a good B.
+/// Only the malformed beacon counts as malformed, and the ages are the step
+/// indices with the gaps (A = 0, B = 3): the per-frame index the driver now
+/// uses.
+#[test]
+fn ages_are_step_indices_and_short_non_beacons_are_ignored() {
+    let mut cut = frame(&B::new(9, b"x", None, Sec::Open));
+    cut.extend_from_slice(&[3, 2, 6]);
+    let steps = [
+        Step {
+            frame: frame(&B::new(1, b"home", Some(1), Sec::Wpa2)),
+            tuned: 1,
+        },
+        Step {
+            frame: cut,
+            tuned: 1,
+        },
+        Step {
+            frame: vec![0x08],
+            tuned: 1,
+        },
+        Step {
+            frame: frame(&B::new(2, b"home", Some(6), Sec::Wpa2)),
+            tuned: 6,
+        },
+    ];
+    let run = run_new(&steps, b"home", 0);
+    assert_eq!(run.counters.malformed, 1);
+    let age = |id| {
+        run.ages
+            .iter()
+            .find(|(b, _)| *b == crate::corpus::bssid(id))
+            .unwrap()
+            .1
+    };
+    assert_eq!((age(1), age(2)), (0, 3));
+    let (r, _, _, _) = replay(&steps, b"home", 0);
+    assert!(r.unclassified.is_empty(), "{:?}", r.unclassified);
+}

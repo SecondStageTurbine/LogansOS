@@ -67,9 +67,13 @@ pub const RSN_CAP_MFPC: u16 = 1 << 7;
 /// Why a frame was rejected.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ParseError {
-    /// Shorter than the header plus the fixed fields.
+    /// A beacon or probe response shorter than the header plus the fixed
+    /// fields.
     TooShort,
-    /// Not a beacon or a probe response.
+    /// Not a beacon or a probe response (including an empty frame, which has
+    /// no type at all). Decided from Frame Control alone, before any length
+    /// check, so a short frame of another type is never counted as a
+    /// malformed beacon (relay 936 item 2).
     NotBeacon,
     /// One byte left where an element header needs two.
     HeaderTruncated { at: usize },
@@ -249,14 +253,15 @@ impl BssInfo {
 /// no FCS). `tuned` is the channel the radio was on; `rssi` is what the
 /// radio reported, if anything.
 pub fn parse_bss(frame: &[u8], tuned: u8, rssi: Option<i8>) -> Result<BssInfo, ParseError> {
+    // The type first: only a beacon or probe response can be malformed.
+    let is_probe_resp = match frame.first() {
+        Some(&FC0_BEACON) => false,
+        Some(&FC0_PROBE_RESP) => true,
+        _ => return Err(ParseError::NotBeacon),
+    };
     if frame.len() < FIXED_LEN {
         return Err(ParseError::TooShort);
     }
-    let is_probe_resp = match frame[0] {
-        FC0_BEACON => false,
-        FC0_PROBE_RESP => true,
-        _ => return Err(ParseError::NotBeacon),
-    };
     let mut bssid = [0u8; 6];
     bssid.copy_from_slice(&frame[16..22]);
     let mut info = BssInfo {

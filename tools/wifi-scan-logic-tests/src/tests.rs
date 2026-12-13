@@ -310,10 +310,36 @@ fn too_short_and_not_a_beacon() {
         parse_bss(&BEACON_PREFIX_PRIVACY[..35], 1, None),
         Err(ParseError::TooShort)
     );
-    assert_eq!(parse_bss(&[], 1, None), Err(ParseError::TooShort));
+    assert_eq!(parse_bss(&[0x80], 1, None), Err(ParseError::TooShort));
+    assert_eq!(parse_bss(&[0x50, 0x00], 1, None), Err(ParseError::TooShort));
     let mut f = BEACON_PREFIX_PRIVACY.to_vec();
     f[0] = 0xb0; // authentication
     assert_eq!(parse_bss(&f, 1, None), Err(ParseError::NotBeacon));
+}
+
+/// Relay 936 item 2: the type is decided before the length, so a short frame
+/// of another type is ignored, never counted as a malformed beacon. An empty
+/// frame has no type: ignored too, as the old path ignores it.
+#[test]
+fn a_short_frame_of_another_type_is_not_a_beacon() {
+    assert_eq!(parse_bss(&[], 1, None), Err(ParseError::NotBeacon));
+    assert_eq!(parse_bss(&[0x08], 1, None), Err(ParseError::NotBeacon));
+    assert_eq!(
+        parse_bss(&[0x08, 0x02, 0x00], 1, None),
+        Err(ParseError::NotBeacon)
+    );
+    let mut data = BEACON_PREFIX_PRIVACY[..30].to_vec();
+    data[0] = 0x88; // QoS data, cut short
+    assert_eq!(parse_bss(&data, 1, None), Err(ParseError::NotBeacon));
+    // Every first byte on a one-byte frame: only the two beacon types count.
+    for b in 0..=255u8 {
+        let want = if b == 0x80 || b == 0x50 {
+            ParseError::TooShort
+        } else {
+            ParseError::NotBeacon
+        };
+        assert_eq!(parse_bss(&[b], 1, None), Err(want), "{b:#x}");
+    }
 }
 
 #[test]

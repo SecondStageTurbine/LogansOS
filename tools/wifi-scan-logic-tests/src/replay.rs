@@ -137,6 +137,10 @@ pub(crate) struct NewRun {
     pub out: Out,
     pub counters: Counters,
     pub infos: Vec<BssInfo>,
+    /// Each final entry's age: the index of the step that last updated it.
+    /// The driver uses the same per-frame index (every frame, rejected ones
+    /// included), so eviction picks the same victim (relay 936 item 3).
+    pub ages: Vec<(Addr, u32)>,
     /// Networks an insert was refused for (`Insert::Full`).
     pub turned_away: BTreeSet<Addr>,
     /// Networks removed from the table to make room (evicted or replaced).
@@ -247,6 +251,7 @@ pub(crate) fn run_new(steps: &[Step], ssid: &[u8], stay_ch: u8) -> NewRun {
     let mut out = [([0u8; 6], 0u8); old_path::MAX_BSS];
     let n = candidates(&t, &target, Order::ByChannel, &mut out);
     r.infos = t.iter().map(|e| e.info).collect();
+    r.ages = t.iter().map(|e| (e.info.bssid, e.last_pass)).collect();
     r.out = Out {
         recorded: r
             .infos
