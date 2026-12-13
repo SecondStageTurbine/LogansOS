@@ -1,9 +1,11 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: the block write guard — looking like our format is not permission to write (r2)
+# THINK: the block write guard — looking like our format is not permission to write (r3)
 
-**Date:** 2026-12-13. **Seat:** Q. **Status:** design only, **revision 2**. No guard code is changed on this branch.
-**r1** (`ab8c9db84`) was failed by relay 900 (`Plans/RETURN-2026-12-13-write-guard-think-jarvis.md`); section 2
-says what was wrong with it. This revision replaces r1's rules.
+**Date:** 2026-12-13. **Seat:** Q. **Status:** design only, **revision 3**. No guard code is changed on this branch.
+**r1** (`ab8c9db84`) was failed by relay 900 (`Plans/RETURN-2026-12-13-write-guard-think-jarvis.md`) and **r2**
+(`352aca03d`) by relay 923 (`Plans/RETURN-2026-12-13-write-guard-r2-jarvis.md`); section 2 says what was wrong
+with each. r2's shape stands (relay 923 passed the filter's containment, the two-step arming, rules S, P and M,
+and the residue). r3 changes the witness and narrows every claim to what the model demonstrates.
 **Why:** relay 892 (`Plans/RETURN-2026-12-13-write-guard-type2-jarvis.md`) failed the type-2 guard change and found
 that the guard on `main` can be armed by less evidence than it should need.
 **Rule this is under:** the guard keeps the kernel off a disk that is not ours (I-17). No guard change of any kind
@@ -51,6 +53,17 @@ primary. Relay 900's point is that none of that is evidence that a volume of our
 | The residual-format list | Wrong for ISO and btrfs: a format's layout is not its formatter's default wiping | I-F |
 | The survey, from memory | Not a survey; three of its claims were inexact | section 9 |
 
+**And what r2 got wrong** (relay 923):
+
+| r2 | Why it fails | r3 |
+|---|---|---|
+| The mask hid whole "live" blocks | A file's hash covers only its length. A recognised signature just past the end of a one-byte file sat in a hidden block, under no hash | The witness vouches for a block only if **every byte of it is hashed or read as zero** (4.1). A signature past a file's end makes the volume unverified |
+| "What is left must look like an empty disk" read as "holds no one else's data" | The checks establish less than that | The claim is stated as exactly what is checked (4.3, and the box in section 3) |
+| Some tests refused for another reason than the one they named | The host verifier reads all three copy slots before any tree, so stale-tree tests with a missing copy never reached the tree; the copy count had no test of its own | Every test has a control that differs in one rule (section 5). 23 mutation controls, all caught |
+| The witness came from `neofs-mkfs verify` | It is not what a mount does: it accepts a reachable block marked free, and wants all three copies | The model has its own walk, from the format spec, that does what mount does and what 4.1 adds |
+| The list of what the model does not validate | Incomplete | Section 5, completed with the review's items |
+| Three survey details | The ZFS commit's date, libblkid's licence evidence, repart's scope | Section 9 |
+
 ## 3. Two questions, three kinds of evidence
 
 The guard answers **"may this kernel write here?"**. It used to answer it with **"does this look like our
@@ -62,10 +75,18 @@ format?"**. They are different questions.
 | **A live volume** | Our whole metadata tree is here and consistent, now: not two sectors of it | A **read-only mount**, which already does this work. The guard takes its result; it does not redo it |
 | **Provenance** | The owner said this disk, or this partition, is ours | The installer, a provisioning tool, a first-boot confirmation. Never the guard |
 
-Rule of r2: **a NeoFS claim needs all of the first two, and nothing on the disk can supply the third.** A disk
+The rule: **a NeoFS claim needs all of the first two, and nothing on the disk can supply the third.** A disk
 that held our volume and was then given to something that overwrote none of what we check is indistinguishable,
 from the disk alone, from our volume. That residue is stated in section 6 and handled where the owner is: at
 install and at first boot.
+
+> **What a NeoFS claim under r3 establishes, and nothing more.** (a) A sealed superblock of a known version is at
+> the region's start, with the rest of its block zero, and every other sealed copy names the same volume. (b)
+> One of those copies names a tree that verifies from root to leaves: every inode's checksum, every file's and
+> directory's content hash, the free map's hash, and the free map agreeing with what the tree reaches; and every
+> byte in the tree's blocks that is not under one of those hashes is zero. (c) Outside the tree's blocks, none of
+> the offsets the guard probes holds a partition table or a signature it recognises. It does **not** establish
+> that nobody else has data on the disk (section 6).
 
 Three consequences that shape the rules:
 
@@ -73,7 +94,7 @@ Three consequences that shape the rules:
 - **Arming is in two steps.** At registration the guard can only say "candidate" for a NeoFS claim. The volume
   arms when a read-only mount has verified it and hands the guard a witness. Sinks and scratch never have a
   witness and are judged at registration, as now.
-- **r2 only removes.** It is built as a filter over what `main`'s guard allows, so the containment holds for every
+- **The new guard only removes.** It is built as a filter over what `main`'s guard allows, so the containment holds for every
   input by construction, not by a corpus.
 
 ## 4. The rules
@@ -85,20 +106,39 @@ removes claims from `old`; none adds one. (The one addition is type 2, section 4
 
 What a read-only mount hands the guard for a volume it has verified:
 
-- the 512 bytes of the superblock copy it selected;
-- which blocks its verified tree accounts for (a predicate over block numbers).
+- the 512 bytes of the superblock copy it selected (the newest sealed copy whose tree verifies);
+- the set of blocks its tree accounts for, **with this meaning: every byte of every block in the set is under a
+  hash the tree carries, or was read and is zero.**
 
-What "verified" means, from `kernel/src/fs/neofs/mount.rs` today: the root inode's hash; the root parsed as a
-directory with its contents hash-checked; every root entry's inode read and checked, and its contents hash-checked
-unless it is a model file; the free map's hash; and the free map against the set of blocks reachable from the
-root by a walk of the whole inode tree. The live set of that walk is the predicate.
+| Block | Under a hash | Must be zero |
+|---|---|---|
+| An inode's block | Bytes 0 to 255 (the inode's checksum; the root's also by the superblock's hash) | Bytes 256 to 4,095 |
+| A file's or directory's data block | The bytes within the file's length (the content hash) | The rest of the last block |
+| A pointer block | The pointers in use lead to hashed data, so a wrong one fails that hash | The unused slots (the format already says so) |
+| A free-map block | All of it (the free map's hash) | — |
+| A secondary copy's block | Its 512 bytes are the copy (rule V judges it) | Bytes 512 to 4,095 |
+| Block 0 | Its 512 bytes are the primary | Bytes 512 to 4,095, checked by rule V itself |
 
-- **Cost:** none new at mount; the walk and its live set already exist (`collect_live_blocks`). The guard adds
-  about twenty probe reads and one 3,584-byte read per volume.
-- **Not verified by mount today:** the contents of model files and of files below the root's own entries. A block
-  of those that a foreign owner overwrote is still "live". So when a foreign signature is found in a live *data*
-  block, the guard asks the filesystem to hash-check the one file that owns it before treating it as ours (rule
-  4.3). That is one file read, only when a probe hits.
+Then the free map is checked against the tree: no reachable block is marked free, and nothing past the
+high-water mark is.
+
+**"What is not hashed is zero" is a new rule about the format.** The kernel's data writer pads every block with
+zeros (`write_content_blocks_cached`), and mkfs builds in zeroed buffers, so volumes we wrote should already
+obey it; the build must show that for every writer (inode blocks, pointer blocks, copy blocks, partial writes)
+before the rule is relied on. A volume that breaks it is not damaged; it is read-only under the guard until
+rewritten. Decision 7.
+
+**What mount does today, and what this adds.** Today (`kernel/src/fs/neofs/mount.rs`): the root's hash, the root
+directory's contents, each root entry's inode and (unless it is a model file) its contents, the free map's hash,
+and the free map against a walk of the whole inode tree. Added: every file's contents, and the zero rule.
+
+- **Cost of hashing every file:** a read of every used block before the volume is writable: for a volume holding
+  a multi-gigabyte model, that much I/O at each boot.
+- **The cheaper form, same guarantee:** a file whose contents have not been hashed is simply **not in the
+  witnessed set**. Its blocks are then visible to rule X like any unaccounted block. If a probe finds a signature
+  in one, the filesystem hashes that one file (and checks its slack) and the block joins the set; if the
+  signature is past the file's end, or the hash fails, the claim is removed. The model implements the first form
+  (it hashes everything); the build chooses, and section 5 lists the second form's tests as owed.
 
 ### 4.2 Rule V: a whole-disk NeoFS claim
 
@@ -111,8 +151,8 @@ Kept only if all hold:
    is sealed under our magic must name the same block count and versions this kernel knows; if one does not, it
    is a conflict and **nothing arms**, neither the smaller nor the larger. A slot that is not sealed is not
    counted. At least two copies are counted (one, on a device with one slot).
-4. **A witness**, whose superblock is byte for byte one of the counted copies, and whose live blocks lie inside
-   the volume.
+4. **A witness** (4.1), whose superblock is byte for byte one of the counted copies, and whose blocks lie
+   inside the volume.
 5. **Nothing foreign is left** (rule 4.3).
 
 The extent is the primary's, which rule 3 makes every copy's.
@@ -120,22 +160,25 @@ The extent is the primary's, which rule 3 makes every copy's.
 *A grow in flight:* a cut between a grow's copy writes leaves copies of two sizes, so rule 3 refuses. Grow runs
 under the installer's claim (`neofs_grow_write`), and that is where it is finished.
 
-### 4.3 Rule X: what is left must look like an empty disk
+### 4.3 Rule X: nothing the probes recognise outside the witnessed blocks
 
-Take the region (the disk, or the partition). Read its first sector as zero and every block the witness accounts
-for as zero. Run the table and signature checks on what remains: `read_table`, with every probe it has, plus the
-two md places of rule 4.6. The answer must be "no table, nothing recognised". Otherwise the claim is removed.
+Take the region (the disk, or the partition). Read its first sector as zero and every block in the witness's set
+as zero. Run the table and signature checks on what remains: `read_table`, with every probe it has, plus the two
+md places of rule 4.6. The answer must be "no table, nothing recognised". Otherwise the claim is removed.
 
 - A valid GPT (either copy) → removed. Input B.
-- A GPT header that does not validate, in a block the volume has free → removed. In a live block it has been
-  blanked: it is file content, checked as in 4.1.
-- md 1.2 at 4096, ISO 9660 at 32,769, btrfs at 0x10040, ZFS at 0x20000, md at the end: in a free block →
-  removed (T-F, I-F). In a live block → ours.
+- A GPT header that does not validate, in a block outside the set → removed.
+- md 1.2 at 4096, ISO 9660 at 32,769, btrfs at 0x10040, ZFS at 0x20000, md at the end: outside the set →
+  removed (T-F, I-F).
+- **Inside the set, a match is a stored file's own bytes**, and only that: the set holds a block only when all of
+  its bytes are hashed or zero (4.1), so a signature there lies within some file's hashed length. A signature
+  past a file's end is not zero, so the walk never puts that block in the set and never produces a witness.
 - The sector-0 mimic (a checksum ending `55 aa`) is not read as an MBR, because sector 0 is blanked only when
-  rule 4.2 has found a valid primary there.
+  rule V has found a valid primary there.
 
-This is what r1 lacked: the probes run **always**, and a stored file can no longer lock its own volume, because
-the witness says which blocks are ours. It needs no format change and no reserved blocks.
+What this gives: the probes run **always**, and a stored ISO or disk image cannot stop its own volume from being
+written, without a format change or reserved blocks. What it does not give is in the box in section 3 and in
+section 6.
 
 ### 4.4 Rule S: a sink or a scratch marker stands alone
 
@@ -187,6 +230,12 @@ A kernel that does not know type 2 counts no copy on such a disk. The feature-of
    4 and rule X, and arms the extent.
 4. A failed mount, or no request, leaves the device unarmed. Nothing is retried in the background.
 
+**The witness is a hand-off in memory, never something read from the disk.** A disk cannot make the filesystem
+call the guard by containing bytes. The witness is bound to one device, one region (the disk or one partition),
+one mount attempt and the state of the region as it was verified; it is void after any write to the region that
+did not go through that arming (the installer's claim), after a media change, and when the device is
+re-registered. The model's witness is a plain value built by a function and does not model that boundary.
+
 What moves in the kernel: the read-write decision for a persistence partition (`fs/mod.rs`, which reads the
 arming report) comes after the read-only verification; `GuardedDevice`'s arming gains a candidate state. How
 that sits with the installer's claim and the write path's read of the arming is the build's pitfall-bank item
@@ -194,42 +243,71 @@ that sits with the installer's claim and the write path's read of the arming is 
 
 ## 5. The counterexamples, run
 
-Because "no guard code" must hold and an argument is not a result, the r2 rules are written as an **executable
-model in the test crate** (`tools/block-guard-logic-tests/src/r2_model.rs`): a filter over `main`'s
-`judge_with_partitions`, with the witness supplied by the host verifier (`neofs-mkfs verify`) run on the volume's
-bytes. Volumes are real `neofs-mkfs` images. Every test also asserts that each claim the model keeps is one of
-`main`'s. Thirteen tests, all passing:
+Because "no guard code" must hold and an argument is not a result, the rules are an **executable model in the
+test crate** (`tools/block-guard-logic-tests/src/guard_model.rs`):
 
-| Case | Disk | `main` | r2 model | Test |
-|---|---|---|---|---|
-| A live volume | 128 MiB mkfs image | Arms `[0, 128 MiB)` | The same claim | `r2_a_live_volume_arms_exactly_as_main_does` |
-| **T-F** | 256 MiB; copies at 0 and 1 MiB and the old root inode kept; directory, children, free map replaced; md 1.2 magic at 4096 | Lets `[4096, 8192)` be written | Nothing | `r2_tf_md_member_over_old_witnesses` |
-| T-F with a retained scratch marker | The same, sealed scratch sector at the end | The whole disk | Nothing | same |
-| **N-F** | 128 MiB; copies and root kept, tree replaced | Arms the volume | Nothing | `r2_nf_stale_copies_and_root_without_a_tree` |
-| N-F, forged | Two copies naming a zero block as root, with the hash of 256 zero bytes | Arms | Nothing | same |
-| **I-F** | Old primary, copy and root inode under an ISO descriptor at 32,769; and under a btrfs magic at 0x10040 | Lets the descriptor's block be written | Nothing | `r2_if_iso_and_btrfs_over_old_witnesses` |
-| **D-F** | Damaged primary; sealed secondaries of 32,768 and 49,152 blocks | Nothing | Nothing (cannot add) | `r2_df_a_damaged_primary_never_arms` |
-| r1's repair case | Damaged primary over a fully live volume | **Arms** from the secondaries | Nothing | same |
-| Copies that disagree | Valid primary, a sealed 64 MiB copy naming a larger volume | Arms the primary's extent | Nothing | `r2_copies_that_disagree_arm_nothing` |
-| **P-F** | Oracle GPT, live volume in the typed partition, MBR entry type 07 at LBA 1,050,624 for 8,192 sectors | Writes under the entry | Nothing; without the entry, the whole span | `r2_pf_a_hybrid_mbr_entry_over_the_typed_partition` |
-| D, the damaged partition, a stale partition | Typed partition with one superblock; damaged primary; stale copies and root | Arms; nothing; arms | Nothing ×3 | `r2_a_typed_partition_needs_a_live_volume` |
-| A, B, C, C′ | The first review's inputs | Arm | Nothing | `r2_the_first_reviews_inputs` |
-| Block 0's remainder | Live volume with `53 ef` at 1080; `LABELONE` at 512; one byte at 4095 (the verifier still passes) | Arms | Nothing | `r2_block_zero_remainder_must_be_zero` |
-| A signature in a free block, and in a live one | Live volume with md, ISO, btrfs or ZFS magic at its probe offset | Arms | Nothing when the block is free; arms when the witness accounts for it | `r2_a_foreign_signature_counts_only_outside_our_live_blocks` |
-| Sink, md at the end | The sink disk; with an md magic at each of three places; the same bytes 4,096 lower; a volume and a sink together; an md magic at the end of a volume's disk | Arms each | Sink alone arms; md → nothing; lower → arms; the volume alone; nothing | `r2_sink_and_md_at_the_end` |
-| **The residue** | Live volume, foreign bytes of no known format in a free block | Arms | **Arms** | `r2_residue_unknown_foreign_bytes_in_our_free_blocks_still_arm` |
+- `model`: a filter over `main`'s `judge_with_partitions` (rules V, X, S, P, M);
+- `walk`: the witness. A NeoFS reader written for the model from `docs/specs/neofs-format.md` alone. It takes
+  the newest sealed copy whose tree verifies, as mount does; checks the free map against the reachable set, as
+  mount does; hashes every file; and applies the zero rule of 4.1. It is checked against the host verifier
+  (`neofs-mkfs verify`) on a fresh volume, where both accept and the walk accounts for exactly the blocks mkfs
+  wrote;
+- volumes are real `neofs-mkfs` images; files that are moved or resized are re-sealed as the format says.
 
-**Mutation controls on the model.** Nine one-line changes to the model's rules, each run against these tests:
-the witness not required; the hybrid MBR not checked; a sink allowed beside a primary; scratch allowed beside our
-magic; the md places ignored; what is left not examined; block 0's remainder not checked; live blocks not
-blanked; a disagreeing copy skipped instead of refused. Eight failed a test at once. The ninth (the disagreeing
-copy) did not: the host verifier rejected that disk before the copies' rule was reached, so the test passed for
-the wrong reason. The test now gives the witness by hand, with a control, and that mutant fails it. With the
-witness not required, T-F and I-F were still refused by the probes alone: the two layers are independent.
+Eighteen tests, all passing. Each test of the model's rules asserts `main`'s result on the refused disk as well
+as the model's, and checks that every claim the model keeps is one of `main`'s. Each rule has a control that
+differs from its refused case in that rule alone; the two rows without one say why. The walk's own tests assert
+the walk.
 
-**What the model is not.** It is not the build: the witness in the kernel comes from mount, not from the host
-verifier; "the witness accounts for this block" is stood in for by adding the block to the live set; 4 KiB-sector
-disks, read errors, truncated slots and both feature states are tests the build owes (section 10).
+| Rule or case | Refused disk | Control (arms) | Test |
+|---|---|---|---|
+| The walk agrees with mkfs | — | A fresh volume: verified, exactly mkfs's blocks | `model_the_walk_reads_a_real_mkfs_volume` |
+| The walk's refusals (each a volume that otherwise verifies) | The reachable root marked free with the map's hash updated in all copies (relay 923, item 8); a free bit past the high-water mark; a changed content byte; a non-zero byte in an inode block's padding and in a secondary copy's block; an inode field changed without re-sealing; a re-sealed root the superblock's hash does not name; a free-map bit changed without the hash | The last case with the hash updated; the newest copy's tree gone and an older copy's whole: the older is taken | `model_the_walk_refuses_what_a_mount_must` |
+| A live volume | The same disk with no witness (a candidate only) | The volume: the same claim as `main` | `model_a_live_volume_arms_exactly_as_main_does` |
+| The sector-0 mimic | — | A live volume whose primary ends `55 aa` (found by search): read as a table it is opaque; the model arms it | `model_a_live_volume_whose_primary_ends_55aa_arms` |
+| V: block 0's remainder | `53 ef` at 1080; `LABELONE` at 512; one byte at 4095. The walk verifies each | The untouched volume | `model_block_zero_remainder_must_be_zero` |
+| V: two copies (relay 923, item 1) | A whole verified tree with both secondaries unsealed | The same with only the 64 MiB copy unsealed | `model_one_counted_copy_is_refused_and_two_arm` |
+| V: copies agree | A sealed 64 MiB copy naming a larger volume; the walk's witness is the primary's | The same disk without it | `model_copies_that_disagree_arm_nothing` |
+| V: the witness is for a counted copy | A witness with another superblock; a witness naming a block past the volume | The walk's own witness | `model_a_witness_for_another_superblock_is_refused` |
+| V: a valid primary (D-F, r1's repair case) | Unequal secondaries behind a damaged primary (`main` refuses too); a fully live volume behind a damaged primary, with the walk's witness from a secondary (`main` arms) | The same with the primary intact | `model_a_damaged_primary_never_arms` |
+| The witness: **N-F** | All three sealed copies and the root kept, the tree replaced; three copies naming a zero block with the hash of 256 zeros | The untouched volume | `model_nf_stale_copies_and_root_without_a_tree` |
+| **T-F, I-F** | The same leftovers under an md 1.2, ISO or btrfs signature; and T-F with a retained scratch marker. Refused with no witness, and refused again when handed the old volume's witness | — (the layers are shown separately) | `model_tf_and_if_foreign_formats_over_old_witnesses` |
+| X: a signature outside the set | md, ISO, btrfs or ZFS magic at its probe offset on a volume that verifies | The same bytes forty blocks on | `model_a_signature_in_an_unaccounted_block_is_refused` |
+| X: the exemption (relay 923, items 3 and 4) | `hello.txt` moved onto the probed block and ending just before the signature: the walk refuses (the bytes past its end are not zero) | The same file long enough to contain the signature: verified, armed | `model_a_signature_is_excused_only_inside_a_files_hashed_bytes` |
+| **P-F** | The oracle GPT, live volume in the typed partition, MBR entry type 07 at LBA 1,050,624 for 8,192 sectors | The same without the entry: the whole span | `model_pf_a_hybrid_mbr_entry_over_the_typed_partition` |
+| P: V and X inside a partition | One superblock (D); a whole tree with both secondaries unsealed; a damaged primary; stale leftovers; a byte in the partition's block-0 remainder | The live volume in the partition | `model_a_typed_partition_needs_a_live_volume` |
+| S and M | The sink disk with md at each of three places; a sink beside a volume; md at the end of a volume's disk; scratch beside a remnant of our magic | The sink disk; the md bytes 4,096 lower; the volume; scratch alone | `model_sink_scratch_and_md_at_the_end` |
+| A, B, C, C′ | B with the walk's witness; C; C′'s whole-device claim; A | The volume on a disk with no table; the volume beside C′'s marker | `model_the_first_reviews_inputs` |
+| **The residue** | — | A live volume with unknown foreign bytes in an unaccounted block: **arms** | `model_residue_unknown_foreign_bytes_in_unaccounted_blocks_still_arm` |
+
+The slack test also shows why the zero rule is in the walk and not in the mask: handed a witness that names the
+slack block anyway, the model arms. The model is only as good as its witness.
+
+**Mutation controls.** 23 one-line changes: 12 to the model's rules and 11 to the walk. On the first run 18
+failed a test and 5 did not (the witness need not be a counted copy; the witness's blocks may lie outside the
+volume; the inode checksum, the root hash and the free map's hash not checked in the walk). Each of the five got
+a test, and all 23 now fail one.
+
+**What the model does not validate.** It is a model of the decision, not of the kernel:
+
+- **No type 2.** It calls `main`'s validator, which knows type 1 only; 4.7's addition and both `trust-store`
+  states are not modelled. Nor is the choice between `judge` and `judge_with_partitions` by `neofs-partition`.
+- **No state.** `model` is one function call. The candidate state, the hand-off, the witness's binding to a
+  device, region, mount and snapshot, its invalidation, stale or cross-device witnesses, and every lock and
+  interleaving are not modelled.
+- **The walk is not the kernel's mount.** It reads direct and single-indirect files only; it refuses kernel-private
+  inodes (kind 4); it hashes everything, which mount does not do today; nothing shows the two agree beyond the
+  cases tested. The lazy form of 4.1 (hash a file when a probe hits it) is not modelled.
+- **Signatures and spans:** a signature that straddles a file's end, or sits in a pointer block's unused slots,
+  is covered by the zero rule in principle and by no test of its own; changed contents of a nested or model file
+  are covered only by the content-hash test on one root file.
+- **Geometry and errors:** 512-byte sectors only; no read errors at any read; no truncated or single-slot
+  regions; no volume smaller than its region except the 128 MiB volume on larger disks; exact partition and
+  volume ends only where a test names them; backup-only, protective-only and hybrid tables under the blanked
+  view only as in B and P-F.
+- **Arithmetic:** untrusted sizes, offsets and block numbers are not checked for overflow in the model.
+- **A real stored image:** the exemption is tested with one small file placed on a probed block, not with a
+  mounted volume that stored a whole ISO and was garbage-collected.
 
 ## 6. What no check on the disk can close
 
@@ -237,7 +315,8 @@ Stated plainly, so it is decided and not discovered:
 
 1. **An intact old volume, and a new owner who wrote only where we check nothing.** Our whole metadata tree
    verifies; the new owner's bytes are in blocks our volume has free and are in no format the probes know; or they
-   replaced the contents of one of our files that mount does not hash. From the disk alone this is our volume.
+   replaced the contents of a file whose hash has not been checked (none, if every file is hashed as in 4.1's
+   first form). From the disk alone this is our volume.
    The model's residue test shows it arming.
 2. **A disk someone built to pass.** Whoever can write the disk can write a volume of ours on it. That is not a
    leftover; it is their disk and their choice.
@@ -249,19 +328,27 @@ Where it is handled:
 - **The installer** already writes only under its own claim, on a target the owner chose, and makes the table.
   It is the one place a disk becomes ours.
 - **A first-boot confirmation** for a volume this installation has not seen before (decision 5 below).
-- **Narrowing what is looked at** (a follow-up, not this change): the boot configuration the installer writes
+- **Narrowing what is looked at** (a follow-up, not this change; it narrows exposure and proves nothing: a
+  copied GUID is not an owner): the boot configuration the installer writes
   names the partition by its GPT unique GUID, and the kernel considers only that one, instead of every disk
   attached. A stale volume on another disk is then never a candidate.
 
+What on-disk checks could still narrow, and at what price (relay 923, item 7): more signatures in the probe
+list; requiring unaccounted space to be zero after an explicit, authorised preparation (which would also refuse
+the ordinary remains of deleted files and costs a read of the whole volume). An unkeyed marker, more copies or
+more hashes cannot supply freshness or the owner's intent. Only state or a confirmation outside the candidate
+disk can.
+
 ## 7. The proof that this only tightens
 
-- **By construction:** every r2 claim is one of `old`'s claims, unchanged in extent, or it is absent. The build
+- **By construction:** every claim the filter keeps is one of `old`'s claims, unchanged in extent, or it is absent. The build
   keeps `main`'s guard file at a pinned commit (`b35811ed2`, the guard blob relay 900 read) as `old`, for both
   `judge` and `judge_with_partitions`. The older frozen file (`e0a59501`) keeps its own name and role.
 - **Checked on the semantics:** `allows(start, end)` over range starts, ends and one-sector boundaries of every
   claim, on every test disk, in both directions: new ⇒ old always; old ⇒ new on every provisioned layout
   (section 8), where the two must be **equal**.
-- **One named addition:** a type-2 NeoFS claim with `trust-store`. Nothing else, and never a sink or scratch.
+- **One named addition, proposed and not in the model:** a type-2 NeoFS claim with `trust-store`. Nothing else,
+  and never a sink or scratch. It needs its own expected results in the build.
 - **Not a safety proof:** agreement with `old` says nothing about `old` being right. The independent expected
   results are section 5's.
 
@@ -284,7 +371,10 @@ From a sweep of `tools/xtask`, the kernel's writers and the runbooks.
 - **When a volume becomes writable:** after its read-only mount, not at registration. Any scenario that writes a
   NeoFS device without mounting it would change; the sweep found none (the installer writes under its claim).
 - A grow cut between copy writes: read-only until the installer path finishes it.
-- Host tests: the seven `today_` tests flip to their r2 results (the mimic and C keep a positive form with a live
+- **A volume with a non-zero byte where the zero rule wants zero** (4.1): read-only. None should exist if every
+  writer pads with zeros; the build proves that or finds the writer.
+- **Boot cost:** with every file hashed before arming, a volume's used blocks are all read first.
+- Host tests: the seven `today_` tests flip to their new results (the mimic and C keep a positive form with a live
   volume); `neofs_claims_its_volume` and `r1_p5_neofs_primary_alone_sets_the_extent` need a live volume; the
   differential corpus's lone-superblock disks become named one-way differences; xtask's build-time checks.
 - `usb_persist_corrupt`: refused before and after.
@@ -302,22 +392,22 @@ code or data is taken.** GPL, LGPL and CDDL sources are read for principle and l
 
 | Project | Commit, commit date | Licence | Files read | What it does | Limit of the comparison |
 |---|---|---|---|---|---|
-| util-linux `libblkid`, `wipefs` | `4eceaacc1c1d`, 2026-12-08 | LGPL-2.1-or-later for libblkid (`README.licensing`); the utilities' own headers were not checked, and nothing of theirs is used | `libblkid/src/superblocks/superblocks.c` (`superblocks_safeprobe`), `probe.c`, `superblocks/{zfs,linux_raid,btrfs,ext,xfs,lvm,iso9660,hfs,f2fs,swap,apfs}.c`, `disk-utils/mkswap.c`, `misc-utils/wipefs.c` | Safeprobe counts every signature found. It **stops at the first RAID or crypto signature and returns it**; otherwise more than one signature with at least one not marked tolerant is "ambivalent" and no answer. A tiny device returns its first result. wipefs lists every signature and erases only what it is told to | It identifies; it does not authorise. r1's "two signatures means nobody's" overstated it: RAID wins, and tolerant formats may coexist. Rule X is stricter: any recognised signature in space we do not account for removes the claim |
-| systemd `systemd-repart` | `ca10c5696ac1`, 2026-12-13 | LGPL-2.1-or-later | `man/systemd-repart.xml` (`--empty=`), `man/repart.d.xml` | By default refuses a disk with no table. On an existing table it matches its definitions to existing partitions by type UUID in order, creates the rest in free space, and never shrinks, moves or deletes. Erasing is an explicit mode | r1 said "writes only its own table"; it also extends someone else's. Ownership of a partition comes from its type UUID, as in rule P; it does not look inside |
+| util-linux `libblkid`, `wipefs` | `4eceaacc1c1d`, 2026-12-08 | LGPL-2.1-or-later for libblkid (`libblkid/COPYING` and its header, per relay 923; `README.licensing` only lists the project's licences). `wipefs.c` is GPL-2.0-or-later (relay 923's reading). Nothing of either is used | `libblkid/src/superblocks/superblocks.c` (`superblocks_safeprobe`), `probe.c`, `superblocks/{zfs,linux_raid,btrfs,ext,xfs,lvm,iso9660,hfs,f2fs,swap,apfs}.c`, `disk-utils/mkswap.c`, `misc-utils/wipefs.c` | Safeprobe counts every signature found. It **stops at the first RAID or crypto signature and returns it**; otherwise more than one signature with at least one not marked tolerant is "ambivalent" and no answer. A tiny device returns its first result. wipefs lists every signature and erases only what it is told to | It identifies; it does not authorise. r1's "two signatures means nobody's" overstated it: RAID wins, and tolerant formats may coexist. Rule X is stricter: any recognised signature in space we do not account for removes the claim |
+| systemd `systemd-repart` | `ca10c5696ac1`, 2026-12-13 | LGPL-2.1-or-later | `man/systemd-repart.xml` (`--empty=`), `man/repart.d.xml` | By default refuses a disk with no table. On an existing table it matches its definitions to existing partitions by type UUID in order, creates the rest in free space, and in ordinary operation never shrinks, moves or deletes. Erasing is explicit: `--empty=force`, or a factory reset, which deletes and recreates the partitions its definitions mark | r1 said "writes only its own table"; it also extends someone else's. Ownership of a partition comes from its type UUID, as in rule P; it does not look inside |
 | FreeBSD GEOM | `fc71b89d21ee`, 2026-12-13 | BSD-2-Clause | `sys/geom/part/g_part_gpt.c` | Takes a GPT only when LBA 0 is an MBR or protective MBR | We take a valid GPT header whatever LBA 0 holds: stricter |
-| OpenZFS | `47e36ce1d587`, 2026-12-11 | CDDL-1.0 | `include/sys/vdev_impl.h`, `include/sys/uberblock_impl.h`, `module/zfs/vdev_label.c` | Label: 8 KiB pad, 8 KiB boot block, 112 KiB config, 128 KiB uberblock ring; two labels in front, two at the end. Import picks the **best uberblock**: highest transaction group, then latest timestamp, then reads the config from the same device | Not a quorum, as r1 said. What selects is freshness (the transaction group), which is what our copies cannot give as proof of ownership: the reason r2 leans on a live tree, not on copies agreeing |
+| OpenZFS | `47e36ce1d587`, 2026-12-12 (UTC; my clone printed it in a -05:00 zone as the 11th) | CDDL-1.0 | `include/sys/vdev_impl.h`, `include/sys/uberblock_impl.h`, `module/zfs/vdev_label.c` | Label: 8 KiB pad, 8 KiB boot block, 112 KiB config, 128 KiB uberblock ring; two labels in front, two at the end. Import picks the **best uberblock**: highest transaction group, then latest timestamp, then an MMP sequence tie-break, then reads the config from the same device | Not a quorum, as r1 said. What selects is freshness (the transaction group), which is what our copies cannot give as proof of ownership: the reason r2 leans on a live tree, not on copies agreeing |
 | mdadm | `d3c623aea8a6`, 2026-12-10 | GPL-2.0-or-later | `super1.c` | 1.1 at 0, 1.2 at 4 KiB, 1.0 near the end | Offsets only |
 | btrfs-progs | `9525e3973cd1`, 2026-12-13 | GPL-2.0 | `common/device-utils.c`, `kernel-shared/ctree.h` | Superblock at 64 KiB, a mirror at 64 MiB. `mkfs.btrfs` zeroes the first 2 MiB, each mirror's place and the last 2 MiB | That is the formatter's habit, not the format: relay 900's I-F lays btrfs without it |
 | e2fsprogs | `76b5934a82da`, 2026-11-26 | GPL-2.0 (mke2fs) | `misc/mke2fs.c` | Wipes sectors 2 to 7; sectors 0 and 1 only under a build option that is off by default | Likewise a habit |
 | UEFI 2.10 §5, ECMA-119 | — | — | Not fetched by me | Relay 900 cites them for the GPT rules and the ISO system area | Taken from the review, not checked by me |
 
 **A format's layout and its formatter's defaults are different things.** r1's table of "what each format writes
-at the start" mixed them. r2 does not depend on either: a foreign signature anywhere the probes look, outside our
+at the start" mixed them. The rules do not depend on either: a foreign signature anywhere the probes look, outside our
 accounted blocks, removes the claim; and what the probes cannot see is section 6.
 
 ## 10. Standing rules, and what the build owes
 
-- **Kill-switch (I-2):** the previous layer is `main`'s guard, which r2 calls unchanged. The regression is
+- **Kill-switch (I-2):** the previous layer is `main`'s guard, which the filter calls unchanged. The regression is
   section 7: equal on every provisioned layout, contained everywhere. There is no run-time switch that loosens a
   guard; the feature-off kernel is measured against `main`.
 - **Concurrency:** arming gains a state (candidate) and a second transition. The build consults
@@ -327,9 +417,10 @@ accounted blocks, removes the claim; and what the probes cannot see is section 6
   interface is not a byte layout.
 - **Nothing weakened:** every existing refusal stays (containment). Two tests that assert arming on a lone
   primary change to need a real volume; one scenario may change from writing to asserting a refusal (section 8).
-- **Tests the build owes beyond the model:** 512- and 4,096-byte sectors for every case; read errors at each
+- **Tests the build owes beyond the model:** everything under "What the model does not validate" in section 5,
+  and: 512- and 4,096-byte sectors for every case; read errors at each
   read; truncated slots; mixed and unknown type versions in both feature states; a volume after GC with a stored
-  ISO chunk on block 8, armed through a real witness; the file hash-check on a probe hit in a live data block;
+  ISO chunk on block 8, armed through a real witness; the lazy form of 4.1 (hashing one file when a probe hits it), if it is chosen;
   the candidate state under the installer's claim; the persistence read-write decision; every scenario of
   section 8.
 
@@ -340,8 +431,8 @@ Each has a recommendation. 1 and 2 answer relay 900's item 9.
 1. **No repair path in the guard** (replaces r1's decision 3). A damaged primary is read-only. Repair is an
    explicit tool the owner runs against a named device, under the installer's kind of claim, after read-only
    validation and the same conflict checks. *Recommended.* Cost: `corrupt-primary` volumes stop self-healing.
-2. **Probes always, judged against the witness** (replaces r1's decision 1). No format change, no reserved
-   blocks. *Recommended.* Cost: the file hash-check on a hit; arming waits for the read-only mount.
+2. **Probes always, judged against the witness** (replaces r1's decision 1). No reserved blocks. *Recommended.*
+   Cost: arming waits for the read-only mount, and decision 7.
 3. **Copies:** at least two, every sealed copy agreeing, a conflict arms nothing. *Recommended*, as a redundancy
    rule, not as ownership evidence.
 4. **An invalid GPT header in space we do not account for** is refused; inside an accounted block it is file
@@ -354,9 +445,14 @@ Each has a recommendation. 1 and 2 answer relay 900's item 9.
    ruled in 4.4 for now, and ask whether a product image should honour it at all; I did not establish which
    product paths rely on it.
 
+7. **"What is not hashed is zero" as a rule of the format, and every file hashed before a volume is written**
+   (4.1). *Recommended:* adopt the zero rule (it is what closes relay 923's slack case, and our writers should
+   already obey it); and take the lazy form of hashing (a file is hashed when a probe hits it) unless the full
+   read at boot is acceptable. The zero rule is a new statement about the format, so it is decided, not assumed.
+
 ## 12. Build order, once approved
 
 One PR, `full-alone`, nothing else in it: the validator; rules V, X, S, P, M as a filter over the pinned `old`;
-the candidate state and the witness hand-off from mount; the model's tests moved onto the real function, with
+mount's witness with the zero rule; the candidate state and the hand-off; the model's tests moved onto the real function, with
 the tests of section 10; the feature-off kernel measured against `main`; the scenarios of section 8 re-run; a
 security read from another model family. The type-2 line rides in it, and rung 2b.1a lands after it.
