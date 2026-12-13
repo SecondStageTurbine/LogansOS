@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: a TCP close that tells the peer (FIN on close, RST on abort)
 
-Status: design note, r3, nothing built. By Seat D. Raised during K1 (2026-12-07): the kernel's close sends neither a
+Status: design note, r3 with the PM's TIME-WAIT ruling (relay 861), nothing built. By Seat D. Raised during K1 (2026-12-07): the kernel's close sends neither a
 FIN nor a RST. It is recorded on main as a defect (PM-STATE, relay 795).
 
 **Revisions:**
@@ -14,6 +14,9 @@ FIN nor a RST. It is recorded on main as a defect (PM-STATE, relay 795).
     unclaimed accepted connection (§3);
   - **4:** the pitfall map (§6);
   - **5:** the off control's observations, and `socket_teardown`'s timing (§4, §5).
+- **Relay 861** (Janus) closed items 2 to 5. Item 1 stayed open on one point, TIME-WAIT at 10 s against the RFC's
+  2×MSL. **The PM's ruling (2026-12-13): 60 seconds**, stated as a deliberate deviation, with its precedent and the
+  memory bound it gives with the orphan cap. That is §2's "TIME-WAIT: 60 s, a deliberate deviation" below.
 
 The build comes after K1 lands. K1's `tx` lock is a prerequisite (§2a), not a property of main today.
 
@@ -77,8 +80,48 @@ data is pending at the close, or arrives after it. "Unread" below means `rx_queu
 **What is unchanged:**
 - **Simultaneous close** is already handled: FIN-WAIT-1 plus the peer's FIN gives CLOSING, and the ACK of both gives
   TIME-WAIT (`tcp.rs` 1245-1262, 1274-1277). The orphan goes through it as any connection would.
-- **`TIME_WAIT_TICKS` is 10 ticks (10 s)** (`tcp.rs` 122), not RFC 1122's 2×MSL. This fix keeps the value and doesn't
-  claim 2×MSL. Raising it is a separate decision, because a 2×MSL entry per closed connection has its own memory cost.
+- Simultaneous close is the only part of this list the build doesn't touch; TIME-WAIT's length changes (next).
+
+**TIME-WAIT: 60 s, a deliberate deviation from RFC 1122's 2×MSL (the PM's ruling, relay 861).**
+- **The change.** `TIME_WAIT_TICKS` goes from 10 ticks (10 s, `tcp.rs` 122) to **60 ticks (60 s)**, in the same
+  `CLOCK_TICKS` unit as `ORPHAN_TICKS`.
+- **The deviation, plainly.** RFC 1122 4.2.2.13 and RFC 9293's segment-arrival rules hold a connection in TIME-WAIT for
+  2×MSL, and RFC 9293 takes MSL as 2 minutes, so 4 minutes. **60 s is shorter, on purpose**, and the kernel does not claim
+  2×MSL. What it gives up: a segment from the old connection that is delayed more than 60 s in the network could be
+  accepted by a new connection on the same four-tuple. On the paths this kernel uses (loopback, and a home network
+  to the internet) a segment that old is not a practical case, and the cost of 4 minutes is a larger table.
+- **The precedent** (read for the principle; nothing copied):
+  - **Linux** holds TIME-WAIT for `TCP_TIMEWAIT_LEN`, `(60*HZ)`, "about 60 seconds" (`include/net/tcp.h` 140, at
+    `torvalds/linux` `09a36f38`, GPL-2.0, read only). It is not 2×MSL either.
+  - **FreeBSD** sets `TCPTV_MSL` to 30 s (`sys/netinet/tcp_timer.h` 76, at `freebsd/freebsd-src` `fc71b89d`, BSD
+    licence), so its 2×MSL is 60 s.
+  - Both were read from the raw files at those commits on 2026-12-13.
+- **A cap, so the table is bounded (new; Linux's precedent).** Today `TIME_WAITS` has no limit: its size is however
+  many connections closed in the last TIME-WAIT period, so a longer period makes it larger. The build adds
+  `MAX_TIME_WAITS` = 1024 entries:
+  - an entry is inserted only below the cap;
+  - **at the cap, the closing connection skips TIME-WAIT** and is deleted at once, and a counter
+    (`tcp::time_wait_overflows()`) counts it. That is exactly Linux's behaviour when its `tcp_max_tw_buckets` is
+    reached: `inet_twsk_alloc` returns no entry (`net/ipv4/inet_timewait_sock.c` 176-178) and `tcp_time_wait` closes
+    the socket and counts `LINUX_MIB_TCPTIMEWAITOVERFLOW` (`net/ipv4/tcp_minisocks.c` 385-389), same commit, read
+    only;
+  - the cost of skipping is the same as the deviation above, for that one connection.
+- **The memory bound, with the orphan cap.** Two kinds of state outlive a close:
+  - **A TIME-WAIT entry holds no data:** the socket and its queues go at TIME-WAIT (§2's table). An entry is a
+    `FourTuple` (two `SocketAddr` of 20 bytes) and a `TimeWaitEntry` (8 bytes): 48 bytes, about 128 bytes with the
+    `BTreeMap`'s node overhead at its worst fill. **So `TIME_WAITS` is at most 1024 × 128 B = 128 KiB**, whatever the
+    close rate, and an entry lives at most 60 s (a retransmitted FIN restarts its timer, §2's TIME-WAIT input rule,
+    which a peer can repeat only by sending a FIN per period).
+  - **An orphan holds its `unacked` data** until its FIN exchange or its 60 s deadline ends it (§3). That is at most
+    `MAX_ORPHANS` (64) connections, each bounded by its congestion window (`cubic.cwnd`), which has no fixed ceiling
+    today; so the orphan bound is 64 × the largest window a connection reached, not a constant. An orphan's end moves
+    it into `TIME_WAITS`, under the cap above.
+  - **Together:** at most 64 connections' unacknowledged data, plus at most 128 KiB of TIME-WAIT entries.
+- **What changes with it.** `phase4_tcp_connect_stream_close` ticks the clock 10 times and then requires the entry
+  gone (`test_harness.rs` 44310-44316). It ticks `TIME_WAIT_TICKS` times instead, a constant exported for the test.
+  That follows the value; it doesn't loosen the check (the entry must still be gone after exactly the period). A new
+  host-free check in the same scenario fills `TIME_WAITS` to the cap and requires the next close to skip TIME-WAIT
+  and count one overflow.
 
 **D1, decided by the PM (PM-STATE, 2026-12-07): option (a).** Exit and kill send what an explicit close sends: FIN,
 or RST on unread data. Revokes and refused installs stay RST.
