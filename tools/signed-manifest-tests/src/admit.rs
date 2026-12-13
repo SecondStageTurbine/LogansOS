@@ -89,13 +89,13 @@ fn boot(
         .metadata()
         .root_version;
     let release = verify_bootable(
-        &root.root,
+        root.root(),
         object,
         &Boot {
             product: &PRODUCT,
             platform: &PLATFORM,
-            policy_epoch_floor: root.policy_epoch_floor.unwrap(),
-            manifest_sha512: &root.manifest_sha512.unwrap(),
+            policy_epoch_floor: root.policy_epoch_floor().unwrap(),
+            manifest_sha512: root.manifest_sha512().unwrap(),
             anchor_version,
         },
         st(),
@@ -158,7 +158,9 @@ fn carry(record: &Record, admission: &Admission, slot: SlotId, epoch: u32) -> Re
 }
 
 /// An update that must be admitted: admit it, and take its two records
-/// through `check_step` to `good`. Every admitted case goes through here.
+/// through `check_step` to `good`. Every admitted case goes through here,
+/// except relay 909's sequence, which takes its records to `good` by hand
+/// because it stops at `trial` on the way.
 fn admitted(host: &Host<'_>, update: &Update<'_>, epoch: u32) -> (Admission, Record) {
     let admission = admit(host, update, st()).expect("admitted");
     let good = carry(host.record.unwrap(), &admission, update.slot, epoch);
@@ -352,7 +354,7 @@ fn a_release_on_trial_admits_nothing_whatever_its_anchor() {
         // The kernel in A boots: its boot check passes, with admission off.
         for record in [&placed, &trial] {
             let (root, release) = boot(root_object(3), record, A, &seven);
-            assert_eq!(root.admission_off, Some(Off::RunningNotGood));
+            assert_eq!(root.admission_off(), Some(Off::RunningNotGood));
             assert!(release.is_ok());
         }
         let running_a = booted(root_object(3), &trial, A, &seven);
@@ -699,12 +701,11 @@ fn the_running_kernels_anchor_must_be_on_the_committed_chain() {
         let record = fresh();
         let rotations = rots(3, 5);
         let five = rel(7, 0, 5, 1);
-        let first = admit(
+        let (first, _good) = admitted(
             &host(root_object(3), &record, &running_3),
             &update(&five, &rotations, A),
-            st(),
-        )
-        .expect("admitted");
+            1,
+        );
         let running_a = booted(root_object(5), &first.placed, A, &five);
         assert_eq!(
             try_with(root_object(5), &first.placed, &running_a),
@@ -730,21 +731,21 @@ fn a_damaged_chain_turns_admission_off_and_trusts_the_proven_prefix() {
             Refused::Off(Off::ChainDamaged)
         );
         let boot = boot_root(root_object(3), Some(&record), B, st()).expect("a root");
-        assert_eq!(boot.root.metadata().root_version, 4, "exactly the prefix");
-        assert_eq!(boot.admission_off, Some(Off::ChainDamaged));
-        assert_eq!(boot.policy_epoch_floor, Some(1), "the floors are kept");
+        assert_eq!(boot.root().metadata().root_version, 4, "exactly the prefix");
+        assert_eq!(boot.admission_off(), Some(Off::ChainDamaged));
+        assert_eq!(boot.policy_epoch_floor(), Some(1), "the floors are kept");
         // A's kernel (anchor 5) is the record's root at 5, byte for byte:
         // the damage is in the second signature, after the root object.
         let boot = boot_root(root_object(5), Some(&record), A, st()).expect("a root");
-        assert_eq!(boot.root.metadata().root_version, 5);
-        assert_eq!(boot.admission_off, None);
+        assert_eq!(boot.root().metadata().root_version, 5);
+        assert_eq!(boot.admission_off(), None);
 
         // Rotation 4 damaged, with a good rotation 5 after it: the root is
         // the one before the damage, and the later rotation does not help.
         let record = damage_rotation(&a_on_5(), 1);
         let boot = boot_root(root_object(3), Some(&record), B, st()).expect("a root");
-        assert_eq!(boot.root.metadata().root_version, 3);
-        assert_eq!(boot.admission_off, Some(Off::ChainDamaged));
+        assert_eq!(boot.root().metadata().root_version, 3);
+        assert_eq!(boot.admission_off(), Some(Off::ChainDamaged));
         assert_eq!(
             refused(admit(
                 &host(root_object(3), &record, &running),
@@ -792,21 +793,20 @@ fn boot_root_follows_the_slots_state() {
         let record = fresh();
         let rotations = rots(3, 5);
         let object = rel(7, 0, 5, 1);
-        let first = admit(
+        let (first, _good) = admitted(
             &host(root_object(3), &record, &running_b()),
             &update(&object, &rotations, A),
-            st(),
-        )
-        .expect("admitted");
+            1,
+        );
 
         // No record: the anchor, floors unknown, admission off.
         let boot = boot_root(root_object(3), None, B, st()).expect("the anchor");
-        assert_eq!(boot.root.metadata().root_version, 3);
+        assert_eq!(boot.root().metadata().root_version, 3);
         assert_eq!(
             (
-                boot.policy_epoch_floor,
-                boot.manifest_sha512,
-                boot.admission_off
+                boot.policy_epoch_floor(),
+                boot.manifest_sha512(),
+                boot.admission_off()
             ),
             (None, None, Some(Off::NoRecord))
         );
@@ -825,14 +825,14 @@ fn boot_root_follows_the_slots_state() {
         let trial = step(&placed, placed.trial(A));
         for record in [&placed, &trial] {
             let boot = boot_root(root_object(5), Some(record), A, st()).expect("live");
-            assert_eq!(boot.root.metadata().root_version, 5);
-            assert_eq!(boot.manifest_sha512, Some(manifest_sha512(&object)));
-            assert_eq!(boot.admission_off, Some(Off::RunningNotGood));
+            assert_eq!(boot.root().metadata().root_version, 5);
+            assert_eq!(boot.manifest_sha512(), Some(&manifest_sha512(&object)));
+            assert_eq!(boot.admission_off(), Some(Off::RunningNotGood));
         }
         let boot = boot_root(root_object(3), Some(&placed), B, st()).expect("good");
-        assert_eq!(boot.root.metadata().root_version, 3, "the chain only");
-        assert_eq!(boot.manifest_sha512, Some(manifest_sha512(&installed())));
-        assert_eq!(boot.admission_off, None);
+        assert_eq!(boot.root().metadata().root_version, 3, "the chain only");
+        assert_eq!(boot.manifest_sha512(), Some(&manifest_sha512(&installed())));
+        assert_eq!(boot.admission_off(), None);
         // A good slot whose kernel claims a root only the pending reach.
         assert_eq!(
             boot_root(root_object(5), Some(&placed), B, st()),
@@ -920,7 +920,8 @@ fn manifest_hash_mismatch_refused() {
 fn boot_check_past_the_hash(object: &[u8], floor: u32, anchor_version: u32) -> Result<(), Error> {
     let root = boot_root(root_object(3), None, B, st())
         .expect("root 3")
-        .root;
+        .root()
+        .clone();
     verify_bootable(
         &root,
         object,
@@ -944,7 +945,8 @@ fn the_boot_check_hashes_before_it_looks_at_the_stack() {
     big(|| {
         let root = boot_root(root_object(3), None, B, st())
             .expect("root 3")
-            .root;
+            .root()
+            .clone();
         let no_stack = StackBounds::from_lowest_address(usize::MAX);
         let check = |object: &[u8], expected: &[u8; 64]| {
             verify_bootable(

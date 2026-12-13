@@ -32,6 +32,16 @@ of the first run (the walk continuing past a failure) is now caught by the count
 **One consequence to know:** the record's refusal "no other good slot" can no longer be reached through `admit`
 (the running slot must be good and the target must be the other one). Rung 2b.1's own tests still cover it.
 
+## Second revision, after relay 924 (two points open)
+
+| Point | What was wrong | Change |
+|---|---|---|
+| The running value's evidence could be edited | `BootRoot`'s manifest hash was a public field, and `running` trusts it: a caller could put slot B's checked hash into slot A's result and get a `Running` labelled A | Every field of `BootRoot` is private, read through accessors (`root()`, `policy_epoch_floor()`, `manifest_sha512()`, `admission_off()`). Three `compile_fail,E0616` doc tests hold it: writing `BootRoot`'s hash, its slot, or a `Running` field does not compile. Checked the other way: with the hash field made public again, that doc test fails |
+| Two admitted cases never reached `good`, and my report said every one did | The placed-slot case and the slot-state case called `admit` directly | Both go through the helper now. The only direct successful `admit` left is relay 909's sequence, which stops at `trial` on purpose and then takes its records to `good` by hand; the helper's comment says so |
+
+**Checks:** `signed-manifest-tests` 84 pass; `signed-manifest-core` doc tests 3 pass; `neo-sign` 9; clippy
+`-D warnings` on the three crates and `cargo fmt --all --check` clean.
+
 ## What is built
 
 All in `userland/signed-manifest-core` (`no_std`, no `unsafe`). No cryptographic primitive is written here: the

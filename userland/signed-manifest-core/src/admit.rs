@@ -293,23 +293,40 @@ pub fn admit(
 
 /// The root a kernel trusts for one slot, and whether it may admit updates.
 #[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// Every field is private and read through an accessor: [`Self::running`]
+/// trusts the slot and the manifest hash held here, so a caller must not
+/// be able to change them after [`boot_root`] has set them.
+///
+/// ```compile_fail,E0616
+/// fn edit(mut boot: signed_manifest_core::admit::BootRoot) {
+///     boot.manifest_sha512 = None;
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn edit(mut boot: signed_manifest_core::admit::BootRoot) {
+///     boot.slot = None;
+/// }
+/// ```
 pub struct BootRoot {
-    /// The root to give [`crate::verify::verify_bootable`].
-    pub root: TrustedRoot,
-    /// The epoch floor: the record's, or `None` when there is no record.
-    pub policy_epoch_floor: Option<u32>,
-    /// The SHA-512 the record holds for the slot's manifest, or `None`
-    /// when there is no record.
-    pub manifest_sha512: Option<[u8; MANIFEST_HASH_LEN]>,
-    /// Why admission is off, if it is.
-    pub admission_off: Option<Off>,
+    root: TrustedRoot,
+    policy_epoch_floor: Option<u32>,
+    manifest_sha512: Option<[u8; MANIFEST_HASH_LEN]>,
+    admission_off: Option<Off>,
     /// The slot this root was established for; `None` with no record.
     slot: Option<SlotId>,
 }
 
 /// The slot a kernel is running from. Only [`BootRoot::running`] makes
 /// one, from a slot's [`boot_root`] and the boot check that passed on that
-/// slot's manifest, so it is never a caller's word.
+/// slot's manifest, so it is never a caller's word. Its fields are private:
+///
+/// ```compile_fail,E0616
+/// fn edit(mut running: signed_manifest_core::admit::Running) {
+///     running.anchor_version = 0;
+/// }
+/// ```
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Running {
     slot: SlotId,
@@ -324,6 +341,27 @@ impl Running {
 }
 
 impl BootRoot {
+    /// The root to give [`crate::verify::verify_bootable`].
+    pub fn root(&self) -> &TrustedRoot {
+        &self.root
+    }
+
+    /// The epoch floor: the record's, or `None` when there is no record.
+    pub fn policy_epoch_floor(&self) -> Option<u32> {
+        self.policy_epoch_floor
+    }
+
+    /// The SHA-512 the record holds for the slot's manifest, or `None`
+    /// when there is no record.
+    pub fn manifest_sha512(&self) -> Option<&[u8; MANIFEST_HASH_LEN]> {
+        self.manifest_sha512.as_ref()
+    }
+
+    /// Why admission is off, if it is.
+    pub fn admission_off(&self) -> Option<Off> {
+        self.admission_off
+    }
+
     /// The running slot, once its boot check has passed. `None` when there
     /// was no record, or when `release` is not the manifest the record held
     /// for this slot.
