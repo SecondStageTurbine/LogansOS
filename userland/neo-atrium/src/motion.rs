@@ -176,3 +176,55 @@ pub fn frame(
         }
     }
 }
+
+/// OT-127 I4b: [`iris`] at an explicit weight `a` (`0..=256`) in place of
+/// `weight(k, n)`, for a spring-driven bloom. The same rule, written apart so
+/// DM-1's own path stays as it was; `spring_tests` proves the two agree at
+/// every `a(k)` of DM-1's plans.
+#[cfg(any(test, feature = "spring"))]
+pub fn iris_weighted(shape: Shape, anchor: Rect, bounds: Rect, a: u32) -> Rect {
+    let a = a.min(256) as usize;
+    let s = match shape {
+        Shape::Dissolve => return Rect::default(),
+        Shape::Grow => a,
+        Shape::Shrink => 256 - a,
+    };
+    let (cx, cy) = (anchor.x + anchor.w / 2, anchor.y + anchor.h / 2);
+    let hw = cx
+        .saturating_sub(bounds.x)
+        .max(bounds.right().saturating_sub(cx));
+    let hh = cy
+        .saturating_sub(bounds.y)
+        .max(bounds.bottom().saturating_sub(cy));
+    let (rx, ry) = ((hw * s).div_ceil(256), (hh * s).div_ceil(256));
+    let (x0, y0) = (cx.saturating_sub(rx), cy.saturating_sub(ry));
+    Rect::new(x0, y0, cx + rx - x0, cy + ry - y0)
+}
+
+/// OT-127 I4b: [`frame`] at an explicit weight `a` (`0..=256`).
+#[cfg(any(test, feature = "spring"))]
+#[allow(clippy::too_many_arguments)]
+pub fn frame_weighted(
+    dst: &mut [u32],
+    from: &[u32],
+    to: &[u32],
+    stride: usize,
+    rect: Rect,
+    shape: Shape,
+    iris: Rect,
+    a: u32,
+) {
+    let a = a.min(256);
+    for y in rect.y..rect.bottom() {
+        let row = y * stride;
+        for x in rect.x..rect.right() {
+            let i = row + x;
+            dst[i] = match shape {
+                Shape::Dissolve => blend(from[i], to[i], a),
+                _ if iris.contains(x, y) => blend(from[i], to[i], a),
+                Shape::Grow => from[i],
+                Shape::Shrink => to[i],
+            };
+        }
+    }
+}

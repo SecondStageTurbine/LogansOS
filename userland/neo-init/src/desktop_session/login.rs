@@ -501,6 +501,9 @@ fn damage(scene: &Scene) -> Rect {
 /// The boot test logs `LOGIN prompt=<id>` once it is on screen (its key
 /// script waits for it).
 fn show(scene: &mut Scene, id: &[u8], rows: &[&str], masked: bool) -> Result<(), i32> {
+    // OT-127 I4b: before any session, so no Lens and no spring.
+    #[cfg(feature = "desktop-lens-spring")]
+    debug_assert!(scene.lens_spring.is_none());
     scene
         .chrome
         .set_card(rows.iter().map(|r| String::from(*r)).collect());

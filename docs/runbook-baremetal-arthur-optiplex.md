@@ -3,6 +3,13 @@
 
 **Status:** Operational runbook (PL/PM-maintained). **Created:** 2026-07-19.
 
+> ⚠ **Provenance notice (2026-12-13).** This runbook was imported from the earlier private repository at
+> this repository's first public commit (`4a3f3ea10`, 2026-10-31) and has not been changed since. No serial
+> log, sink dump or disk inspection from an OptiPlex run exists in this repository. Per the project lead
+> (2026-12-13), no disk of the project lead's has ever had this OS written to it. Treat the internal-disk
+> layout below as a design that was never carried out, and do not follow those steps without the project
+> lead's say-so. Background: `Plans/NOTE-2026-12-13-prints-under-locks.md`, section 7.
+
 This is the **authoritative access/boot/capture procedure for every bare-metal Arthur run** on the
 OptiPlex 7080. Every bare-metal dispatch MUST reference it (standing rule, `CLAUDE.md` — "Bare-metal
 dispatches reference the bare-metal run runbook"), so the run's mechanics are never re-derived under
@@ -37,6 +44,11 @@ target for OT-63 Rung 1) supplies its own concrete parameters against this same 
   `ssh-keygen -R <optiplex-ip>`.
 
 ## Disk layout
+
+> ⚠ **Never carried out (2026-12-13).** Per the project lead, this OS has never been written to any of
+> the project lead's disks: the NVMe boot image, the `sda` model volume and the NVMe log sink below were
+> never set up. Do not run any `dd` or disk-prep step in this section without the project lead's say-so
+> (see the provenance notice at the top).
 - `nvme0n1` = burned **NeoPlutarch boot ISO** (iso9660; EFI `p2` → `/EFI/Boot/BootX64.efi`).
 - `sda` (Samsung 860 EVO) = **`NEOFSv1`** volume holding the real model. **On disk the file is
   `model-qwen2.5-0.5b.neom`** (485,489,152 bytes) with sibling `model-qwen2.5-0.5b.vocab`. The

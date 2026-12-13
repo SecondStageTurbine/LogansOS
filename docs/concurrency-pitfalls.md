@@ -158,6 +158,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-113 | **A mount's writable state flipped by one thread while mutations run on others** (OT-100 R3, 2026-11-12; tightened by #110's review). The drain worker, a foreground `fsync`, or the user's switch finds the volume lost while mutations on other CPUs are past their writable check: an Acquire/Release flag alone still lets an admitted mutation, a drain already waiting for its lock, or a direct large write reach the device after the flip | NeoFS (`NeoFsBlockCache::lost`, `pass_locked`, `with_io`, `lose_locked`, `NeoFsState::is_writable`), the persistence volume's read-only flip (THINK-2026-11-10 §4.2) | **Guard: the loss is decided only while holding the cache's `drain` lock, and every device write of the mount (each drain pass: worker, foreground, shutdown; each large-write chunk and flush) holds that lock and checks the loss after taking it. A failed pass or chunk latches the loss under the same hold. Guarantee: once a flip has returned, zero writes or flushes of that mount reach the device, a superblock included; a mutation admitted before it may stage blocks in the cache, which no pass writes; `fsync` then refuses** | **Yes: `usb_persist_flip_race_user` and `usb_persist_flip_race_failure` (4 CPUs, a healthy stick, a small create and a 128 KiB large write held past admission, then the user switch or a failing foreground `fsync`; a partition-side counter shows `writes_after_flip=0`), `usb_persist_unplug_midwrite` (lost exactly once, boot 2 mounts the last commit), `persist-logic-tests` `the_classifier`** |
 | CP-115 | **A lock on another CPU taken from an interrupt handler, then held for slow work** (OT-tick-1, #102 review, 2026-12-04). An ISR that `try_lock`s another CPU's scheduler lock cannot deadlock, but if it then prints (serial is slow), formats or allocates while holding it, that CPU spins for its own lock for milliseconds behind the ISR: the latency it adds can be the very gap being measured | Test diagnostics run from the timer tick (`scheduler::tick_diag_dump`, `neo-test-tick-diag`); any ISR-side reader of per-CPU scheduler state | **Guard: try, never wait (a busy lock is reported, not waited on); under the lock, only copy fixed-size values into a stack buffer (bounded rows, a count of the rest); release the lock, then print. Accepted from the tick only for test-only diagnostics** | **Review item (the copy-then-print shape is checkable by reading: no print, format or allocation between `try_lock` and the guard's drop); `tick_preempt_ring3` runs it at SMP=4** |
 | CP-116 | **A driver that starts its service thread from its boot probe, before the scheduler exists** (OT-126 rung 1A, 2026-12-04). Device probes run before `sched::init_bsp()`; a `sched::spawn` from one panics (`current_scheduler: cpu_id=0 not initialized`). The interrupt side has the mirror trap: the device can interrupt from the moment the probe enables it, long before any thread exists to service it | Any driver with a service thread and a boot-time probe | **Guarded (HD Audio):** the probe only publishes state; `start_service()` runs after `init_bsp`, once; the handler masks the controller on entry, so interrupts taken before the service exists leave it masked, not storming | **Yes (every `audio_hda_*` scenario boots through the probe; `audio_hda_codec_identity` requires the service's first re-enable, `rearms > 0`)** |
+| CP-117 | **A park that sleeps on work it already read** (park audit, 2026-12-07; #197's batch red). An event loop reads its input (consuming it), notes work for its next turn instead of doing it now, then parks on a wait set that no longer has anything ready: the work waits for an unrelated wake (a key, a client message, the idle deadline). On an idle desktop that is never | Any level-triggered event loop that consumes its wake source before it acts: the WM's session loop (`apps::turns` → pointer tick → park), Home's loops, the lock | **Guarded (WM, the one park rule):** every kind of read-but-not-done work is one `neo_atrium::park::PendingWork` variant; the loop's park deadline is 0 while any is pending; work that can't run in the next turn (the screen changed hands) is dropped or answered at that exit, never carried. Events with no wake source at all get a bounded watch, scoped to while they can happen, not a global tick (CP-58) | **Yes: `desktop_park_latch_boot` (H1), `login_windows_open_with_yield` (relay 739), `login_lock_no_pointer` (H6), `desktop_lens_exit_boot` (H3); each fails without its fix; host tests walk `PendingWork::ALL`** |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. The bank has entries up to CP-112; #110 adds CP-113 and #115 adds CP-114 when they land.
 
@@ -4945,3 +4946,44 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
 - **The general rule.** A boot probe publishes; threads start from the post-scheduler section of `_kernel_start`.
   Between the two, an interrupt source must be either off or self-masking.
 - **Source.** Ours. The touchpad (`touchpad::start_service`) and the USB port service already follow it.
+
+### CP-117 — A park that sleeps on work it already read
+
+- **Shape.** A level-triggered event loop reads its input, which consumes it: a press and its release
+  both read leave the input route empty, and a chord taken from the SAK latch clears it. Some of what it
+  read it doesn't do at once: it notes it for the next turn (a Spine chip click, a window click,
+  Super+Tab, a held request released by an unlock). It then parks on a wait set in which nothing is
+  ready any more. The noted work waits for an unrelated wake: a key, a client's message, a timer. On an
+  idle desktop that is never.
+- **Why the wait set can't catch it.** The thing that would have woken the loop was the input, and the
+  loop has already taken it. Adding the input item back doesn't help (it's empty). The only correct
+  signal is the loop's own state: work noted and not yet done.
+- **The variants the WM's park audit found (2026-12-07).**
+  - **H1 (#206, #197's batch red).** A chip click read together with its release, in the same pass as
+    Arthur's Yield; the park in Home's loop (shared with the session loop) then slept, or with a check in
+    the shared park, spun. Fix: the checks belong to the session loop's park only, and the latches are
+    dropped at the Yield and the session's end.
+  - **H5 and relay 739.** A Files "open with" held over the lock, released by an unlock whose route went
+    straight to Home or into Arthur's Yield. Fix: it's pending work, and at the Yield or the session's end
+    it is answered (refused), never carried behind Home.
+  - **H6.** The SAK latch waited on only alongside the pointer route; with the claim failed, Super+L alone
+    slept until the next key. Fix: wait on the latch whenever the kernel answers it.
+  - **H3, H4.** Events with no wake source (a Lens that exits by itself, a note a client hasn't taken):
+    bounded watches, scoped to while they can happen.
+  - **H2.** A whole table of clients not served while another loop (Home) had the screen. Fix: that loop
+    runs their bounded turn too.
+- **Guard (WM).** `neo_atrium::park`: one `PendingWork` variant per kind of noted work, the enum and
+  `PendingWork::ALL` made from one macro list, `park_deadline` 0 while any is pending. Host tests walk
+  `ALL` (each variant and every subset stops the park) and pin the reviewed list, so a new variant has
+  to be fed from the loop. Work that can't run in the next turn, because the screen changed hands, is
+  dropped or answered at that exit, never carried into another loop.
+- **Not a tick.** A periodic wake would hide each of these (CP-58): the loop would look correct while
+  the work waited for the tick. The rule is that the park doesn't sleep while work is noted. Only events
+  that have no wake source at all get a bounded interval, and only while they can happen.
+- **Discriminator.** Each case has a scenario that fails without its fix: `desktop_park_latch_boot` (H1:
+  thousands of parks and a stale launch on main), `login_windows_open_with_yield` (relay 739: the
+  request held through Home, launched after the resume), `login_lock_no_pointer` (H6: the lock engages
+  only when a later key wakes the WM, and discards that key), `desktop_lens_exit_boot` (H3: 3500 ms to
+  notice the exit), and H2's `desktop_behind_home_boot` and `desktop_files_behind_home_boot`.
+- **Source.** Ours. The principle is the lost-wakeup rule (CP-14) seen from the waiter: a waiter that
+  consumes the event before it parks has to count its own pending work as a reason not to sleep.
