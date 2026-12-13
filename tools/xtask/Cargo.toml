@@ -14,11 +14,6 @@ path = "src/main.rs"
 [features]
 default = ["key-autorepeat"]
 key-autorepeat = []
-# OT-129 rung 2b.1a: xtask includes the kernel's write-guard logic file, which
-# names this feature. Off: xtask judges a superblock as a kernel without
-# `trust-store` does (type version 1 only). Rung 2b.3, which builds
-# type-version-2 install images, is where it would be turned on.
-trust-store = []
 
 [dependencies]
 # A small tool — keep dependencies to a minimum so it builds fast on every

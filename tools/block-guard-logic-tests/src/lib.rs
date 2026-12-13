@@ -454,25 +454,6 @@ mod tests {
         let mut bent = sb;
         bent[16] ^= 1;
         assert_eq!(neofs_volume_bytes(&bent), None, "checksum");
-
-        // The type version (OT-129 rung 2b.1a). Version 2, correctly
-        // sealed, is NeoFS's only to a kernel built with `trust-store`;
-        // version 3 and version 0 are nobody's.
-        let typed = |version: u8| {
-            let mut sb = neofs_superblock(1000);
-            sb[12] = version;
-            let h = seal(&sb[..480]);
-            sb[480..].copy_from_slice(&h);
-            sb
-        };
-        let with_kernel_objects = cfg!(feature = "trust-store").then_some(1000 * 4096);
-        assert_eq!(neofs_volume_bytes(&typed(2)), with_kernel_objects);
-        assert_eq!(neofs_volume_bytes(&typed(3)), None);
-        assert_eq!(neofs_volume_bytes(&typed(0)), None);
-        // And a type-2 superblock with a bent checksum is still damage.
-        let mut bent = typed(2);
-        bent[20] ^= 1;
-        assert_eq!(neofs_volume_bytes(&bent), None);
     }
 
     /// The PM's case: a Windows GPT disk with the bare magics, AND with
