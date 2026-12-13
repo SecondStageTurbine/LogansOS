@@ -1281,6 +1281,10 @@ const SCENARIO: &str = "usb_halt_ecm";
 const SCENARIO: &str = "usb_halt_ecm_off";
 #[cfg(feature = "neo-test-usb-halt-ecm-norecord")]
 const SCENARIO: &str = "usb_halt_ecm_norecord";
+#[cfg(feature = "neo-test-usb-halt-msc")]
+const SCENARIO: &str = "usb_halt_msc";
+#[cfg(feature = "neo-test-usb-halt-msc-off")]
+const SCENARIO: &str = "usb_halt_msc_off";
 #[cfg(feature = "neo-test-mt7601u-scan-baremetal")]
 const SCENARIO: &str = "mt7601u_scan_baremetal";
 #[cfg(feature = "neo-test-mt7601u-assoc-baremetal")]
@@ -2014,6 +2018,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-halt-ecm",
     feature = "neo-test-usb-halt-ecm-off",
     feature = "neo-test-usb-halt-ecm-norecord",
+    feature = "neo-test-usb-halt-msc-probe",
     feature = "neo-test-mt7601u-scan-baremetal",
     feature = "neo-test-mt7601u-assoc-baremetal",
     feature = "neo-test-mt7601u-wlan0-dora",
@@ -2402,6 +2407,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-usb-halt-ecm",
         feature = "neo-test-usb-halt-ecm-off",
         feature = "neo-test-usb-halt-ecm-norecord",
+        feature = "neo-test-usb-halt-msc-probe",
         feature = "neo-test-mt7601u-scan-baremetal",
         feature = "neo-test-mt7601u-assoc-baremetal",
         feature = "neo-test-mt7601u-wlan0-dora",
@@ -6212,6 +6218,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-usb-halt-ecm-norecord"
     ))]
     run_usb_halt_ecm();
+
+    #[cfg(feature = "neo-test-usb-halt-msc-probe")]
+    run_usb_halt_msc();
 
     #[cfg(feature = "neo-test-mt7601u-scan-baremetal")]
     run_mt7601u_scan_baremetal();
@@ -21082,6 +21091,64 @@ fn run_usb_halt_ecm() -> ! {
     pass("usb_halt_ecm_off=ok pipe=stays_stopped dhcp=leased");
     #[cfg(feature = "neo-test-usb-halt-ecm-norecord")]
     pass("usb_halt_ecm_norecord=ok pipe=stays_stopped attempts=0 dhcp=leased");
+}
+
+/// B-23 QEMU B (`docs/THINK-2026-12-13-usb-halt-recovery.md` §4): the
+/// EHCI hard path on a live bulk pipe of a real high-speed device. The stick
+/// is read once through the storage driver, then a test-only raw probe takes
+/// its bulk-out pipe and sends a 30-byte command block, which QEMU's
+/// usb-storage stalls. With recovery on, usb-service recovers the pipe and
+/// the storage driver reads again; with it off, a valid block queued after
+/// the halt never completes. In both, the old storage recovery and the
+/// Bulk-Only reset don't run during the probe (H17). This doesn't exercise
+/// the ECM or HID class wiring on EHCI (host tests and review cover that).
+#[cfg(feature = "neo-test-usb-halt-msc-probe")]
+fn run_usb_halt_msc() -> ! {
+    use crate::drivers::block::DmaBuffer;
+    use crate::drivers::usb::msc::probe;
+
+    let Some((_, device)) = crate::drivers::block::find_device_by_driver("usb-storage") else {
+        fail("reason=halt_msc_stick_not_registered");
+    };
+    let block = DmaBuffer::alloc_in_arena(512).unwrap_or_else(|_| fail("reason=alloc"));
+    if device.read_block(0, core::slice::from_ref(&block)).is_err() {
+        fail("reason=halt_msc_first_read_failed");
+    }
+    let before = probe::old_path_counts();
+    let result = probe::run();
+    let after = probe::old_path_counts();
+    serial_println!(
+        "[ kernel ] usb-halt-msc: probe={:?} old_recover {}->{} bot_reset {}->{}",
+        result,
+        before.0,
+        after.0,
+        before.1,
+        after.1
+    );
+    if after != before {
+        fail("reason=halt_msc_old_recovery_ran_in_window");
+    }
+    #[cfg(feature = "neo-test-usb-halt-msc")]
+    {
+        if !matches!(result, probe::Probe::Recovered { code: 6 }) {
+            crate::drivers::usb::halt::log_summary();
+            fail("reason=halt_msc_not_recovered");
+        }
+        // The storage driver has its pipe back: a normal command block, then
+        // a block read.
+        if device.read_block(0, core::slice::from_ref(&block)).is_err() {
+            fail("reason=halt_msc_read_after_recovery_failed");
+        }
+        crate::drivers::usb::halt::log_summary();
+        pass("usb_halt_msc=ok ehci_bulk_out=recovered old_recover_in_window=0 read_after=ok");
+    }
+    #[cfg(feature = "neo-test-usb-halt-msc-off")]
+    {
+        if !matches!(result, probe::Probe::Stopped { code: 6 }) {
+            fail("reason=halt_msc_off_not_stopped");
+        }
+        pass("usb_halt_msc_off=ok ehci_bulk_out=stays_stopped old_recover_in_window=0");
+    }
 }
 
 /// Phase 7.5 BUILD-B Stage B: the blind bare-metal USB-Ethernet gate — a

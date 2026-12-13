@@ -7453,6 +7453,25 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // B-23 QEMU B (docs/THINK-2026-12-13-usb-halt-recovery.md §4): the same
+    // stick on usb-ehci; a raw 30-byte bulk-out probe outside the Bulk-Only
+    // path halts the pipe and the new recovery restarts it (H17: the old
+    // storage recovery stays idle). Control: recovery off, the pipe stays
+    // stopped.
+    TestScenario {
+        name: "usb_halt_msc",
+        feature: "neo-test-usb-halt-msc",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "usb_halt_msc_off",
+        feature: "neo-test-usb-halt-msc-off",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-123 E1: a usb-mouse and a usb-kbd on QEMU's usb-ehci (no xHCI):
     // real monitor input through the EHCI interrupt queues.
     TestScenario {
@@ -19063,7 +19082,7 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
     }
 
-    if scenario.name == "usb_ehci_hs" {
+    if scenario.name == "usb_ehci_hs" || scenario.name.starts_with("usb_halt_msc") {
         // OT-123 E1: the same stick on an EHCI-only machine. QEMU's usb-ehci
         // offers high speed to usb-storage; there is no xHCI and no
         // companion, so only the EHCI driver can reach it.

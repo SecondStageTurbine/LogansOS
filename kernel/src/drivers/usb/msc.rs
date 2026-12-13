@@ -127,9 +127,12 @@ fn fence(buffer: &DmaBuffer, len: usize) -> Result<FencedDmaAddr, &'static str> 
 /// The device's transport: its claimed slot, both bulk pipes, and the two
 /// fenced buffers every transfer uses.
 struct Transport {
-    claimed: Claimed,
+    /// The device and its bulk-out pipe: always present, except while B-23's
+    /// test-only raw probe (QEMU B) has them out; a command then finds the
+    /// pipe missing and fails without touching the device.
+    claimed: Option<Claimed>,
     bulk_in: HostPipe,
-    bulk_out: HostPipe,
+    bulk_out: Option<HostPipe>,
     interface: u8,
     /// Wrappers (CBW out, CSW in).
     small: Arc<DmaBuffer>,
@@ -210,14 +213,14 @@ fn wait_for(t: &mut Transport, inbound: bool, index: usize) -> Option<(u32, u32)
         let pipe = if inbound {
             &mut t.bulk_in
         } else {
-            &mut t.bulk_out
+            t.bulk_out.as_mut()?
         };
         return wait_until(pipe, index, &t.gone, deadline);
     }
     let pipe = if inbound {
         &mut t.bulk_in
     } else {
-        &mut t.bulk_out
+        t.bulk_out.as_mut()?
     };
     wait(pipe, index, &t.gone)
 }
@@ -263,13 +266,28 @@ impl Transport {
     /// stop there (relay 393 F1, relay 394 F1b); off it, all three run, as
     /// before.
     fn clear(&mut self, inbound: bool) -> bool {
+        #[cfg(feature = "neo-test-usb-halt-msc-probe")]
+        OLD_RECOVERS.fetch_add(1, Ordering::Relaxed);
         let deadline = self.deadline();
         let pipe = if inbound {
             &mut self.bulk_in
         } else {
-            &mut self.bulk_out
+            let Some(pipe) = self.bulk_out.as_mut() else {
+                return false;
+            };
+            pipe
         };
-        self.claimed.recover(pipe, deadline, ticks_now)
+        let Some(claimed) = self.claimed.as_mut() else {
+            return false;
+        };
+        claimed.recover(pipe, deadline, ticks_now)
+    }
+
+    /// The claim, back to the offer when a bind fails (always present then:
+    /// only a running test probe ever takes it out).
+    fn into_claimed(self) -> Claimed {
+        self.claimed
+            .expect("msc bind: the claim stays in the transport until bound")
     }
 
     /// The write-path attempt's deadline, if one is running; `None` off the
@@ -379,7 +397,10 @@ impl Pipe for PipeView<'_> {
         // The bounce's bytes are in memory before the TRB that names them
         // is published (CP-78; `submit` publishes the TRB, then the doorbell).
         core::sync::atomic::fence(Ordering::Release);
-        let index = t.bulk_out.submit(addr, data.len() as u32);
+        let Some(pipe) = t.bulk_out.as_mut() else {
+            return Xfer::Error;
+        };
+        let index = pipe.submit(addr, data.len() as u32);
         classify(wait_for(t, false, index), data.len())
     }
 
@@ -418,6 +439,8 @@ impl Pipe for PipeView<'_> {
     }
 
     fn mass_storage_reset(&mut self) -> bool {
+        #[cfg(feature = "neo-test-usb-halt-msc-probe")]
+        BOT_RESETS.fetch_add(1, Ordering::Relaxed);
         if self.0.gone.load(Ordering::Acquire) {
             return false;
         }
@@ -428,8 +451,10 @@ impl Pipe for PipeView<'_> {
         let until = deadline.map(|d| d.end);
         let iface = u16::from(self.0.interface);
         // bmRequestType 0x21: host-to-device, class, interface.
-        self.0
-            .claimed
+        let Some(claimed) = self.0.claimed.as_mut() else {
+            return false;
+        };
+        claimed
             .control_no_data_until(0x21, msc_logic::REQ_MASS_STORAGE_RESET, 0, iface, until)
             .is_ok()
     }
@@ -447,6 +472,10 @@ struct MscDisk {
     /// OT-100 R2: the write path's state.
     #[cfg(feature = "usb-storage-write")]
     write: WriteState,
+    /// B-23 QEMU B: a raw probe has the bulk-out pipe; every command is
+    /// refused at once, before it reaches the transport.
+    #[cfg(feature = "neo-test-usb-halt-msc-probe")]
+    probing: AtomicBool,
 }
 
 /// OT-100 R2: what the write probe and the writes have learned.
@@ -715,6 +744,10 @@ impl BlockDevice for MscDisk {
         }
         if self.gone.load(Ordering::Acquire) {
             return Err(BlockError::NoDevice);
+        }
+        #[cfg(feature = "neo-test-usb-halt-msc-probe")]
+        if self.probing.load(Ordering::Acquire) {
+            return Err(BlockError::Io);
         }
         let mut t = self.transport.lock();
         let mut out = alloc::vec::Vec::with_capacity(bytes as usize);
@@ -1022,9 +1055,9 @@ fn bind_inner(
         Err(_) => 0,
     };
     let mut t = Transport {
-        claimed,
+        claimed: Some(claimed),
         bulk_in,
-        bulk_out,
+        bulk_out: Some(bulk_out),
         interface,
         small,
         bounce,
@@ -1049,7 +1082,7 @@ fn bind_inner(
         }
         other => {
             crate::serial_println!("msc: inquiry failed outcome={:?}", other);
-            return Err((t.claimed, "inquiry"));
+            return Err((t.into_claimed(), "inquiry"));
         }
     }
 
@@ -1075,11 +1108,11 @@ fn bind_inner(
                 }
                 Some(ReadyAction::NoMedium) => {
                     crate::serial_println!("msc: no medium");
-                    return Err((t.claimed, "no medium"));
+                    return Err((t.into_claimed(), "no medium"));
                 }
                 Some(ReadyAction::NeedsStart) => {
                     crate::serial_println!("msc: needs START UNIT (not sent: read-only allowlist)");
-                    return Err((t.claimed, "needs start unit"));
+                    return Err((t.into_claimed(), "needs start unit"));
                 }
                 _ => break,
             },
@@ -1090,7 +1123,7 @@ fn bind_inner(
         crate::serial_println!("msc: spin-up waits={} ready={}", waits, u8::from(ready));
     }
     if !ready {
-        return Err((t.claimed, "not ready"));
+        return Err((t.into_claimed(), "not ready"));
     }
 
     let mut cap10 = [0u8; 8];
@@ -1109,7 +1142,7 @@ fn bind_inner(
         _ => None,
     };
     let Some(capacity) = capacity else {
-        return Err((t.claimed, "read capacity"));
+        return Err((t.into_claimed(), "read capacity"));
     };
     // A block must fit the bounce buffer whole, and be a sane power of two
     // (U13): anything else would make every read fail or misindex.
@@ -1118,7 +1151,7 @@ fn bind_inner(
         || capacity.block_len as usize > BOUNCE_LEN
     {
         crate::serial_println!("msc: block_len={} refused", capacity.block_len);
-        return Err((t.claimed, "unsupported block size"));
+        return Err((t.into_claimed(), "unsupported block size"));
     }
     crate::serial_println!(
         "msc: capacity blocks={} block_len={}",
@@ -1148,8 +1181,14 @@ fn bind_inner(
         gone,
         #[cfg(feature = "usb-storage-write")]
         write: WriteState::new(),
+        #[cfg(feature = "neo-test-usb-halt-msc-probe")]
+        probing: AtomicBool::new(false),
     };
     let disk = Arc::new(disk);
+    #[cfg(feature = "neo-test-usb-halt-msc-probe")]
+    {
+        *PROBE_DISK.lock() = Some(disk.clone());
+    }
     #[cfg(feature = "usb-storage-write")]
     ALL_DISKS.lock().push(disk.clone());
     let index = crate::drivers::block::register_device(disk.clone());
@@ -1199,4 +1238,226 @@ fn detach_disk(slot: u8) {
         index
     );
     RETIRED_DISKS.lock().push(disk);
+}
+
+// --- B-23 QEMU B: the raw bulk-out probe (test only) ----------------------------
+
+/// Calls of the old storage recovery (`Transport::clear`, which runs
+/// `host::Claimed::recover`) and of the Bulk-Only reset, so QEMU B can show
+/// neither ran during the probe window (H17).
+#[cfg(feature = "neo-test-usb-halt-msc-probe")]
+pub static OLD_RECOVERS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "neo-test-usb-halt-msc-probe")]
+pub static BOT_RESETS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "neo-test-usb-halt-msc-probe")]
+static PROBE_DISK: SwitchMutex<Option<Arc<MscDisk>>> = SwitchMutex::new(None);
+
+/// B-23 QEMU B (`docs/THINK-2026-12-13-usb-halt-recovery.md` §4): a real
+/// STALL on a live bulk pipe of a high-speed device, outside the Bulk-Only
+/// command path. QEMU's `usb-storage` stalls a bulk-out command block that
+/// isn't 31 bytes without entering its "needs reset" state, so 30 bytes
+/// halt the pipe; `msc_logic::command` never sees the completion.
+#[cfg(feature = "neo-test-usb-halt-msc-probe")]
+pub mod probe {
+    use super::*;
+
+    /// (old storage recoveries, Bulk-Only resets) so far.
+    pub fn old_path_counts() -> (u64, u64) {
+        (
+            OLD_RECOVERS.load(Ordering::Relaxed),
+            BOT_RESETS.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Step 1: under the transport lock, take the device and the bulk-out
+    /// pipe out and mark the disk probing (commands are refused); then
+    /// release the lock. Also returns the wrapper buffer the probe sends from.
+    fn take() -> Option<(Arc<MscDisk>, Claimed, HostPipe, Arc<DmaBuffer>)> {
+        let disk = PROBE_DISK.lock().clone()?;
+        disk.probing.store(true, Ordering::Release);
+        let mut t = disk.transport.lock();
+        let claimed = t.claimed.take()?;
+        let Some(pipe) = t.bulk_out.take() else {
+            t.claimed = Some(claimed);
+            return None;
+        };
+        let small = t.small.clone();
+        drop(t);
+        Some((disk, claimed, pipe, small))
+    }
+
+    /// Give the device and the pipe back to the transport and end the probe.
+    fn give_back(disk: &MscDisk, claimed: Claimed, pipe: HostPipe) {
+        let mut t = disk.transport.lock();
+        t.claimed = Some(claimed);
+        t.bulk_out = Some(pipe);
+        drop(t);
+        disk.probing.store(false, Ordering::Release);
+    }
+
+    /// Submit `len` bytes of `small` on `pipe` and wait, bounded, for its
+    /// completion code (`None`: nothing completed in `ticks`).
+    fn send(pipe: &mut HostPipe, small: &DmaBuffer, len: usize, ticks: u64) -> Option<u32> {
+        let addr = fence(small, len).ok()?;
+        core::sync::atomic::fence(Ordering::Release);
+        let index = pipe.submit(addr, len as u32);
+        let end = ticks_now() + ticks;
+        while ticks_now() < end {
+            super::super::host::poll_events();
+            for c in pipe.completions() {
+                if c.index == Some(index) {
+                    return Some(c.code);
+                }
+            }
+            crate::sched::yield_now();
+        }
+        None
+    }
+
+    /// What the probe saw.
+    #[derive(Debug)]
+    pub enum Probe {
+        /// Recovery on: the halt was recorded, usb-service recovered the pipe
+        /// and it was handed back to the storage driver.
+        Recovered {
+            code: u32,
+        },
+        /// Recovery off: the 30-byte block stalled, and a valid command block
+        /// queued after it stayed incomplete (the pipe stays stopped).
+        Stopped {
+            code: u32,
+        },
+        Failed(&'static str),
+    }
+
+    /// One 30-byte command block on the stick's bulk-out pipe.
+    pub fn run() -> Probe {
+        let Some((disk, claimed, mut pipe, small)) = take() else {
+            return Probe::Failed("no stick to probe");
+        };
+        // SAFETY: nothing is in flight on the wrapper buffer: the probe holds
+        // the pipe and the disk refuses commands.
+        unsafe { small.as_mut_slice()[..31].fill(0) };
+        let Some(code) = send(&mut pipe, &small, 30, 200) else {
+            give_back(&disk, claimed, pipe);
+            return Probe::Failed("the 30-byte block never completed");
+        };
+        #[cfg(feature = "usb-halt-recovery")]
+        {
+            run_recovery(disk, claimed, pipe, code)
+        }
+        #[cfg(not(feature = "usb-halt-recovery"))]
+        {
+            let _ = claimed;
+            // A valid command block (TEST UNIT READY) after the halt: the
+            // halted queue never runs it.
+            let Some(cbw) =
+                msc_logic::encode_cbw(0x5eed, 0, false, 0, &msc_logic::cdb_test_unit_ready())
+            else {
+                return Probe::Failed("cbw");
+            };
+            // SAFETY: as above.
+            unsafe { small.as_mut_slice()[..msc_logic::CBW_LEN].copy_from_slice(&cbw) };
+            match send(&mut pipe, &small, msc_logic::CBW_LEN, 100) {
+                None => Probe::Stopped { code },
+                Some(_) => Probe::Failed("a command block completed on the halted pipe"),
+            }
+        }
+    }
+
+    /// The probe's pipe while usb-service recovers it.
+    #[cfg(feature = "usb-halt-recovery")]
+    struct ProbeState {
+        claimed: Option<Claimed>,
+        pipe: Option<HostPipe>,
+        guard: super::super::halt::Guard,
+        budget: super::super::halt::DeviceBudget,
+    }
+
+    #[cfg(feature = "usb-halt-recovery")]
+    struct ProbeService(SwitchMutex<ProbeState>);
+
+    #[cfg(feature = "usb-halt-recovery")]
+    impl super::super::halt::Service for ProbeService {
+        fn service(&self) {
+            use super::super::halt_logic::Admit;
+            let (mut claimed, mut pipe, mut plan, k) = {
+                let mut st = self.0.lock();
+                let now = super::super::halt::ticks();
+                let mut budget = core::mem::take(&mut st.budget);
+                let (admit, line) = st.guard.admit(&mut budget, now);
+                st.budget = budget;
+                let k = match admit {
+                    Admit::Go { k } => k,
+                    _ => {
+                        drop(st);
+                        line.emit();
+                        return;
+                    }
+                };
+                let (Some(claimed), Some(pipe)) = (st.claimed.take(), st.pipe.take()) else {
+                    return;
+                };
+                let plan = st.guard.plan(&claimed, &pipe);
+                (claimed, pipe, plan, k)
+            };
+            let outcome = super::super::halt::attempt(&mut claimed, &mut pipe, &mut plan);
+            let line = {
+                let mut st = self.0.lock();
+                st.claimed = Some(claimed);
+                st.pipe = Some(pipe);
+                st.guard.absorb(&plan);
+                st.guard.finish(outcome, k)
+            };
+            line.emit();
+        }
+    }
+
+    /// Recovery on: record the halt through the new path's record step, let
+    /// usb-service recover it, then hand the pipe back.
+    #[cfg(feature = "usb-halt-recovery")]
+    fn run_recovery(disk: Arc<MscDisk>, claimed: Claimed, pipe: HostPipe, code: u32) -> Probe {
+        use super::super::halt::{Disposition, Guard};
+        use super::super::halt_logic::PipeKind;
+        let mut guard = Guard::new("msc-probe", &claimed, &pipe, PipeKind::Bulk);
+        let (disposition, line) = guard.on_completion(code);
+        line.emit();
+        if disposition != Disposition::Hold {
+            give_back(&disk, claimed, pipe);
+            return Probe::Failed("the probe's completion was not a halt");
+        }
+        let service = Arc::new(ProbeService(SwitchMutex::new(ProbeState {
+            claimed: Some(claimed),
+            pipe: Some(pipe),
+            guard,
+            budget: Default::default(),
+        })));
+        super::super::halt::register(service.clone());
+        let end = ticks_now() + 300;
+        loop {
+            {
+                let st = service.0.lock();
+                if !st.guard.held() || st.guard.dead() {
+                    break;
+                }
+            }
+            if ticks_now() > end {
+                break;
+            }
+            crate::sched::yield_now();
+        }
+        let mut st = service.0.lock();
+        let recovered = !st.guard.held();
+        let (Some(claimed), Some(pipe)) = (st.claimed.take(), st.pipe.take()) else {
+            return Probe::Failed("the probe's pipe was not returned");
+        };
+        drop(st);
+        give_back(&disk, claimed, pipe);
+        if recovered {
+            Probe::Recovered { code }
+        } else {
+            Probe::Failed("usb-service did not recover the probe's pipe")
+        }
+    }
 }
