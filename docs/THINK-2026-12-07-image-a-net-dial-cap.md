@@ -115,6 +115,12 @@ main has grown since (this local build of `0c296051` is 1,612,293 B, 20,928 B un
    legacy syscall and requires `ENOSYS`; that is `legacy_egress_surface_closed()` from neo-init's `https_fetch_tests`,
    moved to a shared module, `legacy_egress`. It also requires init's slot 0 to be the root `NetDial`. xtask requires
    the stage line, `stage=network legacy_syscalls=enosys root_slot0=net_dial`.
+   - **How slot 0 is tested** (#215's first full run, run 49069796945, failed here with code 302). The product
+     kernel has no `SYS_HANDLE_INFO`: only `browser-runtime`, `cap-rooted-open` or `installer` compile it, and the
+     scenario's feature set has none of them. The first version asked `sys_handle_info(0)`, got `ENOSYS`, and
+     failed. Slot 0 is now tested by what only a `NetDial` can do: `SYS_NET_DIAL_CAP_DERIVE` from it must succeed
+     (the derive checks the handle's kind first and answers `EBADF` for any other), and the child is revoked
+     again. The same derive from slot 1 (the GpuSubmit) must answer `EBADF`, so the check tells the slots apart.
 4. **The slot-shift leg:** add it to `neo-test-desktop-intro-boot`'s kernel features too. That is image A's session
    (the intro on `desktop-full`), so the gate boots the WM that ships, with its root caps one slot later. Every
    existing required line of that scenario then has to pass as it did. The intro's kernel stops being identical to

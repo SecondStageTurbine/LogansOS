@@ -550,14 +550,34 @@ mod product_integration_tests {
     }
 
     /// 0, or which check failed: 1 a legacy network syscall answered, 2 slot
-    /// 0 isn't the root NetDial.
+    /// 0 isn't the root NetDial, 3 slot 1 passed for one.
+    ///
+    /// The product kernel has no `SYS_HANDLE_INFO` (only `browser-runtime`,
+    /// `cap-rooted-open` or `installer` compile it; #215's first full run
+    /// failed on it), so slot 0 is tested by what only a NetDial can do:
+    /// derive a narrower NetDial. The derive checks the kind first (`EBADF`
+    /// for any other handle); the child is revoked again. Slot 1 (the
+    /// GpuSubmit) must refuse it, so the check can tell the slots apart.
     pub fn network_closed() -> i32 {
+        use libneo::{EBADF, Handle, NetDialCap, sys_net_dial_cap_derive, sys_revoke};
+        const HOST: &str = "phase4.test";
+        const PORT: u16 = 4433;
         if !super::legacy_egress::closed() {
             return 1;
         }
-        match libneo::sys_handle_info(0) {
-            Ok(info) if info.kind == libneo::handle_info::HandleKind::NetDial => 0,
-            _ => 2,
+        match sys_net_dial_cap_derive(NetDialCap(Handle(0)), HOST, PORT) {
+            Ok(child) => {
+                let _ = sys_revoke(child.0);
+            }
+            Err(_) => return 2,
+        }
+        match sys_net_dial_cap_derive(NetDialCap(Handle(1)), HOST, PORT) {
+            Err(e) if e == EBADF => 0,
+            Ok(child) => {
+                let _ = sys_revoke(child.0);
+                3
+            }
+            Err(_) => 3,
         }
     }
 
