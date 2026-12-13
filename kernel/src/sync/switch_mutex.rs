@@ -55,6 +55,18 @@ mod lockdep {
     /// its mask (plain stores), other threads only read or CAS-claim empties.
     static HELD: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 
+    /// The key `acquire` returns when it tracked nothing (relay 999 F6): the
+    /// release then clears nothing.
+    pub const NO_KEY: u64 = u64::MAX;
+
+    /// Whether the current thread can be identified: its id is a GS-relative
+    /// read, valid only while no CPU is in an unknown-GS handler (relay 999
+    /// F6, the state-first contract). Otherwise lockdep tracks nothing: it is
+    /// a diagnostic, never a correctness gate.
+    fn identity_known() -> bool {
+        crate::sync::held::per_cpu_is_ready()
+    }
+
     fn thread_key() -> u64 {
         // Truncation is fine for diagnostics: thread ids are small.
         (crate::arch::x86_64::per_cpu::current_thread_id() as u32 as u64) << 32
@@ -69,6 +81,9 @@ mod lockdep {
     #[track_caller]
     pub fn acquire(level: u8) -> u64 {
         debug_assert!((1..=31).contains(&level));
+        if !identity_known() {
+            return NO_KEY;
+        }
         let key = thread_key();
         let bit = 1u32 << level;
         for slot in &HELD {
@@ -103,6 +118,9 @@ mod lockdep {
 
     /// The ordered levels the current thread holds (0: none, or untracked).
     pub fn held_mask() -> u32 {
+        if !identity_known() {
+            return 0;
+        }
         let key = thread_key();
         HELD.iter()
             .map(|slot| slot.load(Ordering::Acquire))
@@ -115,6 +133,9 @@ mod lockdep {
     /// thread on the context-switch release path). Idempotent, so it is safe
     /// from both the guard `Drop` and the token-release path.
     pub fn release_key(key: u64, level: u8) {
+        if key == NO_KEY {
+            return;
+        }
         let bit = 1u32 << level;
         for slot in &HELD {
             let cur = slot.load(Ordering::Acquire);

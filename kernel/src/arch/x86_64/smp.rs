@@ -101,7 +101,8 @@ pub fn signal_ap_ready() {
     feature = "phase9-real-quant",
     feature = "neo-test-audio-hda-storm",
     feature = "neo-test-irq-window",
-    feature = "neo-test-irq-window-nmi"
+    feature = "neo-test-irq-window-nmi",
+    feature = "neo-test-irq-window-pf-unknown-gs"
 ))]
 pub fn online_cpu_count() -> usize {
     MP_REQUEST

@@ -2637,6 +2637,13 @@ neo-test-irq-window-count-off-control = ["neo-test-irq-window"]
 # (ignored in the gate; run by hand, it must time out).
 neo-test-irq-window-nmi = ["neo-test", "syscall-irq-windows"]
 neo-test-irq-window-nmi-control = ["neo-test-irq-window-nmi"]
+# Relay 999 F6: a ring-0 #PF on a CPU whose GS base isn't the kernel's, with
+# kernel-observability tracing on: the handler marks GS unknown before the
+# trace, so the trace doesn't read GS and the expected-fault hook is reached.
+# Its control skips that mark (the trace then faults on GS; ignored in the
+# gate, it must not pass).
+neo-test-irq-window-pf-unknown-gs = ["neo-test", "syscall-irq-windows", "kernel-observability"]
+neo-test-irq-window-pf-unknown-gs-control = ["neo-test-irq-window-pf-unknown-gs"]
 # OT-123: the device-isolation state from the firmware tables (no IOMMU, a DMAR,
 # an IVRS), and the notice exactly once wherever the arena alone is allowed
 # (no IOMMU, or one this kernel does not drive: J.c., 2026-12-05). All three

@@ -84,6 +84,11 @@ static FRAME_ALLOC_HELD: [core::sync::atomic::AtomicBool; crate::arch::x86_64::p
 /// Test witness: is this CPU inside `with_frame_alloc`?
 #[cfg(feature = "neo-test")]
 pub fn frame_alloc_held_here() -> bool {
+    // Relay 999 F6: called by the panic path; with GS untrusted the CPU can't
+    // be named, so it answers false (the witness is a test diagnostic).
+    if !crate::sync::held::per_cpu_is_ready() {
+        return false;
+    }
     let cpu = crate::arch::x86_64::per_cpu::current_cpu_id() as usize;
     FRAME_ALLOC_HELD
         .get(cpu)

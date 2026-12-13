@@ -1,14 +1,79 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # IRQ-window primitive: what it adds, how it is proven, and its pitfall table
 
-Seat L, branch `claude/irq-window-primitive` (rebased on main `9b2528ac6`). The design is
+Seat L, branch `claude/irq-window-primitive` (rebased on main `7f40551b9`, which includes #115). The design is
 `docs/THINK-2026-12-13-long-if0-syscalls.md` r3 (branch `claude/if0-syscall-think`), cleared by relay 952. This
 build adds **the primitive only**. No syscall calls `irq_window` or `with_irqs_on` yet.
 
+## Round 3: relay 999 (Janus), request changes; for the next reviewer
+
+Relay 999 closed F1, F2, F4, F5 and the three F7 fixes. It left F6, F3 and the off-mode evidence open. This table
+covers **every finding from both rounds**, with its state at this tip and where to check it. Line numbers are at this
+branch's tip.
+
+| Finding | State | Where it is enforced | What shows it |
+|---|---|---|---|
+| **F1** a saturated count drains to zero while a lock is held | Closed in 973; 999: PASS | `kernel/src/sync/held.rs:51` (`charge_to`), `:74` (`discharge_from`): CAS loops; overflow or underflow sets bit 31, after which nothing changes | KATs `draining_after_an_overflow_never_reaches_zero`, `overflow_poisons_the_counter`, `underflow_poisons_the_counter_for_good`, `the_limit_is_exact`; guest leg 8 |
+| **F2** a forgotten guard's charge outlives its thread | Closed; 999: PASS, with a stated cost | `kernel/src/sched/thread.rs:326`, `kernel/src/sync/held_kernel.rs:204` (`reap_may_free`) | Guest leg 7 (exit holding a lock, quarantine, `force_unlock`, relock). **Cost, as 999 states it:** each quarantine keeps one `Thread` allocation for good (its stack, pmap, anchors, quota and FPU state are still freed). Nothing bounds the total in principle. In practice it takes a kernel bug, a forgotten guard or a poisoned counter: no ring-3 API can make a kernel thread exit holding a lock. Every quarantine is counted and printed in the `held-spin:` total at syscall return (`held_kernel.rs:53`), so a leak that repeats shows up in the log instead of silently using memory |
+| **F3** the lint misses aliases | **Fixed in round 3** | `tools/irq-window-logic-tests/src/lib.rs:407` (`use_tree_refs`): inside a `use`, the tree is walked token by token; `spin` counts when it starts a path in a group with no prefix. `:568` (`sync_spin_names_only_once`): `sync/spin.rs` may name the crate only as `::spin::Once` | 999's counterexample `use {spin as raw};` is now a case in `the_lint_sees_every_spelling` (`:506`), with `use {spin};`, `use {core::cell::Cell, spin::Mutex};`, `use {{spin::{Mutex}}};` and the prefixed negatives. `a_private_alias_in_sync_spin_would_fail` is 999's `Hidden` alias. 17 host tests pass |
+| **F4** skip logging can deadlock | Closed; 999: PASS | `kernel/src/arch/x86_64/irq_window.rs:78` (`note_skip`: count and flag only); `held_kernel.rs:53` (`report_if_due`, only at count 0); `kernel/src/sched/scheduler.rs:1757` | Guest skips while holding `SW`. An *unexpected* debug-build skip still asserts, by design |
+| **F5** `with_irqs_on` IF restore | Closed; 999: PASS | `irq_window.rs:137` (IF=1), `:143` (`RestoreOff`, the skip), `:154` (IF=0 success) | Guest: a closure that changes IF either way leaves the caller's IF |
+| **F6** per-CPU state read after GS can't be trusted | **Fixed in round 3** | See "The fatal-path GS audit" below: every reader and its gate | `irq_window_nmi_unknown_gs` and **new** `irq_window_pf_unknown_gs` (a ring-0 #PF on an AP with an unmapped GS base, `kernel-observability` on): the handler reaches the expected-fault hook with GS marked unknown. Its control, run by hand, skips the #PF's mark: the trace faults on GS, cascades into #DF and a panic, never reaches the hook, and fails all 4 attempts |
+| **F7** acceptance gaps | Closed; 999: PASS for the legs and the three fixes | `kernel/src/test_harness.rs` (`run_irq_window_primitive`) | 1 and 4 CPUs |
+| **Off-mode evidence** | **Replaced in round 3** | `tools/irq-window-logic-tests/reloc-compare.py` | See "Feature on vs off" below: a byte comparison with relocations accounted for, failing on two deliberate changes. The operand-erasing disassembly script is deleted |
+| Report: old commit labels | Fixed | — | 999 noted that the round-2 table's commit labels were from before the rebase. Commits are now named only by title, since every rebase renames them |
+
+### The fatal-path GS audit (F6)
+
+The contract: a handler that may run with the user's GS base live, or in a swapgs transition, marks GS unknown
+(`enter_unknown_gs`, `held_kernel.rs:196`) **before** anything reads per-CPU state through GS. From then on, every
+GS reader below checks `per_cpu_is_ready()` (exactly READY) first. The handlers that mark never return.
+
+**Where the mark is set** (`kernel/src/arch/x86_64/idt.rs`):
+- `:1442` NMI;
+- `:1126` #DF;
+- `:1183` #MC;
+- `:812` `fatal_kernel_trap`, which every fatal kernel-mode exception reaches;
+- `:1028` a ring-0 #PF. **New:** it is marked at the top of `page_fault` for CPL 0, before the trace at `:1060`, the
+  test hook, and the print.
+
+A ring-3 fault swaps GS first (`contain_user_fault`, and `page_fault`'s CPL-3 `swapgs`), so it runs on the kernel GS.
+
+**Every per-CPU reader reachable from those paths, and its gate:**
+
+| Reader | Gate |
+|---|---|
+| A counted lock's count lookup (`held_kernel.rs:76`, `current_counter`): `SwitchMutex`, `IrqSafeMutex`, `TicketMutex`, `Once`/`Lazy` | `gs_usable()` (`:69`): otherwise the boot counter |
+| `SwitchMutex`'s diagnostic owner record (`switch_mutex.rs:320`) | `per_cpu_is_ready()` (`:324`) |
+| **New:** `SwitchMutex`'s ordered-lock lockdep (`acquire`, `held_mask`, `release_key`) | `identity_known()` (`switch_mutex.rs:66`). Acquire returns `NO_KEY` (`:84`); `held_mask` returns 0 (`:121`); release ignores `NO_KEY` (`:136`). Lockdep is a diagnostic, so it simply tracks nothing then |
+| `thread_count()` (window eligibility) | `gs_usable()` and a zero boot counter (`held_kernel.rs:137`) |
+| **New:** the `kernel-observability` trace's CPU id (`observability.rs:407`) | `per_cpu_is_ready()` (`:418`); records `u32::MAX` otherwise |
+| **New:** the log sink's stage-only check (`log/block_sink.rs`, `on_stage_only_cpu`) | `per_cpu_is_ready()` (`:677`); the line is written, not staged |
+| **New:** the framebuffer overlay tag (`drivers/fb/mod.rs`, `overlay_tag`) | `per_cpu_is_ready()` (`:306`); the tag matches no owner |
+| **New:** the panic path's test witness `frame_alloc_held_here` (`mm/mod.rs`) | `per_cpu_is_ready()` (`:89`); answers false |
+| **New:** the inference-shootdown control's CPU check in `panic_failed` (`test_harness.rs:7177`) | `per_cpu_is_ready()` |
+| `park_from_nmi` (`cpu_stop.rs:151`) | Reads no GS: it uses the LAPIC id |
+
+**Checked, and not reachable from a fatal path:**
+- the panic handler (`panic.rs`), `panic_takeover`, `enter_panic` and `panic_flush`: they read no per-CPU state
+  except through the counted locks above;
+- the `kernel-observability` scheduler counters (context switch, dispatch, ready depth, tick, preemption, yield):
+  only the scheduler calls them, and a fatal handler never switches;
+- the heap counters, which read no per-CPU state.
+
+**What the audit doesn't cover:** a future returning exception, a debugger breakpoint placed inside a transition, or
+a new entry path. Each needs the same audit when it is added. On a non-fatal path the surviving CPUs' own GS stays
+valid (999's call-path audit); the global "unknown" state only makes them fail closed.
+
+**The invariant, narrowed to what holds:** once a CPU has marked GS unknown, no lock and no checked reader on any CPU
+reads per-CPU state through GS. One exception is deliberate: the timer's balance check reads the interrupted
+thread's counter through the timer CPU's own published pointer. The timer is entered on the kernel GS, so that read
+is valid (`interrupted_thread_count`).
+
 ## Round 2: relay 973 (Janus), request changes
 
-Every finding, what changed, and what now shows it. Commits: `459bc3d9f` (F1–F6), `80f9392e0` (F7 legs, the NMI
-scenario, and two bugs those legs found).
+Kept as the record of round 2; the Round 3 table above supersedes it where they differ. The commits are "relay 973
+fixes F1-F6" and "relay 973 F7 legs, the NMI discriminator, and two fixes they found".
 
 | Finding | Change | Evidence |
 |---|---|---|
@@ -79,34 +144,46 @@ class and masking match spin 0.9.8's. But:
 
 | Claim | Evidence |
 |---|---|
-| With no caller, the window feature adds no code | See "Feature on vs off" below: the claim rests on the source cfg and a normalized whole-disassembly comparison, not on section or symbol sizes (relay 973 §6: those can't show code identity) |
+| With no caller, the window feature adds no code | See "Feature on vs off" below: a per-symbol byte comparison with relocations accounted for, which fails on a one-instruction change |
 | Counting matches main's lock behaviour | `irq_window_primitive`, step 1: each lock kind counts 1, a failed `try_lock` counts nothing, and a failed `IrqSafeMutex::try_lock` leaves IF as it was; the guard restores IF; `Once`/`Lazy` run their initializer once, charged, and are 0 after |
 | Token order and per-thread attribution | KATs `a_release_after_the_switch_is_charged_to_the_acquirer_not_the_next_thread`, `the_token_discharges_exactly_once`, `a_reused_counter_starts_clean`; guest step 5: a thread on the same CPU holds a lock across 100 yields while the main thread's count stays 0, and the holder's count goes 1 → 0 |
 | The window opens only where it may | Guest step 2: at count 0 with IRQ0 pending in the PIC IRR, the window takes the tick and leaves IF off. Step 3: under a lock, the window is a counted skip and the tick stays pending |
 | The count is what makes the skip | `irq_window_count_off_control` (nothing counted): the window under the same lock opens and takes the tick |
 | Nothing else regressed | Local QEMU sweep at `NEO_SMP=4` (CI's setting), debug builds so the balance asserts run: 57 scenarios (the smoke list, the SMP, thread, TLB, kill, futex and timer scenarios, and this build's two), 56 pass. `lapic_timer_tick_x2apic` fails with `mode=xAPIC` and fails the same way on main's base `cb95ee623` in this container (its QEMU gives no x2APIC), so it isn't this change. After the `held` split, 7 of them re-ran green (both of this build's, `kill_at_exit`, `threads_futex`, `smp_per_cpu_scheduler_smoke`, `smp_cross_cpu_migration_reap`, `inference_stack_shootdown`) |
 
-## Feature on vs off (relay 973 §6)
+## Feature on vs off (relay 973 §6, replaced in round 3 for relay 999)
 
-The release `product` kernel, built with and without `syscall-irq-windows` at `80f9392e0` (toolchain in
-`rust-toolchain.toml`), compared function by function with `tools/irq-window-logic-tests/disasm-compare.py`:
-- the full `objdump -d` of each;
-- normalized only for addresses, branch and call targets, and the crate hash in mangled names;
-- every function body compared whole.
+**What is compared:** this branch's release `product` kernel with `syscall-irq-windows` off, against the same with
+it on. It is **not** a comparison with main: the count, the migration and the lock changes are in both
+configurations, so this branch is not binary-equal to main and doesn't claim to be.
 
-Result: the same **1,203 functions**, **every body identical** (278,747 instructions), and the same number of `sti`
-instructions (1,459) in each. No function exists in one and not the other. Unlike the earlier size and symbol
-inventory, this compares the instructions themselves, so an inlined `sti; nop; cli` or a changed branch would show.
+**How** (`tools/irq-window-logic-tests/reloc-compare.py`): both kernels are linked with `--emit-relocs`
+(`cargo rustc --release --features product[,syscall-irq-windows] -- -C link-arg=--emit-relocs`), so each keeps its
+relocation records. For every sized function and data object, the script compares two things:
+- **The symbol's bytes, exactly**, except the bytes a relocation record covers. Those are the only bytes the linker
+  fills in, and the relocation records are the authority for which bytes they are.
+- **The symbol's relocation list, exactly:** offset, type and target.
+  - A named target is compared by its name, with only the crate hash normalized, plus the addend.
+  - A section-relative target is resolved to the named symbol covering it, plus the offset into it.
+  - Anonymous data is compared by the 32 bytes at the address referred to.
 
-What this does not cover:
-- data sections. Their contents hold addresses that move with layout, so they weren't compared, only their sizes
-  (equal).
-- other feature sets. It holds for the product configuration.
+Immediates, displacements, opcodes and local branch offsets are compared as bytes, unchanged. The script exits 2 on
+a parse failure, an unknown relocation type, an empty symbol set, or two symbols with the same normalized name.
 
-At the source level, both window functions are cfg'd to `false` / `f()` when the feature is off. The module's
-counters (`TAKEN`, `SKIPPED`) are unconditional, but with no caller they are eliminated as dead code.
+**Result at this tip:** 1,206 functions and 463 data objects (5,384,942 bytes, 30,912 relocations), **identical**
+(exit 0).
 
-The raw images are still not byte-identical: function order follows the feature-dependent crate hash.
+**It fails when it should.** Each control is a one-line temporary edit, built the same way, then reverted:
+- `UNKNOWN_GS` 2 → 4, one immediate in an inlined `lock add`: exit 1, `differs:` `page_fault`, `double_fault`,
+  `machine_check`, `fatal_kernel_trap` and `nmi`. Those are exactly the five handlers that inline the mark.
+- one character of the `held-spin:` report string: exit 1, `differs:` the one anonymous string object.
+
+**What it doesn't cover:**
+- data with no symbol that no relocation refers to;
+- the order of functions in the image, which follows the feature-dependent crate hash, so the raw images differ;
+- other feature sets.
+
+At the source level, both window functions are cfg'd to `false` / `f()` when the feature is off.
 
 ## Forgotten-guard and explicit-unlock audit (THINK §8)
 
@@ -126,9 +203,9 @@ Every `mem::forget` of a guard, and every explicit unlock, in `kernel/src` outsi
 
 | CP | Introduced / guarded / relied on / N/A | Discriminator |
 |---|---|---|
-| CP-2, CP-37, CP-56 (a spin wait needing this CPU's interrupt; a lock taken at IF=1 and IF=0; IF discipline on one lock only) | **Introduced** by any window; **guarded** by the count on every counted primitive and the skip. Completeness rests on the lint and audits (F3), not type resolution | KAT handler attribution; guest step 3 (a window under a held lock skips; the tick stays pending, checked in the IRR); `irq_window_count_off_control` opens it |
+| CP-2, CP-37, CP-56 (a spin wait needing this CPU's interrupt; a lock taken at IF=1 and IF=0; IF discipline on one lock only) | **Introduced** by any window; **guarded** by the count on every counted primitive and the skip. Completeness rests on the lint (a source check with a use-tree walk, an export rule, a dependency list and foreign-lock names) and on review. The lint is not type resolution: a lock in a dependency's internals, or a new dependency's lock under a name the list doesn't have, isn't seen | KAT handler attribution; guest step 3 (a window under a held lock skips; the tick stays pending, checked in the IRR); `irq_window_count_off_control` opens it |
 | CP-73, CP-22 (STI shadow) | **Relied on:** the `nop` after `sti` is where a pending interrupt lands | Guest step 2: a window at count 0 takes the pending IRQ0 |
-| CP-44 (per-CPU access on an unknown GS) | **Was introduced by the migration (F6), now guarded:** NMI, #MC, #DF and fatal traps mark GS unknown before any lock | `irq_window_nmi_unknown_gs` and its control |
+| CP-44 (per-CPU access on an unknown GS) | **Was introduced by the migration (F6), now guarded:** NMI, #MC, #DF, fatal traps and a ring-0 #PF mark GS unknown before any lock or checked reader; every GS reader on those paths is gated (the audit in Round 3) | `irq_window_nmi_unknown_gs`, `irq_window_pf_unknown_gs`, and their controls |
 | CP-1, CP-71 (lock-order recursion; logging under a lock) | **Guarded (F4):** the skip, poison and quarantine paths take no lock and print nothing; totals print at syscall return | Guest skips taken while holding `SW`; source (no print on those paths) |
 | CP-10, CP-11 (compiler barriers; atomic ordering) | **Relied on:** the window's asm has no `nomem`, so it is a compiler barrier; the counter is Relaxed and synchronizes nothing; the lock's own Acquire/Release orders the protected data and the `Charge` handover | Source; the KATs for handover |
 | CP-17, CP-27 (publication, readiness) | **Relied on:** the per-CPU pointer is published under the scheduler lock with IF off at each identity change; readiness is one Acquire/Release state word | Guest step 5 (per-thread attribution); degraded readiness refuses windows (`thread_count` is `None`) |

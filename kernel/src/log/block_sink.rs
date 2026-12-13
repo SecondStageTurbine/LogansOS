@@ -701,8 +701,10 @@ fn cpu_bit() -> u64 {
 fn on_stage_only_cpu() -> bool {
     // The mask is zero outside a kill, so early boot (GS not yet wired) never
     // reads the CPU id.
+    // Relay 999 F6: and never while GS can't be trusted (a fatal trap after
+    // the unknown-GS mark): that line is then written, not staged.
     let mask = STAGE_ONLY_CPUS.load(Ordering::Acquire);
-    mask != 0 && mask & cpu_bit() != 0
+    mask != 0 && crate::sync::held::per_cpu_is_ready() && mask & cpu_bit() != 0
 }
 
 /// Stage a line without waiting or flushing: both locks are tried once, and a
