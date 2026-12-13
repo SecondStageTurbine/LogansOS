@@ -3102,8 +3102,8 @@ const COMPERR_KEYBOARD_STEPS: &[SerialScriptStep] = &[
         command: b"vwxyz",
     },
 ];
-/// The same for the mouse: bursts of small moves (down-right), then one large
-/// move up-left.
+/// The same for the mouse: bursts of small moves (down-right), then five
+/// moves of (-100,-100), one per kernel line, so each is its own report.
 const COMPERR_MOUSE_STEPS: &[SerialScriptStep] = &[
     SerialScriptStep {
         prompt: b"COMPERR ready",
@@ -3113,7 +3113,23 @@ const COMPERR_MOUSE_STEPS: &[SerialScriptStep] = &[
     },
     SerialScriptStep {
         prompt: b"inject: hid-mouse list empty",
-        command: b"\x06",
+        command: b"\x1a",
+    },
+    SerialScriptStep {
+        prompt: b"COMPERR mouse fresh=1",
+        command: b"\x1a",
+    },
+    SerialScriptStep {
+        prompt: b"COMPERR mouse fresh=2",
+        command: b"\x1a",
+    },
+    SerialScriptStep {
+        prompt: b"COMPERR mouse fresh=3",
+        command: b"\x1a",
+    },
+    SerialScriptStep {
+        prompt: b"COMPERR mouse fresh=4",
+        command: b"\x1a",
     },
 ];
 const HID_CONTENTION_HID_STEPS: &[SerialScriptStep] = &[
@@ -23772,6 +23788,10 @@ fn parse_test_serial(serial: &str, scenario_name: &str) -> ParsedSerial {
 
 /// Print sites follow-up B.3: the lines a scenario must print, as (line
 /// fragment, exact count). A fragment counts the lines containing it.
+const ACCEL_SUCCESS_SUPPRESSION: &str =
+    "virtio-accel: completions: repeats throttled after 8; failures still print";
+const ACCEL_FAILURE_SUPPRESSION: &str = "virtio-accel: completion failures: repeats throttled after 8; a new failure class still prints";
+
 fn completion_line_counts(scenario: &str) -> Option<Vec<(&'static str, usize)>> {
     const SUCCESS: &str = "virtio-accel: completion bdf=";
     Some(match scenario {
@@ -23804,39 +23824,43 @@ fn completion_line_counts(scenario: &str) -> Option<Vec<(&'static str, usize)>> 
             ("cdc-ecm: bulk-out completion", 0),
         ],
         "cdc_completion_errors_tx" => vec![
-            ("cdc-ecm: bulk-out completion code=4", 8),
+            ("cdc-ecm: bulk-out completion code=4", 9),
             ("cdc-ecm: bulk-out completion code=6", 1),
-            ("cdc-ecm: bulk-out completion code=", 9),
-            ("cdc-ecm: bulk-out completion errors:", 0),
-            ("cdc-ecm: bulk-in completion", 0),
-        ],
-        "virtio_accel_completion_lines_shape" => vec![
-            (" status=0 ", 8),
+            ("cdc-ecm: bulk-out completion code=", 10),
             (
-                "virtio-accel: completions: repeats throttled after 8; failures still print",
+                "cdc-ecm: bulk-out completion errors: repeats throttled after 8",
                 1,
             ),
+            ("cdc-ecm: bulk-in completion", 0),
+        ],
+        // Each accelerator leg: 12 successes (8 lines, then the success
+        // suppression line); status 1 ten times (new, 8 repeats, then the
+        // failure suppression line); then the leg's own class.
+        "virtio_accel_completion_lines_shape" => vec![
+            (" status=0 ", 8),
+            (ACCEL_SUCCESS_SUPPRESSION, 1),
+            (" status=1 ", 9),
+            (ACCEL_FAILURE_SUPPRESSION, 1),
             (" status=4 ", 1),
-            (SUCCESS, 9),
+            (SUCCESS, 18),
         ],
         "virtio_accel_completion_lines_malformed" => vec![
             (" status=0 ", 9),
             (" malformed", 1),
-            (
-                "virtio-accel: completions: repeats throttled after 8; failures still print",
-                1,
-            ),
-            (SUCCESS, 9),
+            (ACCEL_SUCCESS_SUPPRESSION, 1),
+            (" status=1 ", 9),
+            (ACCEL_FAILURE_SUPPRESSION, 1),
+            (SUCCESS, 18),
         ],
+        // 257 shares the unknown class with 256: a repeat past the budget.
         "virtio_accel_completion_lines_unknown" => vec![
             (" status=0 ", 8),
-            (
-                "virtio-accel: completions: repeats throttled after 8; failures still print",
-                1,
-            ),
+            (ACCEL_SUCCESS_SUPPRESSION, 1),
+            (" status=1 ", 9),
+            (ACCEL_FAILURE_SUPPRESSION, 1),
             (" status=256 ", 1),
-            (" status=257 ", 1),
-            (SUCCESS, 10),
+            (" status=257 ", 0),
+            (SUCCESS, 18),
         ],
         _ => return None,
     })
@@ -23914,13 +23938,18 @@ fn trace_range(line: &str, key: &str) -> Option<(u64, u64)> {
 /// Print sites follow-up A.3, the host half:
 /// - every trace number in the scenario's range appears exactly once, as a
 ///   line or inside one omission range, and nothing outside it is claimed;
-/// - `admission_traces_after_lock`: the omission lines are exactly the
-///   designed ones (`2 more`, `1 more`, `32 more`), and each leg's events
-///   print in increasing order;
+/// - `admission_traces_after_lock` (one CPU, so wire order is decision
+///   order): every event and omission line comes in strictly increasing
+///   number order (a replay printed out of order fails); the omission lines
+///   are exactly the designed ones (`2 more`, `1 more`, `32 more`), each
+///   inside one leg, and inside its withdrawal range where the leg names one;
+///   every event in a withdrawal range is a WITHDRAWN;
 /// - `admission_traces_seq`: no omissions, and per principal (in number
 ///   order) every DEFERRED is followed by its ADMITTED, never another DEFERRED.
 fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
     let lines: Vec<TraceLine> = serial.lines().filter_map(parse_trace_line).collect();
+    let ordered = scenario != "admission_traces_seq";
+    let mut leg_ranges: Vec<((u64, u64), Option<(u64, u64)>)> = Vec::new();
     let (lo, hi) = if scenario == "admission_traces_seq" {
         serial
             .lines()
@@ -23933,6 +23962,11 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
             .filter(|l| l.starts_with("admission_traces: leg="))
             .filter_map(|l| trace_range(l, " seq="))
             .collect();
+        leg_ranges = serial
+            .lines()
+            .filter(|l| l.starts_with("admission_traces: leg="))
+            .filter_map(|l| Some((trace_range(l, " seq=")?, trace_range(l, " withdraw="))))
+            .collect();
         if legs.len() != 7 {
             return Err(format!("{} leg lines (want 7)", legs.len()));
         }
@@ -23943,15 +23977,36 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
     let mut last_in_run = 0u64;
     for line in &lines {
         match line {
-            TraceLine::Event { seq, .. } if *seq >= lo && *seq <= hi => {
+            TraceLine::Event { seq, kind, .. } if *seq >= lo && *seq <= hi => {
                 if seen.insert(*seq, line).is_some() {
                     return Err(format!("seq {seq} printed twice"));
+                }
+                if ordered && *seq <= last_in_run {
+                    return Err(format!("seq {seq} printed after seq {last_in_run}"));
+                }
+                if ordered
+                    && *kind != "WITHDRAWN"
+                    && leg_ranges
+                        .iter()
+                        .any(|(_, w)| w.is_some_and(|(a, b)| (a..=b).contains(seq)))
+                {
+                    return Err(format!("seq {seq} is {kind} inside a withdrawal range"));
                 }
                 last_in_run = *seq;
             }
             TraceLine::Omitted { count, first, last } => {
                 if *first <= last_in_run || last - first + 1 < *count {
                     return Err(format!("omission {count} ({first}..{last}) out of order"));
+                }
+                if ordered
+                    && !leg_ranges.iter().any(|((a, b), w)| {
+                        let (a, b) = w.unwrap_or((*a, *b));
+                        a <= *first && *last <= b
+                    })
+                {
+                    return Err(format!(
+                        "omission {count} ({first}..{last}) outside every leg's range"
+                    ));
                 }
                 omissions.push(*count);
                 let mut covered = 0;
@@ -32868,8 +32923,6 @@ mod tests {
         assert!(require_drag_outside(scenario, "DESKTOP drag perf frames=12", true).is_err());
     }
 
-    /// F7: xtask's module ceiling is the kernel's early-boot extent capacity.
-    /// R1-4: the provisioning header goes only to a regular file.
     #[test]
     fn completion_line_counts_reject_every_line_and_a_hidden_new_code() {
         let want = completion_line_counts("hid_keyboard_completion_errors").unwrap();
@@ -32928,6 +32981,125 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
         assert!(check_admission_traces("admission_traces_seq", &twice).is_err());
     }
 
+    /// The `admission_traces_after_lock` transcript as the fixture prints it
+    /// (seven legs; 88 event lines and omissions of 2, 1 and 32).
+    fn after_lock_transcript() -> String {
+        fn ev(text: &mut String, seq: u64, pid: u64, kind: &str) {
+            let tail = match kind {
+                "ADMITTED" => "priority=0 ADMITTED",
+                "DEFERRED" => "DEFERRED — PID0 device busy",
+                _ => "WITHDRAWN — admitted principal gone",
+            };
+            text.push_str(&format!(
+                "accel-sched: seq={seq} infer principal=PID{pid} device=0x80000007 {tail}\n"
+            ));
+        }
+        fn push(text: &mut String, line: &str) {
+            text.push_str(line);
+            text.push('\n');
+        }
+        let mut text = String::new();
+        ev(&mut text, 1, 901, "ADMITTED");
+        ev(&mut text, 2, 902, "DEFERRED");
+        ev(&mut text, 3, 902, "ADMITTED");
+        push(&mut text, "admission_traces: leg=exits seq=1..3");
+        // Failed wakes: the holder admitted, then (ADMITTED, WITHDRAWN) per
+        // gone principal; the second leg's last two events are omitted.
+        ev(&mut text, 4, 910, "ADMITTED");
+        for k in 0..4 {
+            ev(&mut text, 5 + 2 * k, 911 + k, "ADMITTED");
+            ev(&mut text, 6 + 2 * k, 911 + k, "WITHDRAWN");
+        }
+        push(&mut text, "admission_traces: leg=failed_wakes_8 seq=4..12");
+        ev(&mut text, 13, 920, "ADMITTED");
+        for k in 0..4 {
+            ev(&mut text, 14 + 2 * k, 921 + k, "ADMITTED");
+            ev(&mut text, 15 + 2 * k, 921 + k, "WITHDRAWN");
+        }
+        push(
+            &mut text,
+            "accel-sched: 2 more trace events omitted (seq 22..23)",
+        );
+        push(
+            &mut text,
+            "admission_traces: leg=failed_wakes_10 seq=13..23",
+        );
+        // Ninth and many: N deferrals, then one cancellation's N withdrawals,
+        // eight printed.
+        for (holder, admit, n, leg) in [(930, 24, 9, "ninth"), (940, 43, 40, "many")] {
+            if leg == "many" {
+                push(&mut text, "admission_traces: leg=clear seq=43..42");
+            }
+            ev(&mut text, admit, holder, "ADMITTED");
+            let first = admit + 1;
+            for seq in first..first + n {
+                ev(&mut text, seq, holder + 1, "DEFERRED");
+            }
+            let w = first + n;
+            for seq in w..w + 8 {
+                ev(&mut text, seq, holder + 1, "WITHDRAWN");
+            }
+            let last = w + n - 1;
+            let more = n - 8;
+            let plural = if more == 1 { "" } else { "s" };
+            push(
+                &mut text,
+                &format!(
+                    "accel-sched: {more} more trace event{plural} omitted (seq {}..{last})",
+                    w + 8
+                ),
+            );
+            push(
+                &mut text,
+                &format!("admission_traces: leg={leg} seq={first}..{last} withdraw={w}..{last}"),
+            );
+        }
+        push(&mut text, "admission_traces: leg=clear seq=124..123");
+        text
+    }
+
+    /// Relay 1016 item 9: the after-lock checker takes the fixture's
+    /// transcript, and rejects a replay printed out of order (the first
+    /// failed-wake pair as seq 6 then 5, every number still once), an
+    /// omission outside every leg, and a non-withdrawal inside a withdrawal
+    /// range.
+    #[test]
+    fn admission_after_lock_rejects_reversed_replay() {
+        let scenario = "admission_traces_after_lock";
+        let ok = after_lock_transcript();
+        let events = ok.lines().filter(|l| l.starts_with("accel-sched: seq="));
+        assert_eq!(events.count(), 88);
+        assert_eq!(check_admission_traces(scenario, &ok), Ok(()));
+        let five =
+            "accel-sched: seq=5 infer principal=PID911 device=0x80000007 priority=0 ADMITTED\n";
+        let six = "accel-sched: seq=6 infer principal=PID911 device=0x80000007 WITHDRAWN — admitted principal gone\n";
+        let pair = format!("{five}{six}");
+        assert!(ok.contains(&pair));
+        let reversed = ok.replace(&pair, &format!("{six}{five}"));
+        assert_eq!(
+            check_admission_traces(scenario, &reversed),
+            Err("seq 5 printed after seq 6".to_string())
+        );
+        let outside = ok.replace(
+            "leg=failed_wakes_10 seq=13..23",
+            "leg=failed_wakes_10 seq=13..21",
+        );
+        assert_eq!(
+            check_admission_traces(scenario, &outside),
+            Err("omission 2 (22..23) outside every leg's range".to_string())
+        );
+        let admitted_in_withdrawals = ok.replace(
+            "seq=34 infer principal=PID931 device=0x80000007 WITHDRAWN — admitted principal gone",
+            "seq=34 infer principal=PID931 device=0x80000007 priority=0 ADMITTED",
+        );
+        assert_eq!(
+            check_admission_traces(scenario, &admitted_in_withdrawals),
+            Err("seq 34 is ADMITTED inside a withdrawal range".to_string())
+        );
+    }
+
+    /// F7: xtask's module ceiling is the kernel's early-boot extent capacity.
+    /// R1-4: the provisioning header goes only to a regular file.
     #[test]
     fn serial_b0_transcripts() {
         let held = format!(
@@ -35722,5 +35894,234 @@ PROBEAPP idling before exit ms=2000
             "docs/SDK-ABI.md rows name syscall(s) the kernel does not define: {}",
             stale.join(", ")
         );
+    }
+}
+
+/// Print sites follow-up B.3: the kernel's throttle code, for the host replay
+/// of the injection lists below.
+#[cfg(test)]
+#[path = "../../../kernel/src/drivers/console/serial_logic.rs"]
+mod serial_logic;
+
+/// Print sites follow-up B.3 (relay 1016 item 9): each completion leg's
+/// injection list, replayed on the host through the kernel's own throttle
+/// (`serial_logic.rs`) in the three builds, gives the transcript that the
+/// leg's line check must accept for the product throttle and reject for both
+/// controls: every line printed (`neo-test-print-throttle-control`) and the
+/// new-class rule off (`neo-test-print-throttle-no-new-rule`). The lists are
+/// the kernel's (`test_completion_lists.rs`); the line formats are the
+/// drivers'.
+#[cfg(test)]
+mod completion_controls {
+    use super::serial_logic::{CompletionThrottle, LineVerdict, usb_class};
+    use super::{check_completion_lines, completion_line_counts};
+
+    mod lists {
+        include!("../../../kernel/src/test_completion_lists.rs");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Build {
+        Product,
+        EveryLine,
+        NoNewRule,
+    }
+
+    /// `serial::throttled`, line for line, writing to `out`.
+    fn throttled(
+        out: &mut String,
+        build: Build,
+        throttle: &CompletionThrottle,
+        class: Option<u8>,
+        line: &str,
+        suppression: &str,
+    ) {
+        if build == Build::EveryLine {
+            out.push_str(line);
+            out.push('\n');
+            return;
+        }
+        let class = if build == Build::NoNewRule {
+            None
+        } else {
+            class
+        };
+        let verdict = match class {
+            Some(class) => throttle.check(class),
+            None => throttle.repeat(),
+        };
+        match verdict {
+            LineVerdict::New | LineVerdict::Repeat => out.push_str(line),
+            LineVerdict::Suppress => out.push_str(suppression),
+            LineVerdict::Silent => return,
+        }
+        out.push('\n');
+    }
+
+    /// A USB leg's transcript: each listed code through the site's throttle.
+    fn usb(scenario: &str, build: Build) -> String {
+        let (list, line, suppression): (&[u32], &str, &str) = match scenario {
+            "hid_keyboard_completion_errors" => (
+                &lists::HID,
+                "hid-keyboard: interrupt completion code=",
+                "hid-keyboard: completion errors: repeats throttled after 8; a new code still prints; EP_ERRORS keeps the total",
+            ),
+            "hid_mouse_completion_errors" => (
+                &lists::HID,
+                "hid-mouse: interrupt completion code=",
+                "hid-mouse: completion errors: repeats throttled after 8; a new code still prints; EP_ERRORS keeps the total",
+            ),
+            "cdc_completion_errors_rx" => (
+                &lists::RX,
+                "cdc-ecm: bulk-in completion code=",
+                "cdc-ecm: bulk-in completion errors: repeats throttled after 8; a new code still prints; ep_errors keeps the total",
+            ),
+            "cdc_completion_errors_tx" => (
+                &lists::TX,
+                "cdc-ecm: bulk-out completion code=",
+                "cdc-ecm: bulk-out completion errors: repeats throttled after 8; a new code still prints; ep_errors keeps the total",
+            ),
+            _ => unreachable!(),
+        };
+        let throttle = CompletionThrottle::new();
+        let mut out = String::new();
+        for &code in list {
+            let text = if scenario.starts_with("cdc_") {
+                format!("{line}{code} (E5)")
+            } else {
+                format!("{line}{code}")
+            };
+            throttled(
+                &mut out,
+                build,
+                &throttle,
+                Some(usb_class(code)),
+                &text,
+                suppression,
+            );
+        }
+        out
+    }
+
+    /// `virtio_accel::failure_class`.
+    fn failure_class(status: u32) -> u8 {
+        match status {
+            0..=5 => status as u8,
+            _ => 6,
+        }
+    }
+
+    /// An accelerator leg's transcript: the passes, then the leg's list.
+    fn accel(scenario: &str, build: Build) -> String {
+        let list: &[(u32, u64)] = match scenario {
+            "virtio_accel_completion_lines_shape" => &lists::ACCEL_SHAPE,
+            "virtio_accel_completion_lines_malformed" => &lists::ACCEL_MALFORMED,
+            "virtio_accel_completion_lines_unknown" => &lists::ACCEL_UNKNOWN,
+            _ => unreachable!(),
+        };
+        let success = CompletionThrottle::new();
+        let failure = CompletionThrottle::new();
+        let mut out = String::new();
+        let passes = (0..lists::ACCEL_PASSES).map(|_| (0u32, 0u64));
+        for (token, (status, extra)) in passes.chain(list.iter().copied()).enumerate() {
+            let ok = status == 0 && extra == 0;
+            let text = format!(
+                "[ kernel ] virtio-accel: completion bdf=0x000020 token={token} status={status} output_len={}{}",
+                8 + extra,
+                if !ok && status == 0 { " malformed" } else { "" }
+            );
+            if ok {
+                throttled(
+                    &mut out,
+                    build,
+                    &success,
+                    None,
+                    &text,
+                    "[ kernel ] virtio-accel: completions: repeats throttled after 8; failures still print; COMPLETIONS keeps the total",
+                );
+            } else {
+                throttled(
+                    &mut out,
+                    build,
+                    &failure,
+                    Some(failure_class(status)),
+                    &text,
+                    "[ kernel ] virtio-accel: completion failures: repeats throttled after 8; a new failure class still prints; COMPLETIONS keeps the total",
+                );
+            }
+        }
+        out
+    }
+
+    fn transcript(scenario: &str, build: Build) -> String {
+        if scenario.starts_with("virtio_accel_") {
+            accel(scenario, build)
+        } else {
+            usb(scenario, build)
+        }
+    }
+
+    fn count(transcript: &str, fragment: &str) -> usize {
+        transcript.lines().filter(|l| l.contains(fragment)).count()
+    }
+
+    const LEGS: [&str; 7] = [
+        "hid_keyboard_completion_errors",
+        "hid_mouse_completion_errors",
+        "cdc_completion_errors_rx",
+        "cdc_completion_errors_tx",
+        "virtio_accel_completion_lines_shape",
+        "virtio_accel_completion_lines_malformed",
+        "virtio_accel_completion_lines_unknown",
+    ];
+
+    #[test]
+    fn every_leg_accepts_the_throttle_and_rejects_both_controls() {
+        for leg in LEGS {
+            let want = completion_line_counts(leg).unwrap();
+            assert_eq!(
+                check_completion_lines(&transcript(leg, Build::Product), &want),
+                Ok(()),
+                "{leg}"
+            );
+            for control in [Build::EveryLine, Build::NoNewRule] {
+                assert!(
+                    check_completion_lines(&transcript(leg, control), &want).is_err(),
+                    "{leg}: the {control:?} control passes the check"
+                );
+            }
+        }
+    }
+
+    /// The line only the new-class rule prints: present with the throttle,
+    /// absent with the rule off (every line is then a repeat, and the leg's
+    /// own code or class comes at or after the budget's end).
+    #[test]
+    fn the_new_class_line_is_what_the_rule_prints() {
+        for (leg, line) in [
+            ("hid_keyboard_completion_errors", "code=6"),
+            ("hid_mouse_completion_errors", "code=6"),
+            ("cdc_completion_errors_rx", "code=6"),
+            ("cdc_completion_errors_tx", "code=6"),
+            ("virtio_accel_completion_lines_shape", " status=4 "),
+            ("virtio_accel_completion_lines_malformed", " malformed"),
+            ("virtio_accel_completion_lines_unknown", " status=256 "),
+        ] {
+            assert_eq!(count(&transcript(leg, Build::Product), line), 1, "{leg}");
+            assert_eq!(count(&transcript(leg, Build::NoNewRule), line), 0, "{leg}");
+        }
+    }
+
+    /// Every-line control: the leg's list holds more repeats than the budget,
+    /// so it prints lines the throttle drops and no suppression line.
+    #[test]
+    fn every_line_prints_past_the_budget() {
+        for leg in LEGS {
+            let product = transcript(leg, Build::Product);
+            let all = transcript(leg, Build::EveryLine);
+            assert!(all.lines().count() > product.lines().count(), "{leg}");
+            assert_eq!(count(&all, "throttled after 8"), 0, "{leg}");
+            assert!(count(&product, "throttled after 8") >= 1, "{leg}");
+        }
     }
 }
