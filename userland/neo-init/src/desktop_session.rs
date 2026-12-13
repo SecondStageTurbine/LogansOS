@@ -3015,9 +3015,9 @@ fn arthur_session_turns(
                 let park_start = monotonic_ns();
                 let _rc = scene.park(&items[..n], deadline);
                 // OT-127 I3b-0 (CP-14): how far this park overslept the
-                // deadline it was given, while the light's level moved.
+                // light's next frame, while its level moved.
                 #[cfg(feature = "desktop-presence")]
-                scene.presence_parked(park_start, deadline);
+                scene.presence_parked(park_start);
                 #[cfg(feature = "desktop-park-witness")]
                 apps::witness_wake(
                     &apps,
