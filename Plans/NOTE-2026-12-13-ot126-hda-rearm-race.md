@@ -3,7 +3,7 @@
 
 Found while building the deterministic codec-identity check (relay 903; recorded in CP-124). A product defect on
 the audio path, so it gets its own branch, review and PR. This note proposes the smallest fix, its test and its cost.
-Nothing is built yet.
+The fix is built (`d741fc26d` and after); what the build found is in **Built** at the end.
 
 ## The defect
 The handler (`hda::handle_interrupt`) counts itself first, then masks:
@@ -12,7 +12,7 @@ The handler (`hda::handle_interrupt`) counts itself first, then masks:
 3. `INTCTL = 0` (the mask), then `MASKS.fetch_add(1)`;
 4. acknowledge the stream and RIRB status bits, then add to `PENDING`.
 
-The service (`service_pass`, on another CPU) re-arms on `IRQS`:
+The service (`service_pass`; on another CPU, see **Built** for when that happens) re-arms on `IRQS`:
 - `delta = IRQS - seen_irqs`;
 - drain;
 - `gate.observe(delta, progress)` returns `Rearm` for any `delta > 0` until the storm limit;
@@ -112,20 +112,22 @@ current `intctl`, which lacks the bit. That is one harmless re-enable of the con
 storm gate.
 
 ## The off mode (PM, 2026-12-13)
-The fix ships behind a feature, `audio-hda-rearm-after-mask`, on by default in every image that builds
-`audio-hda`. Its off state is today's code, bit for bit:
+The fix is on wherever `audio-hda` is built. Its off mode is a feature, `audio-hda-rearm-on-entry`, off by default.
+(Cargo features only add, so the switch is the feature that brings back the old code; an "on by default" feature
+would have to be removed from every image's feature list to turn the fix off.) The off mode is today's code, bit for
+bit:
 - the service's delta reads `IRQS`;
 - the handler has no read-back flush and bumps `MASKS` Relaxed.
 
 How the old behaviour stays provable:
-- **Off is the previous layer.** With the feature off, the non-test HDA kernels (default+audio-hda,
+- **Off is the previous layer.** With the off mode built, the non-test HDA kernels (default+audio-hda,
   default+audio-bringup-capture) must disassemble identically to the base commit, with addresses and anonymous
   symbol names masked. This is the same check as for the codec-identity change.
 - **The control proves the old path fails as it does today.** The control cell (`audio_hda_rearm_race_off`) is
-  `audio_hda_rearm_race` built with the feature off. With the seam forcing the interleaving, it must fail with
+  `audio_hda_rearm_race` built with the off mode. With the seam forcing the interleaving, it must fail with
   `reason=audio_hda_left_masked`. If it ever passes, the seam no longer reproduces the race, and the fix's test
   proves nothing.
-- **On must fix it.** `audio_hda_rearm_race`, with the feature on, must re-arm after every forced interleaving.
+- **On must fix it.** `audio_hda_rearm_race`, without the off mode, must re-arm after every forced interleaving.
 
 Why keep an off mode for a defect fix at all: the kill-switch rule asks that a change be switchable back to the
 previous layer, and this one changes when interrupts are re-enabled on a live device. If the read-back flush or the
@@ -151,3 +153,56 @@ It branches from #231's head and lands after the audio stack. It isn't part of #
 codec-identity check's window protocol (CP-124) stays test-only and is independent of this fix. With the fix, the
 read-back the check takes in the handler becomes the product's own flush read in effect, but the check keeps its
 own copy so it still tests the mask on its own.
+
+## Built (2026-12-13)
+**What the build found: the race can't happen on today's kernel.** The interrupt and the service share a CPU:
+- the MSI targets the BSP (`configure_msi_fixed_vector`, `msi_address_for_bsp`);
+- the service thread is spawned from boot on the BSP (`start_service`, called from `main.rs` and the harness). Spawns
+  go to the current CPU's ready queue, and its tick-sleep wakes return it to the CPU in its token, so it stays there;
+- its pass runs under `CTRL`, an `IrqSafeMutex`, so interrupts are off on that CPU for the whole pass.
+
+So the handler runs either wholly before or wholly after a pass, never inside one. Both writes come from the same CPU,
+so they also reach the controller in order. The first build of the cell showed this: the seam's hold waited for a
+pass that could only run on the CPU it was holding.
+
+The defect is real but latent: one change away from happening. Any of these opens it:
+- the MSI aimed at another CPU (interrupt balancing, per-CPU vectors);
+- the service thread moved (a balancer, work stealing, or `start_service` called from a thread on an AP);
+- a second service context.
+
+Nothing pins today's arrangement or asserts it. I kept the fix because it costs one read per interrupt and makes the
+driver correct whichever CPUs run it. Closing the gap the other way (asserting the two stay on one CPU) would turn
+each of those future changes into a panic instead.
+
+**So the cell moves the interrupt.** `audio_hda_rearm_race` retargets the controller's MSI to CPU 1 before its verbs
+(test kernels only: `apic::msi_address_for_cpu`, `pci::set_msi_address_for_test`, `hda::debug_retarget_msi`), so the
+handler and a pass really overlap. The seam records the CPU its held entry ran on; the cell fails unless it is 1.
+- Not every verb's response interrupts (the verb's own polling can acknowledge RINTFL first), so the cell sends
+  verbs until 4 have been held. A seam still armed after a verb is not a failure; the cell allows up to 200 verbs.
+- A hold that runs out (no pass ran while it waited) is counted and reported, not taken as a race run.
+
+**Results (local QEMU, NEO_SMP=4):**
+| Cell | Result |
+|---|---|
+| `audio_hda_rearm_race` (3 runs) | pass: `irq_cpu=1 attempts=4 held=4 timeouts=0 rearmed=4 left_masked=0` |
+| `audio_hda_rearm_race_off` (3 runs) | pass (the race reproduced): `irq_cpu=1 attempts=1 held=1 rearmed=0 left_masked=1` |
+| codec_identity, storm, recovery, playback, bringup, bringup_capture, capture, revoke, no_iommu, dma_fault | pass |
+
+Host model (`tools/audio-hda-logic-tests/src/rearm_model.rs`): every interleaving of one handler with three service
+passes, each CPU's writes posted and landing in order per CPU. Today's code has runs that end masked for good. So does
+a mask count published without the read-back, which shows the read-back is needed. The fix has none, over 63 runs that
+include a pass inside the handler's window.
+
+**Kernel text** (release, `-Zlocation-detail=none`, the same toolchain and build id; base `4834bae87`). The functions
+were compared one by one, with addresses, symbol hashes and anonymous names masked. Whole-section hashes can't be
+compared directly: a different feature set changes the crate's symbol hashes, and so the order of functions in
+`.text`.
+| Build | vs base |
+|---|---|
+| default+audio-hda, off mode | 1138 functions, 0 differ |
+| default+audio-bringup-capture, off mode | 1178 functions, 0 differ |
+| default+audio-hda, fix | 1 differs: `audio_hda_interrupt_body` gains `mov 0x20(%rax),%ecx` (the INTCTL read-back) before `lock incq MASKS` |
+| default+audio-bringup-capture, fix | the same |
+
+The service's change doesn't show in that diff, because it only changes the address loaded: its one counter load
+reads `MASKS` instead of `IRQS` (`mov MASKS(%rip),%rcx`). On x86, Acquire and Relaxed loads are the same instruction.
