@@ -64,15 +64,25 @@ fn each_failure_has_its_class() {
         classify(facts(1, Some(QemuEnd::Timeout))),
         TimeoutAfterBegin
     );
-    // A timeout is a timeout even if the guest had already said FAIL.
+    // The guest's verdict wins over a timeout: it said FAIL, then hung.
     assert_eq!(
         classify(AttemptFacts {
             serial_fail: true,
             ..facts(1, Some(QemuEnd::Timeout))
         }),
-        TimeoutAfterBegin
+        GuestFailFrame
     );
-    // The host could not attach: whatever QEMU then did.
+    // The host could not attach, and the guest gave no verdict: whatever
+    // QEMU then did (finished, timed out, or died).
+    for end in [QemuEnd::Timeout, QemuEnd::Signal, QemuEnd::Code(1)] {
+        assert_eq!(
+            classify(AttemptFacts {
+                host_error: true,
+                ..facts(1, Some(end))
+            }),
+            HostAttach
+        );
+    }
     assert_eq!(
         classify(AttemptFacts {
             host_error: true,
@@ -86,6 +96,38 @@ fn each_failure_has_its_class() {
             ..facts(0, None)
         }),
         HostAttach
+    );
+    // A guest verdict wins over a host error and over a build failure in the
+    // same attempt (relay 1004): by status, and by frame.
+    for (host_error, build_failed) in [(true, false), (false, true), (true, true)] {
+        assert_eq!(
+            classify(AttemptFacts {
+                host_error,
+                build_failed,
+                ..facts(1, Some(QemuEnd::Code(35)))
+            }),
+            GuestFailStatus
+        );
+        for end in [QemuEnd::Code(1), QemuEnd::Code(33), QemuEnd::Timeout] {
+            assert_eq!(
+                classify(AttemptFacts {
+                    host_error,
+                    build_failed,
+                    serial_fail: true,
+                    ..facts(1, Some(end))
+                }),
+                GuestFailFrame
+            );
+        }
+    }
+    // A build failure wins over a host error.
+    assert_eq!(
+        classify(AttemptFacts {
+            host_error: true,
+            build_failed: true,
+            ..facts(1, Some(QemuEnd::Code(33)))
+        }),
+        Build
     );
     // QEMU killed by a signal, or a status that is no guest verdict.
     assert_eq!(classify(facts(1, Some(QemuEnd::Signal))), QemuAbnormalExit);
@@ -618,6 +660,57 @@ fn a_refused_monitor_connection_is_a_host_attach_error() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Relay 1004's input: the monitor connection fails (a recorded host error),
+/// the serial log holds the guest's FAIL frame, and QEMU ends with a status
+/// that is no guest verdict. The guest's verdict must win, and it is final
+/// under the rule: a host error must not turn a guest FAIL into a retry.
+#[test]
+fn a_guest_fail_frame_wins_over_a_refused_monitor_connection() {
+    use std::time::Instant;
+    let _turn = LOOP.lock().unwrap_or_else(|e| e.into_inner());
+    let addr = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr")
+    };
+    let dir = std::env::temp_dir().join(format!("xtask-retry-hmp-fail-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let serial = dir.join("ps2_keyboard.attempt1.serial.log");
+    std::fs::write(
+        &serial,
+        "boot\nNEO_TEST/1 event=BEGIN name=ps2_keyboard\nNEO_TEST/1 event=FAIL name=ps2_keyboard reason=no-keys\n",
+    )
+    .expect("write");
+
+    let runs_before = begin_attempt();
+    let connect = super::connect_command_target(
+        super::CommandTarget::HmpKeyboard {
+            addr,
+            screenshot_rel: None,
+        },
+        Instant::now(),
+    );
+    assert!(connect.is_err(), "the monitor refuses the connection");
+    for end in [QemuEnd::Code(1), QemuEnd::Timeout] {
+        record_qemu_end(end);
+        let err = format!("`ps2_keyboard` failed; serial={}", serial.display());
+        let facts = attempt_facts(&err, runs_before);
+        assert!(facts.host_error && facts.serial_fail, "{facts:?}");
+        let class = classify(facts);
+        assert_eq!(class, AttemptFailure::GuestFailFrame, "{end:?}");
+        assert!(
+            !class.retried(true),
+            "a guest verdict is final under the rule"
+        );
+    }
+    // The FAIL status, with the same recorded host error.
+    record_qemu_end(QemuEnd::Code(GUEST_FAIL_STATUS));
+    assert_eq!(
+        classify(attempt_facts("no serial named", runs_before)),
+        AttemptFailure::GuestFailStatus
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every place the host starts or attaches to QEMU, or a helper, records a
 /// host error with its message (relay 990 item 1: audit all of them).
 #[test]
@@ -630,6 +723,9 @@ fn every_attach_and_connect_failure_records_a_host_error() {
         (&main, "connect serial chardev"),
         (&main, "connect QEMU HMP monitor"),
         (&main, "set QEMU HMP read timeout"),
+        (&main, "set QEMU HMP write timeout"),
+        (&main, "set serial chardev read timeout"),
+        (&main, "virtio-accel host did not create socket within"),
         (&main, "failed to launch QEMU for"),
         (&main, "poll QEMU for"),
         (&main, "collect QEMU output for"),

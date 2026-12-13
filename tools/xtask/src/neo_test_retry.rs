@@ -108,21 +108,37 @@ pub(crate) struct AttemptFacts {
 pub(crate) const GUEST_PASS_STATUS: i32 = ((super::TEST_EXIT_SUCCESS << 1) | 1) as i32;
 pub(crate) const GUEST_FAIL_STATUS: i32 = ((super::TEST_EXIT_FAILURE << 1) | 1) as i32;
 
-/// A failed attempt's class. Order matters: the most specific fact first.
+/// A failed attempt's class. Order matters.
+///
+/// 1. The guest's own verdict (its FAIL status, then a FAIL frame in the
+///    serial log) wins over everything: the guest said it, so nothing the
+///    host recorded in the same attempt may hide it.
+/// 2. A build failure, wherever in the attempt: a second boot's artifacts
+///    can fail to build after a first boot passed.
+/// 3. A host error (the host could not start QEMU or attach to it).
+/// 4. The timeouts.
+/// 5. A host assertion: the run finished and a host check on it failed.
+///
+/// A host error outranks a timeout and a host assertion because it can cause
+/// both: keys that were never sent leave the guest waiting, or leave the
+/// output the host checks for unwritten. Those are the host's reading of
+/// what the guest did not do; a FAIL frame is the guest's own statement.
 pub(crate) fn classify(f: AttemptFacts) -> AttemptFailure {
+    if f.last_end == Some(QemuEnd::Code(GUEST_FAIL_STATUS)) {
+        return AttemptFailure::GuestFailStatus;
+    }
+    if f.serial_fail {
+        return AttemptFailure::GuestFailFrame;
+    }
+    if f.build_failed || (f.qemu_runs == 0 && !f.host_error) {
+        return AttemptFailure::Build;
+    }
     if f.host_error {
         return AttemptFailure::HostAttach;
-    }
-    // A build that failed, wherever in the attempt: a second boot's
-    // artifacts can fail to build after a first boot passed.
-    if f.build_failed || f.qemu_runs == 0 {
-        return AttemptFailure::Build;
     }
     match f.last_end {
         Some(QemuEnd::Timeout) if f.serial_begin => AttemptFailure::TimeoutAfterBegin,
         Some(QemuEnd::Timeout) => AttemptFailure::TimeoutBeforeBegin,
-        Some(QemuEnd::Code(GUEST_FAIL_STATUS)) => AttemptFailure::GuestFailStatus,
-        _ if f.serial_fail => AttemptFailure::GuestFailFrame,
         // The guest's PASS status, or 0 (a guest power-off: the OT-90 and
         // two-boot scenarios end that way): the run finished, so what failed
         // is a check on it.
