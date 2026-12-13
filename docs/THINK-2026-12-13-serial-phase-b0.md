@@ -3,7 +3,8 @@
 
 **Seat:** J. **Date:** 2026-12-13. **Base:** `main` (line numbers below are main's) plus phase A
 (`claude/serial-phase-a`, `docs/THINK-2026-12-13-serial-phase-a.md`), which B0 is built on. **Status:** design, for
-one cross-family read. No build until it is read.
+one cross-family read. **r1.1** (same day, before the read): §2.4 narrowed to the probe's verdict only; the sink's
+panic functions; the test names as built.
 
 **Class:** core (panic path, cross-CPU). **Gating:** `full-alone`. **Review:** cross-family.
 
@@ -34,14 +35,17 @@ guarantee was narrowed to console builds. B0 closes it for every build.
 
 **B0 builds the same path for builds without the console. Console builds are not changed at all.**
 
-Every B0 item is under `cfg(all(not(feature = "fb-progress-console"), not(feature = "serial-panic-blocking")))`,
-written `B0` below.
+Every B0 item is under one `cfg`, `serial_b0`, which `kernel/build.rs` sets when neither `fb-progress-console`
+nor the kill-switch `serial-panic-blocking` is on (Cargo features can't say "unless"). It is written `B0` below.
 
 1. **The claim.** `serial::panic_claim() -> bool`: CAS a `PANIC_CPU: AtomicU32` from `NO_PANIC` to this CPU's
    APIC id, read with CPUID (the same derivation as `progress_logic::panic_cpu_id`, which B0 compiles for non-console
    builds too). `on_panic` calls it first, where console builds call `panic_takeover()`. A loser halts at once.
 2. **`enter_panic`, `PANICKING`, `READY` and `print_panicking`** are built under `any(console, B0)` instead of
    `console`. The mirror call inside `print_panicking` stays console-only.
+   - So are the log sink's two panic functions, `write_fmt_panicking` (stage with a bounded try of each lock) and
+     `panic_flush` (one bounded write-out), and `on_panic` calls `panic_flush` in B0 builds as console builds do.
+     With no UART, the sink is where a B0 panic message goes.
 3. **Other CPUs stop printing.** In a B0 build, `_print` and `write_bytes` check `PANICKING` first; a CPU that is
    not `PANIC_CPU` halts there. That is the non-console form of the console's halt-at-next-draw.
 4. **The forced write is marked.** The first time `print_panicking` fails its try and writes lock-free, it writes
@@ -100,8 +104,12 @@ The lock-free write needs `READY`; the locked write needs `SERIAL` to be `Some`.
   the probe; B0 adds a panic leg to it.
 - **The probe ran and said present:** `READY` is set after the port is programmed. That is the only state in which
   the forced path writes.
-- **So B0 needs the probe in every B0 build:** B0 turns phase A's probe on wherever it is built (the probe code is
-  compiled under `any(feature = "serial-probe", B0)`). Phase A's timing counters stay behind `serial-timing`.
+- **So B0 needs the probe's verdict in every B0 build,** and only that: `presence::probe()` and
+  `uart_present()` are compiled under `any(feature = "serial-probe", B0)` (`serial_verdict`, also from
+  `build.rs`). Phase A's report line and its deliveries stay behind `serial-probe`, so a B0 build's transcript and
+  sink gain no line on a machine with a UART. Phase A's timing counters stay behind `serial-timing`.
+- **The other lock-free COM1 writers follow the same verdict** in B0 builds: the stopped-world print
+  (`print_stopped`) and the test harness's trap-in-trap writer check `uart_present()` under `serial_verdict`.
 
 ## 3. Pitfall consultation (`docs/concurrency-pitfalls.md`)
 
@@ -132,11 +140,12 @@ The last row is added to the bank with the build, as a stated limit.
 | Scenario | Build | What it does | Pass | Control |
 |---|---|---|---|---|
 | `panic_holding_serial` | without the console | this CPU takes `SERIAL`, forgets the guard, panics (the `fb_panic_holding_serial` hook, built for B0) | the transcript has the marker, then the panic message, then the harness verdict | `serial-panic-blocking`: must time out |
-| the same, `+audio-hda` | without the console, with `audio-hda` | the same | the same, after the audio driver is up | the same |
-| the same, before trap init | without the console | the panic is raised before GS setup | the same | — |
+| `audio_hda_panic_holding_serial` | the same, with `audio-hda` and QEMU's HDA device | the same, after the driver reports `Running` | the same | the same |
+| `panic_holding_serial_early` | without the console | the same, right after `serial::init`, before trap init sets GS | the same | — |
+| `panic_serial_other_cpu_halts` | without the console, `NEO_SMP=2` | CPU 1 prints in a loop; CPU 0 panics | CPU 1's print count stops; at most one CPU-1 line after the banner (its in-flight call) | — |
 | `panic_serial_wedged_other` | without the console, `NEO_SMP=2` | an AP takes `SERIAL` and never releases it; then the BSP panics | marker, then the BSP's panic message whole; the AP writes nothing after the claim | `serial-panic-blocking`: must time out |
 | `panic_serial_second_cpu` | without the console, `NEO_SMP=2` | both CPUs panic on a shared start flag | exactly one panic message; `PANIC_CPU` names its CPU | — |
-| `serial_probe_absent` + panic leg | phase A's absent build | a panic after the probe said absent | zero COM1 writes after the probe, panic included; the message reaches the sink | — |
+| `panic_serial_absent` | without the console, `-serial none` (transcript on QEMU's debug console) | a panic after the probe said absent | the premise (verdict absent); no forced write; zero COM1 writes after the probe, panic included | — |
 | `fb_panic_holding_serial` | console (unchanged) | as today | as today | as today |
 
 ## 6. What B0 doesn't do
