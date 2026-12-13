@@ -99,17 +99,37 @@ pub const MAX_ORPHANS: usize = 64;
 /// At most this many of them closed by one owner (relay 874 item 8), so one
 /// process can't take every slot.
 pub const MAX_ORPHANS_PER_OWNER: usize = 16;
-/// An orphan keeps at most this many unacknowledged bytes (relay 874 items 3
-/// and 8): a close with more resets instead. It bounds what an orphan holds,
-/// what one retransmission copies, and what its deadline frees, and so the
-/// bytes all orphans hold: `MAX_ORPHANS` × this = 4 MiB, at most
-/// `MAX_ORPHANS_PER_OWNER` × this = 1 MiB per owner.
-pub const ORPHAN_MAX_UNACKED: u32 = 64 * 1024;
+/// What an orphan may keep, in bytes (relays 874 items 3 and 8, 885 item 2):
+/// a close that would keep more resets instead. It is measured by
+/// [`retained_cost`], over what the connection actually holds, not over the
+/// unacknowledged sequence window: a partial ACK advances the window but keeps
+/// the whole segment, and a retransmission copies and the deadline frees the
+/// whole payload. Nothing is added to an orphan after its FIN (no handle can
+/// send), so this bounds what one orphan holds, what one tick's retransmission
+/// of it copies, and what its deadline frees; and over all orphans,
+/// `MAX_ORPHANS` × this = 4 MiB, at most `MAX_ORPHANS_PER_OWNER` × this = 1 MiB
+/// per owner.
+pub const ORPHAN_MAX_RETAINED: usize = 64 * 1024;
 
-/// Whether a close with `unacked` bytes still unacknowledged may keep the
-/// connection as an orphan.
-pub fn admits(unacked: u32) -> bool {
-    unacked <= ORPHAN_MAX_UNACKED
+/// The bytes a connection's retransmission queue holds: each kept segment's
+/// payload allocation (`payload_capacities`, the whole payload even when its
+/// front is acknowledged), plus the queue's own slots (`queue_capacity` ×
+/// `segment_size`, the segment headers included, used or not). Saturating.
+pub fn retained_cost(
+    payload_capacities: impl Iterator<Item = usize>,
+    queue_capacity: usize,
+    segment_size: usize,
+) -> usize {
+    payload_capacities.fold(
+        queue_capacity.saturating_mul(segment_size),
+        usize::saturating_add,
+    )
+}
+
+/// Whether a connection retaining `retained` bytes ([`retained_cost`], with
+/// room for its FIN already reserved) may be kept as an orphan.
+pub fn admits(retained: usize) -> bool {
+    retained <= ORPHAN_MAX_RETAINED
 }
 
 /// The orphan slots, globally and per owner. The kernel keeps one behind a

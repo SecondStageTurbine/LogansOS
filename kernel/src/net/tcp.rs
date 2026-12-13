@@ -134,7 +134,7 @@ pub const MAX_TIME_WAITS: usize = 1024;
 /// exchange, at most this many (and per owner, and in bytes: the ledger's
 /// caps); a close past a cap resets.
 // (The caps live in `tcp_close_logic`: MAX_ORPHANS, MAX_ORPHANS_PER_OWNER,
-// ORPHAN_MAX_UNACKED.)
+// ORPHAN_MAX_RETAINED.)
 /// tcp-close-fin §3: an orphan's deadline (Linux's `tcp_fin_timeout`).
 #[cfg(feature = "tcp-close-fin")]
 pub const ORPHAN_TICKS: u32 = 60;
@@ -652,9 +652,16 @@ impl TcpSocket {
         // its one slot: an explicit close closes the object and then its
         // last handle's release closes it again, and the second takes nothing.
         let already = self.orphan.load(Ordering::Acquire);
-        let reserved = wants_orphan(state, unread)
+        // relay 885 item 2: admission measures what the connection retains
+        // (`retained_cost`), with the FIN's queue slot reserved first so its
+        // push can't grow the queue past what was measured.
+        let wants = wants_orphan(state, unread);
+        if wants && !already {
+            inner.unacked.reserve(1);
+        }
+        let reserved = wants
             && (already
-                || (admits(bytes_in_flight(&inner)) && ORPHAN_LEDGER.lock().reserve(self.owner.0)));
+                || (admits(retained_cost(&inner)) && ORPHAN_LEDGER.lock().reserve(self.owner.0)));
         let action = decide(state, unread, reserved);
         if !action.orphan {
             let parts = take_closed(&mut inner);
@@ -709,8 +716,10 @@ impl TcpSocket {
     }
 
     /// tcp-close-fin §3: an orphan whose exchange ended (TIME-WAIT, CLOSED)
-    /// leaves the table and releases its slot. Its tuple, for TIME-WAIT, is
-    /// already in `TIME_WAITS`.
+    /// releases its slot. One in TIME-WAIT was already retired (removed and
+    /// its entry inserted, one step); for CLOSED (LAST-ACK's end, a peer's
+    /// RST) this removes it. Removal is identity-checked, so a repeat is a
+    /// no-op.
     #[cfg(feature = "tcp-close-fin")]
     fn end_orphan_if_done(&self) {
         if !self.orphan.load(Ordering::Acquire)
@@ -1423,6 +1432,14 @@ pub fn time_wait_count() -> usize {
     TIME_WAITS.lock().len()
 }
 
+/// tcp-close-fin's partial-ACK leg (relay 885 item 2, test-only): the
+/// unacknowledged sequence window and what the connection retains, in bytes.
+#[cfg(all(feature = "neo-test", feature = "tcp-close-fin"))]
+pub fn retained_for_test(socket: &TcpSocket) -> (u32, usize) {
+    let inner = socket.inner.lock();
+    (bytes_in_flight(&inner), retained_cost(&inner))
+}
+
 /// Whether `tuple` is in TIME-WAIT (test-only reader).
 #[cfg(feature = "neo-test")]
 pub fn in_time_wait(tuple: FourTuple) -> bool {
@@ -1843,6 +1860,8 @@ impl TcpSocket {
         }
         let mut accept_ready = false;
         let mut ack_to_send = None;
+        #[cfg(feature = "tcp-close-fin")]
+        let mut retire = None;
         {
             let mut inner = self.inner.lock();
             // tcp-close-fin §2: data reaching an orphan has no reader: RST,
@@ -1981,8 +2000,19 @@ impl TcpSocket {
                 }
                 _ => return Err(TcpError::Invalid),
             }
+            #[cfg(not(feature = "tcp-close-fin"))]
             if inner.state == TcpState::TimeWait {
                 insert_time_wait(self.tuple, self.owner, inner.snd_nxt, inner.rcv_nxt);
+            }
+            // tcp-close-fin (relay 885 items 3, 5): the exchange reaching
+            // TIME-WAIT retires the connection the way the deadline does, in
+            // one step under `CONNECTIONS` (`retire_to_time_wait`), after
+            // `inner` is released. Only these arms set TIME-WAIT, and a
+            // segment for a socket already in TIME-WAIT is refused above
+            // (`_ => Invalid`), so this is the one transition.
+            #[cfg(feature = "tcp-close-fin")]
+            if inner.state == TcpState::TimeWait {
+                retire = Some((inner.snd_nxt, inner.rcv_nxt));
             }
             // tcp-close-fin §3: an orphan the exchange took to TIME-WAIT or
             // CLOSED is done; nothing of it is retransmitted after this.
@@ -1992,6 +2022,10 @@ impl TcpSocket {
             {
                 inner.unacked.clear();
             }
+        }
+        #[cfg(feature = "tcp-close-fin")]
+        if let Some((seq, ack)) = retire {
+            retire_to_time_wait(self, seq, ack);
         }
         if let Some((seq, ack)) = ack_to_send {
             enqueue_tcp_segment(self.tuple, TcpFlags::ACK, seq, ack, &[])?;
@@ -2522,6 +2556,17 @@ fn time_reached(now: u32, deadline: u32) -> bool {
 
 fn bytes_in_flight(inner: &TcpSocketInner) -> u32 {
     inner.snd_nxt.wrapping_sub(inner.snd_una)
+}
+
+/// tcp-close-fin (relay 885 item 2): what the retransmission queue holds,
+/// in bytes ([`crate::net::tcp_close_logic::retained_cost`]).
+#[cfg(feature = "tcp-close-fin")]
+fn retained_cost(inner: &TcpSocketInner) -> usize {
+    crate::net::tcp_close_logic::retained_cost(
+        inner.unacked.iter().map(|seg| seg.payload.capacity()),
+        inner.unacked.capacity(),
+        core::mem::size_of::<UnackedSegment>(),
+    )
 }
 
 fn ipv4_addr(addr: SocketAddr) -> [u8; 4] {

@@ -51754,6 +51754,24 @@ mod tcp_close_fin {
         Err("reason=holder_not_reaped")
     }
 
+    /// C4/C5: what went out, and whether teardown released the socket
+    /// early (`close_net`) or only at its fallback drop.
+    fn holder_leg(port: u16, kill: bool) -> R<String> {
+        let c = connect(port)?;
+        let fallback =
+            || process::FALLBACK_TCP_RELEASES.load(core::sync::atomic::Ordering::Acquire);
+        let before = fallback();
+        run_holder(&c, kill)?;
+        let when = if fallback() == before {
+            "early"
+        } else {
+            "late"
+        };
+        let out = drain();
+        finish_if_fin(&c, &out);
+        Ok(format!("{}/{when}", words(&out)))
+    }
+
     pub fn legs() -> R<String> {
         drain();
         let conns = tcp::connection_count();
@@ -51823,16 +51841,10 @@ mod tcp_close_fin {
         let c3 = format!("{data}/{after}");
 
         // C4: a process holding the only handle exits; C5: one is killed.
-        let c = connect(41004)?;
-        run_holder(&c, false)?;
-        let out = drain();
-        finish_if_fin(&c, &out);
-        let c4 = words(&out);
-        let c = connect(41005)?;
-        run_holder(&c, true)?;
-        let out = drain();
-        finish_if_fin(&c, &out);
-        let c5 = words(&out);
+        // `early`: the socket was released by teardown's `close_net`, not by
+        // the `Detached` drop that would release it anyway (relay 885 item 6).
+        let c4 = holder_leg(41004, false)?;
+        let c5 = holder_leg(41005, true)?;
 
         // C6: a silent peer. Every FIN retransmission before the deadline,
         // and the tick the deadline ends it on: a RST, the slot released,
@@ -52124,6 +52136,71 @@ mod tcp_close_fin {
         #[cfg(not(feature = "tcp-close-fin"))]
         let (c13, c14) = (String::from("n/a"), String::from("n/a"));
 
+        // C15, C16 (with the feature; relay 885 items 2, 3).
+        #[cfg(feature = "tcp-close-fin")]
+        let (c15, c16) = {
+            // C15: a partial ACK. The window shrinks to one byte; what is
+            // retained is still the whole 1000-byte segment, and admission
+            // measures that.
+            let c = connect(41017)?;
+            c.socket
+                .send_stream(&[0x5A; 1000])
+                .map_err(|_| "reason=c15_send")?;
+            drain();
+            peer(
+                c.remote,
+                c.local,
+                c.rcv,
+                c.snd.wrapping_add(999),
+                TcpFlags::ACK,
+                &[],
+            );
+            drain();
+            let (window, kept) = tcp::retained_for_test(&c.socket);
+            let c15 = format!(
+                "win:{window}/kept:{}",
+                if kept >= 1000 { "whole" } else { "part" }
+            );
+            peer(
+                c.remote,
+                c.local,
+                c.rcv,
+                c.snd.wrapping_add(1000),
+                TcpFlags::ACK,
+                &[],
+            );
+            drain();
+            let c = Conn {
+                snd: c.snd.wrapping_add(1000),
+                ..c
+            };
+            drop_last(&c);
+            let out = drain();
+            finish_if_fin(&c, &out);
+            // C16: the exchange ends while the socket still has its handle
+            // (shutdown, then the peer's ACK and FIN): it is retired at once,
+            // out of the table and into TIME-WAIT, not left in both.
+            let c = connect(41018)?;
+            c.socket
+                .shutdown_write()
+                .map_err(|_| "reason=c16_shutdown")?;
+            let out = drain();
+            let fin = fin_seq(&out).ok_or("reason=c16_no_fin")?;
+            finish(&c, fin);
+            drain();
+            let table = if tcp::lookup_connection(tuple(&c)?).is_none() {
+                "gone"
+            } else {
+                "present"
+            };
+            let c16 = format!("{:?}/{table}/{}", c.socket.state(), tw(&c)?);
+            drop_last(&c);
+            let after = words(&drain());
+            (c15, format!("{c16}/{after}"))
+        };
+        #[cfg(not(feature = "tcp-close-fin"))]
+        let (c15, c16) = (String::from("n/a"), String::from("n/a"));
+
         if tcp::connection_count() != conns {
             return Err("reason=connections_left");
         }
@@ -52131,7 +52208,7 @@ mod tcp_close_fin {
             return Err("reason=orphans_left");
         }
         Ok(format!(
-            "c1={c1} c1b={c1b} c2={c2} c3={c3} c4={c4} c5={c5} c6={c6} c7={c7} c7g={c7g} c8={c8} c9={c9} c9b={c9b} c9c={c9c} c10={c10} c11={c11} c12={c12} c13={c13} c14={c14}"
+            "c1={c1} c1b={c1b} c2={c2} c3={c3} c4={c4} c5={c5} c6={c6} c7={c7} c7g={c7g} c8={c8} c9={c9} c9b={c9b} c9c={c9c} c10={c10} c11={c11} c12={c12} c13={c13} c14={c14} c15={c15} c16={c16}"
         ))
     }
 }

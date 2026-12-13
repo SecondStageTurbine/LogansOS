@@ -833,9 +833,9 @@ mod tests {
 #[cfg(test)]
 mod tcp_close_tests {
     use super::tcp_close_logic::{
-        Action, MAX_ORPHANS, MAX_ORPHANS_PER_OWNER, ORPHAN_MAX_UNACKED, OrphanLedger, Send, State,
-        TimeWaitInput, admits, data_after_close_resets, deadline_ends, decide, time_wait_input,
-        wants_orphan,
+        Action, MAX_ORPHANS, MAX_ORPHANS_PER_OWNER, ORPHAN_MAX_RETAINED, OrphanLedger, Send, State,
+        TimeWaitInput, admits, data_after_close_resets, deadline_ends, decide, retained_cost,
+        time_wait_input, wants_orphan,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -969,8 +969,34 @@ mod tcp_close_tests {
     #[test]
     fn the_byte_cap() {
         assert!(admits(0));
-        assert!(admits(ORPHAN_MAX_UNACKED));
-        assert!(!admits(ORPHAN_MAX_UNACKED + 1));
+        assert!(admits(ORPHAN_MAX_RETAINED));
+        assert!(!admits(ORPHAN_MAX_RETAINED + 1));
+    }
+
+    /// Relay 885 item 2's input: 2048 bytes sent and 2047 of them ACKed,
+    /// then 31 more 2048-byte segments and one of 2046, unACKed. The window
+    /// is 65,535 sequence numbers, under the cap; what is kept is 67,582
+    /// payload bytes (the partly ACKed segment whole), over it. Admission
+    /// measures what is kept, so this close resets.
+    #[test]
+    fn a_partial_ack_counts_the_whole_segment() {
+        let mut segments = vec![2048usize; 32];
+        segments.push(2046);
+        let window: usize = 1 + 31 * 2048 + 2046;
+        assert_eq!(window, 65_535);
+        assert!(
+            window <= ORPHAN_MAX_RETAINED,
+            "the old window rule admitted it"
+        );
+        let kept = retained_cost(segments.iter().copied(), 0, 0);
+        assert_eq!(kept, 67_582);
+        assert!(!admits(kept));
+        // The queue's slots count too, used or not.
+        assert_eq!(retained_cost([10usize, 20].into_iter(), 4, 48), 4 * 48 + 30);
+        assert_eq!(
+            retained_cost(core::iter::once(usize::MAX), 1, 1),
+            usize::MAX
+        );
     }
 
     #[test]

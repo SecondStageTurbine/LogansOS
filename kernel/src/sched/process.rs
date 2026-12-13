@@ -2047,6 +2047,15 @@ pub mod obj_weights {
 #[must_use = "dropping it releases tensor counts; keep it past the CAP_GRAPH section"]
 pub struct Detached(Vec<Handle>);
 
+/// tcp-close-fin's exit and kill legs (relay 885 item 6): TCP sockets a
+/// `Detached` released at its drop rather than in `close_net`. Exit and kill
+/// call `close_net` first, so their sockets never count here.
+#[cfg(any(
+    feature = "neo-test-tcp-close-fin",
+    feature = "neo-test-tcp-close-fin-off"
+))]
+pub static FALLBACK_TCP_RELEASES: AtomicUsize = AtomicUsize::new(0);
+
 impl Detached {
     pub fn handles(&self) -> &[Handle] {
         &self.0
@@ -2060,6 +2069,15 @@ impl Detached {
 
     fn release(&mut self) {
         for handle in &self.0 {
+            // tcp-close-fin (relay 885 item 6): a TCP socket released here,
+            // by the fallback, was not released early by `close_net`.
+            #[cfg(any(
+                feature = "neo-test-tcp-close-fin",
+                feature = "neo-test-tcp-close-fin-off"
+            ))]
+            if matches!(handle, Handle::TcpSocket { .. }) {
+                FALLBACK_TCP_RELEASES.fetch_add(1, Ordering::AcqRel);
+            }
             HandleTable::release_tensor(handle);
             HandleTable::release_net(handle);
             HandleTable::release_process(handle);
