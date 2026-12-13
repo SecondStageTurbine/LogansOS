@@ -291,17 +291,17 @@ expected results (840 §5):
 
 | Class | This fix | Discriminator |
 |---|---|---|
-| CP-1, lock order | **The order, every edge (relay 885 item 5):** `tx` → `inner` → `ORPHAN_LEDGER` (close admission); `CONNECTIONS` → `TIME_WAITS` (retirement, `insert_connection`); `CONNECTIONS` → `CONNECTION_CURSOR`, `LISTENERS` → `LISTENER_CURSOR`, `TIME_WAITS` → `TIME_WAIT_CURSOR` (the tick's rounds); `OUTBOUND` and `ORPHAN_LEDGER` alone otherwise. The cursors and `ORPHAN_LEDGER` are leaves: nothing is taken under them. With the feature, nothing is taken under `inner` but `ORPHAN_LEDGER`: the exchange's completion no longer inserts the TIME-WAIT entry under `inner` (§9a). `insert_connection` reads the socket's state before taking `CONNECTIONS`, so there is no `CONNECTIONS` → `inner`. Every edge goes one way along `tx`, `inner`, `CONNECTIONS`/`LISTENERS`, `TIME_WAITS`, then the leaves, so no cycle | Review against this list; C3, C6, C12, C16 |
+| CP-1, lock order | Every edge is listed in §9a's lock table (relay 896 item 5 adds `tx` → `OUTBOUND`, missing from r885's list). One direction: `tx`, `inner`, the tables, the leaves. Nothing takes `inner` under a table | Review against §9a's table; C3, C6, C12, C16–C19 |
 | CP-37, IF-off net locks | The tick runs the deadline with interrupts off, in thread context, like every other net-lock taker. The close runs from `release_net` (IF off) | Unchanged: `net-tick`'s `compile_error!` excludes the IF-on harness scenarios |
-| CP-54, unbounded work | The tick visits orphans within `TICK_BUDGET`, as any connection. An orphan is admitted only if what its retransmission queue **retains** is at most `ORPHAN_MAX_RETAINED` (64 KiB): every kept segment's whole payload allocation (a partly ACKed one counts whole), plus the queue's slots, measured after the FIN's slot is reserved (relay 885 item 2). An orphan gains nothing after its FIN (only ESTABLISHED sends), so this bounds what one orphan holds, what one visit's retransmission copies and what its deadline frees; at most 64 orphans. A non-orphan's retransmit cost is unchanged by this build | C15 (a partial ACK keeps the whole segment); host tests `a_partial_ack_counts_the_whole_segment`, `the_byte_cap`; C7, C7g |
+| CP-54, unbounded work | The tick visits orphans within `TICK_BUDGET`, as any connection. An orphan is admitted only if what its retransmission queue **retains** is at most `ORPHAN_MAX_RETAINED` (64 KiB): every kept segment's whole payload allocation (a partly ACKed one counts whole), plus the queue's slots, measured after the FIN's slot is reserved (relay 885 item 2). An orphan gains nothing after its FIN (only ESTABLISHED sends), so this bounds the retained retransmission source: what one orphan holds, the payload one visit clones, and what its deadline frees; at most 64 orphans. It is not a bound on every transient allocation: a retransmission clones the payload and copies it again into the wire buffer, plus allocator overhead, a constant multiple of it (relay 896 item 2). A non-orphan's retransmit cost is unchanged by this build | C15 (the kernel measures a partial ACK's segment whole); C15b (the admission call site: a close whose queue retains more than the cap with the window under it resets); host tests `a_partial_ack_counts_the_whole_segment`, `the_byte_cap`; C7, C7g |
 | CP-111, object work under a lock | The FIN or RST is queued after `inner` is released. A deleted socket's `rx_queue` and TLS state are dropped after both locks (K1's `ClosedParts`); an orphan's are handed out as `Served::Orphaned` and dropped in `finish_served`, after `tx` is released. The connection removed at retirement is dropped after `CONNECTIONS` | The `!cap_graph_held_here()` assertion in `release_net`; review |
 | A close racing an in-flight send | Serialised by `tx` (§2a). C3 doesn't schedule the race (one CPU, by hand); it shows the order a held `tx` gives. K1's `tx` hand-off and its source test cover the race itself | C3; K1's hand-off test |
 | Two closes of one connection (two handles, or close then exit) | Admission is idempotent: a connection already an orphan keeps its slot and its first deadline, and reserves nothing more | C1b (one slot after both closes). The host test `release_matches_reservations` covers only the ledger's arithmetic, not the kernel's idempotent close (relay 885 item 8) |
-| A retirement to TIME-WAIT racing a new connection on the tuple | Every retirement (the deadline's and the exchange's) is one step under `CONNECTIONS` (§9a): the entry goes in only if no connection holds the tuple; `insert_connection` checks the entry under the same lock, lets an active open supersede it and refuses a passive one | C12, C16; review. The race itself isn't scheduled by a leg |
-| A close vs the tick's cloned `Arc` | `unacked` is emptied under `inner` before removal, so a stale retransmit sends nothing | C6 (no retransmit after the RST), host test |
+| Removers racing each other and a new connection on the tuple | §9a's rule: the owed retirement is recorded under `inner` before any removal, and one function (`retire`) removes and honours it in one step under `CONNECTIONS`. Which remover runs first stops mattering | C17, C18, C19 (forced by seams, one CPU); host tests of the record and the remover's decision. A true two-CPU race is covered by §9a's argument, not a leg |
+| A close vs the tick's cloned `Arc` | `unacked` is emptied under `inner` before removal, so a stale retransmit sends nothing | C6: no segment after the deadline's RST (`after:none`). No host test: the host crate has no `TcpSocket` (relay 896 item 8) |
 | Deadline expiry vs the exchange reaching TIME-WAIT | Both under `inner`: one of them ends the orphan | C6, C11 |
 | Closes racing for the last orphan slots | One `ORPHAN_LEDGER` lock: global cap 64, 16 per owner | C7, C7g; host test `racing_reservations_admit_exactly_the_cap` |
-| Slot release exactly once | The `orphan` swap (an atomic `swap(false)`; only its winner releases) | Orphans 0 after every leg. Not host-tested: the host tests cover the ledger, not the kernel's swap or the racing terminal paths (relay 885 item 8) |
+| Slot release exactly once | The caller whose `retire` removed the socket releases its slot; the `orphan` swap stays as the guard | Orphans 0 after every leg, and after C18, C19. Not host-tested: the host tests cover the ledger, not the kernel's swap |
 
 ## 7. I-14, gate, review
 
@@ -356,10 +356,10 @@ The build is on `backup/tcp-close-fin-build`, on top of K1 (`claude/k1-dial-sock
   - each slot is released exactly once (`release` refuses an owner with none reserved, host-tested).
 - **A second close of an orphan reserves nothing** (relay 874 item 1). Two handles to one connection, or a close then
   an exit, used to take two slots and leak one; admission now checks `orphan` first and keeps the first deadline.
-- **Retiring to TIME-WAIT is one step under `CONNECTIONS`**, on every path (relays 874 item 4, 885 item 3; §9a):
-  the connection leaves the table and the entry goes in under the same lock `insert_connection` checks, so a passive
-  open can't take the tuple between the two. A passive open on a tuple in TIME-WAIT is refused (`Busy`); our own
-  active open supersedes the entry.
+- **One function removes a connection, and honours what it is owed** (relays 874 item 4, 885 item 3, 896; §9a).
+  r885 made each retirement one step but left several removers, so another path could remove the connection before
+  the retirement ran. A passive open on a tuple in TIME-WAIT is refused (`Busy`); our own active open supersedes
+  the entry.
 - **The refused SYN's reset is RFC 9293's form** for a segment without ACK: `RST|ACK`, SEQ 0, ACK the SYN's SEQ plus
   its length plus one. A SYN|ACK to a tuple in TIME-WAIT answers no SYN of ours, so it is dropped (host-tested).
 - **The legs run the real paths now** (relay 874 item 7): C1 and C1b close through the syscall body
@@ -384,27 +384,119 @@ The build is on `backup/tcp-close-fin-build`, on top of K1 (`claude/k1-dial-sock
 - **A new connection supersedes a TIME-WAIT entry** (§2's pressure analysis): `insert_connection` removes the tuple's
   entry. Leg C12 reopens C11's tuple while it is in TIME-WAIT and requires the entry gone and the handshake done.
 
-## 9a. Retirement, state by state (relay 885)
+## 9a. Retirement: one remover, an owed retirement recorded first (relay 896)
 
-Which path ends a connection, who removes it from `CONNECTIONS`, who inserts the TIME-WAIT entry, and under which
-locks. "Retire" is `retire_to_time_wait`: under `CONNECTIONS`, remove the connection if the table's entry for its
-tuple is this socket, then, still under `CONNECTIONS`, insert the entry (taking `TIME_WAITS`) if no connection holds
-the tuple. It runs with neither `tx` nor `inner` held. "Remove" is `remove_this_connection` (identity-checked, so
-a repeat is a no-op).
+**Status: design, ahead of its code** (relay 896; the PM reads this before the build round).
 
-| Path | From state | To state | Set under | Removed from `CONNECTIONS` | TIME-WAIT entry | Orphan slot |
-|---|---|---|---|---|---|---|
-| Exchange completes: peer's FIN (and our FIN's ACK) | FIN-WAIT-1, FIN-WAIT-2 | TIME-WAIT | `inner` (receive) | Retire, after `inner` | Retire, same step | `end_orphan_if_done` (swap) |
-| Exchange completes: our FIN's ACK | CLOSING | TIME-WAIT | `inner` (receive) | Retire, after `inner` | Retire, same step | `end_orphan_if_done` |
-| Our FIN's ACK | LAST-ACK | CLOSED | `inner` (receive) | Remove, in `end_orphan_if_done` (orphans); a handled socket at its close | none | `end_orphan_if_done` |
-| Orphan's deadline | FIN-WAIT-1/2, CLOSING, LAST-ACK | CLOSED, RST sent | `tx`, `inner` (`PENDING_EXPIRE`) | Retire, in `finish_served`, after `tx` | Retire, same step | `finish_served` |
-| Peer's RST | any | CLOSED | `inner` (receive) | Remove, `end_orphan_if_done` (orphans); a handled socket at its close | none | `end_orphan_if_done` |
-| Data reaching an orphan | FIN-WAIT-1/2 | CLOSED, RST sent | `tx`, `inner` (`PENDING_RESET`, handed over) | Remove, `finish_served` | none | `finish_served` |
-| Close, row deletes (§2) | any | CLOSED (RST or silent) | `tx`, `inner` | Remove, `finish_served` | none (an existing one stays) | none taken |
-| Close of a socket in TIME-WAIT | TIME-WAIT | CLOSED | `tx`, `inner` | Remove (a no-op: retirement already removed it) | the retirement's stays | none taken |
+**Why r885's version was wrong.** It made each retirement atomic (remove and insert, one step under `CONNECTIONS`),
+but there were still several removers. Completion set TIME-WAIT under `inner`, released it, and only then retired.
+In that gap any other terminal path could remove the connection with a plain removal: a local close (which sees
+TIME-WAIT and deletes silently), a peer's RST cleanup, or the deadline's. Then neither table held the tuple, a
+passive open could take it, and the late retirement skipped its insert because the tuple was taken. A lock inside
+the retiring helper can't close a gap that another remover opens before the helper starts. Ordering the removers
+against each other would mean patching each interleaving in turn. Instead, the structure changes so that the order
+of removers stops mattering.
 
-So every path that inserts a TIME-WAIT entry is a retirement, and a retirement is the only one: the socket is never
-in both tables, and a new connection's admission (under `CONNECTIONS`) sees either the old connection (`Busy`) or
-the entry. A socket that still has its handle is retired too (C16): it leaves the table when its exchange ends, its
-handle keeps the object, and its later close removes nothing and sends nothing. Without the feature, completion still
-inserts the entry under `inner` and leaves the socket in the table until its close, as main does.
+### The rule
+
+1. **Every connection carries an owed retirement**: unset, `None`, or `TimeWait(seq, ack)`. It is recorded
+   **once**, by the first path that moves the connection to a terminal state (TIME-WAIT or CLOSED). It is recorded
+   **under `inner`, in the same critical section as that state change**; a later terminal path leaves it as it is
+   (first writer wins). All writers hold `inner`, so the writes never race. It is kept in three atomics on the socket
+   (`retire_kind`, `retire_seq`, `retire_ack`), written seq and ack first, then the kind with `Release`, so it can
+   be read without `inner`.
+2. **Exactly one function takes a connection out of `CONNECTIONS`**: `retire(socket)`. Every path that ends a
+   connection calls it, after it has recorded and released `inner`. Under `CONNECTIONS` it:
+   - removes the table's entry for the tuple only if that entry is this socket (identity);
+   - if it removed the socket and the owed retirement is `TimeWait`, inserts the TIME-WAIT entry in the same step
+     (taking `TIME_WAITS` under `CONNECTIONS`; at the cap the entry is skipped and counted, §2);
+   - otherwise does nothing. A second caller finds the socket gone and does nothing.
+
+   After `CONNECTIONS` is released, the caller that removed the socket releases its orphan slot, if it holds one
+   (the `orphan` swap stays as the guard). The removed `Arc` is dropped after both.
+3. **Why it holds.** The owed retirement is recorded before any removal can happen. Every remover first takes
+   `inner` for its own terminal step, after the recording path released it, so its acquire of `inner` orders it
+   after the record, and its later `Acquire` load of the kind sees it. Removal and the TIME-WAIT insert are one step
+   under the lock `insert_connection` holds while it checks both tables. So a passive open on the tuple finds either
+   the old connection (`Busy`) or the entry (`Busy`), whichever path removed it, whenever. No path can remove a
+   connection without honouring what it is owed. A debug assertion in `retire` checks that the kind is set.
+4. **RFC 1337 falls out of it.** A RST reaching a connection already in TIME-WAIT (in the gap, before its entry
+   exists) can't erase the owed retirement: the entry is still inserted.
+
+### Who records what
+
+Every terminal transition with the feature on. "Removes" names the call to `retire` and when it runs.
+
+| Path | From state | Terminal state, set under | Records (first writer only) | Removes |
+|---|---|---|---|---|
+| Exchange completes: peer's FIN (our FIN ACKed) | FIN-WAIT-1, FIN-WAIT-2 | TIME-WAIT, `inner` (receive) | `TimeWait(snd_nxt, rcv_nxt)` | `retire`, right after `inner`; any socket, handled or orphan |
+| Exchange completes: our FIN's ACK | CLOSING | TIME-WAIT, `inner` | `TimeWait(snd_nxt, rcv_nxt)` | as above |
+| Our FIN's ACK | LAST-ACK | CLOSED, `inner` | `None` | orphan: `retire` right after `inner`; handled: at its close |
+| Orphan's deadline (`PENDING_EXPIRE`) | FIN-WAIT-1/2, CLOSING, LAST-ACK | CLOSED, RST sent, `tx` + `inner` | `TimeWait(seq, ack)` of the RST | `retire` in `finish_served`, after `tx` |
+| Peer's RST | any but TIME-WAIT-owed | CLOSED, `inner` | `None` | orphan: `retire` right after `inner`; handled: at its close |
+| Peer's RST in SYN-RECEIVED (half-open) | SYN-RECEIVED | CLOSED, `inner` | `None` | taken from the listener's half-open queue, then closed (`close_connection`), whose served close calls `retire` |
+| Peer's RST in the completion gap | TIME-WAIT | CLOSED, `inner` | nothing (`TimeWait` already) | as for a peer's RST; the entry still goes in |
+| Data reaching an orphan (`PENDING_RESET`) | FIN-WAIT-1/2 | CLOSED, RST sent, `tx` + `inner` | `None` | `retire` in `finish_served` |
+| Other `PENDING_RESET`s: a revoke (K1), a listener's cleanup of its queued connections, a half-open's expiry, a refused accept | any | CLOSED, RST sent, `tx` + `inner` | `None` (or nothing, if already owed) | `retire` in `finish_served` |
+| Close, a row that deletes (§2), `PENDING_CLOSE` | any but TIME-WAIT | CLOSED (RST or silent), `tx` + `inner` | `None` | `retire` in `finish_served` |
+| Close of a socket in TIME-WAIT (in the gap or after) | TIME-WAIT | CLOSED, silent, `tx` + `inner` | nothing (`TimeWait` already) | `retire` in `finish_served`: inserts the entry if the completion's call hasn't yet; a no-op if it has |
+| TLS seal or open failure (send, receive) | ESTABLISHED | CLOSED, `inner` | `None` | at its close (the socket keeps its handle) |
+| Abandoned before use: a failed active open, an install that failed after creation (the five `remove_connection(tuple)` sites in `syscall.rs` and `happy_eyeballs.rs`) | SYN-SENT, or any, unexchanged | none | `None` | `abandon(socket)`: records `None` if unset, then `retire` (by identity, replacing the by-tuple removal) |
+
+Removal from `CONNECTIONS` anywhere else is a defect. The build adds an xtask source test: under the feature,
+`CONNECTIONS` is mutated (`remove`, `insert`) only in `retire`, `insert_connection` and the test-only helpers.
+
+**Without the feature** nothing changes: completion inserts the entry under `inner` and the socket stays in the
+table until its close, as on main (K1's close path when K1 is on).
+
+### Locks, every edge (with the feature)
+
+| Held | Then taken | Where |
+|---|---|---|
+| `tx` | `inner` | close, deadline, reset served under `tx`; send; shutdown; tick's retransmission |
+| `tx` | `OUTBOUND` | a FIN, RST, data or retransmission queued while `tx` is held (`enqueue_tcp_segment`) |
+| `inner` | `ORPHAN_LEDGER` | orphan admission at close |
+| `CONNECTIONS` | `TIME_WAITS` | `retire`; `insert_connection` |
+| `CONNECTIONS` | `CONNECTION_CURSOR` | the tick's round |
+| `LISTENERS` | `LISTENER_CURSOR` | the tick's round |
+| `TIME_WAITS` | `TIME_WAIT_CURSOR` | the tick's reaper |
+
+Taken alone (nothing held, nothing taken under them): a listener's `accept_queue` and `half_open`; `OUTBOUND`
+(the pump and the TIME-WAIT input path release their table first); `ORPHAN_LEDGER` at release (after `retire`'s
+`CONNECTIONS`); `LAST_WIRE_EGRESS`; the test-only `RACE_CLOSE`. The atomics of the owed retirement are not locks.
+`insert_connection` reads the socket's state before `CONNECTIONS`, and `retire` reads the owed retirement from
+atomics, so nothing takes `inner` under a table. Every edge goes from `tx` to `inner` to the tables (`CONNECTIONS`
+or `LISTENERS`, then `TIME_WAITS`), to the leaves (`OUTBOUND`, `ORPHAN_LEDGER`, the cursors): one direction, so
+no cycle. The build checks this list against the source again; a new edge goes in this table or is a defect.
+
+### Tests the build adds
+
+- **Host (`tools/action-logic-tests`)**: the owed-retirement record as a pure type in `tcp_close_logic`
+  (`Owed::record`, first writer wins) and the remover's decision (`retire_inserts(removed, owed)`). Every order of
+  the three relay-896 sequences' recorders (completion, local close, peer's RST, deadline) gives the owed
+  retirement the first recorder chose, and the remover inserts the entry iff it removed and `TimeWait` is owed.
+- **Kernel seams** (test-only, like K1's `lineage_seam`): a hook at the completion gap (after `inner`, before its
+  `retire`) and one at the deadline gap (after `tx`, before `finish_served`). Armed for one port, the hook runs a
+  second terminal path on the same CPU, at that point, so each interleaving is forced, not hoped for:
+  - **C17**: a handled socket's completion gap, then its local close: then the tuple is in TIME-WAIT, the
+    connection gone, a passive open on the tuple refused (`Busy`), and the late completion `retire` a no-op;
+  - **C18**: an orphan's completion gap, then a peer's RST: the entry present, the slot released once
+    (orphans 0);
+  - **C19**: an orphan's deadline gap, then a peer's RST: the entry present, the slot released once.
+
+  Each leg's line fails if any remover skips the owed retirement (`no_tw`, or the passive open admitted).
+- **Item 8's gaps:**
+  - **C6** counts every segment after the first RST and requires none (`after:none`), so a retransmission after
+    the deadline's RST fails it.
+  - **C15b** drives the admission call site: it grows the congestion window by sending and ACKing, then sends a
+    segment ACKed but for its last byte and more behind it, so the window stays under 64 KiB while the queue
+    retains more. The close must reset (`rst:0`). Measuring the window at that call site would keep it as an
+    orphan.
+  - The "close vs the tick's cloned `Arc`" row cites C6's new count, not a host test (the host crate has no
+    `TcpSocket`).
+
+### What stays source-only
+
+The kernel legs still run only in CI (no QEMU here), so the kernel mutations are argued, not run, until a CI run
+with a mutated kernel. The seams force one CPU's interleavings; a true two-CPU race at the same points is covered by
+the rule's argument (point 3), not by a leg.
