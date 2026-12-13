@@ -41,14 +41,29 @@ pub enum TrbType {
     ConfigureEndpointCmd = 12,
     EvaluateContextCmd = 13,
     // CB-2 endpoint-recovery command TRBs — constructed only by the
-    // `endpoint_recovery` builders (gated `mt7601u` OR `test`), so gate the
+    // `endpoint_recovery` builders (gated `mt7601u`, `usb-storage`, `usb-halt-recovery` or `test`), so gate the
     // variants identically to avoid a never-constructed warning in a non-WiFi
     // kernel under `-D warnings`.
-    #[cfg(any(feature = "mt7601u", feature = "usb-storage", test))]
+    #[cfg(any(
+        feature = "mt7601u",
+        feature = "usb-storage",
+        feature = "usb-halt-recovery",
+        test
+    ))]
     ResetEndpointCmd = 14,
-    #[cfg(any(feature = "mt7601u", feature = "usb-storage", test))]
+    #[cfg(any(
+        feature = "mt7601u",
+        feature = "usb-storage",
+        feature = "usb-halt-recovery",
+        test
+    ))]
     StopEndpointCmd = 15,
-    #[cfg(any(feature = "mt7601u", feature = "usb-storage", test))]
+    #[cfg(any(
+        feature = "mt7601u",
+        feature = "usb-storage",
+        feature = "usb-halt-recovery",
+        test
+    ))]
     SetTrDequeuePointerCmd = 16,
     NoOpCmd = 23,
     TransferEvent = 32,
@@ -148,10 +163,20 @@ pub fn control_for(ty: TrbType, cycle: bool, extra_flags: u32) -> u32 {
 // Gated to `mt7601u` (the only kernel consumer) OR `test` (the host byte-oracle
 // in tools/ai-ops-tests), so a non-WiFi kernel carries none of it — no dead code
 // under the default-features `-D warnings` clippy gate.
-#[cfg(any(feature = "mt7601u", feature = "usb-storage", test))]
+#[cfg(any(
+    feature = "mt7601u",
+    feature = "usb-storage",
+    feature = "usb-halt-recovery",
+    test
+))]
 pub use endpoint_recovery::*;
 
-#[cfg(any(feature = "mt7601u", feature = "usb-storage", test))]
+#[cfg(any(
+    feature = "mt7601u",
+    feature = "usb-storage",
+    feature = "usb-halt-recovery",
+    test
+))]
 mod endpoint_recovery {
     use super::{Trb, TrbType, control_for};
 
@@ -172,6 +197,10 @@ mod endpoint_recovery {
     /// the kill-switch AND the Halted-vs-stuck discriminator in one pure,
     /// host-tested decision. `Skip` is governance Rule 1: disabled ≡ prior
     /// behavior, no command submitted, bit-for-bit.
+    #[cfg_attr(
+        not(any(feature = "mt7601u", feature = "usb-storage", test)),
+        allow(dead_code)
+    )]
     #[derive(Copy, Clone, Eq, PartialEq, Debug)]
     pub enum RecoveryAction {
         /// Kill-switch disabled: do nothing (prior behavior).
@@ -187,6 +216,10 @@ mod endpoint_recovery {
     }
 
     /// Decide the recovery action from the kill-switch + the captured EP state.
+    #[cfg_attr(
+        not(any(feature = "mt7601u", feature = "usb-storage", test)),
+        allow(dead_code)
+    )]
     pub fn recovery_action(enabled: bool, ep_state: u8) -> RecoveryAction {
         if !enabled {
             RecoveryAction::Skip

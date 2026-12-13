@@ -400,6 +400,8 @@ struct FakeXhci {
     tt: bool,
     /// Admission fails from this call on (counted from 1).
     gone_at: Option<usize>,
+    /// Admission can't read the route at this call.
+    unknown_at: Option<usize>,
     admissions: usize,
 }
 
@@ -422,9 +424,16 @@ impl XhciSteps for FakeXhci {
     fn now(&mut self) -> (u64, u64) {
         (self.tick, 0)
     }
-    fn admitted(&mut self) -> bool {
+    fn admitted(&mut self) -> Admission {
         self.admissions += 1;
-        self.gone_at.is_none_or(|n| self.admissions < n)
+        if self.unknown_at == Some(self.admissions) {
+            return Admission::Unknown;
+        }
+        if self.gone_at.is_none_or(|n| self.admissions < n) {
+            Admission::Yes
+        } else {
+            Admission::Gone
+        }
     }
     fn ep_state(&mut self) -> EpState {
         self.log.push("state");
@@ -618,6 +627,27 @@ fn h4_gone_at_admission_or_mid_sequence() {
 }
 
 #[test]
+fn unreadable_route_is_a_failed_stage_not_gone() {
+    use EpState::*;
+    let mut f = FakeXhci::healthy(&[Halted, Stopped]);
+    f.unknown_at = Some(3);
+    let mut s = false;
+    assert_eq!(
+        run_xhci(&mut f, &d0(), &mut s, false),
+        Outcome::Failed(Stage::Admission)
+    );
+    let mut p = PipeRecovery::new();
+    let mut dev = Window::new();
+    p.record(6, 0);
+    p.admit(&mut dev, 2);
+    p.finish(Outcome::Failed(Stage::Admission), 3);
+    assert!(
+        matches!(p.state, State::Halted { .. }),
+        "retried, not terminal"
+    );
+}
+
+#[test]
 fn h10_ep0_stall_repairs_then_fails_or_dies() {
     use EpState::*;
     let mut f = FakeXhci::healthy(&[Halted, Stopped]);
@@ -695,7 +725,6 @@ struct FakeEhci {
     log: Vec<&'static str>,
     tick: u64,
     pause: Option<PauseResult>,
-    requeue: bool,
     clear: Option<ClearResult>,
     tt: bool,
     gone: bool,
@@ -705,16 +734,16 @@ impl EhciSteps for FakeEhci {
     fn now(&mut self) -> (u64, u64) {
         (self.tick, 0)
     }
-    fn admitted(&mut self) -> bool {
-        !self.gone
+    fn admitted(&mut self) -> Admission {
+        if self.gone {
+            Admission::Gone
+        } else {
+            Admission::Yes
+        }
     }
-    fn pause(&mut self, _: &Deadline) -> PauseResult {
-        self.log.push("pause");
-        self.pause.unwrap()
-    }
-    fn requeue_checked(&mut self, _: &Deadline) -> bool {
+    fn requeue_empty(&mut self, _: &Deadline) -> PauseResult {
         self.log.push("requeue");
-        self.requeue
+        self.pause.unwrap()
     }
     fn drain_stale(&mut self) {
         self.log.push("drain");
@@ -732,7 +761,6 @@ impl EhciSteps for FakeEhci {
 fn ehci_ok() -> FakeEhci {
     FakeEhci {
         pause: Some(PauseResult::Paused),
-        requeue: true,
         clear: Some(ClearResult::Ok),
         tt: true,
         ..Default::default()
@@ -743,7 +771,7 @@ fn ehci_ok() -> FakeEhci {
 fn ehci_sequence() {
     let mut f = ehci_ok();
     assert_eq!(run_ehci(&mut f, &d0(), false), Outcome::Recovered);
-    assert_eq!(f.log, ["pause", "requeue", "drain", "clear"]);
+    assert_eq!(f.log, ["requeue", "drain", "clear"]);
     let mut g = ehci_ok();
     assert_eq!(run_ehci(&mut g, &d0(), true), Outcome::Recovered);
     assert_eq!(g.log.last(), Some(&"tt"));
@@ -759,13 +787,10 @@ fn ehci_sequence() {
         run_ehci(&mut l, &d0(), false),
         Outcome::Failed(Stage::LockAdmission)
     );
-    let mut r = ehci_ok();
-    r.requeue = false;
-    assert_eq!(
-        run_ehci(&mut r, &d0(), false),
-        Outcome::Failed(Stage::Resume)
+    assert!(
+        !k.log.contains(&"clear"),
+        "nothing after a killed controller"
     );
-    assert!(!r.log.contains(&"clear"));
     let mut c = ehci_ok();
     c.clear = Some(ClearResult::Ep0Stalled);
     assert_eq!(
