@@ -192,17 +192,35 @@ Every device transition takes this lock: bind start and finish, bind failure, a 
 - `Online`: a generation's verdict was `online code=0`, and the link is up.
 - `Terminal`: a latched command path, a retune failure, or a retirement that couldn't be proven.
 
-**What each event does in each state** (all under the mailbox lock, except the worker's own operations):
+**What each event does in each state** (all under the mailbox lock, except the worker's own operations).
+
+**The pending action is common to every state (relay 967 item 3).** `CANCEL`, owner loss, unplug and a terminal
+transition each first retire any pending request in K3, under the lock and in that same critical section: K3 is
+wiped, and its reservation is filled once with that event's verdict (`cancelled`, `wm-gone`, `device code=10`, or
+the terminal code), `erasure=confirmed` (a pending request has no hardware to tear down). Only then is the active or
+online generation cancelled, by raising `cancel_through`, and its own verdict or `LinkEnded` follows its teardown. A
+pending request is therefore never dequeued after an event that should have retired it. The table cells below state
+the rest.
+
 
 | State | JOIN (admission) | CANCEL | Owner loss (the hook) | Unplug | Bind fails / terminal transition |
 |---|---|---|---|---|---|
 | `Absent` | `ENODEV` | accepted (nothing to cancel) | epoch bump | — | — |
 | `Disabled` | `ENODEV` | accepted | epoch bump | → `Absent` | — |
 | `Discovered` | admitted into K3 (it waits for bind) | wipes K3 and records its `cancelled` verdict | epoch bump; K3 wiped, `wm-gone` verdict | → `Absent`: K3 wiped, verdict `device code=10` | → `Terminal` or `Absent`: K3 wiped, verdict with the bind failure's code |
-| `Idle` | admitted; the worker dequeues | wipes K3 if present | epoch bump; K3 wiped, `wm-gone` | → `Absent`: K3 wiped, verdict `device code=10` | → `Terminal`: K3 wiped, verdict with the code |
-| `Joining` | admitted into K3, replacing any pending one (that one gets `superseded`); raises `cancel_through` to the active generation | raises `cancel_through` and wipes K3 | epoch bump; K3 wiped (`wm-gone`); `cancel_through` raised if the active generation's epoch is older | → `Absent`: K3 wiped, verdict `device code=10`; the active generation is cancelled, and its verdict `device code=10` comes after its teardown, which finds the device gone (`erasure=unconfirmed`: the unplug limit) | → `Terminal`: K3 wiped, verdict with the terminal code; the active generation is cancelled, and its verdict carries the terminal code |
-| `Online` | as `Joining`: the online generation is cancelled and gets a `link ended` line | raises `cancel_through`; the online generation gets `link ended reason=cancel` | as `Joining`; `link ended reason=wm-gone` | → `Absent`: `link ended reason=unplug`, teardown (K7 unconfirmed) | → `Terminal`: `link ended reason=terminal` |
+| `Idle` | admitted; the worker dequeues | pending action if K3 holds one (K3 wiped, `cancelled`) | epoch bump; K3 wiped, `wm-gone` | → `Absent`: K3 wiped, verdict `device code=10` | → `Terminal`: K3 wiped, verdict with the code |
+| `Joining` | admitted into K3, replacing any pending one (that one gets `superseded`); raises `cancel_through` to the active generation | pending action (K3 wiped, `cancelled`); then raises `cancel_through` to the active generation | epoch bump; K3 wiped (`wm-gone`); `cancel_through` raised if the active generation's epoch is older | → `Absent`: K3 wiped, verdict `device code=10`; the active generation is cancelled, and its verdict `device code=10` comes after its teardown, which finds the device gone (`erasure=unconfirmed`: the unplug limit) | → `Terminal`: K3 wiped, verdict with the terminal code; the active generation is cancelled, and its verdict carries the terminal code |
+| `Online` | as `Joining`: the online generation is cancelled and gets a `link ended` line | pending action (K3 wiped, `cancelled`); then raises `cancel_through`; the online generation gets `link ended reason=cancel` | pending action (K3 wiped, `wm-gone`); then as `Joining`; `link ended reason=wm-gone` | → `Absent`: pending action (K3 wiped, `device code=10`); then `link ended reason=unplug`, teardown (K7 unconfirmed) | → `Terminal`: pending action (K3 wiped, the terminal code); then `link ended reason=terminal` |
 | `Terminal` | `ENODEV` | accepted | epoch bump | → `Absent` (a replug starts again from `Discovered`) | — |
+
+**The worker's own events** (also under the lock; relay 967 asked for them written down):
+- **Bind finished:** `Discovered` → `Idle` only. In `Absent` or `Terminal` it changes nothing: a delayed bind
+  completion never overwrites an unplug or a failure. Ready is published only after the device object exists.
+- **Dequeue:** takes K3 only in `Idle`, or in `Joining`/`Online` once the active generation's teardown is complete;
+  the state becomes `Joining`. An empty K3 means nothing to dequeue.
+- **Join success:** `Joining` → `Online`, only if the generation is still at or above `cancel_through`; otherwise
+  it is torn down as cancelled.
+- **Teardown complete:** `Joining`/`Online` → `Idle`, then the next dequeue if K3 holds one.
 
 **`SYS_WIFI_JOIN(ssid_ptr, ssid_len, key_ptr, key_len, flags)`** is `0x61`, and **`SYS_WIFI_STATUS(out_ptr,
 out_len)`** is `0x62` (claimed). Both are mirrored in libneo, with feature-off `ENOSYS`. Admission is one transaction:
@@ -450,6 +468,14 @@ one, drops or duplicates one event, or erases one TRB too early. The oracle must
   - each transition first, then admission. Same result;
   - a pending request when the device goes `Terminal` or `Absent`: K3 wiped and its verdict filled;
   - `CANCEL` in every state (accepted, no readiness check);
+  - **the Online cancellation oracle (relay 967 repair 1), written from this sentence, not from the table:** A
+    online → JOIN B admitted (pending) → `CANCEL` before A's next checkpoint. Expected: B's key wiped, B gets
+    exactly one `cancelled` verdict, A gets exactly one `LinkEnded reason=cancel`, and the scripted radio sees no
+    operation for B. Reversed order (`CANCEL`, then a genuinely later JOIN B): B proceeds and connects. The same
+    with a pending request at Online unplug, Online owner loss and Online terminal: the pending request gets its
+    one verdict and no radio operation. The control is a build that skips the pending action only in `Online`; it
+    must fail;
+  - a delayed bind completion after unplug or a terminal transition: the state stays `Absent` or `Terminal`;
   - pending B replaced by C before dequeue: B gets exactly one `superseded` verdict, and its key is zeroed;
   - the admission-versus-loss race at each transaction step;
   - a delayed old-epoch event after a new WM's join (it must not cancel it);
@@ -488,10 +514,17 @@ It checks:
 - freed secret-page frames read zero (the secret-page rung's probe);
 - emitted verdicts equal admitted generations, none dropped or duplicated; the `LinkEnded` lines are separate.
 
-**QEMU, `secret_usb_transfer`, on real QEMU xHCI.** A key-bearing vendor request is sent to `usb-kbd`'s EP0 as a
-tracked attempt carrying a canary. Separate legs with separate oracles:
-- **normal completion:** no Stop or Reset issued; after the event, the parameter fields and the data buffer read
-  zero and the cycle bit is unchanged;
+**QEMU, `secret_usb_transfer`, on real QEMU xHCI.** Each leg sends a tracked attempt carrying a canary to
+`usb-kbd`'s EP0. Separate legs with separate oracles:
+- **normal completion (relay 967 repair 2):** a class `SET_REPORT` (bmRequestType `0x21`, bRequest `0x09`, wValue
+  `0x0200`, wIndex 0) with a 32-byte OUT data stage holding the canary, its first byte `0x00` so no LED changes.
+  QEMU's HID control handler accepts it: `HID_SET_REPORT` on a keyboard calls `hid_keyboard_write`, which takes any
+  length above zero and reads only the first byte (`hw/usb/dev-hid.c` `usb_hid_handle_control`, `hw/input/hid.c`
+  `hid_keyboard_write`, qemu `master` at `20c0565dea3c`, read raw 2026-12-13; source inspection, not yet a run). No
+  Stop or Reset issued; after the Status-stage event, the Setup TRB's parameter fields and the data buffer read zero
+  and the cycle bit is unchanged. A precondition check fails the leg if the completion is anything but success;
+- **stall:** the key-bearing **vendor** request, which that handler's default branch stalls. It is the stall input of
+  the forced-retirement leg below;
 - **forced retirement** after each of: a missing completion, a stall and a desync. The Stop or Reset completes, then
   Set TR Dequeue completes, then the erasure. Each step is checked in order;
 - **ring wrap:** attempts across a cycle-bit wrap. After erasure every entry's cycle bit is what the lap requires, so
