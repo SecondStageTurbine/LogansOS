@@ -5288,6 +5288,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // Relay 882 item 5: the facts' write lands but reports failure (a
+        // failed flush); the WM's cache must take the landed record, so the
+        // setup menu's later writes keep the facts and boot 2 finds them.
+        // Control: `tier-resync-control` as the user feature (must FAIL: no
+        // re-read, the menu's writes drop the facts, boot 2 is class first).
+        name: login_scenarios::LOGIN_TIER_FACTS_FSYNC_FAIL_SCENARIO,
+        feature: "neo-test-login-tier-facts",
+        user_feature: Some("tier-fsync-fail-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-88 S1: the settings store over two boots. A test client sets
         // three settings (each applied live, its store write read back by
         // digest) and two the WM refuses; the idle lock fires at the chosen
@@ -10870,6 +10882,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("login-boot-test")
         | Some("setup-store-boot-test")
         | Some("tier-facts-boot-test")
+        | Some("tier-fsync-fail-test")
+        | Some("tier-resync-control")
         | Some("setup-tz-boot-test")
         | Some("setup-tz-refuse-test")
         | Some("setup-tz-write-fail-test")
@@ -11195,6 +11209,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("login-boot-test")
         | Some("setup-store-boot-test")
         | Some("tier-facts-boot-test")
+        | Some("tier-fsync-fail-test")
+        | Some("tier-resync-control")
         | Some("setup-tz-boot-test")
         | Some("setup-tz-refuse-test")
         | Some("setup-tz-write-fail-test")
@@ -23384,6 +23400,7 @@ fn serial_frame_name(scenario: TestScenario) -> &'static str {
         // F11 S2: the plain sign-in kernel, with the setup menu before it.
         login_scenarios::LOGIN_SETUP_STORE_SCENARIO
         | login_scenarios::LOGIN_TIER_FACTS_SCENARIO
+        | login_scenarios::LOGIN_TIER_FACTS_FSYNC_FAIL_SCENARIO
         | login_scenarios::LOGIN_SETUP_TZ_SCENARIO
         | login_scenarios::LOGIN_SETUP_TZ_SKIP_SCENARIO
         | login_scenarios::LOGIN_SETUP_TZ_REFUSED_SCENARIO

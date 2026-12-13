@@ -58,19 +58,22 @@ static FOUND: AtomicU8 = AtomicU8::new(0);
 #[cfg(any(
     feature = "setup-tz-write-fail-test",
     feature = "setup-tz-fsync-fail-test",
-    feature = "setup-tz-rollback-fail-test"
+    feature = "setup-tz-rollback-fail-test",
+    feature = "tier-fsync-fail-test"
 ))]
 static FAIL_NEXT_WRITE: AtomicU8 = AtomicU8::new(0);
 #[cfg(any(
     feature = "setup-tz-write-fail-test",
     feature = "setup-tz-fsync-fail-test",
-    feature = "setup-tz-rollback-fail-test"
+    feature = "setup-tz-rollback-fail-test",
+    feature = "tier-fsync-fail-test"
 ))]
 const FAIL_WRITE: u8 = 1;
 #[cfg(any(
     feature = "setup-tz-write-fail-test",
     feature = "setup-tz-fsync-fail-test",
-    feature = "setup-tz-rollback-fail-test"
+    feature = "setup-tz-rollback-fail-test",
+    feature = "tier-fsync-fail-test"
 ))]
 const FAIL_AFTER_WRITE: u8 = 2;
 
@@ -357,6 +360,13 @@ pub fn commit_tier(next: &Settings) -> bool {
     commit(next)
 }
 
+/// `login_tier_facts_fsync_fail`: the next write lands but reports failure,
+/// through the real failed-write path.
+#[cfg(feature = "tier-fsync-fail-test")]
+pub fn fail_next_write_after_landing() {
+    FAIL_NEXT_WRITE.store(FAIL_AFTER_WRITE, Ordering::Release);
+}
+
 /// Write `next` to the file not holding the record, read it back, and make
 /// it the record. `false`: nothing changed (the old record stays in force).
 fn commit(next: &Settings) -> bool {
@@ -375,13 +385,15 @@ fn commit(next: &Settings) -> bool {
     #[cfg(any(
         feature = "setup-tz-write-fail-test",
         feature = "setup-tz-fsync-fail-test",
-        feature = "setup-tz-rollback-fail-test"
+        feature = "setup-tz-rollback-fail-test",
+        feature = "tier-fsync-fail-test"
     ))]
     let injected = FAIL_NEXT_WRITE.swap(0, Ordering::AcqRel);
     #[cfg(not(any(
         feature = "setup-tz-write-fail-test",
         feature = "setup-tz-fsync-fail-test",
-        feature = "setup-tz-rollback-fail-test"
+        feature = "setup-tz-rollback-fail-test",
+        feature = "tier-fsync-fail-test"
     )))]
     let injected = 0u8;
     let written = injected != 1 && login::write_whole(file.path(), &bytes) && injected != 2;
@@ -392,8 +404,20 @@ fn commit(next: &Settings) -> bool {
             .s(file_name(file))
             .s(b"\n")
             .emit();
-        // The write may have landed though its read-back failed: take what
-        // the next boot would read, so this boot and the next agree.
+        // The write may have landed though it reported failure (a failed
+        // flush) or its read-back failed: always take what the next boot
+        // would select, so this boot and the next agree (relay 882 item 5:
+        // the tier cache included). The result is unchanged: a write that
+        // reported failure is a failure to its caller (the zone path then
+        // re-reads on its own, relay 377).
+        #[cfg(not(feature = "tier-resync-control"))]
+        {
+            let selected = resync(next);
+            return written && selected;
+        }
+        // The control: the old rule, which skips the re-read after a write
+        // that reports failure, leaving the cache on the old record.
+        #[cfg(feature = "tier-resync-control")]
         return written && resync(next);
     }
     let generation = current.map_or(1, |c| c.record.generation + 1);

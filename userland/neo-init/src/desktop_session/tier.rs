@@ -117,6 +117,8 @@ pub fn at_session_start() -> Option<State> {
     let (stored, run, notice) = stored(&before);
     let tx = facts::boot(stored.as_ref(), run, notice, &now);
     let next = apply(&before, tx.run, tx.facts, tx.discard_speed, Some(tx.notice));
+    #[cfg(feature = "tier-fsync-fail-test")]
+    settings::fail_next_write_after_landing();
     let written = next == before || settings::commit_tier(&next);
     Line::new()
         .s(b"TIER boot class=")

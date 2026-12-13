@@ -68,6 +68,10 @@ pub const ARTHUR_CONTAINED_MAILBOX_SCENARIO: &str = "login_arthur_contained_mail
 pub const LOGIN_SETUP_STORE_SCENARIO: &str = "login_setup_store";
 /// OT-128 T0c-3b: the tier picker's facts, stored on boot 1 and found on boot 2.
 pub const LOGIN_TIER_FACTS_SCENARIO: &str = "login_tier_facts";
+/// Relay 882 item 5: the facts' write lands but reports failure; the WM's
+/// cache must follow the landed record, so the setup menu's later writes keep
+/// the facts and boot 2 finds them.
+pub const LOGIN_TIER_FACTS_FSYNC_FAIL_SCENARIO: &str = "login_tier_facts_fsync_fail";
 pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
 pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
 pub const LOGIN_SETUP_TZ_REFUSED_SCENARIO: &str = "login_setup_tz_refused";
@@ -113,6 +117,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | ARTHUR_CONTAINED_MAILBOX_SCENARIO
             | LOGIN_SETUP_STORE_SCENARIO
             | LOGIN_TIER_FACTS_SCENARIO
+            | LOGIN_TIER_FACTS_FSYNC_FAIL_SCENARIO
             | LOGIN_SETUP_TZ_SCENARIO
             | LOGIN_SETUP_TZ_SKIP_SCENARIO
             | LOGIN_SETUP_TZ_REFUSED_SCENARIO
@@ -988,7 +993,7 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         LOGIN_SETUP_STORE_SCENARIO => {
             setup_store(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
         }
-        LOGIN_TIER_FACTS_SCENARIO => {
+        LOGIN_TIER_FACTS_SCENARIO | LOGIN_TIER_FACTS_FSYNC_FAIL_SCENARIO => {
             tier_facts(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
         }
         LOGIN_SETUP_TZ_SCENARIO
@@ -2884,20 +2889,33 @@ fn tier_facts(
             line.trim()
         ));
     }
+    // Relay 882 item 5: the facts' write lands but reports failure, and the
+    // re-read takes the landed record (generation 2, file b) into the cache.
+    let fsync_fail = scenario.name == LOGIN_TIER_FACTS_FSYNC_FAIL_SCENARIO;
+    let facts_write: &[&str] = if fsync_fail {
+        &[
+            "SETTINGS write=failed file=b",
+            "SETTINGS resync generation=2 file=b",
+        ]
+    } else {
+        &["SETTINGS written generation=2 "]
+    };
+    let mut sequence = vec!["SETTINGS migrated", "SETTINGS written generation=1 "];
+    sequence.extend_from_slice(facts_write);
+    sequence.extend_from_slice(&[
+        "TIER boot class=first ",
+        "DESKTOP setup page=welcome rows=5",
+        "SETTINGS written generation=3 ",
+        "SETTINGS written generation=4 ",
+        "DESKTOP setup stored keys=4 refused=0 volatile=0",
+        "LOGIN account created generation=1",
+        "LOGIN session started view=home",
+    ]);
     require_serial_sequence(
         scenario,
         &first,
-        &[
-            "SETTINGS migrated",
-            "SETTINGS written generation=1 ",
-            "SETTINGS written generation=2 ",
-            "TIER boot class=first ",
-            "DESKTOP setup page=welcome rows=5",
-            "DESKTOP setup stored keys=4 refused=0 volatile=0",
-            "LOGIN account created generation=1",
-            "LOGIN session started view=home",
-        ],
-        "boot 1 must find no stored facts and write this boot's in one record, after the first record and before the setup menu",
+        &sequence,
+        "boot 1 must find no stored facts and write this boot's in one record, after the first record and before the setup menu, whose writes follow it",
     )?;
     let one = tier_fields(scenario, &serial1)?;
     for (key, want) in [
@@ -2905,7 +2923,8 @@ fn tier_facts(
         ("notice", "0"),
         ("ask", "0"),
         ("first", "1"),
-        ("write", "one"),
+        // A write that reported failure is a failure to its caller.
+        ("write", if fsync_fail { "failed" } else { "one" }),
     ] {
         tier_expect(scenario, "boot 1", &one, key, want)?;
     }
@@ -2915,11 +2934,13 @@ fn tier_facts(
             scenario.name
         ));
     }
-    // The first record, the facts, Reduce transparency, Reduce motion.
+    // The first record, the facts (logged as a failure and a resync when the
+    // flush fails), Reduce transparency, Reduce motion.
     let writes = serial1.matches("SETTINGS written").count();
-    if writes != 4 {
+    let want = if fsync_fail { 3 } else { 4 };
+    if writes != want {
         return Err(format!(
-            "`{}`: four store writes expected on boot 1 (the first record, the facts, Reduce transparency, Reduce motion), saw {writes}",
+            "`{}`: {want} logged store writes expected on boot 1 (the first record, the facts, Reduce transparency, Reduce motion), saw {writes}",
             scenario.name
         ));
     }
@@ -2935,7 +2956,7 @@ fn tier_facts(
             "LOGIN signed in",
             "LOGIN session started view=home",
         ],
-        "boot 2 must read the facts boot 1 stored (generation 4), find the same machine, and write nothing",
+        "boot 2 must read the facts boot 1 stored (generation 4), find the same machine, and write nothing (with the flush failure: the menu's writes kept them, because the cache followed the landed record)",
     )?;
     let serial2 = read_serial(&second)?;
     let two = tier_fields(scenario, &serial2)?;
