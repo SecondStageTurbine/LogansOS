@@ -23,6 +23,7 @@
 //!     12    4  zero
 //!     16    8  generation, from 1; the newer of the two copies has the higher
 //!     24    8  good_sequence: the highest release sequence marked good
+//!              under the committed release key version (the chain tip's)
 //!     32    4  policy_epoch floor
 //!     36    1  slot count, 2
 //!     37    1  c: rotations on the chain, above the base
@@ -112,7 +113,9 @@ pub enum Refusal {
     /// rotations do not reach, or an anchor above the root it was admitted
     /// under.
     RootNotReached,
-    /// The release's sequence is not above `good_sequence`.
+    /// The release's sequence is not above `good_sequence` under the
+    /// committed release key version, or the release was admitted under a
+    /// release key version below the committed one.
     Rollback,
     /// The policy epoch is below the floor, or below the root's own.
     PolicyEpoch,
@@ -234,6 +237,26 @@ struct Versions {
     chain_tip_epoch: u32,
     /// The highest root the pending rotations reach.
     pending_tip: u32,
+    /// The release key version each stored root names, the base's first.
+    key_versions: [u32; MAX_ROTATIONS + 1],
+}
+
+impl Versions {
+    /// The release key version of the stored root with this version.
+    fn key_version(&self, root_version: u32) -> Option<u32> {
+        let index = root_version.checked_sub(self.base)? as usize;
+        (root_version <= self.pending_tip).then(|| self.key_versions[index])
+    }
+
+    /// The committed release key version: the chain tip's.
+    fn committed_key(&self) -> u32 {
+        self.key_versions[(self.chain_tip - self.base) as usize]
+    }
+
+    /// The release key version the pending rotations reach.
+    fn pending_key(&self) -> u32 {
+        self.key_versions[(self.pending_tip - self.base) as usize]
+    }
 }
 
 /// The metadata a root object carries. Layout only.
@@ -321,6 +344,15 @@ impl Record {
         self.policy_epoch
     }
 
+    /// The committed release key version: the one the chain tip names, and
+    /// the one `good_sequence` counts in. Read from the root's layout; the
+    /// chain is authenticated at boot, not here.
+    pub fn release_key_version(&self) -> u32 {
+        // A `Record` value has passed `check`, which decoded every root.
+        self.versions()
+            .map_or(0, |versions| versions.committed_key())
+    }
+
     pub fn slot(&self, slot: SlotId) -> &Slot {
         &self.slots[slot.index()]
     }
@@ -361,15 +393,23 @@ impl Record {
         if self.base.len() != ROOT_OBJECT_LEN {
             return Err(Refusal::Malformed);
         }
+        if self.chain.len() + self.pending.len() > MAX_ROTATIONS {
+            return Err(Refusal::Inconsistent);
+        }
         let base = root_of(&self.base)?;
         let mut tip = base.root_version;
         let mut chain_tip = tip;
         let mut chain_tip_epoch = base.policy_epoch;
+        let mut key_versions = [0; MAX_ROTATIONS + 1];
+        key_versions[0] = base.release_key_version;
         for (index, rotation) in self.chain.iter().chain(&self.pending).enumerate() {
             let root = rotation_of(rotation)?;
-            if tip.checked_add(1) != Some(root.root_version) {
+            if tip.checked_add(1) != Some(root.root_version)
+                || root.release_key_version < key_versions[index]
+            {
                 return Err(Refusal::Inconsistent);
             }
+            key_versions[index + 1] = root.release_key_version;
             tip = root.root_version;
             if index < self.chain.len() {
                 chain_tip = tip;
@@ -381,6 +421,7 @@ impl Record {
             chain_tip,
             chain_tip_epoch,
             pending_tip: tip,
+            key_versions,
         })
     }
 
@@ -390,14 +431,21 @@ impl Record {
     /// 2. The chain and the pending rotations together are at most
     ///    [`MAX_ROTATIONS`].
     /// 3. The base is a root object, and each rotation is one version above
-    ///    the root before it.
+    ///    the root before it and names no lower release key version.
     /// 4. **No slot that is not empty has an anchor version below the
     ///    base's** (the base rule's invariant).
     /// 5. A slot with a release in it: its anchor is not above the root it
     ///    was admitted under; that root is on the chain if the slot is good,
     ///    and reached by the chain and the pending rotations otherwise; its
-    ///    sequence is at most `good_sequence` if it is good and above it
-    ///    otherwise; its manifest hash is not all zeros.
+    ///    manifest hash is not all zeros; and its sequence is compared with
+    ///    `good_sequence` only within its own release key version (the one
+    ///    its admitted root names):
+    ///    - a good slot under the committed key version has a sequence at
+    ///      most `good_sequence`; a good slot under an earlier key version
+    ///      is not compared (its numbering is another domain's);
+    ///    - a slot that is not good is under the key version the pending
+    ///      rotations reach. If that is the committed one its sequence is
+    ///      above `good_sequence`; if it is higher, any sequence from 1.
     /// 6. At least one slot is good.
     /// 7. Pending rotations exist only while a slot is `placed` or `trial`.
     /// 8. The epoch floor is not below the chain tip's own policy epoch.
@@ -432,8 +480,20 @@ impl Record {
                 || release.root_version > reach
                 || release.sequence == 0
                 || release.manifest_sha512 == [0; MANIFEST_HASH_LEN]
-                || good != (release.sequence <= self.good_sequence)
             {
+                return Err(Refusal::Inconsistent);
+            }
+            let key = versions
+                .key_version(release.root_version)
+                .ok_or(Refusal::Inconsistent)?;
+            let committed = versions.committed_key();
+            let in_order = if good {
+                key < committed || release.sequence <= self.good_sequence
+            } else {
+                key == versions.pending_key()
+                    && (key > committed || release.sequence > self.good_sequence)
+            };
+            if !in_order {
                 return Err(Refusal::Inconsistent);
             }
         }
@@ -511,7 +571,7 @@ impl Record {
         if release.anchor_version != anchor_version {
             return Err(Refusal::AnchorChanged);
         }
-        if release.sequence <= self.good_sequence {
+        if release.sequence == 0 {
             return Err(Refusal::Rollback);
         }
         if release.manifest_sha512 == [0; MANIFEST_HASH_LEN] {
@@ -533,6 +593,24 @@ impl Record {
         if release.anchor_version > release.root_version
             || release.root_version > versions.pending_tip
         {
+            return Err(Refusal::RootNotReached);
+        }
+        // The sequence is compared within the release's own key version:
+        // the one its admitted root names, read from the stored roots and
+        // never from the manifest. A release under an earlier key version
+        // than the committed one is refused whatever its sequence; one
+        // under the committed version must be above the floor; one under a
+        // higher version (reached only by the rotations offered with it)
+        // starts a new numbering, and the floor stays until it is good.
+        let key = versions
+            .key_version(release.root_version)
+            .ok_or(Refusal::RootNotReached)?;
+        let committed = versions.committed_key();
+        if key < committed || (key == committed && release.sequence <= self.good_sequence) {
+            return Err(Refusal::Rollback);
+        }
+        // The release must be under the key version this update commits to.
+        if key != versions.pending_key() {
             return Err(Refusal::RootNotReached);
         }
         next.slots[slot.index()] = Slot::Live {
@@ -572,7 +650,15 @@ impl Record {
     }
 
     /// The slot booted and was reported good. In one record: the slot is
-    /// good, the floors rise, and the pending rotations join the chain.
+    /// good, the floors move, and the pending rotations join the chain.
+    ///
+    /// The policy epoch floor only rises. The sequence floor rises within
+    /// a release key version. **It is replaced, even by a lower number, in
+    /// exactly one case:** the pending rotations joining the chain raise
+    /// the committed release key version, and then the floor becomes this
+    /// release's own sequence. Nothing else resets it: not a rotation that
+    /// keeps the release pair, not a version a manifest claims, not a
+    /// kernel's compiled anchor, not a rotation that is only pending.
     ///
     /// `policy_epoch` is the slot's manifest's, from the signed object.
     pub fn good(&self, slot: SlotId, policy_epoch: u32) -> Result<Self, Refusal> {
@@ -591,12 +677,18 @@ impl Record {
             state: LiveState::Good,
             release,
         };
-        next.good_sequence = self.good_sequence.max(release.sequence);
+        let committed = self.versions()?.committed_key();
         next.policy_epoch = policy_epoch;
         next.chain.append(&mut next.pending);
-        if next.policy_epoch < next.versions()?.chain_tip_epoch {
+        let versions = next.versions()?;
+        if next.policy_epoch < versions.chain_tip_epoch {
             return Err(Refusal::PolicyEpoch);
         }
+        next.good_sequence = if versions.committed_key() > committed {
+            release.sequence
+        } else {
+            self.good_sequence.max(release.sequence)
+        };
         next.checked()
     }
 
@@ -816,14 +908,33 @@ pub fn select(copy_a: &[u8], copy_b: &[u8]) -> Selected {
 /// the change was. The writer checks this before every write.
 ///
 /// 1. The generation rises by exactly one.
-/// 2. Neither floor falls.
+/// 2. The policy epoch floor never falls, and neither does the committed
+///    release key version. While that version is unchanged the sequence
+///    floor never falls. The version rises only in the one change that
+///    marks a slot good: the old pending rotations become the end of the
+///    chain, none stay pending, the base is the same, one slot goes from
+///    `trial` to good with its entry otherwise unchanged, the other slot's
+///    entry is untouched, and the floor is that release's own sequence
+///    (which may be lower than the old floor).
 /// 3. The base never falls, and it is the old base or a root that was on
 ///    the old chain: the base changes only by dropping verified history.
+///
+/// These are structural checks on two records. That the rotations are
+/// signed, and the release verified under the new tip, is the caller's
+/// precondition: nothing here authenticates a root.
 pub fn check_step(old: &Record, new: &Record) -> Result<(), Refusal> {
-    if old.generation.checked_add(1) != Some(new.generation)
-        || new.good_sequence < old.good_sequence
-        || new.policy_epoch < old.policy_epoch
+    if old.generation.checked_add(1) != Some(new.generation) || new.policy_epoch < old.policy_epoch
     {
+        return Err(Refusal::Inconsistent);
+    }
+    let old_key = old.release_key_version();
+    let new_key = new.release_key_version();
+    let floor_kept = if new_key == old_key {
+        new.good_sequence >= old.good_sequence
+    } else {
+        new_key > old_key && crossed_at_good(old, new)
+    };
+    if !floor_kept {
         return Err(Refusal::Inconsistent);
     }
     let same_base = new.base == old.base;
@@ -835,4 +946,29 @@ pub fn check_step(old: &Record, new: &Record) -> Result<(), Refusal> {
         return Err(Refusal::Inconsistent);
     }
     Ok(())
+}
+
+/// Whether `new` is `old` with its trial slot marked good and its pending
+/// rotations joined to the chain, the floor being that release's sequence.
+fn crossed_at_good(old: &Record, new: &Record) -> bool {
+    let joined = old.chain.iter().chain(&old.pending).eq(new.chain.iter());
+    if old.pending.is_empty() || !new.pending.is_empty() || !joined || new.base != old.base {
+        return false;
+    }
+    SlotId::ALL.into_iter().any(|slot| {
+        let Slot::Live {
+            state: LiveState::Trial,
+            release,
+        } = *old.slot(slot)
+        else {
+            return false;
+        };
+        *new.slot(slot)
+            == Slot::Live {
+                state: LiveState::Good,
+                release,
+            }
+            && new.slot(slot.other()) == old.slot(slot.other())
+            && new.good_sequence == release.sequence
+    })
 }

@@ -17,7 +17,8 @@
 //!                  --artifact KIND:NAME:FILE ... [--hedged [--entropy FILE]]
 //! neo-sign verify  --root FILE [--rotation FILE ...] --manifest FILE
 //!                  --product TEXT --platform TEXT
-//!                  --installed-sequence N --policy-epoch N [--now SECONDS]
+//!                  --installed-key-version N --installed-sequence N
+//!                  --policy-epoch N [--now SECONDS]
 //!                  [--artifact KIND:NAME:FILE ...]
 //! ```
 //!
@@ -461,6 +462,7 @@ fn verify(options: &Options<'_>, stack: StackBounds) -> Outcome<()> {
         "--manifest",
         "--product",
         "--platform",
+        "--installed-key-version",
         "--installed-sequence",
         "--policy-epoch",
         "--now",
@@ -479,6 +481,7 @@ fn verify(options: &Options<'_>, stack: StackBounds) -> Outcome<()> {
     let device = Device {
         product: &product,
         platform: &platform,
+        installed_release_key_version: options.number("--installed-key-version")?,
         installed_sequence: options.number("--installed-sequence")?,
         policy_epoch: options.number("--policy-epoch")?,
     };

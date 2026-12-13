@@ -60,10 +60,10 @@ pub(crate) fn release_1() -> SigningPair {
         oracle::RELEASE_1_MLDSA87_SEED,
     )
 }
-fn root_b() -> SigningPair {
+pub(crate) fn root_b() -> SigningPair {
     pair(oracle::ROOT_B_ED25519_SEED, oracle::ROOT_B_MLDSA87_SEED)
 }
-fn release_2() -> SigningPair {
+pub(crate) fn release_2() -> SigningPair {
     pair(
         oracle::RELEASE_2_ED25519_SEED,
         oracle::RELEASE_2_MLDSA87_SEED,
@@ -110,7 +110,7 @@ fn artifact(kind: ArtifactKind, name: &str, content: &[u8]) -> Artifact {
 }
 
 /// The fixture release, as a value.
-fn manifest() -> ReleaseManifest {
+pub(crate) fn manifest() -> ReleaseManifest {
     ReleaseManifest {
         release_pair_id: release_1().public().pair_id(),
         release_key_version: 1,
@@ -139,10 +139,11 @@ const PRODUCT: [u8; 16] = *b"logansos\0\0\0\0\0\0\0\0";
 const PLATFORM: [u8; 16] = *b"x86_64-uefi\0\0\0\0\0";
 const NOW: Option<u64> = Some(1_850_000_000);
 
-fn device(installed_sequence: u64, policy_epoch: u32) -> Device<'static> {
+pub(crate) fn device(installed_sequence: u64, policy_epoch: u32) -> Device<'static> {
     Device {
         product: &PRODUCT,
         platform: &PLATFORM,
+        installed_release_key_version: 1,
         installed_sequence,
         policy_epoch,
     }
@@ -152,7 +153,7 @@ fn signed(role: Role, body: &[u8], by: &SigningPair) -> Vec<u8> {
     sign(role, body, by, Hedge::Deterministic, st()).expect("sign")
 }
 
-fn signed_release(manifest: &ReleaseManifest, by: &SigningPair) -> Vec<u8> {
+pub(crate) fn signed_release(manifest: &ReleaseManifest, by: &SigningPair) -> Vec<u8> {
     signed(Role::Release, &manifest.encode().expect("encode"), by)
 }
 
@@ -453,7 +454,11 @@ fn rollback_epoch_device_and_expiry() {
         open.expires = 0;
         open.min_installed_sequence = 0;
         let open = signed_release(&open, &release_1());
-        assert!(verify_release(&root, &open, &device(0, 0), Some(u64::MAX), st()).is_ok());
+        let mut fresh = device(0, 0);
+        fresh.installed_release_key_version = 0;
+        assert!(verify_release(&root, &open, &fresh, Some(u64::MAX), st()).is_ok());
+        // The fixture release applies over 3 and up: not a first install.
+        assert_eq!(run(fresh, NOW), Err(Error::TooOldToUpgrade));
     });
 }
 
@@ -477,6 +482,13 @@ fn release_keys_follow_the_root() {
         next.release_pair_id = release_2().public().pair_id();
         next.release_key_version = 2;
         next.policy_epoch = 2;
+        // The device is at key version 1, so this release is the first
+        // under a new one: it may not name a release it applies over.
+        assert_eq!(
+            on(&v2, &signed_release(&next, &release_2())),
+            Err(Error::TooOldToUpgrade)
+        );
+        next.min_installed_sequence = 0;
         let good = signed_release(&next, &release_2());
         assert_eq!(on(&v2, &good), Ok(()));
         // It is not valid under the old root.
@@ -549,6 +561,8 @@ fn the_kernels_root_is_not_newer_than_the_trusted_root() {
             m.release_pair_id = release_2().public().pair_id();
             m.release_key_version = 2;
             m.policy_epoch = 2;
+            // The first release under key version 2 on this device.
+            m.min_installed_sequence = 0;
             verify_release(&root_2, &signed_release(&m, &release_2()), &dev, NOW, st())
                 .map(|r| r.manifest().kernel_root_version)
         };
