@@ -1,8 +1,19 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: K0, who may hold a dial capability (the holder rule)
 
-Status: design note, revision 2, nothing built. By Seat D. r2 folds in relay 787's two fails (Atlas,
-`Plans/RETURN-2026-12-07-netdial-by-kind-think-atlas.md`, items 3 and 6), as the PM asked. On 2026-12-07 the PM accepted K0 in principle, both as the by-kind rule
+Status: design note, revision 3, nothing built. By Seat D.
+
+**Revisions:**
+- **r2** (`c8b8a30d`) folded in relay 787's two fails (Atlas, `Plans/RETURN-2026-12-07-netdial-by-kind-think-atlas.md`,
+  items 3 and 6), as the PM asked.
+- **r3** (this one) answers relay 794 (Atlas, `Plans/RETURN-2026-12-07-netdial-holder-rule-think-atlas.md`, a read of
+  r1 at `8f24460f`). Items 5 and 6 passed. What r3 changes:
+  - **794 item 1:** the identity of a process not started from a resolved module, and init's own source (§1);
+  - **794 item 2:** the collision test runs over every staged image (§5);
+  - **794 item 3:** a control per refusal, and legs for rows 2 and 4 (§5);
+  - **794 item 4:** the split between the grant syscalls and `complete_grant` (§2);
+  - the prior-art survey (§5a);
+  - the installer gate's name question (§1a). On 2026-12-07 the PM accepted K0 in principle, both as the by-kind rule
 for `NetDial` and as D2's answer for N2. The kernel installs a GRANT-less child in the broker at spawn, in place of
 A1's grant over a bootstrap channel. Because it is a new kind of kernel policy, a table keyed by module, it gets this
 THINK of its own, a cross-family design read before code, and a code review plus a separate-family security read
@@ -21,7 +32,7 @@ note.
 It replaces my earlier `backup/netdial-by-kind` note (`77b2352c`), which assumed A1 and folded in the asymmetry. That
 branch stays as a record only.
 
-Source references are to `origin/main` @ `d056118b`.
+Source references are to `origin/main` @ `d056118b` (r3's new references: `0473606`).
 
 ## 1. The finding that shapes it: a process's name isn't its module today
 
@@ -42,9 +53,40 @@ kernel's life.
   - The lookup changes from `find_module_by_path_suffix(suffix) -> bytes` to a form that returns the entry, path and
     bytes together, so the identity and the code can't come from two lookups.
   - `kernel/src/main.rs` 295 and the `boot_modules` twin.
-- **When it is set.** Once, in `spawn_user_by_name*`, before the process is registered. Nothing writes it after.
-  - `Process::new_user` takes it.
-  - `init` and kernel threads get their fixed names (`/modules/neo-init`, or empty for kernel threads).
+- **When it is set.** Once, at construction, before the process is registered. Nothing writes it after.
+
+**The type (794 item 1):**
+
+```rust
+pub enum ModuleIdentity {
+    /// The exact path of the boot-module entry this process's ELF came from.
+    Loaded(&'static str),
+    /// Not started from a resolved module entry: matches no policy row.
+    Unknown,
+}
+```
+
+**Every way a process is constructed gets exactly one of these:**
+- **`spawn_user_by_name*`** (every `SYS_SPAWN*` variant) produces `Loaded(path)`. The path is the entry its own exact
+  lookup returned, together with the bytes it loads.
+- **Init** gets `Loaded("/modules/neo-init")`, from the same kind of exact lookup.
+  - Today `kernel/src/main.rs` finds init by suffix (`ends_with("/neo-init")`, 374 and 384).
+  - That changes to the exact-path entry lookup, which returns path and bytes together. The kernel then passes
+    the entry's path.
+  - So init's identity has the same source as every other module's: the boot configuration, through the entry the
+    kernel actually loaded. It is not a string the kernel writes by hand.
+- **Every other direct caller of `spawn_user(name, bytes, ..)` gets `Unknown`.** `spawn_user` takes the identity as
+  a parameter, and only the two paths above pass `Loaded`. The other callers:
+  - `kernel/src/main.rs` 335 (`std-real-smoke`);
+  - the test harness's real-std and zombie processes (`test_harness.rs` 14998, 15040, 15084, 15135, 49354);
+  - any future caller handing over raw bytes.
+
+  None of them carries a resolved path, so none can match a row.
+- **Kernel threads have no `Process`,** so they have no identity to check.
+
+**`Unknown` matches no row, by construction:** `decide` takes a `ModuleIdentity` and has no arm for `Unknown` except
+refuse. So a process started from raw bytes can neither give nor receive a `NetDial` under the table, whatever name it
+was given.
 - **Why a process can't choose it.** A process chooses which shipped module to start. It can't choose what that module
   is called, or make a module that isn't in the image: the paths come from the boot configuration and xtask's
   staging.
@@ -62,14 +104,28 @@ Read across `kernel/src` for every comparison of a process name or spawn string:
 
 | Where | What it compares | A trust decision? | Wrong in the same way? |
 |---|---|---|---|
-| `installer_inheritable_by(name)`, `syscall.rs` 10371-10373, called at 2148 | The **spawn string** `"shell"`, before resolution | Yes: who may inherit the installer | **Not wrong today.** The string resolves deterministically to the module whose path ends in `/neo-shell`, and only an `Installer` holder (init) reaches the check. It is **fragile**: it trusts that suffix lookup to be unique, which nothing checks. K0 moves it to the resolved path, with the exact-match test |
+| `installer_inheritable_by(name)`, `syscall.rs` 10371-10373, called at 2148 | The **spawn string** `"shell"`, before resolution | Yes: who may inherit the installer | **A latent defect, not exploitable in any image today** (794's side note; see below) |
 | `note_arthur_spawned`, `syscall.rs` 2290 (`freeze-watchdog`) | The spawn string `"arthur"` | No: a watchdog liveness note | No authority follows from it. Any process that can spawn the `arthur` module triggers it, which can only affect the watchdog's timing, not grant anything. I'd still move it to the resolved path, in the same change |
 | `kill_hold_waiting_worker` / `kill_hold_take`, `process.rs` 5923-5930 | `Process::name == "worker"` | Test-only (`neo-test-kill-ready-in-kernel`) | No: a test seam |
 | `deferred_named_for_test`, `process.rs` 3044 | `Process::name` | Test-only | No |
 
-**So no production trust decision on main reads `Process::name`.** The one real decision, the installer, reads the
-spawn string, which is correct but rests on an unchecked uniqueness. That is a fragility to fix with K0, not a defect
-on main to record separately. If the PM would rather record it anyway, it is the installer row above.
+**So no production trust decision on main reads `Process::name`** (794 item 5 confirmed this).
+
+**The installer gate: my answer to the PM's question.** It is a defect on main, latent, and I'd record it.
+- **What it does:** the gate authorises by the requested string `"shell"`. The kernel then loads the **first** module
+  whose path ends in `/neo-shell` (`find_module_by_path_suffix`, `kernel/src/main.rs` 295-309).
+- **Where it would bite:** an image that stages two paths with that suffix, say `/modules/neo-shell` and
+  `/modules/x/neo-shell`, would hand the installer to whichever is listed first. That one need not be the shell.
+- **Why it isn't exploitable today:** no image xtask builds stages two paths with the same `/neo-<name>` suffix (I
+  read `write_limine_conf` and every scenario's staging list). And only init, which holds the installer, reaches the
+  gate.
+- **So it holds only by convention,** and nothing checks the convention.
+- **The fix is K0's two changes:**
+  - spawn decides on the resolved entry's exact path, not the requested string;
+  - §5's host test fails any staged image with a suffix collision.
+
+  If the PM wants it on main before K0 lands, those two changes are small enough to go on their own, without the
+  table.
 
 ## 2. The rule
 
@@ -80,7 +136,21 @@ a `NetDial`.** A transfer is one of:
 - `complete_grant` (recipient side, inside its existing `CAP_GRAPH` section, CP-87).
 
 Each row gives: the path, the donor module, the recipient module, and whether the recipient's copy keeps `GRANT`.
-Every other transfer of a `NetDial` returns `EPERM`, before the rights checks, as the existing by-kind arms do.
+
+**Where each part of a row is checked (794 item 4).** A grant syscall knows its donor but not its recipient: the
+recipient is whoever calls `SYS_RECV_GRANT` on the channel later (`syscall.rs` 9413-9498). So the check is split:
+- **Spawn knows both ends** (the caller, and the resolved child entry) before it installs. It checks the full row:
+  donor, recipient and path. A transfer outside the table gets `EPERM`, before the rights checks.
+- **`SYS_GRANT` and `SYS_TRY_GRANT`** check the donor only: is the caller's module the donor of any `Grant` row?
+  - That runs before the rights checks, inside the shared `grant_source_check` (PR #214).
+  - A donor no row allows, such as Arthur, the broker or the browser, gets `EPERM`, and the parked receiver fails.
+  - An allowed donor passes on to the rights checks as today.
+- **`complete_grant`** checks the full row: donor and recipient modules, with the path `Grant`.
+  - It runs inside its existing `CAP_GRAPH` section, where both processes are pinned (CP-87), and before the install.
+  - A pair outside the table gets `GrantorMissingGrant`. That maps, as today, to the donor's `EBADF` and the
+    recipient's `EPIPE`.
+  - **This check binds the recipient,** so the shell granting to anything but Arthur is refused here, never at the
+    donor.
 
 | # | Path | Donor | Recipient | Keeps `GRANT` | Compiled | Reason |
 |---|---|---|---|---|---|---|
@@ -136,29 +206,89 @@ proves no product kernel reaches `neo-test`.
 as source behaviour. `Process::module` is recorded either way, since it is only data.
 
 **Host tests:**
-- `decide(path, donor, recipient)` for every row, and for an unlisted donor, an unlisted recipient and a wrong path;
-- the pin of the four rows;
-- that every row's module is one xtask stages into an image (`/modules/neo-<name>`: `boot/limine.conf`'s list, plus
-  the scenario modules xtask adds, such as `neo-fetch-broker`), and that no two staged module paths share a row's
-  suffix.
+- `decide(path, donor, recipient)` for every row, and for an unlisted donor, an unlisted recipient, `Unknown` on
+  either side, and a wrong path;
+- `donor_may_grant(donor)`, the syscalls' half, for every `Grant` row's donor and for every other module;
+- the pin of the four rows.
 
-**Scenario `netdial_holders`,** with a control, `netdial_holders_off`, using the same legs on a kernel with the
-feature off:
+**Every staged image, not the base list (794 item 2).**
+- **One function names an image's modules:** `staged_module_paths(scenario: Option<&TestScenario>) -> Vec<String>`.
+  It returns the module lines `write_limine_conf` writes for that build. `write_limine_conf` itself is changed to
+  take its lines from this function, so the two can't differ. Its sources are:
+  - the base list;
+  - the `inject_module_line` cases (`tools/xtask/src/main.rs` ~30163-30168);
+  - each scenario's `std_real_bins_for` set (10173-10203);
+  - the firmware and model modules.
+- **The test runs it for the product image (`None`) and for every entry of `TEST_SCENARIOS`,** and requires, in each
+  image:
+  - **no suffix collision:** no two module paths with the same `/neo-<name>` ending;
+  - **rows are staged:** every row whose feature that build enables names a path present in that image;
+  - **exact match:** the resolver's exact lookup finds each row's path, and finds nothing for a path the image
+    doesn't stage.
+- **A new conditional staging path can't hide from it.** It would have to go through `staged_module_paths`, or
+  `write_limine_conf` would no longer match it. A second test pins that `write_limine_conf` reads only from
+  `staged_module_paths`.
 
-| Leg | On | Off |
-|---|---|---|
-| Row 1: init spawns the shell (a shell-shaped worker build named `shell` in the scenario) with its root | the copy has `GRANT` | the same |
-| Row 3: init spawns the broker with its root | the copy lacks `GRANT`, and the broker's self-check says so | the copy has `GRANT` |
-| A non-row spawn: init spawns `worker` with its root (row 4 not compiled in this scenario's feature) | `EPERM` | ok |
-| A non-row grant: init grants to a receiver | `EPERM` at the donor | ok |
-| The wrong donor: the broker grants its copy on | `EPERM` | `EPERM` by rights (it has no `GRANT` on): the control shows the by-kind refusal is the first check, not the only one |
-| `complete_grant`'s check, **once per refused case** (787 item 6): through a test seam that skips the donor check for one marked call, a GRANT-bearing `NetDial` is offered to each recipient the table refuses (a browser-shaped module, a plain worker, the broker by grant) and from each donor it refuses (Arthur, the broker) | `EPERM` at the install, for each, named per case | each installs |
-| The identity can't be chosen: a process spawns a module by a name that suffix-matches no row | refused | ok |
-| The identity is the loaded entry: the scenario stages a module whose path differs from its spawn string only in a suffix collision, and spawns it | its `Process::module` is the exact staged path, and no row matches it | n/a |
+**Scenario `netdial_holders`, with its control `netdial_holders_off`** (the same legs, the same features, except
+`netdial-holders` off). Both kernels also have `neo-test` (row 4 is compiled) and `net-dial-cap`.
+
+**What a control proves (794 item 3):** every refusal leg is built so that **the same operation succeeds on the off
+kernel**. So a refusal on the on kernel can only come from the table.
+- **Every copy in a refusal leg carries `GRANT`.** The rights rule therefore allows the transfer, and only the table
+  can refuse it.
+- **That needs a test seam** (`neo-test-netdial-holders`, both kernels): a `GRANT`-bearing `NetDial`, minted as a
+  child of init's root, is installed into a named process at spawn. It is a kernel install, not a transfer.
+
+| Leg | What | On | Off |
+|---|---|---|---|
+| R1 (row 1) | Init spawns `shell` (a shell-shaped worker build staged as `/modules/neo-shell`) with its root | Copy has `GRANT` | Copy has `GRANT` |
+| R2 (row 2) | That shell grants a GRANT-bearing child to `arthur` (an Arthur-shaped worker staged as `/modules/neo-arthur`), receiving with full rights | Installed, **without** `GRANT` | Installed, **with** `GRANT` |
+| R3 (row 3) | Init spawns `fetch-broker` with its root | Copy lacks `GRANT`; the broker's self-check says so | Copy has `GRANT` |
+| R4 (row 4) | Init spawns `worker` with its root | Copy lacks `GRANT` | Copy has `GRANT` |
+| X1, spawn outside the table | Init spawns `arthur` with its root (Arthur takes one only by row 2's grant) | `EPERM` | ok, with `GRANT` |
+| X2, a disallowed donor at the syscall | The seam gives the broker a `GRANT`-bearing copy; the broker grants it to a parked `worker` | `EPERM` from `SYS_GRANT`, before the rights checks; the receiver fails | ok; the worker gets it |
+| X3, the same with `SYS_TRY_GRANT` | As X2 | `EPERM` | ok |
+| X4, an allowed donor and a disallowed recipient (only `complete_grant` can see it) | The shell grants its `GRANT`-bearing copy to a parked `worker`, not Arthur | The shell's `SYS_GRANT` passes the donor check, and `complete_grant` refuses: donor `EBADF`, recipient `EPIPE`, nothing installed | ok |
+| X5, `Unknown` identity | The kernel harness starts a raw-bytes process (`spawn_user` with `Unknown`) and the seam gives it a `GRANT`-bearing copy. It grants to a parked `worker` | `EPERM` at the donor | ok |
+| X6, a suffix collision | The scenario stages `/modules/neo-shell` and `/modules/x/neo-shell`, and init spawns `shell` with its root | Spawn's exact lookup finds `/modules/neo-shell`; its `Process::module` is that exact path; the copy has `GRANT` (row 1) | The same load, today's first match |
+
+**Notes on the legs:**
+- **X6 runs only in the scenario.** §5's host test would fail any shipped or scenario image with that collision, so
+  X6's image is the one exception, named in the test.
+- **Each line on both kernels is required exactly.** The off kernel's line is the control: it shows every X leg
+  succeeding there, so the on kernel's refusals are the table's.
+- **787 item 6** (one `complete_grant` check per refused case) is now X4 for the recipient side, and X2, X3 and X5 for
+  the donor side. These run through the real syscalls. The r2 seam that skipped the donor check is gone: the split in
+  §2 makes each check reachable on its own.
 
 **The by-kind kinds (the installer, the stores, the mount authority, the power cap)** already get one `complete_grant`
 call per kind, with a GRANT-bearing source, in the separate fix's scenario `by_kind_refusals`
 (`backup/by-kind-refusals`). That is 787 item 6 for them. K0's scenario adds the `NetDial` cases above.
+
+## 5a. Prior art (survey)
+
+**The question:** do other capability systems bind authority to the identity of a loaded image, and how? Nothing is
+borrowed: this is our own capability model, and the survey is for the principle. Licences, archive status and last
+commits were read from the GitHub REST API on 2026-12-13.
+
+| System | How it decides who may hold or use a capability | Licence (GitHub) | Alive? | Fit | What we take |
+|---|---|---|---|---|---|
+| Hubris (`oxidecomputer/hubris`) | Tasks are fixed at build time. The app's config names the tasks each task may call (`task-slots`), and the kernel holds no other routing | MPL-2.0 | Active: `7e436988c1` on 2026-12-11; not archived | Close. Identity is the build's task list, as ours is the staged module list | The design: authority from a build-time identity, never a runtime name |
+| Tock (`tock/tock`) | An app's identity (`AppId`, `ShortId`) is assigned by a kernel policy from the app's binary headers and credentials, and permission checks key on it | `NOASSERTION` (GitHub reports "Other"; the repo's licence files must be read before any borrowing) | Active: `3a7569fc41` on 2026-12-12; not archived | Close: identity from what was loaded, with an "unknown" case for unverified apps | The design: an explicit `Unknown` that matches no policy |
+| Genode (`genodelabs/genode`) | The parent (init) routes each child's session requests by the child's label, from init's configuration | `NOASSERTION` on GitHub (Genode states AGPL-3.0) | **Archived on GitHub** 2026-05-20 (last `0f275e7aaf`); development moved to Codeberg | Partial: policy by label at the parent, not in the kernel | Principle only. Under the AGPL rule, never copied |
+| CAmkES (`seL4/camkes-tool`) | The system's components and their connections are declared in a static assembly. Each connection's access (R, W, X) is fixed there, and capabilities are distributed at build | None detected by GitHub (the licence file must be read before any borrowing) | Active: `30f11e27a9` on 2026-11-30; not archived | Partial: fully static, with no runtime grants | The design: the allowed edges are an enumerated table |
+| Fuchsia component framework | Capabilities are routed by component manifests, and the identity is the component's URL or moniker | Unavailable: the GitHub mirror returned 404, and fuchsia.dev isn't reachable from this session | Unknown here | Partial | Principle only |
+
+**What the survey changes in K0:**
+- **The explicit `Unknown`,** taken from the Tock pattern, is now in §1.
+- **The table as the whole of the allowed edges,** checked against what is staged, matches Hubris and CAmkES. Their
+  allowed edges come from the build, so §5's every-image test is the analogue of their build-time check.
+
+**Nothing in the survey suggests keying on a runtime name.** Every system ties authority to what was actually loaded
+or declared.
+
+The mechanism column is my reading of each system's documented design. The fetch could read only CAmkES's
+documentation this session. The licence, liveness and commit columns are the API's values.
 
 ## 6. Concurrency, I-14, gate, review
 
