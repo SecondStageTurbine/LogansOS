@@ -167,8 +167,10 @@ The check is `cargo xtask syscall-closure` (`tools/xtask/src/syscall_closure.rs`
    configured out does not count. Methods, `main`, and exported or handler functions always stay.
 4. **A trait method is reached with its type**, when its module is in sight: `Drop` and `Display` run without being
    named. **A library's item-level macro calls are roots** (`register_custom_getrandom!(neo_getrandom)`).
-5. **A kernel arm whose whole body is `ENOSYS` is not a handler** (`#[cfg(not(feature = "net-info"))]
-   SYS_NET_IF_STATUS => ENOSYS`): the number counts as not compiled. A bound pattern, `n @ (SYS_A | SYS_B)`, is read.
+5. **A kernel arm whose body is only `ENOSYS` is not a handler, however it is written** (relay 942 item 1): bare
+   (`#[cfg(not(feature = "net-info"))] SYS_NET_IF_STATUS => ENOSYS`), in a block or parentheses, after `return`,
+   or by path, decided after `#[cfg]` is applied to the body for that kernel. Its number counts as not compiled. A
+   body that does anything else is a handler. A bound pattern, `n @ (SYS_A | SYS_B)`, is read.
 6. **Raw calls.** The entry points are libneo's `rawN` and the PAL's `syscallN`. A literal number is a call of that
    number, reported under the constant with that number (or `SYS_0x..` when this build has none). A number that is
    neither a `SYS_*` name nor a literal is a problem and fails the check. An `asm!` with a `syscall` instruction
@@ -182,6 +184,9 @@ check green meanwhile, and it must go when the scenario is fixed (a stale entry 
   module's `lock`; the cost is that a method of a library module the program never names, reached only through a
   value handed to it, is missed.
 - A function pointer stored in a library `static` and called through it is not followed.
+- Macros are not expanded (relay 942 item 3). A call that exists only in a macro's expansion is seen where the
+  macro is defined, if that is first-party source the check reads (a `macro_rules!` body is scanned as code, and its
+  names count where it is defined), and not at all if a procedural macro or a registry crate's macro writes it.
 - Registry crates are taken to make no syscalls.
 - The programs checked are the four every scenario builds (neo-init, neo-worker, neo-shell, neo-arthur, with the
   features `user_feature_plan` gives them) and the no_std programs `staged_programs` lists: `fetch-broker` and

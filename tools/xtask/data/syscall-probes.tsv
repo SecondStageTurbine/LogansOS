@@ -40,9 +40,9 @@ SYS_NET_CONNECT_TCP	neo-init	phase4_https_fetch	-	https_fetch_tests asserts that
 SYS_NET_CONNECT_TCP	neo-init	net_dial_public_only	-	https_fetch_tests asserts that the raw socket calls answer ENOSYS on a `net-dial-cap` kernel: the dial capability is the only way out
 SYS_NET_RESOLVE	neo-init	phase4_https_fetch	-	https_fetch_tests asserts that the raw socket calls answer ENOSYS on a `net-dial-cap` kernel: the dial capability is the only way out
 SYS_NET_RESOLVE	neo-init	net_dial_public_only	-	https_fetch_tests asserts that the raw socket calls answer ENOSYS on a `net-dial-cap` kernel: the dial capability is the only way out
+SYS_STAT_AT	neo-arthur	login_arthur_*	-	Arthur sends the sized READY only when he can stat his model; these kernels have no stat-at by design (OT-133 fallback)
 SYS_FUTEX_WAIT	neo-worker	desktop_apps_reuse_boot	-	KNOWN DEFECT: probe_app's idle_ns is meant to sleep without spinning, but this kernel has no `browser-runtime`, so the wait answers ENOSYS and the client spins for the 2 s the scenario wants it parked
 SYS_HANDLE_INFO	neo-init	mount_authority	-	KNOWN DEFECT: live_handles counts answers from SYS_HANDLE_INFO, which this kernel does not compile, so it is always 0 and the `nothing created` comparison (exit 41) can never fail
 SYS_SCHED_YIELD	neo-init	exit_codes_bounded	-	KNOWN DEFECT: the wait for the worker's exit yields between SYS_INSPECT polls, but the yield answers ENOSYS here, so the bounded loop is a busy poll
 SYS_SCHED_YIELD	neo-worker	exit_codes_bounded	-	KNOWN DEFECT: the same wait in the worker (exit_codes_exited): the yield answers ENOSYS here, so the bounded loop is a busy poll
 SYS_SCHED_YIELD	neo-worker	kill_ready_in_kernel	-	KNOWN DEFECT: the worker yields 200 times so that init is parked in its recv before the send, but the yield answers ENOSYS here and returns at once
-SYS_STAT_AT	neo-arthur	login_arthur_*	-	KNOWN DEFECT: Arthur is built with `arthur-ready-size` to report his model's size, but these kernels have no `neofs-dir-ops`, so the stat fails and he sends the unsized READY: the sized path is not run

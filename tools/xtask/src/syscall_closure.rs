@@ -1556,8 +1556,10 @@ pub(crate) struct KernelArm {
     pub names: Vec<String>,
     pub cfgs: Vec<Pred>,
     pub line: u32,
-    /// The arm's whole body is `ENOSYS`: a kill-switch, not a handler.
-    pub refuses: bool,
+    /// The arm's body, as source. An arm whose body, once `#[cfg]` is
+    /// applied, is only `ENOSYS` is a kill-switch, not a handler
+    /// ([`KernelArm::refuses`]).
+    pub body: String,
 }
 
 pub(crate) struct KernelSyscalls {
@@ -1657,6 +1659,7 @@ pub(crate) fn parse_kernel_syscalls(src: &str) -> Result<KernelSyscalls, String>
     let mut arms = Vec::new();
     let mut i = m + 3;
     let mut saw_wildcard = false;
+    let mut pending: Option<KernelArm> = None;
     while i < end {
         // Attributes, then the pattern up to `=>`.
         let mut cfgs = Vec::new();
@@ -1709,13 +1712,11 @@ pub(crate) fn parse_kernel_syscalls(src: &str) -> Result<KernelSyscalls, String>
                     ));
                 }
             }
-            let refuses = toks.get(arrow + 1).is_some_and(|t| t.is("ENOSYS"))
-                && toks.get(arrow + 2).is_some_and(|t| t.is(","));
-            arms.push(KernelArm {
+            pending = Some(KernelArm {
                 names,
                 cfgs,
                 line,
-                refuses,
+                body: String::new(),
             });
         }
         // The arm's body: a block, or up to the comma.
@@ -1733,6 +1734,23 @@ pub(crate) fn parse_kernel_syscalls(src: &str) -> Result<KernelSyscalls, String>
                 k += 1;
             }
             k += 1;
+        }
+        if let Some(mut arm) = pending.take() {
+            // Re-spelled token by token. A string keeps its quotes; one
+            // that could not be re-read as written (a raw string holding a
+            // quote) is emptied, since only `#[cfg]`'s strings matter here.
+            arm.body = toks[arrow + 1..k.min(end)]
+                .iter()
+                .map(|t| match t.kind {
+                    Kind::Str if t.text.contains('"') || t.text.ends_with('\\') => {
+                        "\"\"".to_string()
+                    }
+                    Kind::Str => format!("\"{}\"", t.text),
+                    _ => t.text.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            arms.push(arm);
         }
         i = k;
     }
@@ -1761,6 +1779,43 @@ pub(crate) fn feature_closure(
     Ok(out)
 }
 
+impl KernelArm {
+    /// Whether the arm only answers "no such syscall" in a kernel built with
+    /// `features`: its body, with `#[cfg]` applied, is `ENOSYS` and nothing
+    /// else, however it is wrapped (`{ ENOSYS }`, `(ENOSYS)`,
+    /// `return ENOSYS;`, a path to the constant).
+    pub(crate) fn refuses(&self, features: &BTreeSet<String>) -> bool {
+        let mut problems = Vec::new();
+        let toks = apply_cfg(&self.body, features, "syscall.rs", &mut problems);
+        let mut body: &[Tok] = &toks;
+        loop {
+            let n = body.len();
+            if n == 0 {
+                return false;
+            }
+            if body[n - 1].is(",") || body[n - 1].is(";") {
+                body = &body[..n - 1];
+            } else if (body[0].is("{") || body[0].is("(")) && match_close(body, 0) == n - 1 {
+                body = &body[1..n - 1];
+            } else if body[0].is("return") {
+                body = &body[1..];
+            } else if let Some((after, false, _, _)) = attr_at(body, 0) {
+                // An attribute that survived `#[cfg]` (its condition holds).
+                body = &body[after..];
+            } else {
+                break;
+            }
+        }
+        // `ENOSYS`, or a path that ends in it.
+        let (last, path) = body.split_last().expect("not empty");
+        last.is("ENOSYS")
+            && path.len() % 2 == 0
+            && path
+                .chunks(2)
+                .all(|pair| pair[0].ident().is_some() && pair[1].is("::"))
+    }
+}
+
 /// The syscall numbers a kernel built with `closure` has, and the trap: an
 /// arm that is compiled while a constant it names is not (the arm's pattern
 /// is then a binding that matches every number).
@@ -1775,7 +1830,7 @@ pub(crate) fn kernel_compiled(
         for name in &arm.names {
             let c = &k.consts[name];
             if on(&c.cfgs) {
-                if !arm.refuses {
+                if !arm.refuses(closure) {
                     numbers.insert(c.number);
                 }
             } else {
