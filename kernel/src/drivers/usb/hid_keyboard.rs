@@ -295,6 +295,12 @@ impl Inner {
                 continue;
             };
             let code = event.code;
+            // Print sites follow-up B.3: the injection hook at the decode.
+            #[cfg(feature = "neo-test-inject-completion-codes")]
+            let code = crate::test_harness::completion_inject::usb(
+                crate::test_harness::completion_inject::Site::Keyboard,
+                code,
+            );
             if code == super::host::CC_SUCCESS || code == super::host::CC_SHORT_PACKET {
                 let report = read_report(&self.report_buf, slot);
                 REPORTS.fetch_add(1, Ordering::Relaxed);
@@ -357,7 +363,17 @@ impl Inner {
                 }
             } else {
                 EP_ERRORS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(not(feature = "print-throttle"))]
                 crate::serial_println!("hid-keyboard: interrupt completion code={}", code);
+                #[cfg(feature = "print-throttle")]
+                crate::drivers::console::serial::throttled(
+                    &ERROR_LINES,
+                    Some(crate::drivers::console::serial_logic::usb_class(code)),
+                    format_args!("hid-keyboard: interrupt completion code={}", code),
+                    format_args!(
+                        "hid-keyboard: completion errors: repeats throttled after 8; a new code still prints; EP_ERRORS keeps the total"
+                    ),
+                );
             }
             let _ = self.post_report(slot);
         }
@@ -374,6 +390,11 @@ impl Inner {
         crate::atrium::focus::flush_staged(&mut self.stage);
     }
 }
+
+/// Print sites follow-up B: the interrupt pipe's completion-error lines.
+#[cfg(feature = "print-throttle")]
+static ERROR_LINES: crate::drivers::console::serial_logic::CompletionThrottle =
+    crate::drivers::console::serial_logic::CompletionThrottle::new();
 
 pub fn try_read_byte() -> Option<u8> {
     let keyboard = primary()?;
@@ -482,6 +503,7 @@ const GAP_LOGGED_CYCLES: u64 = 500_000_000;
 #[cfg(any(
     feature = "neo-test-hid-contention",
     feature = "neo-test-usb-ehci-hid",
+    feature = "neo-test-completion-errors-kbd",
     feature = "xhci-silicon"
 ))]
 pub fn is_bound() -> bool {

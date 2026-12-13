@@ -269,6 +269,12 @@ impl Inner {
                 continue;
             };
             let code = event.code;
+            // Print sites follow-up B.3: the injection hook at the decode.
+            #[cfg(feature = "neo-test-inject-completion-codes")]
+            let code = crate::test_harness::completion_inject::usb(
+                crate::test_harness::completion_inject::Site::Mouse,
+                code,
+            );
             // Completion code 1 = Success, 13 = Short Packet (a boot mouse report
             // shorter than the posted length — normal, decode it).
             if code == super::host::CC_SUCCESS || code == super::host::CC_SHORT_PACKET {
@@ -312,7 +318,17 @@ impl Inner {
                 }
             } else {
                 EP_ERRORS.fetch_add(1, Ordering::Relaxed);
+                #[cfg(not(feature = "print-throttle"))]
                 crate::serial_println!("hid-mouse: interrupt completion code={}", code);
+                #[cfg(feature = "print-throttle")]
+                crate::drivers::console::serial::throttled(
+                    &ERROR_LINES,
+                    Some(crate::drivers::console::serial_logic::usb_class(code)),
+                    format_args!("hid-mouse: interrupt completion code={}", code),
+                    format_args!(
+                        "hid-mouse: completion errors: repeats throttled after 8; a new code still prints; EP_ERRORS keeps the total"
+                    ),
+                );
             }
             let _ = self.post_report(slot);
         }
@@ -322,6 +338,11 @@ impl Inner {
 }
 
 /// Read the next decoded pointer event, draining the interrupt endpoint first.
+/// Print sites follow-up B: the interrupt pipe's completion-error lines.
+#[cfg(feature = "print-throttle")]
+static ERROR_LINES: crate::drivers::console::serial_logic::CompletionThrottle =
+    crate::drivers::console::serial_logic::CompletionThrottle::new();
+
 /// Mirrors `hid_keyboard::try_read_byte`. Returns `None` when no mouse is bound
 /// or no event is pending. The OT-52 compositor is the intended consumer.
 #[allow(dead_code)] // input consumer entry point — OT-52 compositor + the gate scenario
