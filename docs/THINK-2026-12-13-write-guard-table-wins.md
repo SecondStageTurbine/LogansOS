@@ -198,7 +198,7 @@ Because "no guard code" must hold and an argument is not a result, the r2 rules 
 model in the test crate** (`tools/block-guard-logic-tests/src/r2_model.rs`): a filter over `main`'s
 `judge_with_partitions`, with the witness supplied by the host verifier (`neofs-mkfs verify`) run on the volume's
 bytes. Volumes are real `neofs-mkfs` images. Every test also asserts that each claim the model keeps is one of
-`main`'s. Thirteen tests, all passing (`e83ede36e`):
+`main`'s. Thirteen tests, all passing:
 
 | Case | Disk | `main` | r2 model | Test |
 |---|---|---|---|---|
@@ -219,7 +219,13 @@ bytes. Volumes are real `neofs-mkfs` images. Every test also asserts that each c
 | Sink, md at the end | The sink disk; with an md magic at each of three places; the same bytes 4,096 lower; a volume and a sink together; an md magic at the end of a volume's disk | Arms each | Sink alone arms; md → nothing; lower → arms; the volume alone; nothing | `r2_sink_and_md_at_the_end` |
 | **The residue** | Live volume, foreign bytes of no known format in a free block | Arms | **Arms** | `r2_residue_unknown_foreign_bytes_in_our_free_blocks_still_arm` |
 
-**Mutation controls on the model:** nine, running; results are added in the next commit.
+**Mutation controls on the model.** Nine one-line changes to the model's rules, each run against these tests:
+the witness not required; the hybrid MBR not checked; a sink allowed beside a primary; scratch allowed beside our
+magic; the md places ignored; what is left not examined; block 0's remainder not checked; live blocks not
+blanked; a disagreeing copy skipped instead of refused. Eight failed a test at once. The ninth (the disagreeing
+copy) did not: the host verifier rejected that disk before the copies' rule was reached, so the test passed for
+the wrong reason. The test now gives the witness by hand, with a control, and that mutant fails it. With the
+witness not required, T-F and I-F were still refused by the probes alone: the two layers are independent.
 
 **What the model is not.** It is not the build: the witness in the kernel comes from mount, not from the host
 verifier; "the witness accounts for this block" is stood in for by adding the block to the live set; 4 KiB-sector

@@ -515,9 +515,21 @@ fn r2_copies_that_disagree_arm_nothing() {
     let h = seal(&bigger[..480]);
     bigger[480..].copy_from_slice(&h);
     img.put(64 * MIB, &bigger);
-    let (old, new) = both(&img, "disagree");
+    let old = judge_with_partitions(&img);
     assert!(old.allows(0, VOLUME), "main takes the primary alone");
+    // The witness is given by hand, as a mount that selected the primary
+    // and verified its tree would give it, so that the copies' rule is what
+    // answers and not the host verifier's view of the odd copy.
+    let mount = Witness {
+        superblock: primary(),
+        live: mkfs_live(),
+    };
+    let new = r2(&img, Some(&mount), &none());
     assert!(new.claims.is_empty(), "{new:?}");
+    // The control: the same witness on the same disk without the odd copy.
+    let mut clean = Sparse::new(256 * MIB, 512);
+    lay(&mut clean, 0);
+    assert!(r2(&clean, Some(&mount), &none()).allows(0, VOLUME));
 }
 
 // ------------------------------------------------------------ partitions
