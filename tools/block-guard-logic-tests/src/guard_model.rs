@@ -1704,17 +1704,25 @@ fn lay_large(img: &mut Sparse, base: u64, ninth: u64, unused: u64) {
         let h = seal(&i[..224]);
         i[224..256].copy_from_slice(&h);
     };
-    // The file: eight whole blocks and five bytes of a ninth.
-    let size = 8 * BLOCK + 5;
+    // The file: eight whole blocks and five bytes of a ninth. When the
+    // ninth pointer names the first direct block again, the file is nine
+    // whole blocks whose last repeats its first, so that every hash is
+    // right and only the one-owner rule can refuse it.
+    let twice = ninth == BIG_DIRECT;
+    let size = if twice { 9 * BLOCK } else { 8 * BLOCK + 5 };
     let mut content = Vec::new();
     for n in 0..8u8 {
         let data = vec![0x61 + n; block];
         img.put(at(BIG_DIRECT + u64::from(n)), &data);
         content.extend(data);
     }
-    content.extend(b"tail!");
-    if ninth < BIG_TOTAL {
-        img.put(at(ninth), b"tail!");
+    if twice {
+        content.extend(vec![0x61u8; block]);
+    } else {
+        content.extend(b"tail!");
+        if ninth < BIG_TOTAL {
+            img.put(at(ninth), b"tail!");
+        }
     }
     let mut pointers = vec![0u8; block];
     pointers[..8].copy_from_slice(&ninth.to_le_bytes());
@@ -1828,9 +1836,12 @@ fn model_pointer_exception_a_block_number_that_spells_a_signature() {
     for (what, ninth, unused) in [
         // The same four low bytes, naming a block past the volume's end.
         ("a target outside the volume", ZFS_BLOCK + (1 << 32), 0),
-        // A copy slot is never a data block.
+        // A copy slot is never a data block. (Here the content hash would
+        // refuse it as well; the rule's own test is the file made of a
+        // slot's bytes in `model_the_walk_refuses_what_a_mount_must`.)
         ("a target that is a copy slot", COPY_2, 0),
-        // The first direct block again: one block, two owners.
+        // The first direct block again: one block, two owners, and a file
+        // whose content hash is right for exactly that.
         ("a target owned twice", BIG_DIRECT, 0),
         // A number in a slot the file does not use.
         ("bytes in an unused slot", ZFS_BLOCK, ZFS_BLOCK),
