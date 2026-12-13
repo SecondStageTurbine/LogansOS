@@ -106,7 +106,28 @@ pub struct Verified {
 #[cfg(not(feature = "neo-test-signed-install-control"))]
 pub fn check(anchor: &[u8], manifest: &[u8], items: &[Item<'_>]) -> Result<Verified, Unverified> {
     let stack = StackBounds::from_lowest_address(inference_stack::lowest_usable());
-    let root = inference_stack::try_run(|| TrustedRoot::anchor(anchor, stack))
+    check_under(anchor, manifest, items, stack)
+}
+
+/// [`check`], with the stack bound the verifier is told (the scenario also
+/// passes one that leaves too little).
+#[cfg(not(feature = "neo-test-signed-install-control"))]
+pub(crate) fn check_under(
+    anchor: &[u8],
+    manifest: &[u8],
+    items: &[Item<'_>],
+    stack: StackBounds,
+) -> Result<Verified, Unverified> {
+    #[cfg(feature = "neo-test-signed-install")]
+    witness::entered();
+    let root = inference_stack::try_run(|| {
+        #[cfg(feature = "neo-test-signed-install")]
+        witness::inside_check();
+        TrustedRoot::anchor(anchor, stack)
+    });
+    #[cfg(feature = "neo-test-signed-install")]
+    witness::after_check();
+    let root = root
         .ok_or(Unverified::Cancelled)?
         .map_err(Unverified::Anchor)?;
     // A holder finishes its check; teardown is looked at again before the
@@ -121,13 +142,29 @@ pub fn check(anchor: &[u8], manifest: &[u8], items: &[Item<'_>]) -> Result<Verif
         platform: &PLATFORM,
         now: None,
     };
-    let admitted = inference_stack::try_run(|| admit_fresh_under(&root, &fresh, stack))
+    let admitted = inference_stack::try_run(|| {
+        #[cfg(feature = "neo-test-signed-install")]
+        witness::inside_check();
+        admit_fresh_under(&root, &fresh, stack)
+    });
+    #[cfg(feature = "neo-test-signed-install")]
+    witness::after_check();
+    let admitted = admitted
         .ok_or(Unverified::Cancelled)?
         .map_err(Unverified::Manifest)?;
     if inference_stack::cancel_requested() {
         return Err(Unverified::Cancelled);
     }
-    hashing_window(|| check_inventory(&admitted.release, items)).map_err(Unverified::Inventory)?;
+    hashing_window(|| {
+        #[cfg(feature = "neo-test-signed-install")]
+        {
+            witness::inside_hashing();
+            witness::measure_caller_stack(|| check_inventory(&admitted.release, items))
+        }
+        #[cfg(not(feature = "neo-test-signed-install"))]
+        check_inventory(&admitted.release, items)
+    })
+    .map_err(Unverified::Inventory)?;
     let manifest = admitted.release.manifest();
     Ok(Verified {
         sequence: manifest.sequence,
@@ -138,8 +175,6 @@ pub fn check(anchor: &[u8], manifest: &[u8], items: &[Item<'_>]) -> Result<Verif
 /// The inventory's hashing, with interrupts on (see the module docs).
 #[cfg(not(feature = "neo-test-signed-install-window-control"))]
 fn hashing_window<R>(f: impl FnOnce() -> R) -> R {
-    #[cfg(feature = "neo-test-signed-install")]
-    HASHED_WITH_INTERRUPTS.store(true, core::sync::atomic::Ordering::Release);
     crate::arch::x86_64::with_interrupts_enabled(f)
 }
 
@@ -150,10 +185,117 @@ fn hashing_window<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Whether the hashing last ran inside its window (the scenario's witness).
+/// What the scenarios read back: the interrupt state inside each signature
+/// check, at its call site once it has returned, and inside the hashing;
+/// and whether the calling thread carried the lifecycle marker.
 #[cfg(feature = "neo-test-signed-install")]
-pub static HASHED_WITH_INTERRUPTS: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+pub mod witness {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Counts, each split by the state seen.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+    pub struct Seen {
+        pub entered_marked: u64,
+        pub entered_unmarked: u64,
+        pub check_on: u64,
+        pub check_off: u64,
+        pub after_on: u64,
+        pub after_off: u64,
+        pub hashing_on: u64,
+        pub hashing_off: u64,
+    }
+
+    static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    fn count(on: bool, at: usize) {
+        COUNTS[at + usize::from(!on)].fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn entered() {
+        count(
+            crate::sched::scheduler::current_kill_protection_for_test().inference_lifecycle,
+            0,
+        );
+    }
+
+    pub(super) fn inside_check() {
+        count(crate::arch::x86_64::interrupts_enabled(), 2);
+    }
+
+    pub(super) fn after_check() {
+        count(crate::arch::x86_64::interrupts_enabled(), 4);
+    }
+
+    pub(super) fn inside_hashing() {
+        count(crate::arch::x86_64::interrupts_enabled(), 6);
+    }
+
+    /// The deepest the calling thread's own stack went across a hashing,
+    /// in bytes from its top (the syscall's whole chain, and whatever
+    /// interrupts arrived on it).
+    static HASHING_DEPTH: AtomicU64 = AtomicU64::new(0);
+
+    pub fn hashing_depth() -> u64 {
+        HASHING_DEPTH.load(Ordering::Acquire)
+    }
+
+    /// Run `f` (the hashing) and record how deep the caller's stack went:
+    /// the unused part below this frame is filled with a pattern first and
+    /// scanned afterwards. A fill scan shows bytes written, not bytes
+    /// reserved; the static bound is the other half.
+    pub(super) fn measure_caller_stack<R>(f: impl FnOnce() -> R) -> R {
+        const FILL: u8 = 0xA5;
+        let Some((base, top)) = crate::sched::scheduler::current_stack_range_for_test() else {
+            return f();
+        };
+        let rsp: u64;
+        // SAFETY: reads the stack pointer.
+        unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
+        if rsp <= base + 4096 || rsp >= top {
+            return f();
+        }
+        // Well below this frame and anything it has already pushed.
+        let fill_end = rsp - 1024;
+        // SAFETY: `[base, fill_end)` is this thread's own stack below every
+        // live frame; nothing reads it before writing it.
+        unsafe { core::ptr::write_bytes(base as *mut u8, FILL, (fill_end - base) as usize) };
+        let result = f();
+        let mut lowest = base;
+        // SAFETY: the same range, read back.
+        while lowest < fill_end && unsafe { core::ptr::read_volatile(lowest as *const u8) } == FILL
+        {
+            lowest += 1;
+        }
+        HASHING_DEPTH.fetch_max(top - lowest, Ordering::AcqRel);
+        result
+    }
+
+    pub fn seen() -> Seen {
+        let at = |i: usize| COUNTS[i].load(Ordering::Acquire);
+        Seen {
+            entered_marked: at(0),
+            entered_unmarked: at(1),
+            check_on: at(2),
+            check_off: at(3),
+            after_on: at(4),
+            after_off: at(5),
+            hashing_on: at(6),
+            hashing_off: at(7),
+        }
+    }
+
+    pub fn reset() {
+        for c in &COUNTS {
+            c.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// The scenario makes the next list or run check the medium again.
+#[cfg(feature = "neo-test-signed-install")]
+pub fn test_forget_verdict() {
+    *VERDICT.lock() = None;
+}
 
 /// The scenario's control: no check at all. Every refusal the scenario
 /// expects must then be missing, and it must fail.

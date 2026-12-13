@@ -1651,7 +1651,7 @@ pub(crate) fn inference_syscall(arm: impl FnOnce() -> i64) -> i64 {
         // CP-30: no owned `Arc` across the diverging exit.
         drop(proc);
         if torn_down {
-            #[cfg(feature = "neo-test-inference-kill")]
+            #[cfg(feature = "neo-test-inference-kill-hooks")]
             INFERENCE_BOUNDARY_EXITS.fetch_add(1, Ordering::AcqRel);
             crate::sched::exit();
         }
@@ -1722,7 +1722,7 @@ pub(crate) static INFERENCE_MARKED_ENTRIES: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
 /// `inference_stack_kill`: participants that exited at the boundary.
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 pub(crate) static INFERENCE_BOUNDARY_EXITS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
@@ -3366,7 +3366,7 @@ fn model_from_handle(handle: Option<Handle>) -> Result<alloc::sync::Arc<model::M
 /// The probe's user process: one zeroed user page at `ABI_PROBE_VA`.
 #[cfg(any(
     feature = "neo-test-real-lm-generate",
-    feature = "neo-test-inference-kill"
+    feature = "neo-test-inference-kill-hooks"
 ))]
 pub(crate) fn abi_probe_process_for_test(
     page: x86_64::structures::paging::PhysFrame,
@@ -3384,13 +3384,13 @@ pub(crate) fn abi_probe_process_for_test(
 
 #[cfg(any(
     feature = "neo-test-real-lm-generate",
-    feature = "neo-test-inference-kill"
+    feature = "neo-test-inference-kill-hooks"
 ))]
 pub(crate) const ABI_PROBE_VA: u64 = 0x0000_0010_0000_0000;
 
 /// B1c AAG J3: one `SYS_GENERATE`, exactly as `syscall_dispatch` runs it (the
 /// lifecycle wrapper around the real arm), for the kill scenario's callers.
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 pub(crate) fn generate_syscall_for_test(
     model_h: u32,
     prompt: u64,
@@ -4231,7 +4231,11 @@ pub(crate) fn admission_kill_process_for_test(
 /// CP-67: a kernel-built stand-in thread's syscall, entered through the real
 /// dispatcher (its entry work, then the arm) exactly as a ring-3 `syscall`
 /// reaches it.
-#[cfg(any(feature = "neo-test-ipc-park-kill", feature = "neo-test-kill-at-exit"))]
+#[cfg(any(
+    feature = "neo-test-ipc-park-kill",
+    feature = "neo-test-kill-at-exit",
+    feature = "neo-test-signed-install-stack"
+))]
 pub(crate) fn syscall_dispatch_for_test(num: u64, a0: u64, a1: u64, a2: u64) -> i64 {
     syscall_dispatch(num, a0, a1, a2, 0, 0, 0)
 }

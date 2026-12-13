@@ -274,7 +274,7 @@ fn try_run_checked<R, F: FnOnce() -> R>(f: F) -> Option<(R, CallReport)> {
     let result = unsafe {
         call_on_stack(logic::stack_top(region), || {
             interruptible(|| {
-                #[cfg(feature = "neo-test-inference-kill")]
+                #[cfg(feature = "neo-test-inference-kill-hooks")]
                 test_park_while_armed();
                 f()
             })
@@ -315,7 +315,7 @@ impl Held {
         loop {
             // The release-race discriminator holds waiters here, before their
             // next CAS, while the holder finishes.
-            #[cfg(feature = "neo-test-inference-kill")]
+            #[cfg(feature = "neo-test-inference-kill-hooks")]
             while WAITER_GATE_CLOSED.load(Ordering::Acquire) {
                 WAITER_GATED.fetch_add(1, Ordering::AcqRel);
                 wait_round();
@@ -336,7 +336,7 @@ impl Held {
                 // win the stack after the holder releases it. It gives the
                 // stack straight back and never enters the closure.
                 if cancel_requested() {
-                    #[cfg(feature = "neo-test-inference-kill")]
+                    #[cfg(feature = "neo-test-inference-kill-hooks")]
                     CANCELLED_AFTER_WIN.fetch_add(1, Ordering::AcqRel);
                     drop(held);
                     return None;
@@ -344,11 +344,11 @@ impl Held {
                 return Some(held);
             }
             if cancel_requested() {
-                #[cfg(feature = "neo-test-inference-kill")]
+                #[cfg(feature = "neo-test-inference-kill-hooks")]
                 WAITER_CANCELLED.fetch_add(1, Ordering::AcqRel);
                 return None;
             }
-            #[cfg(feature = "neo-test-inference-kill")]
+            #[cfg(feature = "neo-test-inference-kill-hooks")]
             WAITER_YIELDS.fetch_add(1, Ordering::AcqRel);
             wait_round();
         }
@@ -395,27 +395,27 @@ fn wait_round() {
 
 /// `inference_stack_kill`'s instrumentation: contended rounds, waiters that
 /// gave up on a teardown, and the parked-holder hook.
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 pub static WAITER_YIELDS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 pub static WAITER_CANCELLED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 pub static CANCELLED_AFTER_WIN: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 pub static WAITER_GATE_CLOSED: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 pub static WAITER_GATED: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 pub static PARK_ARMED: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 pub static PARKED: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 pub static PARK_LEFT_ON_CANCEL: AtomicBool = AtomicBool::new(false);
 
 /// The holder parks here, on the inference stack with interrupts on (so it is
 /// preemptible on the BSP), until the scenario disarms it or its process is
 /// torn down.
-#[cfg(feature = "neo-test-inference-kill")]
+#[cfg(feature = "neo-test-inference-kill-hooks")]
 fn test_park_while_armed() {
     if !PARK_ARMED.load(Ordering::Acquire) {
         return;

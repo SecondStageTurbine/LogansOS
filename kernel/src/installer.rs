@@ -509,6 +509,68 @@ fn fresh_guid(seed: &[u8]) -> [u8; 16] {
     g
 }
 
+/// `install_signed_stack`'s marker-only park (test builds). When armed, the
+/// calling thread parks here on a plain wake token: the install claim and
+/// the medium's vectors are live locals of `preflight`, no lock is held,
+/// and nothing but the lifecycle marker of the install syscall protects
+/// the thread from a force-kill. That last part is asserted, not assumed:
+/// the park refuses to happen if any other kill-protection term is set.
+#[cfg(feature = "neo-test-signed-install-stack")]
+pub mod test_park {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::sched::scheduler::{self, KillProtection, ThreadWakeToken};
+    use crate::sync::SwitchMutex;
+
+    pub static ARMED: AtomicBool = AtomicBool::new(false);
+    /// Instead of parking: hold back virtio-blk completions from here on,
+    /// so the install's next device wait (it owns its claim by now) lasts
+    /// until the scenario lets completions through again.
+    pub static HOLD_DEVICE: AtomicBool = AtomicBool::new(false);
+    static TOKEN: SwitchMutex<Option<ThreadWakeToken>> = SwitchMutex::new(None);
+    /// What protected the thread as it parked.
+    pub static AT_PARK: SwitchMutex<Option<KillProtection>> = SwitchMutex::new(None);
+
+    pub(super) fn park_if_armed() {
+        if HOLD_DEVICE.swap(false, Ordering::AcqRel) {
+            crate::drivers::block::virtio_blk::debug_set_completion_hold(true);
+        }
+        if !ARMED.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let protection = scheduler::current_kill_protection_for_test();
+        assert!(
+            protection.park_holds == 0
+                && !protection.park_owns_state
+                && !protection.admission_section,
+            "test_park_with_claim: another kill protection is set: {protection:?}"
+        );
+        crate::arch::x86_64::without_interrupts(|| {
+            *AT_PARK.lock() = Some(protection);
+            let _ = scheduler::block_current_with_token_and_guard(TOKEN.lock(), |slot, token| {
+                *slot = Some(token);
+            });
+        });
+    }
+
+    /// Wake the parked thread, if its token is still there.
+    pub fn wake() -> bool {
+        let token = crate::arch::x86_64::without_interrupts(|| TOKEN.lock().take());
+        match token {
+            Some(token) => {
+                let _ = scheduler::wake_thread_token(token, 0);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+#[cfg(feature = "neo-test-signed-install-stack")]
+fn test_park_with_claim() {
+    test_park::park_if_armed();
+}
+
 /// Every refusal, before any write (W0): the bundle and its pin, the
 /// deployment and the model, the claim (R4.1's refusals), the target's
 /// sector size, size and flush, its class against `start`, and every slot
@@ -524,6 +586,8 @@ pub fn preflight(row: &Enumerated, start: Start) -> Result<Prepared, Refused> {
     check_signed(&bundle, &deployment, &pinned)?;
     let writer =
         install_claim::claim(row, ClaimKind::Fresh, boot_disk_guid()).map_err(Refused::Claim)?;
+    #[cfg(feature = "neo-test-signed-install-stack")]
+    test_park_with_claim();
     let geometry = writer.geometry();
     let sector = geometry.logical_block_size as u64;
     let capacity = geometry.block_count * sector;

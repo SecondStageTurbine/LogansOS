@@ -1820,13 +1820,27 @@ neo-test-signed-install-window-control = ["neo-test-signed-install"]
 # park (`installer::test_park_with_claim`) is then taken raw by a kill and
 # the claim is never released.
 neo-test-signed-install-marker-control = ["neo-test-signed-install"]
+# `install_signed_stack`: the two install syscalls entered as userland
+# enters them (interrupt state per syscall, the marker, shootdowns across a
+# list and a run), the checks under contention, and the kill legs.
+# `phase9-data-driven-config` (which the product image has) lets the
+# generation legs use the small fixture model.
+neo-test-signed-install-stack = ["neo-test-signed-install", "neo-test-instrumentation", "neo-test-inference-kill-hooks", "phase9-data-driven-config"]
+# Its controls: the hashing window removed (the list must then time a
+# shootdown out; the run must not), and the marker removed (the marker-only
+# park must then lose its claim to a kill).
+neo-test-signed-install-stack-window-control = ["neo-test-signed-install-stack", "neo-test-signed-install-window-control"]
+neo-test-signed-install-stack-marker-control = ["neo-test-signed-install-stack", "neo-test-signed-install-marker-control"]
 # B1c AAG J3/J4 (CP-65): force-kill of inference participants. Holder A parks
 # on the inference stack (BSP, preemptible); waiter B yields for the stack;
 # CPU 1 terminates B, then A, each while it sits Ready. Both must cancel
 # cooperatively, exit at the syscall boundary, and give back the model Arc,
 # heap and frames; the stack must then serve another call. The control builds
 # the pre-J3 kill rule (only the holder skipped) and must show the leak.
-neo-test-inference-kill = ["neo-test", "real-lm", "model-boot-module", "phase9-data-driven-config", "neo-test-instrumentation"]
+# The stack's kill hooks (the armed park, the waiter gate, the witnesses),
+# shared by `inference_stack_kill` and `install_signed_stack`.
+neo-test-inference-kill-hooks = []
+neo-test-inference-kill = ["neo-test", "real-lm", "model-boot-module", "phase9-data-driven-config", "neo-test-instrumentation", "neo-test-inference-kill-hooks"]
 neo-test-inference-kill-control = ["neo-test-inference-kill"]
 # B1c (F6): the release-gate bundle. On the OptiPlex, the pinned 0.5B from its
 # boot module runs one generate at the full cap (2,048-token prompt, 256 new);

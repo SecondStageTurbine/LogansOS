@@ -338,7 +338,7 @@ impl Thread {
     /// B1c AAG J3: also give the thread its process's address space, so every
     /// switch-in loads the process's CR3 (a preemptible stand-in for a user
     /// thread making syscalls).
-    #[cfg(feature = "neo-test-inference-kill")]
+    #[cfg(feature = "neo-test-inference-kill-hooks")]
     pub fn attach_process_for_test(&mut self, pid: ProcessId, pmap: Arc<Pmap>) {
         self.pid = pid;
         self.pmap = Some(pmap);

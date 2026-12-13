@@ -7140,6 +7140,28 @@ pub fn panic_failed(_info: &PanicInfo) -> ! {
             debug_exit(EXIT_SUCCESS);
         }
     }
+    // OT-129 2b.3 window control: with the hashing window removed, the
+    // list hashes the medium with interrupts off, so CPU 1's shootdown of
+    // the BSP must time out and panic, during the list and nowhere else.
+    #[cfg(all(
+        feature = "neo-test-signed-install-stack",
+        feature = "neo-test-signed-install-window-control"
+    ))]
+    {
+        let timeouts = crate::mm::tlb_shootdown::test_counters(0).map_or(0, |c| c.timeouts);
+        let seen = crate::signed_install::witness::seen();
+        if signed_stack::EXPECT_LIST_TIMEOUT.swap(false, Ordering::AcqRel)
+            && timeouts > 0
+            && seen.hashing_off == 1
+        {
+            serial_println!(
+                "NEO_TEST/1 event=PASS name={} expected_panic=tlb_shootdown_timeout during=SYS_INSTALL_LIST hashing_interrupts=off timeouts={} run_leg=passed",
+                SCENARIO,
+                timeouts
+            );
+            debug_exit(EXIT_SUCCESS);
+        }
+    }
     #[cfg(feature = "neo-test-q7c-shootdown-timeout-panic")]
     {
         if Q7C_EXPECT_TIMEOUT_PANIC.swap(0, Ordering::AcqRel) == 1 {
@@ -49989,6 +50011,11 @@ fn run_install() -> ! {
             boot_untouched();
             pass(&summary);
         }
+        #[cfg(feature = "neo-test-signed-install-stack")]
+        ["signed-stack"] => {
+            let summary = signed_stack::run(find("LOGANSOS-TARGET"), &boot_untouched);
+            pass(&summary);
+        }
         #[cfg(feature = "neo-test-signed-install")]
         ["unsigned"] => {
             install_unsigned(find("LOGANSOS-TARGET"));
@@ -50231,6 +50258,1042 @@ fn install_unsigned(target: &crate::drivers::block::claim_logic::Enumerated) {
     }
     if install_claim::claimed_count() != 0 {
         fail("reason=unsigned_claim_left_held");
+    }
+}
+
+/// OT-129 rung 2b.3: `install_signed_stack`. The two install syscalls,
+/// entered through the dispatcher by threads of stand-in processes that
+/// hold the installer capability, with interrupts off on entry as SFMASK
+/// leaves them.
+#[cfg(feature = "neo-test-signed-install-stack")]
+mod signed_stack {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use super::{fail, fail_with_hex};
+    use crate::arch::x86_64 as arch;
+    use crate::arch::x86_64::syscall::{
+        ABI_PROBE_VA, INSTALL_LIST_MARKED, INSTALL_RUN_MARKED, SYS_INSTALL_LIST, SYS_INSTALL_RUN,
+        abi_probe_process_for_test, syscall_dispatch_for_test,
+    };
+    use crate::arch::x86_64::timer::TICKS;
+    use crate::drivers::block::claim_logic::Enumerated;
+    use crate::drivers::block::install_claim;
+    use crate::install_ui_logic::{ROW_BYTES, action, refusal};
+    use alloc::vec::Vec;
+
+    use crate::mm::inference_stack as stack;
+    use crate::mm::tlb_shootdown::{self, CpuMask};
+    use crate::sched::process;
+    use crate::sched::scheduler::{self, KillProtection};
+    use crate::serial_println;
+    use crate::signed_install::{self, Unverified, witness};
+    use signed_manifest_core::admit::Refused as NotAdmitted;
+    use signed_manifest_core::fresh::Item;
+    use signed_manifest_core::{Error, StackBounds};
+
+    /// Whether this build's install syscalls take the lifecycle marker.
+    const MARKED: bool = !cfg!(feature = "neo-test-signed-install-marker-control");
+
+    /// One stand-in caller's syscall and how it came back.
+    #[derive(Clone, Copy)]
+    struct Call {
+        pid: u32,
+        num: u64,
+        args: [u64; 3],
+        ret: i64,
+        returned: bool,
+        interrupts_off_after: bool,
+    }
+    const NO_CALL: Call = Call {
+        pid: 0,
+        num: 0,
+        args: [0; 3],
+        ret: 0,
+        returned: false,
+        interrupts_off_after: false,
+    };
+    static CALLS: crate::sync::SwitchMutex<[Call; 16]> =
+        crate::sync::SwitchMutex::new([NO_CALL; 16]);
+    static NEXT_CALL: AtomicU64 = AtomicU64::new(0);
+
+    static SHOOT: AtomicBool = AtomicBool::new(false);
+    static SHOT: AtomicU64 = AtomicU64::new(0);
+    /// The window control: a shootdown timeout is expected while the list
+    /// hashes (and only then).
+    pub(super) static EXPECT_LIST_TIMEOUT: AtomicBool = AtomicBool::new(false);
+
+    fn call_of(pid: u32) -> Call {
+        arch::without_interrupts(|| CALLS.lock().iter().find(|c| c.pid == pid).copied())
+            .unwrap_or_else(|| fail("reason=stack_caller_unknown"))
+    }
+
+    /// The stand-in thread: one syscall through the dispatcher, entered
+    /// with interrupts off.
+    extern "C" fn syscaller() -> ! {
+        let pid = crate::sched::current_pid().0;
+        let call = call_of(pid);
+        arch::disable_interrupts();
+        let ret = syscall_dispatch_for_test(call.num, call.args[0], call.args[1], call.args[2]);
+        let off = !arch::interrupts_enabled();
+        arch::enable_interrupts();
+        arch::without_interrupts(|| {
+            if let Some(c) = CALLS.lock().iter_mut().find(|c| c.pid == pid) {
+                c.ret = ret;
+                c.interrupts_off_after = off;
+                c.returned = true;
+            }
+        });
+        crate::sched::exit();
+    }
+
+    /// CPU 1: shoots down the BSP's TLB for as long as it is told to, and
+    /// terminates whichever process the BSP names.
+    extern "C" fn shooter() -> ! {
+        loop {
+            let target = KILL.swap(0, Ordering::AcqRel);
+            if target != 0 {
+                let ret = process::terminate(process::ProcessId(target));
+                KILL_RET.store(ret, Ordering::Release);
+                KILLED.fetch_add(1, Ordering::AcqRel);
+            }
+            if SHOOT.load(Ordering::Acquire) {
+                tlb_shootdown::shootdown(None, CpuMask::from_cpu(0));
+                SHOT.fetch_add(1, Ordering::AcqRel);
+            } else {
+                crate::sched::yield_now();
+            }
+        }
+    }
+
+    /// A process of its own (one user page at `ABI_PROBE_VA`, the installer
+    /// capability) and a thread of it on the BSP that makes one syscall.
+    /// Returns its pid and the page through the direct map.
+    fn caller(name: &'static str, num: u64, args: [u64; 3]) -> (u32, *const u8) {
+        let page = crate::mm::with_frame_alloc(|fa| {
+            use x86_64::structures::paging::FrameAllocator;
+            fa.allocate_frame()
+        })
+        .unwrap_or_else(|| fail("reason=stack_out_of_frames"));
+        let base = crate::mm::phys_to_virt(page.start_address()).as_mut_ptr::<u8>();
+        // SAFETY: a fresh frame, written through its direct-map alias.
+        unsafe { core::ptr::write_bytes(base, 0, 4096) };
+        let proc = abi_probe_process_for_test(page);
+        if process::install_cap(&proc, process::root_installer_cap(), None).is_err() {
+            fail("reason=stack_installer_cap");
+        }
+        let pid = proc.pid;
+        let slot = NEXT_CALL.fetch_add(1, Ordering::AcqRel) as usize;
+        arch::without_interrupts(|| {
+            let mut calls = CALLS.lock();
+            if slot >= calls.len() {
+                fail("reason=stack_too_many_callers");
+            }
+            calls[slot] = Call {
+                pid: pid.0,
+                num,
+                args,
+                ..NO_CALL
+            };
+        });
+        let pmap = proc
+            .pmap
+            .clone()
+            .unwrap_or_else(|| fail("reason=stack_no_pmap"));
+        let mut thread = crate::sched::thread::Thread::new(name, syscaller);
+        thread.attach_process_for_test(pid, pmap);
+        if crate::sched::scheduler::place_thread_on_cpu(thread, 0).is_err() {
+            fail("reason=stack_place_caller_failed");
+        }
+        (pid.0, base.cast_const())
+    }
+
+    /// Wait (yielding, halting to each tick) until `done`, at most `ticks`.
+    fn wait(ticks: u64, done: impl Fn() -> bool) -> bool {
+        let start = TICKS.load(Ordering::Acquire);
+        while TICKS.load(Ordering::Acquire).wrapping_sub(start) < ticks {
+            if done() {
+                return true;
+            }
+            crate::sched::yield_now();
+            arch::enable_interrupts_and_halt();
+        }
+        done()
+    }
+
+    /// What one syscall leg saw.
+    struct Leg {
+        ret: i64,
+        seen: witness::Seen,
+        interrupts_off_after: bool,
+        shot: u64,
+        timeouts: u64,
+        ticks: u64,
+        page: *const u8,
+    }
+
+    /// One install syscall with the medium's verdict forgotten (so both
+    /// signature checks and the hashing run inside it), while CPU 1 shoots
+    /// the BSP's TLB down throughout.
+    fn syscall_leg(name: &'static str, num: u64, args: [u64; 3]) -> Leg {
+        signed_install::test_forget_verdict();
+        witness::reset();
+        tlb_shootdown::reset_test_counters();
+        SHOT.store(0, Ordering::Release);
+        let ticks0 = TICKS.load(Ordering::Acquire);
+        SHOOT.store(true, Ordering::Release);
+        let (pid, page) = caller(name, num, args);
+        // Liveness only: the hashing is the whole medium under emulation.
+        if !wait(60_000, || call_of(pid).returned) {
+            fail("reason=stack_syscall_never_returned");
+        }
+        SHOOT.store(false, Ordering::Release);
+        let call = call_of(pid);
+        let counters =
+            tlb_shootdown::test_counters(0).unwrap_or_else(|| fail("reason=stack_no_counters"));
+        let leg = Leg {
+            ret: call.ret,
+            seen: witness::seen(),
+            interrupts_off_after: call.interrupts_off_after,
+            shot: SHOT.load(Ordering::Acquire),
+            timeouts: counters.timeouts,
+            ticks: TICKS.load(Ordering::Acquire).wrapping_sub(ticks0),
+            page,
+        };
+        serial_println!(
+            "install signed_stack {} ret={} {:?} interrupts_off_after={} shootdowns={} timeouts={} ticks={}",
+            name,
+            leg.ret,
+            leg.seen,
+            leg.interrupts_off_after,
+            leg.shot,
+            leg.timeouts,
+            leg.ticks
+        );
+        crate::sched::reap();
+        leg
+    }
+
+    /// What every leg must show, whichever syscall: two checks entered
+    /// marked with interrupts on inside, one hashing with interrupts on,
+    /// the entry state back on return, shootdowns answered, the BSP ticking.
+    fn common(leg: &Leg) {
+        let s = &leg.seen;
+        if (s.entered_marked, s.entered_unmarked) != (u64::from(MARKED), u64::from(!MARKED)) {
+            fail("reason=stack_check_marker_state_wrong");
+        }
+        if s.check_on != 2 || s.check_off != 0 {
+            fail("reason=stack_check_ran_with_interrupts_off");
+        }
+        if s.hashing_on != 1 || s.hashing_off != 0 {
+            fail("reason=stack_hashed_with_interrupts_off");
+        }
+        if !leg.interrupts_off_after {
+            fail("reason=stack_entry_interrupt_state_not_restored");
+        }
+        if leg.shot == 0 {
+            fail("reason=stack_no_shootdown_during_syscall");
+        }
+        if leg.timeouts != 0 {
+            fail_with_hex("reason=stack_shootdown_timeout timeouts", leg.timeouts);
+        }
+        if leg.ticks < 3 {
+            fail_with_hex("reason=stack_bsp_timer_stalled ticks", leg.ticks);
+        }
+        if install_claim::claimed_count() != 0 {
+            fail("reason=stack_claim_left_held");
+        }
+    }
+
+    /// `SYS_INSTALL_LIST`: the target's row says verified; after each check
+    /// the call site's state is back, which in the list is off.
+    fn list_leg(target: &Enumerated) -> u64 {
+        let marked0 = INSTALL_LIST_MARKED.load(Ordering::Acquire);
+        let leg = syscall_leg("list", SYS_INSTALL_LIST, [ABI_PROBE_VA, 4096, 0]);
+        common(&leg);
+        if leg.seen.after_off != 2 || leg.seen.after_on != 0 {
+            fail("reason=stack_list_call_site_state_wrong");
+        }
+        if INSTALL_LIST_MARKED.load(Ordering::Acquire) != marked0 + u64::from(MARKED) {
+            fail("reason=stack_list_not_marked");
+        }
+        let rows = usize::try_from(leg.ret).unwrap_or_else(|_| fail("reason=stack_list_failed"));
+        if rows == 0 || rows * ROW_BYTES > 4096 {
+            fail("reason=stack_list_row_count");
+        }
+        // SAFETY: the caller's page, through the direct map; the caller has
+        // returned and nothing else writes it.
+        let bytes = unsafe { core::slice::from_raw_parts(leg.page, rows * ROW_BYTES) };
+        let slot = target.token.slot as u32;
+        let row = bytes
+            .chunks_exact(ROW_BYTES)
+            .find(|r| u32::from_le_bytes(r[8..12].try_into().unwrap()) == slot)
+            .unwrap_or_else(|| fail("reason=stack_target_not_listed"));
+        if row[2] != action::NONE || row[3] != refusal::OTHER {
+            fail("reason=stack_list_not_verified");
+        }
+        u64::from_le_bytes(row[16..24].try_into().unwrap())
+    }
+
+    /// `SYS_INSTALL_RUN`: refused as verify-only; after each check the call
+    /// site's state is on (the syscall's own window), and off again once
+    /// that window has returned.
+    fn run_leg(target: &Enumerated, generation: u64) {
+        let marked0 = INSTALL_RUN_MARKED.load(Ordering::Acquire);
+        let leg = syscall_leg(
+            "run",
+            SYS_INSTALL_RUN,
+            [
+                target.token.slot as u64,
+                generation,
+                u64::from(action::INSTALL),
+            ],
+        );
+        common(&leg);
+        if leg.seen.after_on != 2 || leg.seen.after_off != 0 {
+            fail("reason=stack_run_call_site_state_wrong");
+        }
+        if INSTALL_RUN_MARKED.load(Ordering::Acquire) != marked0 + u64::from(MARKED) {
+            fail("reason=stack_run_not_marked");
+        }
+        if leg.ret != i64::from(refusal::OTHER) {
+            fail("reason=stack_run_not_refused_as_verify_only");
+        }
+    }
+
+    // ── Kill legs ──
+
+    static KILL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static KILLED: AtomicU64 = AtomicU64::new(0);
+    static KILL_RET: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(1);
+    static HOLDERS_DONE: AtomicU64 = AtomicU64::new(0);
+
+    /// Terminate `pid` from CPU 1 while the BSP keeps its own CPU with
+    /// preemption off (interrupts on, so IPIs are answered): a target on
+    /// the BSP sits Ready in its queue, or parked, for the whole call.
+    fn kill(pid: u32) -> i64 {
+        let before = KILLED.load(Ordering::Acquire);
+        let _hold = crate::sched::scheduler::disable_preemption();
+        KILL.store(pid, Ordering::Release);
+        while KILLED.load(Ordering::Acquire) == before {
+            core::hint::spin_loop();
+        }
+        KILL_RET.load(Ordering::Acquire)
+    }
+
+    fn boundary_exits() -> u64 {
+        crate::arch::x86_64::syscall::INFERENCE_BOUNDARY_EXITS.load(Ordering::Acquire)
+    }
+
+    /// A kernel thread that takes the stack and, while the park is armed,
+    /// stays on it: the other holder.
+    extern "C" fn holder() -> ! {
+        stack::run(|| ());
+        HOLDERS_DONE.fetch_add(1, Ordering::AcqRel);
+        crate::sched::exit();
+    }
+
+    fn spawn_holder() {
+        stack::PARK_ARMED.store(true, Ordering::Release);
+        let thread = crate::sched::thread::Thread::new("signed-stack-holder", holder);
+        if crate::sched::scheduler::place_thread_on_cpu(thread, 0).is_err() {
+            fail("reason=stack_place_holder_failed");
+        }
+        if !wait(2_000, || stack::PARKED.load(Ordering::Acquire)) {
+            fail("reason=stack_holder_never_parked");
+        }
+    }
+
+    fn release_holder() {
+        let done = HOLDERS_DONE.load(Ordering::Acquire);
+        stack::PARK_ARMED.store(false, Ordering::Release);
+        if !wait(2_000, || {
+            HOLDERS_DONE.load(Ordering::Acquire) > done && !stack::is_busy()
+        }) {
+            fail("reason=stack_holder_never_returned");
+        }
+    }
+
+    fn list_args() -> [u64; 3] {
+        [ABI_PROBE_VA, 4096, 0]
+    }
+
+    /// What every kill leg must leave: the thread gone at its boundary
+    /// without returning to its caller, no claim, the stack free.
+    fn killed_clean(name: &str, pid: u32, terminate: i64, exits0: u64) {
+        let exited = wait(3_000, || boundary_exits() > exits0);
+        crate::sched::reap();
+        let seen = witness::seen();
+        serial_println!(
+            "install signed_stack kill {} terminate={} boundary_exit={} returned_to_caller={} claims={} stack_busy={} {:?}",
+            name,
+            terminate,
+            exited,
+            call_of(pid).returned,
+            install_claim::claimed_count(),
+            stack::is_busy(),
+            seen
+        );
+        if terminate != 0 {
+            fail("reason=stack_kill_terminate_failed");
+        }
+        if !exited {
+            fail("reason=stack_kill_no_boundary_exit");
+        }
+        if call_of(pid).returned {
+            fail("reason=stack_kill_thread_returned_to_its_caller");
+        }
+        if install_claim::claimed_count() != 0 {
+            fail("reason=stack_kill_claim_left_held");
+        }
+    }
+
+    /// Killed while it waits for the stack: it gives up in the lock's loop
+    /// and no check runs.
+    fn kill_waiting() {
+        spawn_holder();
+        signed_install::test_forget_verdict();
+        witness::reset();
+        let yields0 = stack::WAITER_YIELDS.load(Ordering::Acquire);
+        let cancelled0 = stack::WAITER_CANCELLED.load(Ordering::Acquire);
+        let exits0 = boundary_exits();
+        let (pid, _) = caller("signed-stack-waiter", SYS_INSTALL_LIST, list_args());
+        if !wait(2_000, || {
+            stack::WAITER_YIELDS.load(Ordering::Acquire) >= yields0 + 3
+        }) {
+            fail("reason=stack_waiter_never_waited");
+        }
+        let terminate = kill(pid);
+        killed_clean("waiting", pid, terminate, exits0);
+        if stack::WAITER_CANCELLED.load(Ordering::Acquire) == cancelled0 {
+            fail("reason=stack_waiter_not_cancelled_in_the_lock");
+        }
+        if witness::seen().check_on + witness::seen().check_off != 0 {
+            fail("reason=stack_cancelled_waiter_ran_a_check");
+        }
+        if !stack::is_busy() {
+            fail("reason=stack_holder_lost_the_stack");
+        }
+        release_holder();
+    }
+
+    /// Killed while it holds the stack: it finishes that one check, runs no
+    /// other and no hashing, and hands the stack back.
+    fn kill_holding() {
+        signed_install::test_forget_verdict();
+        witness::reset();
+        stack::PARK_LEFT_ON_CANCEL.store(false, Ordering::Release);
+        let exits0 = boundary_exits();
+        stack::PARK_ARMED.store(true, Ordering::Release);
+        let (pid, _) = caller("signed-stack-holding", SYS_INSTALL_LIST, list_args());
+        if !wait(2_000, || {
+            stack::PARKED.load(Ordering::Acquire) && stack::owner_pid() == Some(pid)
+        }) {
+            fail("reason=stack_install_never_held_the_stack");
+        }
+        let terminate = kill(pid);
+        killed_clean("holding", pid, terminate, exits0);
+        stack::PARK_ARMED.store(false, Ordering::Release);
+        let seen = witness::seen();
+        if !stack::PARK_LEFT_ON_CANCEL.load(Ordering::Acquire) {
+            fail("reason=stack_holder_did_not_see_the_kill");
+        }
+        if seen.check_on != 1 || seen.check_off != 0 {
+            fail("reason=stack_killed_holder_did_not_finish_exactly_one_check");
+        }
+        if seen.hashing_on + seen.hashing_off != 0 {
+            fail("reason=stack_killed_holder_went_on_to_hash");
+        }
+        if stack::is_busy() {
+            fail("reason=stack_left_held_by_a_killed_holder");
+        }
+    }
+
+    /// Killed while it waits, and the holder releases before its next try:
+    /// it wins the stack, gives it straight back, and no check runs.
+    fn kill_after_win() {
+        spawn_holder();
+        stack::WAITER_GATE_CLOSED.store(true, Ordering::Release);
+        signed_install::test_forget_verdict();
+        witness::reset();
+        let gated0 = stack::WAITER_GATED.load(Ordering::Acquire);
+        let won0 = stack::CANCELLED_AFTER_WIN.load(Ordering::Acquire);
+        let exits0 = boundary_exits();
+        let (pid, _) = caller("signed-stack-racer", SYS_INSTALL_LIST, list_args());
+        if !wait(2_000, || {
+            stack::WAITER_GATED.load(Ordering::Acquire) >= gated0 + 3
+        }) {
+            fail("reason=stack_racer_never_waited");
+        }
+        let terminate = kill(pid);
+        // The holder returns and the stack is free before the racer may try.
+        release_holder();
+        stack::WAITER_GATE_CLOSED.store(false, Ordering::Release);
+        killed_clean("after_win", pid, terminate, exits0);
+        if stack::CANCELLED_AFTER_WIN.load(Ordering::Acquire) == won0 {
+            fail("reason=stack_racer_did_not_cancel_after_winning");
+        }
+        if witness::seen().check_on + witness::seen().check_off != 0 {
+            fail("reason=stack_racer_ran_a_check");
+        }
+        if stack::is_busy() {
+            fail("reason=stack_left_held_by_the_racer");
+        }
+    }
+
+    fn run_args(target: &Enumerated, generation: u64) -> [u64; 3] {
+        [
+            target.token.slot as u64,
+            generation,
+            u64::from(action::INSTALL),
+        ]
+    }
+
+    /// Wait for a thread of `pid` to be parked on a wake token while the
+    /// install claim is held and `reached` the point the leg is about (the
+    /// claim itself does device I/O, with parks of its own, before then),
+    /// and say what protects it there.
+    fn parked_with_claim(pid: u32, reached: impl Fn() -> bool) -> KillProtection {
+        let parked = || {
+            scheduler::parked_kill_protection_for_test(process::ProcessId(pid))
+                .filter(|_| install_claim::claimed_count() == 1 && reached())
+        };
+        if !wait(3_000, || parked().is_some()) {
+            fail("reason=stack_install_never_parked_with_its_claim");
+        }
+        parked().unwrap_or_else(|| fail("reason=stack_park_did_not_last"))
+    }
+
+    /// The overlapping protections: an install parked on a device completion
+    /// the test holds back, owning its claim. Passes with or without the
+    /// marker (the I/O gate's hold protects the park too); not its control.
+    fn kill_in_device_wait(target: &Enumerated, generation: u64) {
+        witness::reset();
+        let exits0 = boundary_exits();
+        crate::installer::test_park::HOLD_DEVICE.store(true, Ordering::Release);
+        let (pid, _) = caller(
+            "signed-stack-device",
+            SYS_INSTALL_RUN,
+            run_args(target, generation),
+        );
+        // Past the point where completions started to be held back.
+        let at_park = parked_with_claim(pid, || {
+            !crate::installer::test_park::HOLD_DEVICE.load(Ordering::Acquire)
+        });
+        let terminate = kill(pid);
+        let still = scheduler::parked_kill_protection_for_test(process::ProcessId(pid)).is_some()
+            && install_claim::claimed_count() == 1;
+        serial_println!(
+            "install signed_stack kill device_wait parked {:?} still_parked_with_claim_after_kill={}",
+            at_park,
+            still
+        );
+        if at_park.park_holds == 0 || !at_park.inference_lifecycle {
+            fail("reason=stack_device_wait_not_doubly_protected");
+        }
+        if !still {
+            fail("reason=stack_device_wait_taken_by_the_kill");
+        }
+        // Let the device complete: the held completion is delivered by the
+        // driver's own interrupt path, called here as its interrupt would.
+        crate::drivers::block::virtio_blk::debug_set_completion_hold(false);
+        wait(3_000, || {
+            crate::drivers::block::virtio_blk::handle_interrupt();
+            boundary_exits() > exits0
+        });
+        killed_clean("device_wait", pid, terminate, exits0);
+    }
+
+    /// The marker's own discriminator: a plain token park with the claim
+    /// live and no other protection. With the marker it stays parked through
+    /// the kill, and once woken releases its claim and exits at its
+    /// boundary. Returns whether that held (the control must show it not).
+    fn kill_in_marker_only_park(target: &Enumerated, generation: u64) -> bool {
+        witness::reset();
+        let exits0 = boundary_exits();
+        crate::installer::test_park::ARMED.store(true, Ordering::Release);
+        let (pid, _) = caller(
+            "signed-stack-marker",
+            SYS_INSTALL_RUN,
+            run_args(target, generation),
+        );
+        // In the test park itself: it has recorded what protected it.
+        let at_park = parked_with_claim(pid, || {
+            arch::without_interrupts(|| crate::installer::test_park::AT_PARK.lock().is_some())
+        });
+        let recorded =
+            arch::without_interrupts(|| crate::installer::test_park::AT_PARK.lock().take());
+        if recorded != Some(at_park) {
+            serial_println!(
+                "install signed_stack kill marker_only_park recorded={:?} parked={:?}",
+                recorded,
+                at_park
+            );
+            fail("reason=stack_marker_park_is_not_the_test_park");
+        }
+        if at_park.park_holds != 0 || at_park.park_owns_state || at_park.admission_section {
+            fail("reason=stack_marker_park_has_another_protection");
+        }
+        if at_park.inference_lifecycle != MARKED {
+            fail("reason=stack_marker_park_marker_state_wrong");
+        }
+        let terminate = kill(pid);
+        let still_parked =
+            scheduler::parked_kill_protection_for_test(process::ProcessId(pid)).is_some();
+        let woke = crate::installer::test_park::wake();
+        let exited = wait(3_000, || boundary_exits() > exits0);
+        crate::sched::reap();
+        let claims = install_claim::claimed_count();
+        serial_println!(
+            "install signed_stack kill marker_only_park parked {:?} terminate={} still_parked_after_kill={} token_woken={} boundary_exit={} claims={} stack_busy={}",
+            at_park,
+            terminate,
+            still_parked,
+            woke,
+            exited,
+            claims,
+            stack::is_busy()
+        );
+        if terminate != 0 || stack::is_busy() {
+            fail("reason=stack_marker_park_kill_failed");
+        }
+        still_parked && woke && exited && claims == 0 && !call_of(pid).returned
+    }
+
+    // ── The checks under contention ──
+
+    static GO: AtomicBool = AtomicBool::new(false);
+    static CONTENDERS_DONE: AtomicU64 = AtomicU64::new(0);
+    static WRONG: AtomicU64 = AtomicU64::new(0);
+    /// The booted medium's manifest and items, for the kernel-thread legs.
+    static MEDIUM: crate::sync::SwitchMutex<Option<(&'static [u8], Vec<Item<'static>>)>> =
+        crate::sync::SwitchMutex::new(None);
+
+    fn medium() -> (&'static [u8], Vec<Item<'static>>) {
+        arch::without_interrupts(|| MEDIUM.lock().clone())
+            .unwrap_or_else(|| fail("reason=stack_no_medium"))
+    }
+
+    /// The manifest with one byte changed at `back` bytes from its end is
+    /// refused for its signature.
+    fn damaged_is_refused(manifest: &[u8], items: &[Item<'_>], back: usize) -> bool {
+        let mut damaged = Vec::from(manifest);
+        let at = damaged.len() - back;
+        damaged[at] ^= 1;
+        matches!(
+            signed_install::check(signed_install::ANCHOR, &damaged, items),
+            Err(Unverified::Manifest(NotAdmitted::Object(
+                Error::BadSignature
+            )))
+        )
+    }
+
+    /// Three refusals (signature checks only) and one whole verification.
+    extern "C" fn contender() -> ! {
+        let (manifest, items) = medium();
+        while !GO.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        for _ in 0..3 {
+            if !damaged_is_refused(manifest, &items, 1) {
+                WRONG.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        match signed_install::check(signed_install::ANCHOR, manifest, &items) {
+            Ok(v) if v.artifacts == items.len() => {}
+            _ => {
+                WRONG.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        CONTENDERS_DONE.fetch_add(1, Ordering::AcqRel);
+        crate::sched::exit();
+    }
+
+    /// One refusal: the verifier of the generation legs.
+    extern "C" fn verifier() -> ! {
+        let (manifest, items) = medium();
+        if !damaged_is_refused(manifest, &items, 1) {
+            WRONG.fetch_add(1, Ordering::AcqRel);
+        }
+        CONTENDERS_DONE.fetch_add(1, Ordering::AcqRel);
+        crate::sched::exit();
+    }
+
+    fn spawn_kernel(name: &'static str, entry: extern "C" fn() -> !, cpu: u32) {
+        let thread = crate::sched::thread::Thread::new(name, entry);
+        if crate::sched::scheduler::place_thread_on_cpu(thread, cpu).is_err() {
+            fail("reason=stack_place_thread_failed");
+        }
+    }
+
+    /// Each signature and a body byte damaged; the entry bound.
+    fn verdicts() {
+        let (manifest, items) = medium();
+        // ML-DSA-87's signature is the object's last 4,627 bytes; Ed25519's
+        // 64 end 36 bytes before that; 110 bytes further back is the signed
+        // body (its last artifact's digest).
+        for back in [1, 4627 + 36 + 1, 4627 + 36 + 1 + 110] {
+            if !damaged_is_refused(manifest, &items, back) {
+                fail_with_hex("reason=stack_damaged_object_not_refused back", back as u64);
+            }
+        }
+        // The verifier refuses to start with a page less below it than it
+        // needs (160 KiB and its own 16 KiB margin), and runs with a page
+        // more.
+        let needs = 176 * 1024;
+        let top = stack::stack_bottom() as usize + crate::mm::inference_stack_logic::SIZE as usize;
+        let short = signed_install::check_under(
+            signed_install::ANCHOR,
+            manifest,
+            &items,
+            StackBounds::from_lowest_address(top - (needs - 4096)),
+        );
+        let enough = signed_install::check_under(
+            signed_install::ANCHOR,
+            manifest,
+            &items,
+            StackBounds::from_lowest_address(top - (needs + 4096)),
+        );
+        serial_println!(
+            "install signed_stack verdicts damaged_refused=3 short_stack={:?} enough_stack_ok={}",
+            short,
+            enough.is_ok()
+        );
+        if short != Err(Unverified::Anchor(Error::StackTooSmall)) || enough.is_err() {
+            fail("reason=stack_entry_bound_wrong");
+        }
+    }
+
+    /// Two CPUs verify at once: right verdicts, real waiting, the BSP
+    /// ticking, the residency daemon's heartbeat.
+    fn two_at_once() -> (u64, u64) {
+        let (a, b) = if arch::per_cpu::tlb_shootdown_ready(3) {
+            (2, 3)
+        } else {
+            (0, 1)
+        };
+        GO.store(false, Ordering::Release);
+        CONTENDERS_DONE.store(0, Ordering::Release);
+        let yields0 = stack::WAITER_YIELDS.load(Ordering::Acquire);
+        let beat0 = crate::ai::residency_daemon::heartbeat();
+        let ticks0 = TICKS.load(Ordering::Acquire);
+        spawn_kernel("signed-stack-contender", contender, a);
+        spawn_kernel("signed-stack-contender", contender, b);
+        GO.store(true, Ordering::Release);
+        if !wait(60_000, || CONTENDERS_DONE.load(Ordering::Acquire) == 2) {
+            fail("reason=stack_contenders_never_finished");
+        }
+        let yields = stack::WAITER_YIELDS.load(Ordering::Acquire) - yields0;
+        let beats = crate::ai::residency_daemon::heartbeat() - beat0;
+        serial_println!(
+            "install signed_stack contend cpus={},{} checks=8 wrong={} waiter_rounds={} ticks={} daemon_heartbeats={} stack_busy={}",
+            a,
+            b,
+            WRONG.load(Ordering::Acquire),
+            yields,
+            TICKS.load(Ordering::Acquire).wrapping_sub(ticks0),
+            beats,
+            stack::is_busy()
+        );
+        if WRONG.load(Ordering::Acquire) != 0 {
+            fail("reason=stack_wrong_verdict_under_contention");
+        }
+        if yields == 0 {
+            fail("reason=stack_contenders_never_met");
+        }
+        if stack::is_busy() {
+            fail("reason=stack_left_held_after_contention");
+        }
+        (yields, beats)
+    }
+
+    // ── A verification against a generation ──
+
+    /// (pid, model handle, return, returned) per generation caller.
+    static GENERATIONS: crate::sync::SwitchMutex<[(u32, u32, i64, bool); 4]> =
+        crate::sync::SwitchMutex::new([(0, 0, 0, false); 4]);
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+    /// One `SYS_GENERATE` as the dispatcher runs it: 4 prompt tokens at the
+    /// page's start, up to 8 output tokens at +0x40, 2 new tokens.
+    extern "C" fn generator() -> ! {
+        let pid = crate::sched::current_pid().0;
+        let handle = arch::without_interrupts(|| {
+            GENERATIONS.lock().iter().find(|g| g.0 == pid).map(|g| g.1)
+        })
+        .unwrap_or_else(|| fail("reason=stack_generator_unknown"));
+        let ret = crate::arch::x86_64::syscall::generate_syscall_for_test(
+            handle,
+            ABI_PROBE_VA,
+            4,
+            ABI_PROBE_VA + 0x40,
+            8,
+            2,
+        );
+        arch::without_interrupts(|| {
+            if let Some(g) = GENERATIONS.lock().iter_mut().find(|g| g.0 == pid) {
+                g.2 = ret;
+                g.3 = true;
+            }
+        });
+        crate::sched::exit();
+    }
+
+    /// A process with the model and a prompt, and its thread on the BSP.
+    fn generation(model: &alloc::sync::Arc<crate::ai::model::Model>) -> (u32, *const u8) {
+        let page = crate::mm::with_frame_alloc(|fa| {
+            use x86_64::structures::paging::FrameAllocator;
+            fa.allocate_frame()
+        })
+        .unwrap_or_else(|| fail("reason=stack_out_of_frames"));
+        let base = crate::mm::phys_to_virt(page.start_address()).as_mut_ptr::<u8>();
+        // SAFETY: a fresh frame, written through its direct-map alias.
+        unsafe {
+            core::ptr::write_bytes(base, 0, 4096);
+            for (i, tok) in [1u32, 5, 9, 2].iter().enumerate() {
+                core::ptr::copy_nonoverlapping(tok.to_le_bytes().as_ptr(), base.add(i * 4), 4);
+            }
+        }
+        let proc = abi_probe_process_for_test(page);
+        let handle = process::install_cap(
+            &proc,
+            process::Handle::Model {
+                model: model.clone(),
+                cap_id: process::alloc_cap_id(),
+                rights: process::full_model_rights(),
+            },
+            None,
+        )
+        .unwrap_or_else(|_| fail("reason=stack_model_handle"));
+        let pid = proc.pid;
+        let slot = NEXT_GENERATION.fetch_add(1, Ordering::AcqRel) as usize;
+        arch::without_interrupts(|| GENERATIONS.lock()[slot] = (pid.0, handle, 0, false));
+        let pmap = proc
+            .pmap
+            .clone()
+            .unwrap_or_else(|| fail("reason=stack_no_pmap"));
+        let mut thread = crate::sched::thread::Thread::new("signed-stack-generator", generator);
+        thread.attach_process_for_test(pid, pmap);
+        if crate::sched::scheduler::place_thread_on_cpu(thread, 0).is_err() {
+            fail("reason=stack_place_generator_failed");
+        }
+        (pid.0, base.cast_const())
+    }
+
+    /// The finished generation's return and its output tokens.
+    fn generated(pid: u32, page: *const u8) -> (i64, [u8; 32]) {
+        let ret = arch::without_interrupts(|| {
+            GENERATIONS
+                .lock()
+                .iter()
+                .find(|g| g.0 == pid && g.3)
+                .map(|g| g.2)
+        })
+        .unwrap_or_else(|| fail("reason=stack_generation_not_finished"));
+        let mut out = [0u8; 32];
+        // SAFETY: the generator's page through the direct map; it returned.
+        unsafe { core::ptr::copy_nonoverlapping(page.add(0x40), out.as_mut_ptr(), 32) };
+        (ret, out)
+    }
+
+    fn generation_done(pid: u32) -> bool {
+        arch::without_interrupts(|| GENERATIONS.lock().iter().any(|g| g.0 == pid && g.3))
+    }
+
+    /// A verification against a generation, in both orders of arrival: the
+    /// second waits, both finish, the generation's tokens are those of a
+    /// generation alone and the verdict is right.
+    fn against_generation() -> [u8; 32] {
+        static FIXTURE: &[u8] = include_bytes!("ai/fixtures/kv_persist_kat.neom");
+        let model = match crate::ai::model::Model::from_neom_bytes(
+            FIXTURE,
+            crate::fs::FileProvenance::synthetic_always_valid(),
+            None,
+        ) {
+            Ok(model) => alloc::sync::Arc::new(model),
+            Err(_) => fail("reason=stack_generation_fixture"),
+        };
+        // Alone, for the tokens to compare against.
+        let (pid, page) = generation(&model);
+        if !wait(12_000, || generation_done(pid)) {
+            fail("reason=stack_generation_alone_never_finished");
+        }
+        let alone = generated(pid, page);
+        serial_println!(
+            "install signed_stack generation alone ret={} tokens={:02x?}",
+            alone.0,
+            &alone.1[..8]
+        );
+        if alone.0 <= 0 {
+            fail("reason=stack_generation_alone_failed");
+        }
+        crate::sched::reap();
+
+        for generation_first in [true, false] {
+            WRONG.store(0, Ordering::Release);
+            CONTENDERS_DONE.store(0, Ordering::Release);
+            let yields0 = stack::WAITER_YIELDS.load(Ordering::Acquire);
+            let beat0 = crate::ai::residency_daemon::heartbeat();
+            let ticks0 = TICKS.load(Ordering::Acquire);
+            stack::PARK_ARMED.store(true, Ordering::Release);
+            let (pid, page) = if generation_first {
+                let started = generation(&model);
+                if !wait(2_000, || {
+                    stack::PARKED.load(Ordering::Acquire) && stack::owner_pid() == Some(started.0)
+                }) {
+                    fail("reason=stack_generation_never_held_the_stack");
+                }
+                spawn_kernel("signed-stack-verifier", verifier, 0);
+                started
+            } else {
+                spawn_kernel("signed-stack-verifier", verifier, 0);
+                if !wait(2_000, || {
+                    stack::PARKED.load(Ordering::Acquire)
+                        && stack::owner_pid() == Some(process::KERNEL_PID.0)
+                }) {
+                    fail("reason=stack_verifier_never_held_the_stack");
+                }
+                generation(&model)
+            };
+            // The second arrival waits for the first, which is on the stack.
+            if !wait(2_000, || {
+                stack::WAITER_YIELDS.load(Ordering::Acquire) >= yields0 + 3
+            }) {
+                fail("reason=stack_second_arrival_never_waited");
+            }
+            stack::PARK_ARMED.store(false, Ordering::Release);
+            if !wait(12_000, || {
+                generation_done(pid) && CONTENDERS_DONE.load(Ordering::Acquire) == 1
+            }) {
+                fail("reason=stack_generation_and_verification_never_finished");
+            }
+            let got = generated(pid, page);
+            serial_println!(
+                "install signed_stack against_generation first={} generation_ret={} tokens_equal_alone={} verdict_wrong={} waiter_rounds={} ticks={} daemon_heartbeats={}",
+                if generation_first {
+                    "generation"
+                } else {
+                    "verification"
+                },
+                got.0,
+                got == alone,
+                WRONG.load(Ordering::Acquire),
+                stack::WAITER_YIELDS.load(Ordering::Acquire) - yields0,
+                TICKS.load(Ordering::Acquire).wrapping_sub(ticks0),
+                crate::ai::residency_daemon::heartbeat() - beat0
+            );
+            if got != alone {
+                fail("reason=stack_generation_changed_by_a_verification");
+            }
+            if WRONG.load(Ordering::Acquire) != 0 {
+                fail("reason=stack_wrong_verdict_against_a_generation");
+            }
+            if stack::is_busy() {
+                fail("reason=stack_left_held_after_generation");
+            }
+            crate::sched::reap();
+        }
+        alone.1
+    }
+
+    pub(super) fn run(target: &Enumerated, boot_untouched: &dyn Fn()) -> alloc::string::String {
+        if arch::per_cpu::current_cpu_id() != 0 {
+            fail("reason=stack_not_on_bsp");
+        }
+        if !arch::per_cpu::tlb_shootdown_ready(1) {
+            fail("reason=stack_needs_cpu1");
+        }
+        spawn_kernel("signed-stack-shooter", shooter, 1);
+        let found = crate::installer::test_signed_medium()
+            .unwrap_or_else(|_| fail("reason=stack_no_medium"));
+        arch::without_interrupts(|| *MEDIUM.lock() = Some(found));
+        // The generation a run needs comes from a list made by kernel code.
+        let (_, _, generation) = super::install_listed(target);
+
+        // The window control: the run still passes (its own window covers
+        // the hashing); the list must not.
+        #[cfg(feature = "neo-test-signed-install-window-control")]
+        {
+            run_leg(target, generation);
+            boot_untouched();
+            EXPECT_LIST_TIMEOUT.store(true, Ordering::Release);
+            let _ = list_leg(target);
+            EXPECT_LIST_TIMEOUT.store(false, Ordering::Release);
+            fail("reason=stack_window_control_list_passed");
+        }
+        #[cfg(not(feature = "neo-test-signed-install-window-control"))]
+        {
+            let listed = list_leg(target);
+            if listed != generation {
+                fail("reason=stack_generation_changed");
+            }
+            run_leg(target, generation);
+            let caller_stack = witness::hashing_depth();
+            serial_println!(
+                "install signed_stack caller_stack_across_hashing={} of={}",
+                caller_stack,
+                crate::sched::thread::STACK_SIZE
+            );
+            // The product's thread stacks are 32 KiB (this test kernel's
+            // are larger); the hashing's whole chain must fit that, with a
+            // quarter to spare.
+            if caller_stack == 0 || caller_stack > 24 * 1024 {
+                fail_with_hex("reason=stack_hashing_too_deep_for_32k bytes", caller_stack);
+            }
+
+            // The marker's control: only the marker-only park is asked of it
+            // (the other kill legs pass without the marker, by OT-93 and the
+            // I/O gate's hold, and are not its control).
+            #[cfg(feature = "neo-test-signed-install-marker-control")]
+            {
+                if kill_in_marker_only_park(target, generation) {
+                    fail("reason=stack_marker_control_park_survived_the_kill");
+                }
+                if install_claim::claimed_count() == 0 {
+                    fail("reason=stack_marker_control_claim_was_released");
+                }
+                boot_untouched();
+                alloc::string::String::from(
+                    "install_signed_stack_marker_control=shown unmarked_park=taken_by_the_kill claim_never_released=yes",
+                )
+            }
+            #[cfg(not(feature = "neo-test-signed-install-marker-control"))]
+            {
+                let water0 = stack::high_water();
+                verdicts();
+                let (waiter_rounds, _) = two_at_once();
+                let _ = against_generation();
+                kill_waiting();
+                kill_holding();
+                kill_after_win();
+                // The medium's verdict again (the kill legs left none), so
+                // the next runs go straight to the claim.
+                let (_, _, generation) = super::install_listed(target);
+                kill_in_device_wait(target, generation);
+                if !kill_in_marker_only_park(target, generation) {
+                    fail("reason=stack_marker_only_park_not_protected");
+                }
+                // The stack still serves, and was never close to its end.
+                if stack::run(|| 41 + 1) != 42 || stack::is_busy() {
+                    fail("reason=stack_does_not_serve_after_the_kills");
+                }
+                let water = stack::high_water();
+                serial_println!(
+                    "install signed_stack high_water={} before_legs={} of={} canary=intact calls={}",
+                    water,
+                    water0,
+                    crate::mm::inference_stack_logic::SIZE,
+                    stack::calls()
+                );
+                if water == 0 || water > 200 * 1024 {
+                    fail_with_hex("reason=stack_high_water_out_of_range bytes", water as u64);
+                }
+                boot_untouched();
+                alloc::format!(
+                    "install_signed_stack=ok list=verified,checks_on,call_site_off,hashing_on run=refused,checks_on,call_site_on,hashing_on entry_state=restored marked=both shootdown_timeouts=0 contention=right,waited:{} generation=both_orders kills=waiting,holding,after_win,device_wait,marker_only_park claims=0",
+                    waiter_rounds.min(1)
+                )
+            }
+        }
     }
 }
 

@@ -1655,6 +1655,67 @@ fn kill_protected(thread: &Thread) -> bool {
         || park_protected(thread)
 }
 
+/// Each term of [`kill_protected`], for the running thread (test builds):
+/// a scenario asserts which of them is, and is not, what protects a park.
+#[cfg(all(feature = "neo-test", feature = "inference-stack"))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct KillProtection {
+    pub inference_lifecycle: bool,
+    pub admission_section: bool,
+    pub park_owns_state: bool,
+    pub park_holds: u32,
+}
+
+#[cfg(all(feature = "neo-test", feature = "inference-stack"))]
+pub fn current_kill_protection_for_test() -> KillProtection {
+    without_interrupts(|| {
+        let sched = current_scheduler().inner.lock();
+        let thread = &sched.current;
+        KillProtection {
+            inference_lifecycle: thread.inference_lifecycle,
+            admission_section: thread.admission_section,
+            park_owns_state: thread.park_owns_state,
+            park_holds: thread.park_holds,
+        }
+    })
+}
+
+/// The running thread's own stack allocation, lowest address and end
+/// (test builds); `None` for the adopted boot thread.
+#[cfg(all(feature = "neo-test", feature = "inference-stack"))]
+pub fn current_stack_range_for_test() -> Option<(u64, u64)> {
+    without_interrupts(|| {
+        let sched = current_scheduler().inner.lock();
+        sched.current.stack.as_ref().map(|stack| {
+            let base = stack.as_ptr() as u64;
+            (base, base + (stack.len() * 16) as u64)
+        })
+    })
+}
+
+/// The same terms for a thread of `pid` that is parked on a wake token on
+/// any CPU, or `None` if no thread of `pid` is parked (test builds).
+#[cfg(all(feature = "neo-test", feature = "inference-stack"))]
+pub fn parked_kill_protection_for_test(pid: ProcessId) -> Option<KillProtection> {
+    without_interrupts(|| {
+        (0..per_cpu::MAX_CPUS as u32)
+            .filter_map(scheduler_for_cpu)
+            .find_map(|sched| {
+                let s = sched.inner.lock();
+                s.token_parked
+                    .iter()
+                    .filter_map(|slot| slot.thread.as_ref())
+                    .find(|thread| thread.pid == pid)
+                    .map(|thread| KillProtection {
+                        inference_lifecycle: thread.inference_lifecycle,
+                        admission_section: thread.admission_section,
+                        park_owns_state: thread.park_owns_state,
+                        park_holds: thread.park_holds,
+                    })
+            })
+    })
+}
+
 /// OT-101: a thread parked where its frames own kernel state
 /// (`Thread::park_owns_state`) is left to wake and exit at its boundary.
 fn park_protected(thread: &Thread) -> bool {

@@ -6333,6 +6333,37 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-129 rung 2b.3 (`run_install_scenario`): the two install
+        // syscalls entered as userland enters them: interrupts on inside
+        // each signature check and the hashing, the call site's state after
+        // each check (off in the list, on in the run), the lifecycle marker
+        // on both, shootdowns answered across a whole list and a whole run.
+        name: INSTALL_SIGNED_STACK_SCENARIO,
+        feature: "neo-test-signed-install-stack",
+        user_feature: Some("arthur-model-from-neofs"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // ...and its control: the hashing window removed. The run still
+        // passes; the list times a shootdown out.
+        name: INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO,
+        feature: "neo-test-signed-install-stack-window-control",
+        user_feature: Some("arthur-model-from-neofs"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // ...and the marker's control: the install syscalls without the
+        // lifecycle marker. The marker-only park is taken by the kill and
+        // its claim is never released.
+        name: INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO,
+        feature: "neo-test-signed-install-stack-marker-control",
+        user_feature: Some("arthur-model-from-neofs"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-129 rung 2b.3: the same kernel on a medium with no manifest
         // module: every disk is refused as "this medium can't install".
         name: INSTALL_UNSIGNED_SCENARIO,
@@ -10595,6 +10626,9 @@ fn boot_model_stage_for(name: &str) -> Result<Option<BootModelStage>, String> {
         | INSTALL_ATRIUM_BAD_PIN_SCENARIO
         | INSTALL_VERIFY_ONLY_SCENARIO
         | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
+        | INSTALL_SIGNED_STACK_SCENARIO
+        | INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO
+        | INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO
         | INSTALL_UNSIGNED_SCENARIO => (true, false, false, true),
         "real_lm_peak_baremetal" => (true, false, false, false),
         // A9-D: the vocab only; Arthur's model is the KAT inventory LM.
@@ -16903,6 +16937,12 @@ const INSTALL_VERIFY_ONLY_SCENARIO: &str = "install_verify_only";
 const INSTALL_VERIFY_ONLY_CONTROL_SCENARIO: &str = "install_verify_only_control";
 /// A `signed-install` kernel on a medium with no manifest: refused.
 const INSTALL_UNSIGNED_SCENARIO: &str = "install_unsigned";
+/// OT-129 rung 2b.3: the install syscalls on the inference stack.
+const INSTALL_SIGNED_STACK_SCENARIO: &str = "install_signed_stack";
+/// ...and its control, the hashing window removed.
+const INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO: &str = "install_signed_stack_window_control";
+/// ...and the marker's control.
+const INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO: &str = "install_signed_stack_marker_control";
 
 fn is_install_scenario(name: &str) -> bool {
     matches!(
@@ -16921,6 +16961,9 @@ fn is_install_scenario(name: &str) -> bool {
             | INSTALL_ATRIUM_BAD_PIN_SCENARIO
             | INSTALL_VERIFY_ONLY_SCENARIO
             | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
+            | INSTALL_SIGNED_STACK_SCENARIO
+            | INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO
+            | INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO
             | INSTALL_UNSIGNED_SCENARIO
     )
 }
@@ -16949,6 +16992,10 @@ fn install_scenario_run_secs(name: &str) -> u64 {
         // One boot: the list, a refused run and the altered copies.
         INSTALL_VERIFY_ONLY_SCENARIO | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO => 60,
         INSTALL_UNSIGNED_SCENARIO => 15,
+        // Two whole checks of the medium, one per syscall.
+        INSTALL_SIGNED_STACK_SCENARIO => 120,
+        INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO => 40,
+        INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO => 60,
         // The list's preflights, then one install and the installed boot.
         INSTALL_CONSOLE_SCENARIO => INSTALL + 40,
         // A desktop session that lists the disks and backs out: no install.
@@ -17163,9 +17210,11 @@ fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), St
         _ => InstallMedium::Whole,
     });
     set_signed_medium(match scenario.name {
-        INSTALL_VERIFY_ONLY_SCENARIO | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO => {
-            Some(SignedMedium::Whole)
-        }
+        INSTALL_VERIFY_ONLY_SCENARIO
+        | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
+        | INSTALL_SIGNED_STACK_SCENARIO
+        | INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO
+        | INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO => Some(SignedMedium::Whole),
         INSTALL_UNSIGNED_SCENARIO => Some(SignedMedium::NoManifest),
         _ => None,
     });
@@ -17385,6 +17434,9 @@ fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), St
         }
         INSTALL_VERIFY_ONLY_SCENARIO
         | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
+        | INSTALL_SIGNED_STACK_SCENARIO
+        | INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO
+        | INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO
         | INSTALL_UNSIGNED_SCENARIO => {
             // A blank disk an install could start on. Whatever the plan
             // reports, not one byte of it may change.
@@ -17404,6 +17456,44 @@ fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), St
                     "verify-only",
                     &[
                         "install_verify_only_control=ok the check was skipped and nothing altered was refused",
+                    ],
+                ),
+                INSTALL_SIGNED_STACK_SCENARIO => (
+                    "signed-stack",
+                    &[
+                        "install signed_stack list ret=",
+                        "install signed_stack run ret=13 ",
+                        "install signed_stack verdicts damaged_refused=3 \
+                         short_stack=Err(Anchor(StackTooSmall)) enough_stack_ok=true",
+                        "install signed_stack against_generation first=generation ",
+                        "install signed_stack against_generation first=verification ",
+                        "install signed_stack kill waiting terminate=0 boundary_exit=true",
+                        "install signed_stack kill holding terminate=0 boundary_exit=true",
+                        "install signed_stack kill after_win terminate=0 boundary_exit=true",
+                        "install signed_stack kill device_wait terminate=0 boundary_exit=true",
+                        "still_parked_after_kill=true token_woken=true boundary_exit=true \
+                         claims=0 stack_busy=false",
+                        "install_signed_stack=ok list=verified,checks_on,call_site_off,hashing_on \
+                         run=refused,checks_on,call_site_on,hashing_on entry_state=restored \
+                         marked=both shootdown_timeouts=0 contention=right,waited:1 \
+                         generation=both_orders \
+                         kills=waiting,holding,after_win,device_wait,marker_only_park claims=0",
+                    ],
+                ),
+                INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO => (
+                    "signed-stack",
+                    &[
+                        "still_parked_after_kill=false",
+                        "install_signed_stack_marker_control=shown \
+                         unmarked_park=taken_by_the_kill claim_never_released=yes",
+                    ],
+                ),
+                INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO => (
+                    "signed-stack",
+                    &[
+                        "install signed_stack run ret=13 ",
+                        "expected_panic=tlb_shootdown_timeout during=SYS_INSTALL_LIST \
+                         hashing_interrupts=off",
                     ],
                 ),
                 _ => (
@@ -19352,6 +19442,9 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         | INSTALL_ATRIUM_BAD_PIN_SCENARIO
         | INSTALL_VERIFY_ONLY_SCENARIO
         | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
+        | INSTALL_SIGNED_STACK_SCENARIO
+        | INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO
+        | INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO
         | INSTALL_UNSIGNED_SCENARIO
         // B1c (F4): the 305 MiB heap tier plus a 256 MiB-aligned order-16
         // block must fit beside each other.
