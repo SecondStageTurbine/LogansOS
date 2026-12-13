@@ -53,6 +53,10 @@ fn on_panic(info: &PanicInfo) -> ! {
     #[cfg(feature = "fb-progress-console")]
     crate::log::panic_flush();
 
+    // The audio driver's queued log lines (never waits for their lock).
+    #[cfg(feature = "audio-hda")]
+    crate::drivers::audio::deferred_log::panic_flush();
+
     #[cfg(feature = "neo-test")]
     crate::test_harness::panic_failed(info);
 

@@ -237,6 +237,53 @@ pub const QUERY_COMPLETED_FRAMES: u64 = 1;
 pub const QUERY_UNDERRUNS: u64 = 2;
 pub const QUERY_OVERRUNS: u64 = 3;
 pub const QUERY_DISCONTINUITY: u64 = 4;
+/// STARTs accepted on this stream after its first.
+pub const QUERY_RESTARTS: u64 = 5;
+/// Laps this stream lost (progress the service could not account for).
+pub const QUERY_LAPS_LOST: u64 = 6;
+/// The controller, not the stream: [`controller_word`].
+pub const QUERY_CONTROLLER: u64 = 7;
+/// The driver's log lines dropped since boot (its queue was full).
+pub const QUERY_LOG_DROPPED: u64 = 8;
+
+/// `audio_query(CONTROLLER)`: bits 0-7 the controller state (0 absent,
+/// 1 unsupported, 2 refused, 3 failed, 4 running, 5 quarantined,
+/// 6 stopped), bits 8-15 the quarantine reason ([`quarantine_reason`];
+/// 0 while not quarantined). Worked example: quarantined for
+/// `stream-stop-timeout` is `0x0000_0000_0000_0705`.
+pub const fn controller_word(state: u8, reason: u8) -> u64 {
+    (state as u64) | ((reason as u64) << 8)
+}
+
+/// The quarantine reasons, by code. Code 0 is "none"; a reason this table
+/// doesn't know reads 255.
+pub const QUARANTINE_REASONS: [&str; 9] = [
+    "irq-storm",
+    "stop-incomplete",
+    "stream-start-failed",
+    "stream-descriptor-error",
+    "route-switch-failed",
+    "capture-start-failed",
+    "stream-stop-timeout",
+    "capture-stop-timeout",
+    "capture-descriptor-error",
+];
+
+/// The code `audio_query(CONTROLLER)` reports for a quarantine reason.
+pub fn quarantine_reason(why: &str) -> u8 {
+    let mut i = 0;
+    while i < QUARANTINE_REASONS.len() {
+        if eq_str(QUARANTINE_REASONS[i], why) {
+            return i as u8 + 1;
+        }
+        i += 1;
+    }
+    u8::MAX
+}
+
+fn eq_str(a: &str, b: &str) -> bool {
+    a.as_bytes() == b.as_bytes()
+}
 
 /// Stream states as `audio_query(STATE)` reports them.
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -291,6 +338,9 @@ pub struct Queue {
     underruns: u64,
     overruns: u64,
     discontinuity: u64,
+    /// STARTs that set this stream running.
+    starts: u64,
+    laps_lost: u64,
 }
 
 /// One ring period to fill: copy `frames` staged frames into it (from the
@@ -323,6 +373,8 @@ impl Queue {
             underruns: 0,
             overruns: 0,
             discontinuity: 0,
+            starts: 0,
+            laps_lost: 0,
         }
     }
 
@@ -397,6 +449,7 @@ impl Queue {
         }
         self.next = 0;
         self.state = State::Running;
+        self.starts = sat_add(self.starts, 1);
         Ok(Some(plan))
     }
 
@@ -434,6 +487,7 @@ impl Queue {
     /// underrun, dropping what the ring held, rather than guess.
     pub fn lap_lost(&mut self) {
         if self.state == State::Running {
+            self.laps_lost = sat_add(self.laps_lost, 1);
             self.in_ring = [0; SUPPORTED_PERIOD_COUNT as usize];
             self.underrun();
         }
@@ -484,6 +538,8 @@ impl Queue {
             QUERY_UNDERRUNS => self.underruns,
             QUERY_OVERRUNS => self.overruns,
             QUERY_DISCONTINUITY => self.discontinuity,
+            QUERY_RESTARTS => self.starts.saturating_sub(1),
+            QUERY_LAPS_LOST => self.laps_lost,
             _ => return Err(AbiError::Invalid),
         })
     }
@@ -644,6 +700,9 @@ pub struct CaptureQueue {
     read: u64,
     /// Frames discarded by STOP, a failure or the stream's end.
     discarded: u64,
+    /// STARTs that set this stream running.
+    starts: u64,
+    laps_lost: u64,
 }
 
 /// What the service does after a capture period finishes.
@@ -667,6 +726,8 @@ impl CaptureQueue {
             discontinuity: 0,
             read: 0,
             discarded: 0,
+            starts: 0,
+            laps_lost: 0,
         }
     }
 
@@ -725,6 +786,7 @@ impl CaptureQueue {
             State::Stopped | State::Xrun => {
                 self.next = 0;
                 self.state = State::Running;
+                self.starts = sat_add(self.starts, 1);
                 Ok(true)
             }
         }
@@ -750,6 +812,7 @@ impl CaptureQueue {
     /// staged. Stop as an overrun.
     pub fn lap_lost(&mut self) {
         if self.state == State::Running {
+            self.laps_lost = sat_add(self.laps_lost, 1);
             self.overrun();
         }
     }
@@ -816,6 +879,8 @@ impl CaptureQueue {
             QUERY_UNDERRUNS => Ok(0),
             QUERY_OVERRUNS => Ok(self.overruns),
             QUERY_DISCONTINUITY => Ok(self.discontinuity),
+            QUERY_RESTARTS => Ok(self.starts.saturating_sub(1)),
+            QUERY_LAPS_LOST => Ok(self.laps_lost),
             _ => Err(AbiError::Invalid),
         }
     }

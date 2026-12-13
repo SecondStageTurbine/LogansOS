@@ -72,4 +72,10 @@ pub mod lock_order {
     /// USB or NIC lock. The interrupt handler takes no lock.
     #[cfg(feature = "audio-hda")]
     pub const AUDIO_DRIVER: u8 = 29;
+    /// The audio driver's deferred log queue (`drivers::audio::deferred_log`):
+    /// a leaf above the driver lock. A line may be queued with the driver
+    /// lock held; the driver lock is never taken with the queue lock held,
+    /// and nothing else is either.
+    #[cfg(feature = "audio-hda")]
+    pub const AUDIO_LOG: u8 = 30;
 }

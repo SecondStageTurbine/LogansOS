@@ -1,33 +1,156 @@
 // SPDX-License-Identifier: MPL-2.0
 //! The audio driver's log lines, printed off every path that services audio.
 //!
-//! Printing takes the serial lock and writes COM1 byte by byte: on QEMU a
-//! single line cost about 20 ms. Done under the driver lock (interrupts
-//! off) it starved the other stream's service into a lost lap; done on the
-//! service thread it made the next pass late; done on the way out of a
-//! syscall it made the caller miss its own deadline (the capture START
-//! lock, 2026-12-13). So once the `hda-log` kernel thread runs,
-//! [`hda_log!`] only formats the line and queues it, and that thread prints
-//! the queue every tick. Before it runs (probe, or a controller that never
-//! started) lines print at once, so no boot diagnostic waits on a thread
-//! that may never exist.
+//! Printing takes the serial lock and writes COM1 byte by byte, and with the
+//! framebuffer progress console built in it also drew the line on screen
+//! under the framebuffer lock: on QEMU a line cost about 20 ms. Done under
+//! the driver lock (interrupts off) it starved the other stream's service
+//! into a lost lap (the capture START lock, 2026-12-13; CP-118). So once the
+//! `hda-log` kernel thread runs, [`hda_log!`] formats the line into a stack
+//! buffer and copies it into a fixed slot, and that thread prints the slots
+//! every tick, to the serial port and the log sink only, never the screen.
+//! Before it runs (probe, or a controller that never started) lines print at
+//! once, so no boot diagnostic waits on a thread that may never exist.
 //!
-//! The queue is bounded: past [`CAP`] lines, further lines are counted, not
-//! kept, and the count is printed with the next flush. Its lock is a leaf:
-//! nothing else is taken while it is held, and nothing is printed under it.
+//! **Nothing allocates.** The slots are a static array; a line longer than
+//! [`LINE`] bytes is cut and ends in `~`. So a line logged under the driver
+//! lock costs a format into the stack and one copy under the queue lock.
+//!
+//! **The queue lock is a leaf**, at `lock_order::AUDIO_LOG`, above the
+//! driver lock (`AUDIO_DRIVER`): a line may be queued while the driver lock
+//! is held, never the other way round, and nothing else is taken while the
+//! queue lock is held. Nothing is printed under it: a flush copies one line
+//! out, drops the lock, prints. The debug lockdep checks the order at every
+//! acquire; `audio_hda_log_order` is the cell that shows it would catch an
+//! inversion.
+//!
+//! **Lines can be dropped, and the drop count is evidence.** Past [`CAP`]
+//! lines between flushes, further lines are counted, not kept. The count is
+//! printed with the next flush, stays in [`dropped_total`] for the driver's
+//! report (`QUERY_LOG_DROPPED`), and neo-init puts it on each audio leg's
+//! verdict line. Every fact a dropped line could carry that a verdict needs
+//! (laps lost, restarts, overruns, quarantine and its reason) is also a
+//! counter in the report, so a drop loses detail, never a verdict.
+//!
+//! **Flushes.** The `hda-log` thread, every tick; its last flush when the
+//! controller is quarantined or stopped (it sees the state within a tick);
+//! a stream's STOP, after the driver lock is released (`hda::control`); a
+//! test harness before it reads the driver's state; and the panic handler,
+//! which never waits for the queue lock ([`panic_flush`]).
 
-use alloc::collections::VecDeque;
-use alloc::string::String;
-use core::fmt;
+use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::irqsafe_mutex::IrqSafeMutex;
 
 /// Lines kept between flushes.
 pub const CAP: usize = 64;
+/// Bytes kept of one line.
+pub const LINE: usize = 160;
 
-static QUEUE: IrqSafeMutex<VecDeque<String>> = IrqSafeMutex::new(VecDeque::new());
+/// One line, formatted on the stack. Longer text is cut and ends in `~`.
+pub struct LineBuf {
+    buf: [u8; LINE],
+    len: usize,
+    cut: bool,
+}
+
+impl LineBuf {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0; LINE],
+            len: 0,
+            cut: false,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        // Only whole UTF-8 sequences are copied in (`write_str`).
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("audio-hda: (unprintable line)")
+    }
+}
+
+impl Default for LineBuf {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Write for LineBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.cut {
+            return Ok(());
+        }
+        let room = LINE - 1 - self.len; // one byte stays for the `~`
+        let take = if s.len() <= room {
+            s.len()
+        } else {
+            let mut n = room;
+            while !s.is_char_boundary(n) {
+                n -= 1;
+            }
+            self.cut = true;
+            n
+        };
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        if self.cut {
+            self.buf[self.len] = b'~';
+            self.len += 1;
+        }
+        Ok(())
+    }
+}
+
+struct Ring {
+    lines: [[u8; LINE]; CAP],
+    lens: [u8; CAP],
+    head: usize,
+    count: usize,
+}
+
+impl Ring {
+    const fn new() -> Self {
+        Self {
+            lines: [[0; LINE]; CAP],
+            lens: [0; CAP],
+            head: 0,
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, line: &LineBuf) -> bool {
+        if self.count == CAP {
+            return false;
+        }
+        let at = (self.head + self.count) % CAP;
+        self.lines[at][..line.len].copy_from_slice(&line.buf[..line.len]);
+        self.lens[at] = line.len as u8;
+        self.count += 1;
+        true
+    }
+
+    fn pop(&mut self, out: &mut LineBuf) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let len = usize::from(self.lens[self.head]);
+        out.buf[..len].copy_from_slice(&self.lines[self.head][..len]);
+        out.len = len;
+        self.head = (self.head + 1) % CAP;
+        self.count -= 1;
+        true
+    }
+}
+
+const _: () = assert!(LINE <= u8::MAX as usize);
+
+static QUEUE: IrqSafeMutex<Ring> =
+    IrqSafeMutex::new_ordered(Ring::new(), crate::sync::lock_order::AUDIO_LOG);
+/// Dropped since the last flush printed the count.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Dropped since boot (the report's `QUERY_LOG_DROPPED`).
+static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// The `hda-log` thread is running.
 static LOGGER: AtomicBool = AtomicBool::new(false);
 
@@ -43,6 +166,11 @@ pub fn stop() {
     flush();
 }
 
+/// Lines dropped since boot because the queue was full.
+pub fn dropped_total() -> u64 {
+    DROPPED_TOTAL.load(Ordering::Relaxed)
+}
+
 /// Queue the line for the `hda-log` thread, or print it if that thread
 /// isn't running.
 pub fn push(args: fmt::Arguments) {
@@ -51,30 +179,67 @@ pub fn push(args: fmt::Arguments) {
         crate::serial_println!("{}", args);
         return;
     }
-    let line = alloc::format!("{}", args);
-    let mut q = QUEUE.lock();
-    if q.len() < CAP {
-        q.push_back(line);
-    } else {
+    let mut line = LineBuf::new();
+    let _ = line.write_fmt(args);
+    if !QUEUE.lock().push(&line) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
+        DROPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Print every queued line. Callers: the `hda-log` thread, and a test
-/// harness before it reads the driver's state (so a cell's serial log is
-/// complete when it ends).
+/// Print every queued line, one at a time, each outside the queue lock.
+/// Callers: the `hda-log` thread, a stream's STOP, and a test harness
+/// before it reads the driver's state. Never call it with the driver lock
+/// held: printing is what that lock must not wait on.
 pub fn flush() {
-    let lines = core::mem::take(&mut *QUEUE.lock());
-    for line in lines {
-        out(format_args!("{}\n", line));
+    let mut line = LineBuf::new();
+    loop {
+        let got = QUEUE.lock().pop(&mut line);
+        if !got {
+            break;
+        }
+        out(format_args!("{}\n", line.as_str()));
     }
     let dropped = DROPPED.swap(0, Ordering::Relaxed);
     if dropped != 0 {
         out(format_args!(
-            "audio-hda: {} log line(s) dropped (queue full)\n",
-            dropped
+            "audio-hda: {} log line(s) dropped (queue full; {} since boot)\n",
+            dropped,
+            dropped_total()
         ));
     }
+}
+
+/// The panic handler's flush: never waits for the queue lock (this CPU may
+/// hold it), prints with the panic path's own serial printing.
+pub fn panic_flush() {
+    let Some(mut q) = QUEUE.try_lock() else {
+        crate::serial_println!("audio-hda: queued log lines not printed (queue lock held)");
+        return;
+    };
+    let mut line = LineBuf::new();
+    while q.pop(&mut line) {
+        crate::serial_println!("{}", line.as_str());
+    }
+    drop(q);
+    let dropped = DROPPED.swap(0, Ordering::Relaxed);
+    if dropped != 0 {
+        crate::serial_println!(
+            "audio-hda: {} log line(s) dropped (queue full; {} since boot)",
+            dropped,
+            dropped_total()
+        );
+    }
+}
+
+/// neo-test only: take the queue lock, then call `f` with it held. The
+/// `audio_hda_log_order` cell takes the driver lock inside `f`, which the
+/// lockdep must refuse.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's seam
+pub fn with_queue_locked<R>(f: impl FnOnce() -> R) -> R {
+    let _q = QUEUE.lock();
+    f()
 }
 
 /// The serial port and the log sink. With the framebuffer progress console

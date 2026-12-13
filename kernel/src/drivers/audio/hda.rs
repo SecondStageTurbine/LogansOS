@@ -197,6 +197,8 @@ static QUARANTINED_PAGES: AtomicU64 = AtomicU64::new(0);
 static RECOVERIES: AtomicU64 = AtomicU64::new(0);
 static SERVICE_PASSES: AtomicU64 = AtomicU64::new(0);
 static REARMS: AtomicU64 = AtomicU64::new(0);
+/// Why the controller was quarantined (`abi::quarantine_reason`; 0 = not).
+static QUARANTINE_REASON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// Why DMA was last refused.
 static LAST_REFUSAL: SwitchMutex<Option<Refusal>> = SwitchMutex::new(None);
@@ -759,6 +761,7 @@ impl Controller {
         capture::controller_stopped(self, stopped);
         let held = self.held_pages();
         QUARANTINED_PAGES.store(held, Ordering::Release);
+        QUARANTINE_REASON.store(abi::quarantine_reason(why), Ordering::Release);
         set_state(State::Quarantined);
         self.snapshot("quarantined");
         crate::hda_log!(
@@ -2368,9 +2371,22 @@ pub fn write(obj: &AudioStream, pcm: &[u8]) -> Result<u32, CallError> {
 /// START or STOP.
 pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
     #[cfg(feature = "audio-capture")]
-    if obj.is_capture() {
-        return capture::control(obj, action);
+    let r = if obj.is_capture() {
+        capture::control(obj, action)
+    } else {
+        playback_control(obj, action)
+    };
+    #[cfg(not(feature = "audio-capture"))]
+    let r = playback_control(obj, action);
+    // A stream's STOP is one of the log's terminal flushes: the driver lock
+    // is released by now, so the queued lines print outside it.
+    if action == abi::ACTION_STOP {
+        super::deferred_log::flush();
     }
+    r
+}
+
+fn playback_control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
     abi::control_action(action).map_err(CallError::Abi)?;
     with_slot(obj, |ctrl, play| {
         let slot = play.slot.as_mut().ok_or(CallError::Gone)?;
@@ -2428,6 +2444,23 @@ pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
 
 /// `audio_query`.
 pub fn query(obj: &AudioStream, selector: u64) -> Result<u64, CallError> {
+    // The controller's own counters, answered for any live stream handle:
+    // the stream's STATE query checks the handle first.
+    if selector == abi::QUERY_CONTROLLER || selector == abi::QUERY_LOG_DROPPED {
+        stream_query(obj, abi::QUERY_STATE)?;
+        return Ok(if selector == abi::QUERY_CONTROLLER {
+            abi::controller_word(
+                STATE.load(Ordering::Acquire),
+                QUARANTINE_REASON.load(Ordering::Acquire),
+            )
+        } else {
+            super::deferred_log::dropped_total()
+        });
+    }
+    stream_query(obj, selector)
+}
+
+fn stream_query(obj: &AudioStream, selector: u64) -> Result<u64, CallError> {
     #[cfg(feature = "audio-capture")]
     if obj.is_capture() {
         return capture::query(obj, selector);
