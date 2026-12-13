@@ -1,8 +1,18 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # DESIGN: secret pages — user memory the kernel zeroes on every way out
 
-**Status:** design only, for a core-memory design read before any build. **Revision 3** (2026-12-13), after relay
-961 (`Plans/RETURN-2026-12-13-secret-pages-design-r2-chad.md`):
+**Status:** design only, for a core-memory design read before any build. **Revision 4** (2026-12-13), after relay
+972 (`Plans/RETURN-2026-12-13-secret-pages-design-r3-chad.md`), for its three open items only:
+- **the shutdown step no longer writes any frame itself.** It closes admission, waits for an acknowledged empty
+  state of the queue *and* the worker's in-flight frame, and reports what is left, by class. Frames it couldn't
+  drain stay owned and are never reused (§3.2b);
+- **the test rendezvous** counts an expected PFN set per run through one quarantine helper used by both the secret
+  and the ordinary paths; the stalled-worker leg releases quarantine before it checks baselines (§4);
+- **§3.0 is corrected:** the two searches find writer *functions*, whose bodies were then read; an assignment
+  search is added and the four stores it finds are listed.
+- §3.5 carries the answer to the PM's ledger question (12:12): **no new ledger row.**
+
+Revision 3, after relay 961 (`Plans/RETURN-2026-12-13-secret-pages-design-r2-chad.md`):
 - the incoming-alias guard is now a frame-**ownership** rule: the installers take move-only frame tokens, and the
   secret bit is cleared inside the allocator's free (§3.4);
 - the page-table writers on `main` are listed from a stated search (§3.0);
@@ -80,17 +90,32 @@ git grep -n -E "\.set_addr\(|\.set_flags\(|\.set_unused\(|\.map_to\(|map_to_with
 git grep -n -E "as_mut_ptr::<PageTable>|new_pml4\[|pml4\[[^]]*\] *=" -- kernel/src
 ```
 
+**What these two searches find: writer *functions*, not every store** (relay 972). `set_addr` often builds a local
+entry that is published by a later plain assignment, which neither pattern matches. So each hit's function body
+was then read, and a third search finds the assignments:
+
+```
+git grep -n -E 'current\[.*\] *=|\*leaf *=|\*entry *=' -- kernel/src/mm
+```
+
+It finds four stores the first two print no line for, each inside a function already in the table:
+`pmap.rs:687` (`current[idx] = entry`, an intermediate table, in `map_user_locked`), `pmap.rs:700`
+(`current[leaf_idx] = entry`, the user leaf, in `map_user_locked`), `pmap.rs:1063` (`*leaf = entry`, the same-frame
+rewrite, in `reflag_leaf_locked`), and `mm/mod.rs:558` (`*entry = new_entry`, a kernel MMIO table, in
+`map_kernel_mmio_page`). Relay 972 re-ran all three at main and found no other user-data installer. A future
+re-run uses all three searches and reads every hit's function.
+
 Hits in `test_harness.rs` and unrelated `.zero()` calls (tensor storage, `ai/tensor.rs:493`) are excluded. Every
 remaining writer, by function:
 
 | Function | Line(s) | What it writes | User data leaf? | Rule for secret pages |
 |---|---|---|---|---|
 | `Pmap::new` | `pmap.rs:432`, `:436` | zeroes a fresh PML4, copies the **kernel-half** root entries | no (the user half is zeroed) | none: copies no user leaf |
-| `Pmap::map_user_locked` | `pmap.rs:678-681` (intermediate tables), `:698-699` (the leaf) | installs a user leaf, and tables on the way | **yes**: the single user-leaf install point; callers `map_user` `:561`, `allocate_user_region` `:851`, `allocate_user_region_guarded` `:914`, `map_borrowed_region` `:1261` | takes a frame token (§3.4); refuses a secret destination; asserts the bit |
+| `Pmap::map_user_locked` | `pmap.rs:678-681`, store `:687` (intermediate tables); `:698-699`, store `:700` (the leaf) | installs a user leaf, and tables on the way | **yes**: the single user-leaf install point; callers `map_user` `:561`, `allocate_user_region` `:851`, `allocate_user_region_guarded` `:914`, `map_borrowed_region` `:1261` | takes a frame token (§3.4); refuses a secret destination; asserts the bit |
 | `Pmap::unmap_user_locked` | `pmap.rs:785` | clears a user leaf | removal | secret leaf → queue (via `unmap_user_range`/`drop`); `unmap_user` refuses |
-| `Pmap::reflag_leaf_locked` | `pmap.rs:1061-1062` | rewrites a user leaf's flags, same frame | rewrite | keeps `SECRET_LEAF`; execute refused (protect preflight) |
+| `Pmap::reflag_leaf_locked` | `pmap.rs:1061-1062`, store `:1063` | rewrites a user leaf's flags, same frame | rewrite | keeps `SECRET_LEAF`; execute refused (protect preflight) |
 | boot HHDM repair | `mm/mod.rs:311` | kernel `map_to` of RAM into the HHDM | no (kernel) | — |
-| `map_kernel_mmio_page` | `mm/mod.rs:551-575` | kernel MMIO leaves and tables | no (kernel) | — |
+| `map_kernel_mmio_page` | `mm/mod.rs:551-575`, store `:558` | kernel MMIO leaves and tables | no (kernel) | — |
 | kernel global reflag at boot | `mm/paging.rs:107`, `:130`, `:151` | kernel leaves' GLOBAL bit | no (kernel) | — |
 | boot heap | `mm/heap.rs:200` | kernel `map_to` | no (kernel) | — |
 | inference stack | `mm/inference_stack.rs:102` | kernel `map_to` | no (kernel) | — |
@@ -209,18 +234,42 @@ Revision 1's "zeroed when unmapped" is not the promise.
 - **The queue is bounded.** A system-wide cap, `SECRET_PAGES_MAX = 1024` (4 MiB), counts every secret frame, mapped
   or queued. `SYS_MAP_SECRET` refuses with `ENOMEM` at the cap, so the queue never holds more than 1024 frames. With
   the per-process cap of 64, at most 16 processes can be at their limit at once.
-- **Clean power-off and restart** (`SYS_POWER`, the shutdown sequence in `kernel/src/acpi/shutdown.rs`). A new
-  bounded step runs right after K1, which terminates and reaps every user process but the caller's, so their secret
-  frames are now queued:
-  1. set `DRAINING` and wake `secret-zero`;
-  2. wait, bounded (1024 pages), until the ring is empty or the bound expires;
-  3. on this CPU, with interrupts on, scan `SECRET_FRAMES` and zero (not free) every marked frame not mapped in the
-     kept caller; that covers any entry the worker didn't reach;
-  4. log `secret-pages: drained=N zeroed=M remaining=R`.
-  - The step runs before K4 stops the other CPUs (`shutdown.rs:178`), so `secret-zero` can still run.
-  - The caller's own secret pages stay its responsibility. The Join card holds none at rest: K1 is wiped after each
-    call, and `SecretLine` on close.
-  - Like every shutdown step, it has a bound (1024 pages) and never hangs the sequence.
+- **Clean power-off and restart** (`SYS_POWER`, the shutdown sequence in `kernel/src/acpi/shutdown.rs`). Revision 3
+  had a fallback that scanned `SECRET_FRAMES` and zeroed marked frames itself. Relay 972 showed two ways it could
+  write a frame it didn't own: the worker had popped and was about to free it, or a survivor of K1 still had it
+  mapped. **That fallback is removed. Shutdown never writes a secret frame; only its owner does.** The step:
+  1. **Who owns a secret frame, at every moment** (the states this step reads): its **leaf** while mapped; its
+     **queue entry** while queued; the **worker** from pop until `free_secret` consumes the token. The worker keeps
+     `in_flight` (0 or 1), changed only under the queue's leaf lock and in the same critical section as the pop
+     (+1) and, after `free_secret` returns, as a separate locked decrement (−1). So `ring_len + in_flight`, read
+     under that lock, counts every retired frame not yet freed. A frame between a leaf's removal and its push is
+     still held by the unmapping thread, which pushes before it returns (§3.2), and the step's lock-held read
+     happens only after admission closes (next item).
+  2. **Admission.** Right after K1, under the queue's leaf lock, set `DRAINING`. From then on `SYS_MAP_SECRET`
+     returns `EAGAIN` and makes no frame (no `ESHUTDOWN` exists in `errno.rs`; a new code isn't worth it). Retirement still works: a still-running caller or a survivor of K1
+     can unmap or exit, and its frames are pushed into the ring's reserved capacity, so the step sees them.
+  3. **Wait for an acknowledged empty state.** Wake `secret-zero`. Poll, on this CPU with interrupts on, by taking
+     the queue's leaf lock and reading `ring_len + in_flight`, then yielding. Stop when it reads 0, or when the
+     step's deadline expires: **250 ms by the shutdown clock** (TSC-calibrated, as the other steps use), at most one
+     poll per scheduler tick. 1024 pages bounds the work; the deadline bounds the time.
+  4. **Report, by class, and touch nothing:** `secret-pages: drained=N retired_left=R live=L complete=yes|no`.
+     - `drained`: frames freed after their zero since step 2;
+     - `retired_left`: `ring_len + in_flight` at the end: retired frames not yet zeroed. They stay owned by their
+       queue entry or the worker, marked and charged, and are never reused: power goes off next;
+     - `live`: the system-wide secret count less `retired_left`, so frames still mapped (the kept caller's, and any
+       survivor of K1, whose count `shutdown.rs:364` already reports). Shutdown never erases them;
+     - `complete=yes` means `retired_left` read 0 under the lock. It covers **retired frames only**, never `live`.
+  - **When the worker doesn't answer, or K1 left survivors:** the step reports `complete=no` (or `live>0`) and goes
+    on. It never assumes a timed-out holder gave up its frame, and never takes one.
+  - **When the outer shutdown deadline abandons the clean thread** (`shutdown.rs:151`, `:156`, `:176`): no line
+    may be printed. Nothing is lost by that: no step wrote a frame, and no retired frame was freed without its
+    zero, so "never reused before the zero" still holds; only the erasure-before-power-off is not claimed.
+  - The step runs before K4 stops the other CPUs (`shutdown.rs:178`), so `secret-zero` can still run. It holds no
+    lock while waiting, and it never takes `FRAME_ALLOC` at all.
+  - **What a clean shutdown promises,** then: every *retired* secret frame is zeroed before power-off **if** the
+    worker finishes inside the deadline, and the log says whether it did. Frames still mapped at shutdown (the
+    caller's own, a survivor's) are not erased by shutdown, and the log counts them. The Join card holds none at
+    rest: K1 is wiped after each call, and `SecretLine` on close.
 - **A kernel panic** runs no shutdown. Queued and still-mapped secret frames keep their bytes in RAM until power is
   lost or the frames are reused after a reboot, and the next boot hands a user frame out only after zeroing it
   (allocation-site policy, §1). A reader of RAM across a panic or a warm reboot is a physical capture: outside the
@@ -301,7 +350,7 @@ row is a "cross-cutting invariant … one future builds must also preserve" (`do
 | **(a)** Until its deferred zero completes, a frame stays owned and charged | **I-18, as it stands.** No change to its text. | I-18 already says a frame is "released when freed". A frame waiting on the queue has not been freed: its token is in the queue entry, not in the allocator (§3.4). The new guard is the §4 test leg that checks the account is still charged while the frame waits on the queue, and back to its prior value after the drain. |
 | **(b)** The per-process secret count (64) | **Not a ledger matter.** It is a local limit, like the 16-page cap per call. | It caps one feature's resource. No future build has to preserve it. It is not on the account chain, and this note doesn't propose putting it there. |
 | **(c)** Never installed at a second mapping | **A guard, not an invariant.** It is carried by the type. | An installer must hand over a `UserFrameToken` or `BorrowedFrames` (§3.4). Each is minted only by the allocator or by the owning buffer. A secret frame's token sits in its leaf or its queue entry, and only `free_secret` consumes it. Breaking the rule needs `unsafe` (`forge_for_test`). CI's `unsafe`-diff scrutiny already watches for that; it is a guard I-4 lists. |
-| **(d)** Zeroed before reuse, drained by a clean shutdown, never moved, swapped or dumped | **Feature-scoped, carried by (c), recorded in the design doc and in the ADR the build writes.** | See the next paragraph. |
+| **(d)** Zeroed before reuse; retired frames zeroed by a clean shutdown when the worker finishes in time (§3.2b); never moved, swapped or dumped | **Feature-scoped, carried by (c), recorded in the design doc and in the ADR the build writes.** | See the next paragraph. |
 
 **Why (d) is not cross-cutting once (c) is in place.** A future build could break (d) by *omission* only if it
 could get hold of a secret frame without knowing the frame was secret. Today no path moves, swaps, migrates,
@@ -350,10 +399,14 @@ rung, as the compression was, and this note does not do it.
 ## 4. The tests
 
 **The freed-frame probe** (test feature `neo-test-secret-pages`):
-- **Quarantine.** For a process marked for the test (armed **before** it exits), `secret-zero` puts its frames on a
-  quarantine list instead of the free list, after the zero. Frames that bypass the queue go there too: the ordinary
-  control page's frame on both free paths (`pmap.rs:985`, `:1579`). The quarantine keeps ownership until the probe
-  releases it.
+- **Quarantine, through one helper.** For a process marked for the test (armed **before** it exits), every
+  recorded frame goes to quarantine instead of the free list through one helper, `quarantine_insert(pfn, gen)`:
+  `secret-zero` calls it after the zero, and the ordinary control page's frame calls it on both direct free paths
+  (`pmap.rs:985`, `:1579`). The quarantine keeps ownership until the probe releases it.
+- **Completion, per expected PFN** (relay 972). The parent registers, per run, the **set** of PFNs it expects
+  before the child leaves. `quarantine_insert` marks a PFN complete only if it is in the current run's set, and
+  publishes that with release ordering before it returns; the parent reads with acquire. Frames outside the set
+  (page tables, stacks) are ignored by the counter.
 - **Generations.** Each run tags its quarantine entries with a test generation, so an earlier entry can't satisfy a
   later observation.
 - **Probes:** `0xF0E SYS_TEST_SECRET_PFN(va)` returns the frame behind one of the caller's own pages.
@@ -368,11 +421,12 @@ rung, as the compression was, and this note does not do it.
      - (b) exits;
      - (c) aborts (panic, no unwinding);
      - (d) is killed while a sibling is storing to the page in a loop.
-  3. The parent waits for **retirement completion of this run's generation**: a counter that `secret-zero`
-     increments as it puts each of the run's frames in quarantine. It waits until the counter equals the number of
-     recorded PFNs, or a timeout expires, and a timeout is a failure. For runs (b)-(d) it first waits for actual
-     `Pmap` destruction (survivors and peer pins can delay it), then for retirement. For run (a), retirement alone:
-     the child stays alive until the probe is done, and then exits.
+  3. The parent waits until **every PFN in this run's expected set** is marked complete for this generation, or a
+     timeout expires; a timeout is a failure.
+     - **Run (a): the set is the secret PFN alone.** Only the secret page is unmapped; the ordinary page stays
+       mapped in the live child, so it is not expected. The child stays alive until the probe is done, then exits.
+     - **Runs (b)-(d): the set is both recorded PFNs.** The parent first waits for actual `Pmap` destruction
+       (survivors and peer pins can delay it), then for both PFNs.
   4. **Pass:** every secret frame is found and reads zero.
   5. **Negative control:** the ordinary frame is found and still holds the canary in runs (b)-(d), which proves the
      probe sees stale bytes.
@@ -385,13 +439,18 @@ rung, as the compression was, and this note does not do it.
   - In both: hold the writer, observe the boundary, then require the quarantine entry only after retirement, so a
     single early probe can't miss a late write.
 - **The incoming-alias legs:**
-  - **ownership, at build time:** a host test that the installers take only tokens, and a source check that
-    `forge_for_test` is the only raw constructor and exists only under `neo-test`;
+  - **ownership, at build time:** compile-fail and API checks that the token is not `Clone`/`Copy`, has no public
+    constructor, is consumed by every installer, and that neither `map_user` nor `map_borrowed_region` takes a raw
+    frame (the seams today are `pmap.rs:545`, `:649`, `:1203`); a source check that `forge_for_test` is the only
+    raw constructor and exists only under `neo-test`. **These establish ownership; the forged-token legs below test
+    only the second guard**;
   - **the second guard, in every window,** with a forged token for a frame `F` (test only):
     - `F` live secret: `map_user(A, F)` in the same `Pmap` and in another, and `map_borrowed_region`, must each get
       `SecretFrame`;
-    - **check-before-set:** a hook pauses the secret allocator between setting `F`'s bit and writing its leaf; a
-      forged install of `F` in that window must be refused;
+    - **marked but not yet published:** a hook pauses the secret allocator after setting `F`'s bit and before
+      writing its leaf; a forged install of `F` in that window must be refused. (This starts *after* the set. The
+      relay-961 schedule, a mapper paused after reading the bit clear, needs a second holder of `F`, which
+      ownership rules out; this leg doesn't claim to test it);
     - **queued, then zeroed but not yet freed:** `secret-zero` is paused before `free_secret`. A forged install must
       be refused (the bit is still set);
     - after `free_secret`: the frame is the allocator's. A forged install there is the general raw-frame bug class
@@ -402,10 +461,23 @@ rung, as the compression was, and this note does not do it.
     system cap is reached. The next `SYS_MAP_SECRET` must get `ENOMEM`; every exit before that must succeed, with
     no push ever refused.
   - The held frames stay owned, marked and charged (the account balance shows them).
-  - When the worker resumes: every frame is zeroed into quarantine, the account returns to its starting balance,
-    and all 1024 slots come back.
-- **The shutdown drain:** a scripted power-off with queued frames and a held worker must log `remaining=0`, and the
-  frames must read zero.
+  - When the worker resumes: every frame is zeroed into quarantine, and the probe finds each one zero. While they
+    sit in quarantine nothing has been freed, so the charges and slots are still held, and the test asserts that.
+  - Then the test releases the quarantine, which frees each frame through `free_secret`. Only after that: the
+    account is back at its starting balance, the secret count at 0, and all 1024 slots free.
+- **The shutdown drain** (scripted power-offs; the frames are recorded and the run's quarantine is armed, so the
+  probe can read them after the step, before power-off):
+  - **queued frames, worker released at the step:** `complete=yes retired_left=0`, and every frame reads zero;
+  - **worker paused after pop and before `free_secret`** when the step starts, then released inside the deadline:
+    the step must keep waiting while `in_flight=1` (it must not report complete on an empty ring), then
+    `complete=yes`;
+  - **worker held past the deadline:** `complete=no retired_left=R` with the right `R`; those frames are still
+    marked, still owned, never freed (the allocator probe), and nothing wrote them (a canary frame still holds its
+    canary: the step writes nothing);
+  - **a survivor of K1** (a test hook keeps one process alive past K1's timer) holding a secret page: `live=1`,
+    and its frame still holds its canary;
+  - **after `DRAINING`:** `SYS_MAP_SECRET` from the caller gets `EAGAIN`, while its unmap still retires the
+    frame and the step counts it.
 - **Refusals:**
   - execute on a secret page in a mixed range: `EINVAL`, and no leaf in the range changed;
   - sizes 0, 4095, 17 pages: `EINVAL`;
