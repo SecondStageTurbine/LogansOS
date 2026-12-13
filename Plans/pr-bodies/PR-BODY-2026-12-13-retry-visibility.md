@@ -20,6 +20,9 @@ assertion or budget). Nothing a reviewer looks at showed it.
   launch or attach error, a build failure) and the BEGIN and FAIL frames in that attempt's serial log: `build`,
   `host-attach`, `qemu-abnormal-exit`, `timeout-before-begin`, `timeout-after-begin`, `guest-fail-status`,
   `guest-fail-frame`, `host-assertion`. The class only labels.
+- **The classifier's order:** the guest's own verdict first (its FAIL status, then a FAIL frame), then a build
+  failure, then a recorded host error, then the timeouts, then a host assertion. Nothing the host records in an
+  attempt can hide the guest's FAIL in it.
 - **Timing table:** two new columns, `attempts` and `first_failure`; a pass on a later attempt is `pass-retried`.
   Both summaries count them, the log has a line per retried pass, and the job summary has a table of them.
 - **Batch report** (`.github/workflows/ci.yml`): a heading "Passed only after a retry (n)" with each scenario's
@@ -35,6 +38,13 @@ assertion or budget). Nothing a reviewer looks at showed it.
 `--rerun-timeouts`. The tests already run the loop both ways. Turning it on is a later PR, after the scenarios that
 pass only on retries have been fixed (the PM's order: visibility, fixes, rule).
 
+**A known limit of that rule, accepted (PM ruling on relay 1012) and revisited before the switch is turned on.** A
+recorded host error outranks a failed host assertion and the timeouts, because a failed attach can cause both. So an
+attempt that has a host error and a failed host assertion is `host-attach`, and under the rule it is retried, though
+the two may be unrelated and the failure may be the scenario's own. What exposes it is the retried-pass listing: the
+first failure of such an attempt names both facts, `[host error: <message>; without it: host-assertion] <the check>`.
+The note's section 5a states this.
+
 ## Weakened
 
 - `tools/xtask/src/main.rs`: the two tests that pin the timing table's bytes expect the two new columns and the new
@@ -48,10 +58,14 @@ pass only on retries have been fixed (the PM's order: visibility, fixes, rule).
 - Findings and proposal: `Plans/NOTE-2026-12-13-neo-test-retry-policy.md`.
 - Review: relay 990 (`Plans/RETURN-2026-12-13-neo-test-retry-visibility-atlas.md`): no scenario verdict is labelled
   infrastructure; three fixes asked for and made (a refused monitor connection is a host attach error; a build
-  failure after a passed boot is `build`; the Arthur-memory loop's final error wording is as it was). Narrow
-  re-check: FILL IN.
+  failure after a passed boot is `build`; the Arthur-memory loop's final error wording is as it was).
+  Relay 1004 (`Plans/RETURN-2026-12-13-neo-test-retry-visibility-r2-atlas.md`): a guest verdict now wins over a
+  recorded host error, and three more setup failures record a host error. Relay 1012 (`...-r3-atlas.md`): the
+  host-error-with-host-assertion overlap is accepted and stated as above, with the reviewer's input pinned as a
+  test. PM's read of the last commit: FILL IN.
 - Tests: the classifier's cases; the loop with the rule off (today's behaviour and wording) and on; the table
-  bytes; one test drives the real monitor connect against a closed port; two take the workflow's own shell (the
+  bytes; two tests drive the real monitor connect against a refusing port (one with the guest's FAIL frame in the
+  serial log); one pins the first-failure text that names both facts; two take the workflow's own shell (the
   Report step and the collect step) and run it on fixture tables.
 - One real run without QEMU (this session's container has none): a build failure was classed `build`, retried as
   before, and shown in the table. The QEMU-side classes are first exercised for real by this PR's CI run.
