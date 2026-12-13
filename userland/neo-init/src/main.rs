@@ -7496,6 +7496,57 @@ mod mem_quota_tests {
         sys_write(1, line.as_ptr(), line.len());
     }
 
+    /// Reads of `sys_mem_info` before an unsettled account fails. A read is
+    /// a few microseconds, so this allows well over the reaper's uncharge.
+    const SETTLE_READS: u32 = 1_000_000;
+
+    fn dec(out: &mut [u8; 20], mut v: u64) -> &[u8] {
+        let mut i = out.len();
+        loop {
+            i -= 1;
+            out[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                return &out[i..];
+            }
+        }
+    }
+
+    fn say_frames(what: &[u8], used: u64, baseline: u64, reads: u32) {
+        let (mut a, mut b, mut c) = ([0u8; 20], [0u8; 20], [0u8; 20]);
+        say(b"[ mem-quota ] ");
+        say(what);
+        say(b" used=");
+        say(dec(&mut a, used));
+        say(b" baseline=");
+        say(dec(&mut b, baseline));
+        say(b" reads=");
+        say(dec(&mut c, u64::from(reads)));
+        say(b"\n");
+    }
+
+    /// Poll init's account until it is back at `baseline`: Err(700) if it
+    /// never gets there, Err(702) if it ever reads below it, Err(701) if the
+    /// syscall fails.
+    fn settle_to(baseline: u64) -> Result<(), i32> {
+        let mut used = 0;
+        for reads in 1..=SETTLE_READS {
+            used = sys_mem_info().map_err(|_| 701)?.used_frames;
+            if used < baseline {
+                say_frames(b"FAILED below baseline", used, baseline, reads);
+                return Err(702);
+            }
+            if used == baseline {
+                if reads > 1 {
+                    say_frames(b"settled after the wait", used, baseline, reads);
+                }
+                return Ok(());
+            }
+        }
+        say_frames(b"FAILED never settled", used, baseline, SETTLE_READS);
+        Err(700)
+    }
+
     /// Spawn a worker (budgeted when `budget` is `Some`) and send it `role`.
     fn child(role: u8, budget: Option<u64>) -> Result<(Handle, ProcessHandle), i32> {
         let (mine, theirs) = sys_chan_create().map_err(|_| 1)?;
@@ -7619,11 +7670,16 @@ mod mem_quota_tests {
             return 630;
         }
 
-        // Every child is gone: init's account is back where it started.
-        match sys_mem_info() {
-            Ok(i) if i.used_frames == baseline => {}
-            Ok(_) => return 700,
-            Err(_) => return 701,
+        // Every child is gone: init's account returns to where it started.
+        // `sys_wait` returns once the exit code is available, which is before
+        // the reaper drops the child's `Pmap` and uncharges its frames (they
+        // are charged up the account chain to init). So the account settles
+        // shortly after the wait, and this polls for it. It fails if the
+        // account never settles (700), or goes below the baseline (702). The
+        // kernel's own check after every process is reaped (`root_used=0`,
+        // `underflows=0`) stays strict. No yield syscall: this kernel has none.
+        if let Err(code) = settle_to(baseline) {
+            return code;
         }
         say(b"[ mem-quota ] PASS: every trip was local; the account is back to its baseline\n");
         0
