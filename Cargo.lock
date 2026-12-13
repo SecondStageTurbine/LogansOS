@@ -1471,6 +1471,7 @@ dependencies = [
  "picker-core",
  "settings-core",
  "setup-core",
+ "tier-core",
  "vault-core",
 ]
 

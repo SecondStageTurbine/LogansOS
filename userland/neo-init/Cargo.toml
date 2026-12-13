@@ -22,6 +22,8 @@ vault-core = { path = "../vault-core", optional = true }
 login-core = { path = "../login-core", optional = true }
 # OT-88 S1 (feature `atrium-settings-store`): the NEOSET1 settings record.
 settings-core = { path = "../settings-core", optional = true }
+# OT-128 T0c-3 (feature `tier-picker`): the tier picker's stored facts.
+tier-core = { path = "../tier-core", optional = true }
 setup-core = { path = "../setup-core", optional = true }
 # L2.1 (feature `arthur-action-log`): the NAL1 action-log record and chain.
 action-log-core = { path = "../action-log-core", optional = true }
@@ -347,6 +349,12 @@ i18n-catalog-boot-test = ["i18n-catalog", "setup-store-try-boot-test"]
 # page on the volatile overlay, then Home and the intro session.
 keyboard-layouts-boot-test = ["keyboard-layouts", "setup-store-try-boot-test"]
 atrium-settings-store = ["login", "desktop-home", "dep:settings-core", "libneo/atrium-settings"]
+# OT-128 T0c-3: at session start, this boot's frozen facts (SYS_MACHINE_REPORT
+# v2) against the stored ones (settings-core tier keys), one record write per
+# transition (docs/THINK-2026-12-07-ot128-t0c-hardware-facts.md). Needs a
+# machine-report kernel; on another kernel it logs `TIER unavailable` and
+# changes nothing. Off: not compiled, and the record is setup-store's.
+tier-picker = ["setup-store", "settings-core/tier-keys", "dep:tier-core"]
 # L1.3a (THINK-2026-10-30-l1.3): Arthur's actions behind the WM's permission
 # prompt. The WM is the grant authority: the record is .system/arthur-grants.json
 # (WM-only), caps are lent on demand over the client's channel, "Allow once" is

@@ -317,3 +317,51 @@ pub fn answer(stored: &Facts, run: CoreRun, now: &Now, accept: bool) -> Option<A
 pub const fn may_run(required: u32, frozen_features: u32) -> bool {
     required & !frozen_features == 0
 }
+
+// ---- The settings keys (settings-core `tier-keys`, ids 9 to 15) ----
+//
+// A fits in 16 bits: machines above 64 CPUs are out of T0c's scope (THINK
+// §2.1), and A ≤ 65,535 leaves room to spare.
+
+/// `FactsCpus`: A in bits 0-15, the stored maximum B in bits 16-31.
+pub const fn facts_cpus_key(f: &Facts) -> u32 {
+    (f.cpus_reported & 0xFFFF) | (f.cpus_admitted_max & 0xFFFF) << 16
+}
+
+/// The stored facts from `FactsCpus`, `FactsFeatures` and `FactsGpuGib`;
+/// `None` when nothing is stored (`FactsCpus` 0).
+pub const fn facts_from_keys(cpus: u32, features: u32, gpu_gib: u32) -> Option<Facts> {
+    if cpus == 0 {
+        return None;
+    }
+    Some(Facts {
+        cpus_reported: cpus & 0xFFFF,
+        cpus_admitted_max: cpus >> 16,
+        features,
+        gpu_gib,
+    })
+}
+
+/// `Notice`: the changed fields in bits 0-7, the "from" A in bits 16-31.
+pub const fn notice_key(n: &Notice) -> u32 {
+    (n.fields & FIELDS_ALL) | (n.from_cpus & 0xFFFF) << 16
+}
+
+/// The pending notice from `Notice`, `NoticeFromFeatures` and
+/// `NoticeFromGpuGib`.
+pub const fn notice_from_keys(n: u32, from_features: u32, from_gpu_gib: u32) -> Notice {
+    if n & FIELDS_ALL == 0 {
+        return Notice {
+            fields: 0,
+            from_cpus: 0,
+            from_features: 0,
+            from_gpu_gib: 0,
+        };
+    }
+    Notice {
+        fields: n & FIELDS_ALL,
+        from_cpus: n >> 16,
+        from_features,
+        from_gpu_gib,
+    }
+}

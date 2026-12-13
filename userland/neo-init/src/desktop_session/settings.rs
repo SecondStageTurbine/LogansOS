@@ -28,6 +28,12 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use libneo::{FileRights, OPEN_ROOT_TEMPORARY, sys_close, sys_open};
 use settings_core::{self as sc, Current, File, Motion, Record, Settings};
 
+/// OT-128 T0c: the tier keys (8 to 16) in force, beside [`VALUES`], which
+/// holds the other keys packed and has no room for nine `u32`s.
+#[cfg(feature = "tier-picker")]
+static TIER: [core::sync::atomic::AtomicU32; sc::TIER_KEYS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; sc::TIER_KEYS];
+
 /// The record in force, packed (see [`pack`]); its generation (0: none on
 /// disk) and file (0: none, 1: a, 2: b).
 static VALUES: AtomicU64 = AtomicU64::new(0);
@@ -153,7 +159,13 @@ pub fn current() -> Settings {
     if LOADED.load(Ordering::Acquire) == 0 {
         return Settings::default();
     }
-    unpack(VALUES.load(Ordering::Acquire))
+    #[allow(unused_mut)]
+    let mut s = unpack(VALUES.load(Ordering::Acquire));
+    #[cfg(feature = "tier-picker")]
+    for (v, slot) in s.tier.iter_mut().zip(TIER.iter()) {
+        *v = slot.load(Ordering::Acquire);
+    }
+    s
 }
 
 fn current_record() -> Option<Current> {
@@ -172,6 +184,10 @@ fn current_record() -> Option<Current> {
 }
 
 fn store(current: Option<Current>, settings: &Settings) {
+    #[cfg(feature = "tier-picker")]
+    for (slot, v) in TIER.iter().zip(settings.tier.iter()) {
+        slot.store(*v, Ordering::Release);
+    }
     VALUES.store(pack(settings), Ordering::Release);
     let (generation, file) = match current {
         Some(c) => (c.record.generation, if c.file == File::A { 1 } else { 2 }),
@@ -331,6 +347,14 @@ pub fn load() {
     // A first record that can't be written (no `.system/` yet) is written
     // by the first `OP_SETTING` instead; until then the migrated values hold.
     let _ = commit(&migrated);
+}
+
+/// OT-128 T0c: the tier picker's writes, one record each (THINK 2026-12-07
+/// §2.5: every transition is one record write). WM-only: no client reaches
+/// this.
+#[cfg(feature = "tier-picker")]
+pub fn commit_tier(next: &Settings) -> bool {
+    commit(next)
 }
 
 /// Write `next` to the file not holding the record, read it back, and make

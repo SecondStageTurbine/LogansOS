@@ -1365,6 +1365,9 @@ pub fn run() -> i32 {
     // OT-88 S1: the settings, before the scene that shows them.
     #[cfg(feature = "atrium-settings-store")]
     settings::load();
+    // OT-128 T0c: this boot's facts against the stored ones, one record write.
+    #[cfg(feature = "tier-picker")]
+    let _tier = tier::at_session_start();
     #[cfg(feature = "desktop-glass")]
     let build_start = perf::now();
     #[cfg(feature = "desktop-glass")]
@@ -8336,6 +8339,9 @@ mod permission;
 /// OT-88 S1: the settings store, the WM its only writer.
 #[cfg(feature = "atrium-settings-store")]
 mod settings;
+/// OT-128 T0c-3: the tier picker's facts, written through the settings store.
+#[cfg(feature = "tier-picker")]
+mod tier;
 
 /// L2.1: the WM's hash-chained action log.
 #[cfg(feature = "arthur-action-log")]

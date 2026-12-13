@@ -314,3 +314,24 @@ fn the_load_check_uses_this_boots_features() {
     assert!(!may_run(VNNI, AVX2));
     assert!(may_run(0, 0));
 }
+
+#[test]
+fn the_settings_packing_round_trips() {
+    // Hand-written: A 16, max 14 is 0x000E_0010.
+    let f = Facts {
+        cpus_admitted_max: 14,
+        ..STORED
+    };
+    assert_eq!(facts_cpus_key(&f), 0x000E_0010);
+    assert_eq!(facts_from_keys(0x000E_0010, AVX2 | VNNI, 0), Some(f));
+    assert_eq!(facts_from_keys(0, AVX2, 0), None);
+    let n = Notice {
+        fields: FIELD_FEATURES | FIELD_GPU,
+        from_cpus: 16,
+        from_features: AVX2 | VNNI,
+        from_gpu_gib: 8,
+    };
+    assert_eq!(notice_key(&n), 0x0010_0006);
+    assert_eq!(notice_from_keys(0x0010_0006, AVX2 | VNNI, 8), n);
+    assert_eq!(notice_from_keys(0x0010_0000, 1, 1), NONE);
+}
