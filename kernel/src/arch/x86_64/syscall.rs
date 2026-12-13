@@ -8988,6 +8988,11 @@ fn sys_machine_report_impl(out: u64, len: usize) -> i64 {
     if len != MACHINE_REPORT_V1_LEN && len != MACHINE_REPORT_V2_LEN {
         return EINVAL;
     }
+    // T0c-3b's control: a kernel without v2.
+    #[cfg(feature = "neo-test-machine-report-v1-control")]
+    if len == MACHINE_REPORT_V2_LEN {
+        return EINVAL;
+    }
     if let Err(e) = validate_user_buf(out, len) {
         return e;
     }

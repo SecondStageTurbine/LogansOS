@@ -5276,6 +5276,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-128 T0c-3b: the tier picker's facts over two boots. Boot 1 has
+        // none stored (class first) and writes them in one record; boot 2
+        // finds the same machine (class complete) and writes nothing.
+        // Control: NEO_TEST_EXTRA_FEATURES=neo-test-machine-report-v1-control
+        // (must FAIL: the kernel refuses the v2 record, so no facts).
+        name: login_scenarios::LOGIN_TIER_FACTS_SCENARIO,
+        feature: "neo-test-login-tier-facts",
+        user_feature: Some("tier-facts-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-88 S1: the settings store over two boots. A test client sets
         // three settings (each applied live, its store write read back by
         // digest) and two the WM refuses; the idle lock fires at the chosen
@@ -10857,6 +10869,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // OT-66 L1: sign-in is neo-init's; the worker plays no part.
         | Some("login-boot-test")
         | Some("setup-store-boot-test")
+        | Some("tier-facts-boot-test")
         | Some("setup-tz-boot-test")
         | Some("setup-tz-refuse-test")
         | Some("setup-tz-write-fail-test")
@@ -11181,6 +11194,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // OT-66 L1: the session after sign-in is DS-1's Home Arthur.
         Some("login-boot-test")
         | Some("setup-store-boot-test")
+        | Some("tier-facts-boot-test")
         | Some("setup-tz-boot-test")
         | Some("setup-tz-refuse-test")
         | Some("setup-tz-write-fail-test")
@@ -23369,6 +23383,7 @@ fn serial_frame_name(scenario: TestScenario) -> &'static str {
         | "setup_menu_lang_en" => "desktop_intro_boot",
         // F11 S2: the plain sign-in kernel, with the setup menu before it.
         login_scenarios::LOGIN_SETUP_STORE_SCENARIO
+        | login_scenarios::LOGIN_TIER_FACTS_SCENARIO
         | login_scenarios::LOGIN_SETUP_TZ_SCENARIO
         | login_scenarios::LOGIN_SETUP_TZ_SKIP_SCENARIO
         | login_scenarios::LOGIN_SETUP_TZ_REFUSED_SCENARIO

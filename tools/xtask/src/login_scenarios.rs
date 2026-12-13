@@ -66,6 +66,8 @@ pub const ARTHUR_CONTAINED_SCENARIO: &str = "login_arthur_contained";
 /// OT-133's second half: the mailbox leg five times, Home's resume, his exit.
 pub const ARTHUR_CONTAINED_MAILBOX_SCENARIO: &str = "login_arthur_contained_mailbox";
 pub const LOGIN_SETUP_STORE_SCENARIO: &str = "login_setup_store";
+/// OT-128 T0c-3b: the tier picker's facts, stored on boot 1 and found on boot 2.
+pub const LOGIN_TIER_FACTS_SCENARIO: &str = "login_tier_facts";
 pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
 pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
 pub const LOGIN_SETUP_TZ_REFUSED_SCENARIO: &str = "login_setup_tz_refused";
@@ -110,6 +112,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | ARTHUR_CONTAINED_SCENARIO
             | ARTHUR_CONTAINED_MAILBOX_SCENARIO
             | LOGIN_SETUP_STORE_SCENARIO
+            | LOGIN_TIER_FACTS_SCENARIO
             | LOGIN_SETUP_TZ_SCENARIO
             | LOGIN_SETUP_TZ_SKIP_SCENARIO
             | LOGIN_SETUP_TZ_REFUSED_SCENARIO
@@ -984,6 +987,9 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         }
         LOGIN_SETUP_STORE_SCENARIO => {
             setup_store(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
+        }
+        LOGIN_TIER_FACTS_SCENARIO => {
+            tier_facts(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
         }
         LOGIN_SETUP_TZ_SCENARIO
         | LOGIN_SETUP_TZ_SKIP_SCENARIO
@@ -2838,6 +2844,167 @@ fn setup_store(
         ),
     ] {
         absent(scenario, &second, needle, why)?;
+    }
+    Ok(())
+}
+
+/// OT-128 T0c-3b: the two boots of `login_tier_facts`, `login_setup_store`'s
+/// walk with the tier picker on. Boot 1 has no stored facts: class `first`,
+/// this boot's frozen facts written in one record (its own `SETTINGS
+/// written`, after the first record and before the menu's). Boot 2 reads
+/// the facts boot 1 stored: the same machine, class `complete`, and nothing
+/// written. The control (a kernel that refuses the v2 record) fails on boot
+/// 1's `TIER unavailable`.
+fn tier_facts(
+    scenario: TestScenario,
+    attempt: usize,
+    ovmf: &vm_image::Ovmf,
+    vars: &Path,
+    boot_disk: &Path,
+    data: &Path,
+) -> Result<(), String> {
+    let run = |label: &str, steps| {
+        boot(
+            scenario,
+            attempt,
+            label,
+            ovmf,
+            vars,
+            boot_disk,
+            data,
+            Some(steps),
+        )
+    };
+    let first = run("boot1", SETUP_STORE1)?;
+    let serial1 = read_serial(&first)?;
+    if let Some(line) = serial1.lines().find(|l| l.contains("TIER unavailable")) {
+        return Err(format!(
+            "`{}`: boot 1 has no frozen machine facts (the kernel refused SYS_MACHINE_REPORT v2): `{}`",
+            scenario.name,
+            line.trim()
+        ));
+    }
+    require_serial_sequence(
+        scenario,
+        &first,
+        &[
+            "SETTINGS migrated",
+            "SETTINGS written generation=1 ",
+            "SETTINGS written generation=2 ",
+            "TIER boot class=first ",
+            "DESKTOP setup page=welcome rows=5",
+            "DESKTOP setup stored keys=4 refused=0 volatile=0",
+            "LOGIN account created generation=1",
+            "LOGIN session started view=home",
+        ],
+        "boot 1 must find no stored facts and write this boot's in one record, after the first record and before the setup menu",
+    )?;
+    let one = tier_fields(scenario, &serial1)?;
+    for (key, want) in [
+        ("run", "0"),
+        ("notice", "0"),
+        ("ask", "0"),
+        ("first", "1"),
+        ("write", "one"),
+    ] {
+        tier_expect(scenario, "boot 1", &one, key, want)?;
+    }
+    if tier_get(&one, "reported") != tier_get(&one, "admitted") {
+        return Err(format!(
+            "`{}`: boot 1 must admit every CPU it reports: {one:?}",
+            scenario.name
+        ));
+    }
+    // The first record, the facts, Reduce transparency, Reduce motion.
+    let writes = serial1.matches("SETTINGS written").count();
+    if writes != 4 {
+        return Err(format!(
+            "`{}`: four store writes expected on boot 1 (the first record, the facts, Reduce transparency, Reduce motion), saw {writes}",
+            scenario.name
+        ));
+    }
+
+    let second = run("boot2", SETUP_STORE2)?;
+    require_serial_sequence(
+        scenario,
+        &second,
+        &[
+            "SETTINGS loaded generation=4 ",
+            "TIER boot class=complete ",
+            "DESKTOP setup skipped reason=stored",
+            "LOGIN signed in",
+            "LOGIN session started view=home",
+        ],
+        "boot 2 must read the facts boot 1 stored (generation 4), find the same machine, and write nothing",
+    )?;
+    let serial2 = read_serial(&second)?;
+    let two = tier_fields(scenario, &serial2)?;
+    for key in ["reported", "admitted", "features"] {
+        tier_expect(scenario, "boot 2", &two, key, tier_get(&one, key))?;
+    }
+    for (key, want) in [
+        ("run", "0"),
+        ("notice", "0"),
+        ("health", "0"),
+        ("ask", "0"),
+        ("first", "0"),
+        ("write", "none"),
+    ] {
+        tier_expect(scenario, "boot 2", &two, key, want)?;
+    }
+    for (needle, why) in [
+        (
+            "SETTINGS written",
+            "a boot on the same machine writes nothing",
+        ),
+        (
+            "SETTINGS write=",
+            "a boot on the same machine attempts no write",
+        ),
+        (
+            "SETTINGS resync",
+            "a boot on the same machine attempts no write",
+        ),
+        ("SETTINGS migrated", "the record exists"),
+    ] {
+        absent(scenario, &second, needle, why)?;
+    }
+    Ok(())
+}
+
+/// The `TIER boot` line's `key=value` fields, or an error naming the boot.
+fn tier_fields(scenario: TestScenario, serial: &str) -> Result<Vec<(String, String)>, String> {
+    let line = serial
+        .lines()
+        .find_map(|l| l.split("TIER boot ").nth(1))
+        .ok_or_else(|| format!("`{}`: no `TIER boot` line", scenario.name))?;
+    Ok(line
+        .split_whitespace()
+        .filter_map(|f| f.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect())
+}
+
+fn tier_get<'a>(fields: &'a [(String, String)], key: &str) -> &'a str {
+    fields
+        .iter()
+        .find(|(k, _)| k == key)
+        .map_or("", |(_, v)| v.as_str())
+}
+
+fn tier_expect(
+    scenario: TestScenario,
+    which: &str,
+    fields: &[(String, String)],
+    key: &str,
+    want: &str,
+) -> Result<(), String> {
+    let got = tier_get(fields, key);
+    if got.is_empty() || got != want {
+        return Err(format!(
+            "`{}`: {which}'s `TIER boot` {key}={got:?}, expected {want:?}: {fields:?}",
+            scenario.name
+        ));
     }
     Ok(())
 }

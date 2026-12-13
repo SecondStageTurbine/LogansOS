@@ -1284,6 +1284,9 @@ neo-test-login = [
 neo-test-login-kdf-timing = ["neo-test-login"]
 # The VM image's four boots: the account, sign-in, the recovery code, sign-in.
 neo-test-login-two-boot = ["neo-test-login"]
+# OT-128 T0c-3b: `login_tier_facts`, the plain two-boot sign-in kernel with
+# the frozen machine facts (SYS_MACHINE_REPORT v2) the tier picker reads.
+neo-test-login-tier-facts = ["neo-test-login-two-boot", "machine-report"]
 # Dexter #186 item 4: the record opens only for the WM (`system-store`).
 neo-test-login-record-guard = ["neo-test-login"]
 # Dexter #186 item 2 (J.c.): the wrong-password count survives a reboot.
@@ -2053,6 +2056,11 @@ neo-test-machine-report-late-noreg = ["neo-test-machine-report-late"]
 # per-CPU init, until the scenario releases it: in B and the frozen features,
 # registered, not ready and not a shootdown target until released.
 neo-test-machine-report-delayed = ["neo-test-machine-report"]
+# T0c-3b's control: SYS_MACHINE_REPORT refuses the 56-byte record (EINVAL),
+# as a kernel without v2 does.
+# NEO_TEST_EXTRA_FEATURES=neo-test-machine-report-v1-control cargo neo-test
+# login_tier_facts must FAIL, naming the refused record.
+neo-test-machine-report-v1-control = ["machine-report"]
 neo-test-phase3-neofs-allocator-reuse-guard = ["neo-test"]
 neo-test-phase3-neofs-reboot-persistence-small-file = ["neo-test"]
 # Phase 3 BUILD-2 sub-commit 2D: NeoFS CoW/recovery/fsync scenarios.

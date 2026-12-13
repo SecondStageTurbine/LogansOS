@@ -355,6 +355,9 @@ atrium-settings-store = ["login", "desktop-home", "dep:settings-core", "libneo/a
 # machine-report kernel; on another kernel it logs `TIER unavailable` and
 # changes nothing. Off: not compiled, and the record is setup-store's.
 tier-picker = ["setup-store", "settings-core/tier-keys", "dep:tier-core"]
+# OT-128 T0c-3b: `login_tier_facts`, `login_setup_store`'s two boots with the
+# tier picker's facts written at session start.
+tier-facts-boot-test = ["setup-store-boot-test", "tier-picker"]
 # L1.3a (THINK-2026-10-30-l1.3): Arthur's actions behind the WM's permission
 # prompt. The WM is the grant authority: the record is .system/arthur-grants.json
 # (WM-only), caps are lent on demand over the client's channel, "Allow once" is
