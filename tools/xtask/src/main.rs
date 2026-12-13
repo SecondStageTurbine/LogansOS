@@ -17698,7 +17698,8 @@ fn presence_rate_events(serial: &str) -> Vec<PresenceRateEvent> {
 ///   never went back;
 /// - the light went above waiting (63) only with a measured rate, and it did
 ///   go above waiting with a positive rate while Arthur worked;
-/// - in every answer the counter grew between the answer's frame lines;
+/// - in every answer (split at the WM's working edges) the counter grew
+///   between the answer's frame lines;
 /// - the kernel's phase was seen in progress (1 or 2) while Arthur worked;
 /// - inside each of Arthur's holds (the counter stopped, the emblem still
 ///   turning) the light settled to waiting: a working line at level 63 with
@@ -17758,24 +17759,30 @@ fn check_presence_rate(serial: &str, counter: bool) -> Result<(), String> {
             "the light never went above waiting with a measured rate while Arthur worked: {events:?}"
         ));
     }
-    let mut turns: Vec<u64> = events
-        .iter()
-        .filter(|e| e.working)
-        .map(|e| e.turn)
-        .collect();
-    turns.dedup();
-    if turns.is_empty() {
+    // Answers are split at the WM's own working edges (a working line after
+    // a line that was not, or the first): `turn=` is 0 for every answer
+    // without `desktop-workfield`.
+    let mut answers: Vec<(u64, u64)> = Vec::new();
+    let mut was_working = false;
+    for e in &events {
+        if e.working {
+            if !was_working {
+                answers.push((e.decoded, e.decoded));
+            }
+            if let Some(a) = answers.last_mut() {
+                a.0 = a.0.min(e.decoded);
+                a.1 = a.1.max(e.decoded);
+            }
+        }
+        was_working = e.working;
+    }
+    if answers.is_empty() {
         return Err("no frame line while Arthur worked".into());
     }
-    for turn in turns {
-        let seen = events
-            .iter()
-            .filter(|e| e.working && e.turn == turn)
-            .map(|e| e.decoded);
-        let (lo, hi) = seen.fold((u64::MAX, 0), |(lo, hi), d| (lo.min(d), hi.max(d)));
+    for (n, &(lo, hi)) in answers.iter().enumerate() {
         if hi <= lo {
             return Err(format!(
-                "answer {turn}: the counter did not grow between its frame lines ({lo}..{hi})"
+                "answer {n}: the counter did not grow between its frame lines ({lo}..{hi})"
             ));
         }
     }
@@ -33165,6 +33172,15 @@ mod tests {
                 .replace("decoded=16", "decoded=8")
         );
         fails(&flat, "a flat answer");
+        // The same, with both answers logged as turn 0 (no Workfield).
+        fails(
+            &flat.replace("turn=1", "turn=0"),
+            "a flat answer under one turn number",
+        );
+        assert_eq!(
+            check_presence_rate(&on.replace("turn=1", "turn=0"), true),
+            Ok(())
+        );
         // The phase never seen in progress.
         fails(
             &on.replace("phase=1", "phase=0")
