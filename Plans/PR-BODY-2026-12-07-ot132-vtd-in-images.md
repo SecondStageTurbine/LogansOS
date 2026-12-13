@@ -257,6 +257,8 @@ cover.
 
 ## Evidence (local; landing mode, no CI)
 
+All on the branch tip after relay 865 (stacked on #209 at `69f4fb4e9`):
+
 - Cells, `NEO_SMP=4`, each also checking zero allocations under the VT-d lock at its success exit:
   - QEMU 10.2.3: 44/44;
   - QEMU 8.2.2: 43/43. `vtd_virtio_accel_refused` needs `vhost-user-test-device-pci`, which 8.2
