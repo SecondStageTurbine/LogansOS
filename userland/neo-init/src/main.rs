@@ -8995,9 +8995,9 @@ mod socket_lineage_tests {
     const READY: &[u8] = b"ready";
 
     /// The legs' expected summary, K1 on. xtask requires the same line.
-    const WANT_ON: &str = "rights=USE|DERIVE|REVOKE;CLOSE|READ|WRITE grant=EPERM/err try_grant=EPERM/err spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM/err accepted=no_grant/EPERM/err accept_lineage=closed/closed mid_accept=parent_gone/rst:0 mid_accept_lookup=refused/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
+    const WANT_ON: &str = "rights=USE|DERIVE|REVOKE;CLOSE|READ|WRITE grant=EPERM/err try_grant=EPERM/err spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 reset_dropped=closed/open:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM/err accepted=no_grant/EPERM/err accept_lineage=closed/closed mid_accept=parent_gone/rst:0 mid_accept_lookup=refused/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
     /// The same, K1 off (the control).
-    const WANT_OFF: &str = "rights=USE|DERIVE|GRANT|REVOKE;CLOSE|READ|WRITE grant=ok/got:tcp try_grant=ok/got:tcp spawn=ok/got:tcp root=grant revoke=open/open:0 tls_revoke=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok/got:listener accepted=grant/ok/got:tcp accept_lineage=open/open mid_accept=EINVAL/open:0 mid_accept_lookup=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
+    const WANT_OFF: &str = "rights=USE|DERIVE|GRANT|REVOKE;CLOSE|READ|WRITE grant=ok/got:tcp try_grant=ok/got:tcp spawn=ok/got:tcp root=grant revoke=open/open:0 tls_revoke=open/open:0 reset_dropped=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok/got:listener accepted=grant/ok/got:tcp accept_lineage=open/open mid_accept=EINVAL/open:0 mid_accept_lookup=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
 
     pub fn run() -> i32 {
         match legs() {
@@ -9160,6 +9160,30 @@ mod socket_lineage_tests {
         }
         let seen = peer.ask(PORT, nth)?;
         let t6t = alloc::format!("{}/{seen}", gone_or_open(st));
+        mark(b"T6d");
+        // T6d, the control for the peer's probe (which pumps loopback egress
+        // before it looks): as T6, but the kernel drops this reset's RST. The
+        // socket still closes here and the peer must still read `open`; a
+        // probe that reported `rst` here would be inventing the reset.
+        let yd = no_grant(x).ok_or(130)?;
+        let sd = dial(&mut peer, yd, PORT)?;
+        let nth = peer.dials_on(PORT);
+        // SAFETY: a test syscall taking two integers.
+        if unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 3, 1, 0) } != 0 {
+            return Err(131);
+        }
+        if sys_revoke(yd.0) != 0 {
+            return Err(132);
+        }
+        // SAFETY: as above; reads and clears the flag (0: the reset used it,
+        // or, without K1, there is none).
+        if unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 3, 0, 0) } != 0 {
+            const MSG: &[u8] = b"[ neo-init ] net_socket_lineage FAILED T6d flag unused\n";
+            let _ = sys_write(1, MSG.as_ptr(), MSG.len());
+            return Err(133);
+        }
+        let seen = peer.ask(PORT, nth)?;
+        let t6d = alloc::format!("{}/{seen}", gone_or_open(sd));
         let _ = sys_revoke(x.0);
         mark(b"T7");
         // T7: the kernel's seam revokes y3 after the network work and before
@@ -9318,7 +9342,7 @@ mod socket_lineage_tests {
         );
 
         let got = alloc::format!(
-            "rights={t1} grant={t2} try_grant={t3} spawn={t4} root={t5} revoke={t6} tls_revoke={t6t} mid_dial={t7} slot_reuse={t7b} ancestor_revoke={t8} close_then_ancestor={t9} no_listen={t10} listener={t11l} accepted={t11s} accept_lineage={t11r} mid_accept={t11a} mid_accept_lookup={t11i} read_in_flight={t12} write_in_flight={t13} write_before_prepare={t14}"
+            "rights={t1} grant={t2} try_grant={t3} spawn={t4} root={t5} revoke={t6} tls_revoke={t6t} reset_dropped={t6d} mid_dial={t7} slot_reuse={t7b} ancestor_revoke={t8} close_then_ancestor={t9} no_listen={t10} listener={t11l} accepted={t11s} accept_lineage={t11r} mid_accept={t11a} mid_accept_lookup={t11i} read_in_flight={t12} write_in_flight={t13} write_before_prepare={t14}"
         );
         let line = alloc::format!("[ neo-init ] net_socket_lineage {got}\n");
         let _ = sys_write(1, line.as_ptr(), line.len());
@@ -9382,7 +9406,24 @@ mod socket_lineage_tests {
     fn dial(peer: &mut Peer, cap: NetDialCap, port: u16) -> Result<TcpSocketHandle, i32> {
         let socket = loop_dial(cap, port).map_err(|_| 80)?;
         peer.dialled(port);
-        Ok(socket)
+        // Wait for the peer's greeting byte (it sends one on every
+        // connection it accepts). Until it has arrived the peer has a
+        // segment still to send, and one sent after this socket closes is
+        // answered with a RST by the stack, not by K1: the peer would read
+        // `rst` for a reset K1 never sent (T6d caught it).
+        for _ in 0..4096 {
+            // SAFETY: a test syscall taking two integers (op 1 pumps
+            // loopback egress, then reports `closed << 32 | unread`).
+            let r = unsafe { libneo::raw3(SYS_TEST_LINEAGE_SEAM, 1, u64::from(socket.0), 0) };
+            if r < 0 {
+                return Err(134);
+            }
+            if r & 0xffff_ffff != 0 {
+                return Ok(socket);
+            }
+            sys_sched_yield();
+        }
+        Err(134)
     }
 
     fn loop_dial(cap: NetDialCap, port: u16) -> Result<TcpSocketHandle, i64> {

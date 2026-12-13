@@ -507,6 +507,7 @@ impl TcpSocket {
             let parts = (kind != PENDING_NONE).then(|| self.close_locked());
             if let Some(parts) = &parts
                 && kind == PENDING_RESET
+                && !drop_reset_for_test()
             {
                 let _ = enqueue_tcp_segment(self.tuple, TcpFlags::RST, parts.seq, parts.ack, &[]);
             }
@@ -937,6 +938,25 @@ struct ClosedParts {
     _rx: VecDeque<u8>,
     _unacked: VecDeque<UnackedSegment>,
     _tls: Option<TlsSocketState>,
+}
+
+/// K1 test-only (`SYS_TEST_LINEAGE_SEAM` op 3): when set, the next reset
+/// closes its connection but enqueues no RST. The scenario's control leg
+/// uses it to show the peer's probe (which pumps loopback egress first)
+/// reports `open` when no RST was sent, so the pump can't make a missing
+/// reset look delivered. Only the K1 scenario kernel has it.
+#[cfg(feature = "neo-test-net-socket-lineage")]
+pub static DROP_NEXT_RESET: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Whether this reset's RST is dropped (consumes the test flag). Always
+/// false outside the K1 scenario kernel.
+#[cfg(feature = "net-socket-lineage")]
+fn drop_reset_for_test() -> bool {
+    #[cfg(feature = "neo-test-net-socket-lineage")]
+    return DROP_NEXT_RESET.swap(false, Ordering::SeqCst);
+    #[cfg(not(feature = "neo-test-net-socket-lineage"))]
+    false
 }
 
 /// K1: close `socket` and send its peer a RST, for a connection whose

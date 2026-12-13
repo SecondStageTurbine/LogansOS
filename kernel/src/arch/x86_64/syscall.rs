@@ -553,6 +553,9 @@ pub const SYS_TEST_PIPE_PARKED: u64 = 0xF0B;
 /// - `SYS_TEST_LINEAGE_SEAM(1, h)` → the caller's TCP socket `h`:
 ///   `closed << 32 | unread bytes`. The peer's view of a RST, in both
 ///   kernels. It pumps loopback egress first, so a RST already sent is seen.
+/// - `SYS_TEST_LINEAGE_SEAM(3, a)` → `a = 1` arms "drop the next reset's
+///   RST" (K1 kernel only); `a = 0` reads and clears it. The control leg
+///   (T6d) proves a reset that sent no RST still reads `open`.
 /// - `SYS_TEST_LINEAGE_SEAM(2, h)` → 1 if the other end of the caller's
 ///   channel `h` is parked in `SYS_RECV_GRANT`, else 0. The grant legs
 ///   (T2, T3, T11) wait for 1 before each offer (842 T2/T3).
@@ -1562,6 +1565,18 @@ extern "C" fn syscall_dispatch(
                 }
                 Err(e) => e,
             },
+            // 3: a1 = 1 arms "drop the next reset's RST"; a1 = 0 reads and
+            // clears it (1 if still armed). Without K1 nothing resets, so
+            // the flag doesn't exist and both answer 0.
+            #[cfg(feature = "neo-test-net-socket-lineage")]
+            3 => i64::from(if a1 == 1 {
+                crate::net::tcp::DROP_NEXT_RESET.store(true, core::sync::atomic::Ordering::SeqCst);
+                false
+            } else {
+                crate::net::tcp::DROP_NEXT_RESET.swap(false, core::sync::atomic::Ordering::SeqCst)
+            }),
+            #[cfg(not(feature = "neo-test-net-socket-lineage"))]
+            3 => 0,
             _ => EINVAL,
         },
         #[cfg(feature = "neo-test-pipe-stdio")]
