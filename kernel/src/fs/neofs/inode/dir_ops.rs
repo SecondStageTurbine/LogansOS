@@ -140,6 +140,14 @@ impl NeoFsState {
         let (mut lock, mut frames) = self.after_reads(|root| {
             let frames = self.handle_chain(root, &dir_parts)?;
             let parent = frames.last().ok_or(NeoFsError::InvalidDirectory)?;
+            // The name is taken by a kernel-private object: the refusal is
+            // the object's, not "exists".
+            #[cfg(feature = "trust-store")]
+            if userland_refused(parent.entries.iter().any(|entry| {
+                entry.name == name && entry.kind == super::super::format::NeoFsKind::KernelPrivate
+            })) {
+                return Err(NeoFsError::KernelPrivate);
+            }
             if parent.entries.iter().any(|entry| entry.name == name) {
                 return Err(NeoFsError::Exists);
             }
@@ -289,6 +297,15 @@ impl NeoFsState {
             }
             {
                 let dst = last_of(&mut shared, &mut tails, 1)?;
+                // Onto the name of a kernel-private object: the refusal
+                // is the object's, not "exists".
+                #[cfg(feature = "trust-store")]
+                if userland_refused(dst.entries.iter().any(|entry| {
+                    entry.name == dst_name
+                        && entry.kind == super::super::format::NeoFsKind::KernelPrivate
+                })) {
+                    return Err(NeoFsError::KernelPrivate);
+                }
                 if dst.entries.iter().any(|entry| entry.name == dst_name) {
                     return Err(NeoFsError::Exists);
                 }
