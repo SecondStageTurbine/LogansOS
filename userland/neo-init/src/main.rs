@@ -11732,6 +11732,7 @@ mod audio_capture_tests {
     const EBUSY: i64 = -16;
     const ENODEV: i64 = -19;
     const EINVAL: i64 = -22;
+    const EPIPE: i64 = -32;
     /// Yields without a read before a stall fails (seconds, not minutes, so
     /// a stalled device is a coded failure with the kernel's report).
     const LIMIT: u64 = 2_000_000;
@@ -11769,6 +11770,35 @@ mod audio_capture_tests {
 
     fn state(s: u32) -> i64 {
         sys_audio_query(s, abi::QUERY_STATE)
+    }
+
+    /// Spin until the 16 kHz client's stream is in XRUN.
+    fn wait_xrun(mic: &libneo::Capture16k, code: i32) -> Result<(), i32> {
+        let mut spins = 0u64;
+        while state(mic.stream()) != abi::State::Xrun as i64 {
+            spins += 1;
+            check(code, spins < LIMIT)?;
+            libneo::sys_sched_yield();
+        }
+        Ok(())
+    }
+
+    /// Read through the 16 kHz client until samples come (only EAGAIN on
+    /// the way).
+    fn samples(mic: &mut libneo::Capture16k, out: &mut [i16], code: i32) -> Result<(), i32> {
+        let mut spins = 0u64;
+        loop {
+            match mic.read(out) {
+                Ok(n) if n > 0 => return Ok(()),
+                Ok(_) => {}
+                Err(e) => {
+                    expect(code, e, EAGAIN)?;
+                    spins += 1;
+                    check(code + 1, spins < LIMIT)?;
+                    libneo::sys_sched_yield();
+                }
+            }
+        }
     }
 
     /// The audio caps: a malformed config is EINVAL on either cap and EBADF
@@ -11933,6 +11963,85 @@ mod audio_capture_tests {
         expect(65, sys_revoke(Handle(s)), 0)?;
         expect(66, state(s), EBADF)?;
         expect(67, sys_audio_read(s, &mut buf), EBADF)?;
+
+        // R3B: the 16 kHz mono client. Half a second, every sample the
+        // device's silence through the decimator; dropping it stops and
+        // closes the stream.
+        {
+            let mut mic = libneo::Capture16k::open(cap).map_err(|_| 70)?;
+            expect(71, mic.start(), 0)?;
+            let mut out = [1i16; 200];
+            let mut got = 0usize;
+            let mut spins = 0u64;
+            while got < 8_000 {
+                match mic.read(&mut out) {
+                    Ok(n) => {
+                        check(72, out[..n].iter().all(|&v| v == 0))?;
+                        got += n;
+                        spins = 0;
+                    }
+                    Err(e) => {
+                        expect(73, e, EAGAIN)?;
+                        spins += 1;
+                        check(74, spins < LIMIT)?;
+                        libneo::sys_sched_yield();
+                    }
+                }
+            }
+            // Relay 802/845: an overrun is reported before anything after
+            // it. Stop reading until the stream overruns (XRUN); the first
+            // read is EPIPE (the staged frames are dropped with it), then
+            // EAGAIN; START resumes.
+            let mut spins = 0u64;
+            while state(mic.stream()) != abi::State::Xrun as i64 {
+                spins += 1;
+                check(77, spins < LIMIT)?;
+                libneo::sys_sched_yield();
+            }
+            expect(79, mic.read(&mut out).err().unwrap_or(0), EPIPE)?;
+            check(80, mic.overruns() == 1)?;
+            expect(81, mic.read(&mut out).err().unwrap_or(0), EAGAIN)?;
+            expect(82, mic.start(), 0)?;
+            samples(&mut mic, &mut out, 83)?;
+
+            // Relay 845: an overrun still unreported when the stream was
+            // restarted, with fresh samples waiting, is reported first. The
+            // staged frames are taken with a raw read (not through the
+            // client, which would report the overrun), so the restart
+            // doesn't overrun again at once; then one fresh period.
+            let base = mic.overruns();
+            wait_xrun(&mic, 85)?;
+            let mut raw = [0u8; 1920];
+            while sys_audio_read(mic.stream(), &mut raw) > 0 {}
+            expect(86, mic.start(), 0)?;
+            let done = sys_audio_query(mic.stream(), abi::QUERY_COMPLETED_FRAMES);
+            let mut spins = 0u64;
+            while sys_audio_query(mic.stream(), abi::QUERY_COMPLETED_FRAMES) < done + 480 {
+                spins += 1;
+                check(87, spins < LIMIT)?;
+                libneo::sys_sched_yield();
+            }
+            expect(88, mic.read(&mut out).err().unwrap_or(0), EPIPE)?;
+            check(89, mic.overruns() == base + 1)?;
+            samples(&mut mic, &mut out, 90)?;
+
+            // Relay 832: two overruns between reads are two EPIPEs. Let it
+            // overrun, restart without reading, let it overrun again; then
+            // EPIPE, EPIPE, EAGAIN, with no sample before them.
+            let base = mic.overruns();
+            wait_xrun(&mic, 92)?;
+            expect(93, mic.start(), 0)?;
+            wait_xrun(&mic, 94)?;
+            expect(95, mic.read(&mut out).err().unwrap_or(0), EPIPE)?;
+            check(96, mic.overruns() == base + 1)?;
+            expect(97, mic.read(&mut out).err().unwrap_or(0), EPIPE)?;
+            check(98, mic.overruns() == base + 2)?;
+            expect(99, mic.read(&mut out).err().unwrap_or(0), EAGAIN)?;
+        }
+        // Dropped: the slot is free again.
+        let again = sys_audio_open(cap, &config(abi::DIRECTION_CAPTURE));
+        check(75, again >= 0)?;
+        expect(76, sys_revoke(Handle(again as u32)), 0)?;
         Ok(())
     }
 
@@ -12021,7 +12130,7 @@ mod audio_capture_tests {
                 say(if privacy {
                     "audio-capture-fixture: privacy refused=ok stays_here=ok stop=ok revoke=ok\n"
                 } else {
-                    "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok\n"
+                    "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok client16k=8000 client_overrun=reported client_overruns=each epipe_first=ok\n"
                 });
                 0
             }
