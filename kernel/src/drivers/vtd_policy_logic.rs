@@ -30,6 +30,12 @@ pub enum Class {
     /// never driven, bus mastering cleared before VT-d (design §4.1, relay
     /// 760 F6).
     UsbWithheld,
+    /// A withheld controller firmware may still own: its config-space take
+    /// didn't complete (no release within the bound, SMI enables that won't
+    /// clear, an unreadable or malformed legacy capability) or can't be done
+    /// there at all (OHCI). Bus mastering off, never counted as contained
+    /// (relay 788 F6).
+    UsbFirmwareKept,
     /// The RTL8125; `opt_in` is the `rtl8125-dma-without-iommu` build.
     Rtl8125 { opt_in: bool },
     /// The BE211 Wi-Fi (#176).
@@ -83,6 +89,9 @@ pub enum Action {
     /// Not driven, bus mastering off, no domain claimed (a withheld EHCI
     /// where no unit translates, or whose blocked re-point didn't hold).
     BmeOff,
+    /// Not driven, bus mastering off, firmware may still own it: not
+    /// counted as contained.
+    FirmwareKept,
 }
 
 impl Action {
@@ -113,6 +122,9 @@ impl Action {
             Action::Graphics => "dma=graphics (narrowed graphics domain)",
             Action::Uncontained => "dma=UNCONTAINED (bus mastering on where it must be off)",
             Action::BmeOff => "dma=not-driven (bus mastering off)",
+            Action::FirmwareKept => {
+                "dma=firmware-kept (not driven, bus mastering off, firmware may still own it: not counted as contained)"
+            }
         }
     }
 
@@ -126,6 +138,7 @@ impl Action {
                 | Action::Blocked
                 | Action::QuiesceFailed
                 | Action::BmeOff
+                | Action::FirmwareKept
         )
     }
 }
@@ -136,6 +149,9 @@ pub const fn action(state: Isolation, class: Class) -> Action {
     if let Class::UsbQuiesceFailed = class {
         return Action::QuiesceFailed;
     }
+    if let Class::UsbFirmwareKept = class {
+        return Action::FirmwareKept;
+    }
     match state {
         Isolation::Remapping => match class {
             Class::UsbBound | Class::Rtl8125 { .. } | Class::Wifi | Class::Audio | Class::Gpu => {
@@ -145,6 +161,7 @@ pub const fn action(state: Isolation, class: Class) -> Action {
             Class::Paravirtual | Class::Storage | Class::Display => Action::Identity,
             Class::Usb4 | Class::Unclaimed => Action::AsFirmware,
             Class::UsbQuiesceFailed => Action::QuiesceFailed,
+            Class::UsbFirmwareKept => Action::FirmwareKept,
         },
         Isolation::NoIommu | Isolation::NotDriven => match class {
             Class::UsbBound | Class::Wifi | Class::Audio => Action::ArenaOnly,
@@ -155,6 +172,7 @@ pub const fn action(state: Isolation, class: Class) -> Action {
             Class::Paravirtual | Class::Storage | Class::Display => Action::Physical,
             Class::Usb4 | Class::Unclaimed => Action::AsFirmware,
             Class::UsbQuiesceFailed => Action::QuiesceFailed,
+            Class::UsbFirmwareKept => Action::FirmwareKept,
         },
         _ => refusing(class),
     }
@@ -166,6 +184,7 @@ const fn refusing(class: Class) -> Action {
         Class::UsbUnbound => Action::Halted,
         Class::UsbQuiesceFailed => Action::QuiesceFailed,
         Class::UsbWithheld => Action::BmeOff,
+        Class::UsbFirmwareKept => Action::FirmwareKept,
         Class::Display | Class::Usb4 => Action::AsFirmware,
         _ => Action::Refuse,
     }
@@ -228,6 +247,8 @@ pub struct Observed {
     pub quiesce_failed: bool,
     /// An EHCI/UHCI/OHCI function withheld on a VT-d boot.
     pub withheld: bool,
+    /// ... whose config-space take from firmware didn't complete.
+    pub firmware_kept: bool,
     pub seen: Seen,
     /// Bus Master Enable, read now.
     pub bme: bool,
@@ -244,7 +265,9 @@ pub const fn census_policy(state: Isolation, o: Observed) -> Option<Action> {
     let Some(mut class) = o.class else {
         return None;
     };
-    if o.withheld {
+    if o.withheld && o.firmware_kept {
+        class = Class::UsbFirmwareKept;
+    } else if o.withheld {
         class = Class::UsbWithheld;
     } else if o.quiesce_failed {
         class = Class::UsbQuiesceFailed;
