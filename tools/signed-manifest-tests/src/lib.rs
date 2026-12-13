@@ -7,6 +7,8 @@ pub mod oracle;
 #[cfg(test)]
 mod admit;
 #[cfg(test)]
+mod fresh;
+#[cfg(test)]
 mod inventory;
 #[cfg(test)]
 mod tests;

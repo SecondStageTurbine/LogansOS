@@ -48,6 +48,7 @@ compile_error!(
 
 pub mod admit;
 pub mod envelope;
+pub mod fresh;
 pub mod keys;
 pub mod release;
 pub mod root;
