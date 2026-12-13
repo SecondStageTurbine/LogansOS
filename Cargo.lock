@@ -1482,6 +1482,17 @@ name = "neo-shell-logic-tests"
 version = "0.0.1"
 
 [[package]]
+name = "neo-sign"
+version = "0.0.1"
+dependencies = [
+ "pq-core",
+ "sha2",
+ "signed-manifest-core",
+ "signed-manifest-tests",
+ "zeroize",
+]
+
+[[package]]
 name = "neo-std-pal"
 version = "0.0.1"
 dependencies = [
@@ -2370,6 +2381,27 @@ checksum = "28d567dcbaf0049cb8ac2608a76cd95ff9e4412e1899d389ee400918ca7537f5"
 dependencies = [
  "digest 0.11.3",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "signed-manifest-core"
+version = "0.0.1"
+dependencies = [
+ "ed25519-dalek",
+ "pq-core",
+ "sha2",
+ "zeroize",
+]
+
+[[package]]
+name = "signed-manifest-tests"
+version = "0.0.1"
+dependencies = [
+ "fips204",
+ "pq-core",
+ "serde_json",
+ "sha2",
+ "signed-manifest-core",
 ]
 
 [[package]]
