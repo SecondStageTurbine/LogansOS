@@ -53,7 +53,9 @@ Two new `Error` values: `NotTheAdmittedManifest`, `NotThisKernel`. New refusal t
 
 `tools/signed-manifest-tests/src/admit.rs`, 20 tests; the crate now has 80, all passing. `neo-sign` 9 pass. Clippy
 with `-D warnings` on `signed-manifest-core`, `signed-manifest-tests` and `neo-sign`, and `cargo fmt --all
---check`: clean. `pq-probe --features verify` still checks.
+--check`: clean. `tools/pq-probe` (the stack probe, which links
+this crate through its own script) was not rebuilt: it does not call the new functions, and their stack use is
+2b.3's measurement.
 
 | Gate (research §6, rung 2b) | Test |
 |---|---|
