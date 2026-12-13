@@ -7027,6 +7027,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     },
     // Relay 856 and the tightened cell: the capture cell's further controls.
     TestScenario {
+        // Four capture lap losses while the tone leg's playback runs: four
+        // rapid capture restarts, and playback must lose nothing.
+        name: "audio_hda_bringup_capture_churn",
+        feature: "neo-test-audio-hda-bringup-capture-churn",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "audio_hda_bringup_capture_lap",
         feature: "neo-test-audio-hda-bringup-capture-lap",
         user_feature: Some("audio-bringup-capture-test"),
@@ -21392,6 +21401,7 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_bringup_laps1"
             | "audio_hda_bringup_capture_lose"
             | "audio_hda_bringup_capture_lap"
+            | "audio_hda_bringup_capture_churn"
             | "audio_hda_bringup_capture_overbound"
             | "audio_hda_bringup_capture_canary"
             | "audio_hda_bringup_capture_order"

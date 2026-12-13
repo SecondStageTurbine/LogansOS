@@ -1124,6 +1124,8 @@ neo-test-audio-hda-bringup-capture-phantom = ["neo-test", "audio-bringup-capture
 # cell fails it); capture restarts over the bound; a canary left in a staged
 # period; an indicator/DMA ordering violation.
 neo-test-audio-hda-bringup-capture-lap = ["neo-test", "audio-bringup-capture", "vtd"]
+# Rapid capture restarts while playback plays: playback must lose nothing.
+neo-test-audio-hda-bringup-capture-churn = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-overbound = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-canary = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-order = ["neo-test", "audio-bringup-capture", "vtd"]
