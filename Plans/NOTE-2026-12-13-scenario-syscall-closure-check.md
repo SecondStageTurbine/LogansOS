@@ -183,8 +183,13 @@ check green meanwhile, and it must go when the scenario is fixed (a stale entry 
   value handed to it, is missed.
 - A function pointer stored in a library `static` and called through it is not followed.
 - Registry crates are taken to make no syscalls.
-- Only the four programs every scenario builds are checked (neo-init, neo-worker, neo-shell, neo-arthur), with the
-  features `user_feature_plan` gives them. A program built some other way is not.
+- The programs checked are the four every scenario builds (neo-init, neo-worker, neo-shell, neo-arthur, with the
+  features `user_feature_plan` gives them) and the no_std programs `staged_programs` lists: `fetch-broker` and
+  `fetch-content` for `fetch_broker`, and the fault probes for the `ring3_fault_*` scenarios. The desktop apps are
+  modules of neo-worker, so they are covered there.
+- Not checked: the std-linked programs (`std-real-smoke`, `browser-app`, and the Servo, Stylo, SWGL, WebRender,
+  layout, script and mozjs smokes). They reach the kernel through the std overlay's platform layer, not libneo's
+  wrappers, and their trees are mostly third-party. Reading them is a separate piece of work.
 - `phase3_aarch64_virtio_barrier_lane` is skipped: it builds neither this kernel nor these programs.
 - `NEO_TEST_EXTRA_FEATURES` and the bare-metal extras are not modelled: the check is of the gate's builds.
 
