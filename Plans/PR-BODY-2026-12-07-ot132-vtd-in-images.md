@@ -73,8 +73,10 @@ it lists every xHCI bind exit and every site that can set Bus Master Enable.
 - **The per-controller USB RMRR line** no longer says a withheld controller stays identity (§5).
 - **What it gives up:** every port behind an EHCI, UHCI or OHCI on a boot that starts as `Remapping`,
   including one that ends `NotDriven`/`NoIommu` (USB 1.1 keyboards and mice included), and firmware's
-  legacy keyboard emulation where the take turned it off. That holds per kind and read-back: an OHCI,
-  or a controller whose take didn't complete, keeps its SMIs.
+  legacy keyboard emulation where the SMI read-back shows it off. That holds per kind and read-back.
+  For an EHCI, semaphore ownership and the SMI read-back are separate results: a timeout with the
+  enables read back 0 is "firmware kept the semaphore, SMIs off", neither untouched nor SMI-on. An
+  OHCI isn't touched, and an unknown EHCI capability writes nothing.
 - **When to revisit:** when a target with both an EHCI and a driven IOMMU is named.
 - **The cells:**
   - `usb_ehci_vtd` (ich9: EHCI and three UHCI) checks the take, both reads and the blocked domain,
@@ -217,9 +219,11 @@ cheap hardening, not a proof against firmware. A withheld controller that firmwa
   reported UNCONTAINED; nothing prevents it. A bit set and cleared between samples, or set after the
   census, isn't seen at all. Where the blocked domain is in force its DMA faults; elsewhere nothing
   stops it.
-- **Firmware emulation is stopped only where the take turned the SMIs off** (an EHCI whose take
-  completed, a UHCI whose enables read back 0). An OHCI, or a controller whose take didn't complete,
-  keeps them, and firmware may keep emulating through it CPU-driven.
+- **Firmware emulation is stopped only where the SMI enables read back 0.** For an EHCI that is
+  USBLEGCTLSTS, read back after the clear whether or not firmware released the semaphore: ownership
+  and SMI-off are separate results. For a UHCI it is LEGSUP. An OHCI isn't touched, an unknown EHCI
+  capability gets nothing written, and enables that stayed on stay on. Firmware may keep emulating
+  through any of those, CPU-driven. A read-back of 0 is a sample, not a lock.
 - **The interval before our TE.** Where firmware left translation on, §3.2 turns it off before our
   tables exist. Between that and our TE, nothing translates, and only the take and bus mastering off
   stand. Re-pointing a live root table would need firmware's tables copied first, and this design

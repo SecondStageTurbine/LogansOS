@@ -266,7 +266,8 @@ pub struct Withheld {
 /// table entry alone.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct Blocking {
-    /// Translation is on (this kernel holds the VT-d state: `Remapping`).
+    /// Translation is on: this kernel holds the VT-d state and every unit
+    /// reports GSTS.TES, read when the verdict is taken (relay 865).
     pub translating: bool,
     /// The context entry the hardware walks reads back `DID_BLOCKED`.
     pub entry_blocked: bool,

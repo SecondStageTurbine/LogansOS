@@ -2285,8 +2285,8 @@ use crate::drivers::usb_firmware_logic as fw;
 
 /// The functions withheld, in enumeration order.
 static WITHHELD: spin::Mutex<Vec<fw::Withheld>> = spin::Mutex::new(Vec::new());
-/// VT-d is being enabled on this boot, so EHCI is never driven (cleared
-/// again only when the boot ends without translation; design §4.1).
+/// VT-d was attempted on this boot, so EHCI is never driven, on any outcome
+/// (design §4.1; set once, never cleared).
 static EHCI_WITHHELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Config space of one function, for the firmware take.
@@ -2404,9 +2404,10 @@ pub fn withhold_ehci() {
 }
 
 /// Whether the blocked domain is in force for `sid` (relay 843 R4-1), from
-/// the live VT-d state: translation on, the entry the hardware walks reads
-/// back `DID_BLOCKED`, a unit covers it, and no update for it is
-/// unconfirmed. Nothing is allocated under the lock.
+/// the live VT-d state: translation on (every unit's GSTS.TES, read now;
+/// relay 865), the entry the hardware walks reads back `DID_BLOCKED`, a unit
+/// covers it, and no update for it is unconfirmed. Valid at any time, after
+/// `disable()` included. Nothing is allocated under the lock.
 pub fn blocking(sid: u16) -> fw::Blocking {
     let guard = lock_state();
     let Some(state) = guard.as_ref() else {
@@ -2420,8 +2421,16 @@ pub fn blocking(sid: u16) -> fw::Blocking {
         read_slot(ctx, devfn * 2) & logic::CTX_PRESENT != 0
             && ((read_slot(ctx, devfn * 2 + 1) >> 8) & 0xffff) as u16 == DID_BLOCKED
     };
+    // Relay 865: translation is read from every unit's GSTS.TES under the
+    // lock, as `enabled()` does, not inferred from the state being present
+    // (`disable()` clears TE and keeps the state), so this holds at any time.
+    let translating = !state.units.is_empty()
+        && state
+            .units
+            .iter()
+            .all(|u| u.regs.read32(regs::REG_GSTS) & regs::GSTS_TES != 0);
     fw::Blocking {
-        translating: true,
+        translating,
         entry_blocked,
         covered: !state.uncovered.contains(&sid),
         confirmed: !state.unconfirmed.contains(sid),

@@ -51653,6 +51653,28 @@ fn run_ehci_withheld() -> ! {
             ok &= !bme && domain == Some(4) && blk.in_force() && v == Verdict::Contained;
         }
     }
+    // Relay 865: the verdict reads translation from the hardware, not from
+    // the state being present. Turn translation off (the runtime
+    // kill-switch keeps the state) and nothing may still count as contained.
+    if !fallback {
+        iommu::disable();
+        for w in &list {
+            let (b, d, f) = w.bdf;
+            let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
+            let blk = iommu::blocking(sid);
+            let bme = pci::config_read16_bdf(b, d, f, 0x04) & 0x4 != 0;
+            let v = verdict(*w, bme, blk);
+            serial_println!(
+                "USB_EHCI_WITHHELD after-disable {:02x}:{:02x}.{} translating={} verdict={}",
+                b,
+                d,
+                f,
+                blk.translating,
+                v.name()
+            );
+            ok &= !blk.translating && v != Verdict::Contained;
+        }
+    }
     #[cfg(feature = "usb-ehci")]
     let bound = crate::drivers::usb::ehci::controllers();
     #[cfg(not(feature = "usb-ehci"))]

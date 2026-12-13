@@ -207,7 +207,9 @@ work is in PCI configuration space.
    **The blocked domain is in force** for a function only when all four hold, read from the live
    VT-d state under its lock (`iommu::blocking`, the pure `usb_firmware_logic::Blocking`; relay 843
    R4-1):
-   - translation is on (this kernel holds the VT-d state, `Remapping`);
+   - translation is on: this kernel holds the VT-d state and every unit reports `GSTS.TES`, read
+     under the lock when the verdict is taken (relay 865), so the accessor holds at any time,
+     after `iommu::disable()` included (which clears TE and keeps the state);
    - the context entry the hardware walks reads back `DID_BLOCKED`;
    - a unit's scope covers the requester (it isn't a coverage gap: `build_identity` writes a blocked
      entry for an uncovered requester too, and no unit walks it);
@@ -266,13 +268,27 @@ outcome. It takes:
 - every port behind an EHCI on such a boot, **including the fallback boot**: a VT-d attempt that
   fails leaves USB 2.0 behind an EHCI unusable until the next boot;
 - **every UHCI and OHCI port**, so USB 1.1 keyboards and mice on those ports;
-- **firmware's legacy keyboard emulation, where the take turned it off.** What is lost depends on the
-  kind and the read-back. It is not a promise that every firmware service stopped:
-  - on an EHCI whose take completed, its legacy SMIs are off;
-  - on a UHCI whose LEGSUP enables read back 0, its port 60h/64h traps and USB SMI are off;
-  - an OHCI's SMIs are not touched (its legacy registers are MMIO), and neither are those of a UHCI
-    whose enables stayed on or an EHCI whose take didn't complete. Firmware may keep emulating
-    through those, CPU-driven, even with bus mastering off.
+- **firmware's legacy keyboard emulation, where the SMI read-back shows it off.** What is lost
+  depends on the kind and the read-back. It is not a promise that every firmware service stopped.
+  Two results are kept apart (relay 865), because the code records them apart:
+  - **EHCI, two separate results.** Ownership is whether firmware cleared the BIOS semaphore within
+    the bound. SMI-off is whether USBLEGCTLSTS's enables read back 0 after the clear. The clear is
+    written whatever ownership says, so all four combinations can occur, each printed as it is
+    (`firmware=released|KEPT`, `smi=off|STILL-ON`):
+    - released, SMIs off: the take completed;
+    - **kept, SMIs off:** firmware still holds the semaphore, but its legacy SMI enables read back
+      0. This is not "untouched", and not "SMI still on". It is still not a completed take (firmware
+      may own the controller), so it is never counted as contained;
+    - released or kept, SMIs still on: the enables didn't clear; firmware's SMI emulation may go on;
+    - an unknown or malformed capability (`firmware=UNKNOWN`): nothing was written, so nothing is
+      known about its SMIs.
+  - **UHCI:** where its LEGSUP enables read back 0, its port 60h/64h traps and USB SMI are off. Where
+    they stayed on, they are on.
+  - **OHCI:** its legacy registers are MMIO and are not touched. Its SMIs are as firmware left them.
+
+  Where the SMIs aren't read back off, firmware may keep emulating through that controller,
+  CPU-driven, even with bus mastering off. An SMI-off read-back is a sample, not a lock (§4.1, what
+  remains unproven).
 
 No current target has both: the Zenbook has VT-d and no EHCI, and the Lenovo 80E3 and the AMD laptop
 have EHCI and no IOMMU we drive, so they never attempt VT-d and run E1's arena-only path, unchanged.
@@ -290,7 +306,9 @@ ever to count as contained.
 Cells (each sets bus mastering on before the withhold; each checks the take, bus mastering read 0
 before VT-d, the second read, the domain read back, and what bound):
 - `usb_ehci_vtd`: ich9 EHCI and three UHCI companions. The seam sets 1d.2's bus mastering again
-  after the first read, and it must be reported UNCONTAINED.
+  after the first read, and it must be reported UNCONTAINED. Then the cell turns translation off
+  (`iommu::disable()`, which keeps the state), and no function may still count as contained
+  (relay 865).
 - `usb_ehci_vtd_five`: five EHCIs. The seam leaves the last one uncovered by any unit: its stored
   blocked entry is not in force, so it must read "not driven by this kernel", and the census must
   mark it `vtd-uncovered` (relay 843 R4-1, the production wiring).
@@ -584,11 +602,12 @@ preflight KAT include `[0x1000, 0x1fff]` (valid), a reversed range, and `limit =
   the earlier "kept … stays identity", which stopped being true when the block was added. What it means
   for a firmware keyboard that relies on that RMRR:
   - its DMA to the range faults once the blocked domain is in force;
-  - where the take turned its SMIs off (an EHCI whose take completed, a UHCI whose enables read back
-    0), firmware's legacy emulation through it stops. A USB keyboard there doesn't work at the
-    firmware level on this boot, nor through the 8042 emulation;
-  - an OHCI, or a controller whose take didn't complete, keeps its SMIs. Firmware may still emulate
-    through it CPU-driven, but its DMA faults where the blocked domain is in force;
+  - where its SMI enables read back 0 (an EHCI's USBLEGCTLSTS, whether or not firmware released the
+    semaphore, or a UHCI's LEGSUP), firmware's SMI-driven legacy emulation through it stops. A USB
+    keyboard there doesn't work at the firmware level on this boot, nor through the 8042 emulation;
+  - an OHCI (not touched), an EHCI with an unknown capability (nothing written), or a controller
+    whose enables stayed on keeps its SMIs. Firmware may still emulate through it CPU-driven, but its
+    DMA faults where the blocked domain is in force;
   - it is part of the cost stated in §4.1.
 
   On a boot that ends without translation, nothing translates, so the range is reachable physically
