@@ -138,7 +138,7 @@ the build uses a call instead:
   precedes every write it can see. It does not prove that the guard's rect covers a later write in the same
   function: one guard admits every write after it (so the second lock guard, `lock.rs` after the screen-wide one, is
   redundant and its removal passes). It also can't see a write that doesn't use one of those four spellings.
-  Coverage of the rect is held by the guards using the whole screen or the write's own rect, which review checks.
+  Whether each guard's rect covers the writes after it is left to review.
 
 **A cut** is:
 1. `jump` to the logical target;
