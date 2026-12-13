@@ -184,7 +184,7 @@ mod tests {
         apply_grant_decision, handle_denied, infer_scope, parent_dir, serialize_grants,
     };
     #[cfg(feature = "arthur-grant-revoke")]
-    use super::grant_store::{RevokeError, revoke_grant};
+    use super::grant_store::{RevokeError, holds_grant, revoke_grant, revoke_grant_exact};
     use super::*;
 
     /// The hand-authored canonical store. This text is the byte/text oracle: it
@@ -437,6 +437,71 @@ mod tests {
     // form), asserted byte-for-byte, NOT produced by re-reading the writer.
     #[cfg(feature = "arthur-grant-revoke")]
     const REVOKE_EXPECTED_AFTER_FILEREAD: &[u8] = b"{\n  \"version\": 1,\n  \"grants\": [\n    { \"scope\": \"FileWrite\", \"resource\": \"/home/user/notes\", \"rights\": [\"write\"], \"granted_by\": \"user\" }\n  ]\n}";
+
+    // Atlas 951 F1: one path, one scope, two rights: two grants.
+    #[cfg(feature = "arthur-grant-revoke")]
+    const SAME_PATH_TWO_RIGHTS: &[u8] = br#"{
+  "version": 1,
+  "grants": [
+    { "scope": "FileRead", "resource": "/neofs/todo.txt", "rights": ["lookup"], "granted_by": "fixture" },
+    { "scope": "FileRead", "resource": "/neofs/todo.txt", "rights": ["read"], "granted_by": "picker" }
+  ]
+}"#;
+
+    /// Atlas 951 F1: the WM's upsert asks `holds_grant`; a grant with other
+    /// rights on the same path and scope must not count as already recorded.
+    #[test]
+    fn an_upsert_never_merges_different_rights() {
+        let lookup = [GrantEntry {
+            scope: ScopeKind::FileRead,
+            resource: "/neofs/todo.txt",
+            rights: FileRights::LOOKUP,
+            granted_by: "fixture",
+        }];
+        assert!(holds_grant(
+            &lookup,
+            ScopeKind::FileRead,
+            "/neofs/todo.txt",
+            FileRights::LOOKUP
+        ));
+        assert!(
+            !holds_grant(
+                &lookup,
+                ScopeKind::FileRead,
+                "/neofs/todo.txt",
+                FileRights::READ
+            ),
+            "a LOOKUP entry is not a READ grant"
+        );
+        assert!(!holds_grant(
+            &lookup,
+            ScopeKind::FileRead,
+            "/neofs/other.txt",
+            FileRights::LOOKUP
+        ));
+    }
+
+    /// Atlas 951 F1: revoking the READ grant leaves the LOOKUP grant on the
+    /// same path and scope.
+    #[cfg(feature = "arthur-grant-revoke")]
+    #[test]
+    fn a_revoke_takes_only_the_exact_grant() {
+        let mut out = [0u8; 512];
+        let outcome = revoke_grant_exact(
+            SAME_PATH_TWO_RIGHTS,
+            ScopeKind::FileRead,
+            "/neofs/todo.txt",
+            FileRights::READ,
+            &mut out,
+        )
+        .expect("valid store rewrites");
+        assert!(outcome.removed);
+        assert_eq!(outcome.remaining, 1, "the LOOKUP grant stays");
+        let mut entries = [GrantEntry::EMPTY; MAX_GRANTS];
+        let n = parse_grants(&out[..outcome.bytes_written], &mut entries).expect("roundtrips");
+        assert_eq!(n, 1);
+        assert_eq!(entries[0].rights, FileRights::LOOKUP);
+    }
 
     #[cfg(feature = "arthur-grant-revoke")]
     #[test]

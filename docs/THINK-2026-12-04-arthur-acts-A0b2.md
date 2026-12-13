@@ -300,7 +300,20 @@ exactly one `GrantRevoked`.
 leaves `G`'s entry in the record. If the owner then picks `G` "whenever", for instance by moving the picker from a
 suggested file onto `G`'s, the WM used to append a second, identical entry. The view listed every record entry, so `G`
 showed twice. Recording is now an **upsert**: a grant already in the record is recorded as it stands, with nothing
-appended. The view also lists each record grant once, by (path, rights), in case a record written before the upsert
+appended. **The grant is the exact (scope, path, rights)** (Atlas 951 F1): an entry on the same path and scope with
+other rights (a parser-valid LOOKUP entry beside a READ pick, say) is another grant. So it is never merged, and the
+pick appends its own entry. A revoke likewise removes only the exact grant (`grant_store::revoke_grant_exact`, and
+the WM's `find`), leaving the other grant's entry and row.
+
+**What "the owner records `G` again" proves (Atlas 951 item 4).** It ends `G`'s obligation only when two things hold:
+- `record` returned true, which with the exact upsert means **this exact grant is in the record**, newly written or
+  already there;
+- the log took its `AllowedAlways`.
+
+So the ending is justified unconditionally. It is narrower than r1's wording, which ended the obligation whenever
+`record` reported success. A failed record write falls back to Once, and a failed log append keeps the obligation;
+neither ends it. Host tests: `an_upsert_never_merges_different_rights` and `a_revoke_takes_only_the_exact_grant`
+(`tools/arthur-grant-logic-tests`). Both failed on the scope-and-path rule before this change. The view also lists each record grant once, by (path, rights), in case a record written before the upsert
 holds one twice. `revoke_grant` already removes every copy. The history needs no change: the pick's `AllowedAlways`
 is a second grant event for `G`, active like the first, and §1c's all-entries rule revokes both together.
 `login_grants_revoke_upsert` is that sequence. On the code before the upsert it fails by name, with

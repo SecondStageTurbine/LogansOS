@@ -757,13 +757,13 @@ fn record(action: u16, path: &str) -> bool {
     // A malformed record is replaced (it granted nothing anyway).
     let n = grant_store::parse_grants(&existing, &mut entries).unwrap_or(0);
     let (scope, rights) = scope_rights(action);
-    // Atlas 934 R1: recording is an upsert. A grant already in the record
+    // Atlas 934 R1: recording is an upsert. The grant already in the record
     // (an entry a failed revoke left, picked again through the picker) is
     // recorded: nothing is appended, so the record holds each grant once.
-    if entries[..n]
-        .iter()
-        .any(|e| e.scope == scope && e.resource == path)
-    {
+    // Atlas 951 F1: the same grant means the same scope, path **and** rights;
+    // an entry with other rights on the path is another grant, so `true`
+    // here always means this exact grant is in the record.
+    if grant_store::holds_grant(&entries[..n], scope, path, rights) {
         return true;
     }
     if n >= entries.len() {
@@ -1593,7 +1593,7 @@ pub(super) mod hand {
             return false;
         }
         matches!(
-            read_record_checked().map(|after| find(&after, scope_of(rights), path)),
+            read_record_checked().map(|after| find(&after, scope_of(rights), path, rights)),
             Ok(Record::Absent | Record::NoMatch)
         )
     }
@@ -1608,19 +1608,23 @@ pub(super) mod hand {
         }
     }
 
-    /// What the record holds for `id`, matched the way `revoke_grant`
-    /// matches: by scope and path.
-    fn find(bytes: &Option<Vec<u8>>, scope: ScopeKind, path: &str) -> Record {
+    /// What the record holds for `id`, matched the way `revoke_grant_exact`
+    /// matches: by scope, path and rights.
+    fn find(bytes: &Option<Vec<u8>>, scope: ScopeKind, path: &str, rights: u16) -> Record {
         let Some(bytes) = bytes else {
             return Record::Absent;
         };
         let mut entries = [GrantEntry::EMPTY; grant_store::MAX_GRANTS];
         match grant_store::parse_grants(bytes, &mut entries) {
             Err(_) => Record::Absent,
+            // Atlas 951 F1: the exact grant, rights included.
             Ok(n)
-                if entries[..n]
-                    .iter()
-                    .any(|e| e.scope == scope && e.resource == path) =>
+                if grant_store::holds_grant(
+                    &entries[..n],
+                    scope,
+                    path,
+                    FileRights(u32::from(rights)),
+                ) =>
             {
                 Record::Match
             }
@@ -1654,7 +1658,13 @@ pub(super) mod hand {
     /// (its rename drained by its fsync); if not (a retry after a failure
     /// that already touched the cache), the volume is drained. Either way the
     /// record is then read back, as a second check, never a substitute.
-    fn durable_absent(bytes: Option<&[u8]>, present: bool, scope: ScopeKind, path: &str) -> bool {
+    fn durable_absent(
+        bytes: Option<&[u8]>,
+        present: bool,
+        scope: ScopeKind,
+        path: &str,
+        rights: u16,
+    ) -> bool {
         // Control: the record is left as it was, and reported removed (the
         // next request is then lent from it). Its first try fails, as the
         // scenario's injected fsync failure makes the real one fail, so the
@@ -1669,7 +1679,15 @@ pub(super) mod hand {
                 return false;
             };
             let mut out = alloc::vec![0u8; RECORD_MAX];
-            let Ok(o) = grant_store::revoke_grant(bytes, scope, path, &mut out) else {
+            // Atlas 951 F1: only this exact grant; another grant on the path
+            // with other rights stays.
+            let Ok(o) = grant_store::revoke_grant_exact(
+                bytes,
+                scope,
+                path,
+                FileRights(u32::from(rights)),
+                &mut out,
+            ) else {
                 return false;
             };
             login::replace_whole(RECORD_DIR, RECORD_NAME, &out[..o.bytes_written])
@@ -1677,7 +1695,7 @@ pub(super) mod hand {
             super::drain_record()
         };
         done && matches!(
-            read_record_checked().map(|after| find(&after, scope, path)),
+            read_record_checked().map(|after| find(&after, scope, path, rights)),
             Ok(Record::Absent | Record::NoMatch)
         )
     }
@@ -1787,7 +1805,7 @@ pub(super) mod hand {
             match read_record_checked() {
                 Err(()) => (None, Record::Unreadable),
                 Ok(bytes) => {
-                    let record = find(&bytes, scope, &id.path);
+                    let record = find(&bytes, scope, &id.path, id.rights);
                     (bytes, record)
                 }
             }
@@ -1810,7 +1828,7 @@ pub(super) mod hand {
         // durable too.
         if id.standing && actual != Record::Unreadable {
             let present = actual == Record::Match;
-            if !durable_absent(bytes.as_deref(), present, scope, &id.path) {
+            if !durable_absent(bytes.as_deref(), present, scope, &id.path, id.rights) {
                 // The cache may already lack the entry: the revoke stays
                 // owed, to the cap lent from the grant if one is, else to
                 // the record (its row must survive either way).

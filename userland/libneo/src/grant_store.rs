@@ -1505,6 +1505,36 @@ pub struct RevokeOutcome {
     pub remaining: usize,
 }
 
+/// Whether `entries` hold the grant `(scope, resource, rights)` exactly
+/// (Atlas 951 F1): the identity the WM's grants view and owed revokes use.
+/// Two entries on one path and scope with different rights are two grants.
+pub fn holds_grant(
+    entries: &[GrantEntry<'_>],
+    scope: ScopeKind,
+    resource: &str,
+    rights: FileRights,
+) -> bool {
+    entries
+        .iter()
+        .any(|e| e.scope == scope && e.resource == resource && e.rights == rights)
+}
+
+/// [`revoke_grant`] for one exact grant `(scope, resource, rights)`: an entry
+/// on the same path and scope with other rights is another grant, and stays
+/// (Atlas 951 F1).
+#[cfg(feature = "arthur-grant-revoke")]
+pub fn revoke_grant_exact(
+    store_bytes: &[u8],
+    scope: ScopeKind,
+    resource: &str,
+    rights: FileRights,
+    out: &mut [u8],
+) -> Result<RevokeOutcome, RevokeError> {
+    revoke_matching(store_bytes, out, |e| {
+        e.scope == scope && e.resource == resource && e.rights == rights
+    })
+}
+
 /// Rewrite a `grants.json` v1 store with every entry matching `(scope,
 /// resource)` removed, serializing the survivors into `out`. The **store/audit**
 /// half of D6 revocation — NOT the enforcement (see the module section header).
@@ -1515,11 +1545,24 @@ pub struct RevokeOutcome {
 /// through the E2 writer. The returned `bytes_written` slice of `out` is a valid
 /// `grants.json` v1 document that `parse_grants` round-trips.
 #[cfg(feature = "arthur-grant-revoke")]
-pub fn revoke_grant<'a>(
-    store_bytes: &'a [u8],
+pub fn revoke_grant(
+    store_bytes: &[u8],
     scope: ScopeKind,
     resource: &str,
     out: &mut [u8],
+) -> Result<RevokeOutcome, RevokeError> {
+    revoke_matching(store_bytes, out, |e| {
+        e.scope == scope && e.resource == resource
+    })
+}
+
+/// The rewrite behind [`revoke_grant`] and [`revoke_grant_exact`]: every
+/// entry `matches` names is dropped, the rest serialized into `out`.
+#[cfg(feature = "arthur-grant-revoke")]
+fn revoke_matching<'a>(
+    store_bytes: &'a [u8],
+    out: &mut [u8],
+    matches: impl Fn(&GrantEntry<'a>) -> bool,
 ) -> Result<RevokeOutcome, RevokeError> {
     let mut entries: [GrantEntry<'a>; MAX_GRANTS] = [GrantEntry::EMPTY; MAX_GRANTS];
     let parsed = parse_grants(store_bytes, &mut entries).map_err(|_| RevokeError::Malformed)?;
@@ -1528,7 +1571,7 @@ pub fn revoke_grant<'a>(
     let mut n = 0usize;
     let mut removed = false;
     for entry in &entries[..parsed] {
-        if entry.scope == scope && entry.resource == resource {
+        if matches(entry) {
             // Minimal: drop ONLY the named scope's entry/entries.
             removed = true;
             continue;
