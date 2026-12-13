@@ -30,6 +30,11 @@
     feature = "framebuffer-console"
 ))]
 compile_error!("integrated Arthur must render through its G1 surface, not framebuffer-console");
+// OT-128 C0 (relay 699 item 4): the measurement probe never ships. Here, in
+// an always-compiled module, on the resolved features (`desktop` implies
+// `product`).
+#[cfg(all(feature = "arthur-perf-probe", feature = "product"))]
+compile_error!("arthur-perf-probe is a measurement build and can't be part of a product image");
 
 extern crate alloc;
 
@@ -1030,6 +1035,12 @@ extern "C" fn _kernel_start() -> ! {
     // the showcase reports per-forward-ms from it, replacing Milestone-A's ms=0.
     #[cfg(feature = "forward-perf")]
     crate::ai::forward_perf::calibrate_tsc_hz();
+
+    // OT-128 C0: the Zenbook measurement probe (bandwidth, AVX-VNNI rate, core
+    // types), once, after the TSC is calibrated and the APs poll for work.
+    // Default-off; refused with `product`.
+    #[cfg(feature = "arthur-perf-probe")]
+    crate::ai::perf_probe::run_at_boot();
 
     // Zenbook ask-freeze: build the boot model now, before userland, with
     // interrupts on and on the guarded inference stack (`boot_modules::preload`).
