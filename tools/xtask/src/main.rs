@@ -24240,12 +24240,13 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         // stalled by a shared runner moves the max, not the mean, so the mean
         // is the verdict: 90 ms is 1.35x the worst measured mean and below
         // the unfixed 122 ms. The worst frame keeps a bound against a
-        // genuine stall (a full-screen blur in one frame), about 2x the
-        // worst measured. The move's catches a return of the old blur and
+        // genuine stall (a full-screen blur in one frame): 200 ms, about
+        // 1.5x the worst measured (relay 1001: 250 ms left more room for a
+        // regression to hide between the two bounds). The move's catches a return of the old blur and
         // repaint on a fast runner without failing the slow one.
         if scenario.name == "desktop_drag_perf_boot" {
             const FRAME_US_MEAN_MAX: u64 = 90_000;
-            const FRAME_US_WORST_MAX: u64 = 250_000;
+            const FRAME_US_WORST_MAX: u64 = 200_000;
             const RELEASE_MOVE_US_MAX: u64 = 6_000_000;
             let (mean, worst, release) = (
                 field("frame_us_mean="),
