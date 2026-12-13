@@ -258,14 +258,38 @@ prune_outputs() {
 # A marker is written to a local queue at once and pushed once per cycle. A push
 # that fails is logged and tried again next cycle; it never delays or fails a
 # relay. At start the runner tries one dry-run push: if that fails it logs once and
-# pushes nothing in this run (markers stay queued). RUNNER_STATUS=0 writes no
-# markers at all.
+# pushes nothing in this run (markers stay queued). All of it runs in the
+# background, bounded by STATUS_TIMEOUT, so it never delays a relay. RUNNER_STATUS=0
+# writes no markers at all.
 RUNNER_STATUS="${RUNNER_STATUS:-1}"
-STATUS_BRANCH="${STATUS_BRANCH:-runner/status}"
+# The one branch this runner ever writes. It is not taken from the environment:
+# STATUS_BRANCH=main would have pushed status commits to main.
+STATUS_BRANCH="runner/status"; readonly STATUS_BRANCH
 STATUS_DIR="$STATE/status"; STATUS_QUEUE="$STATE/status-queue"
+# No git call to origin for status work may run longer than this many seconds.
+STATUS_TIMEOUT="${STATUS_TIMEOUT:-30}"
+# The name this runner's liveness file gets: one of four fixed words, never ONLY's text.
+case "$ONLY" in codex|deepseek|qwen) STATUS_ENGINE="$ONLY" ;; "") STATUS_ENGINE=all ;; *) STATUS_ENGINE="" ;; esac
 MAX_INTERRUPTS="${MAX_INTERRUPTS:-10}"
 STATUS_LINE='^[0-9]+	(gave-up|done|running)	[0-9]+	(-|exit-nonzero|empty-reply|no-commit-in-reply|return-not-on-origin|interrupted|no-folder|unverified-done|unknown)	20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]Z$'
-status_git() { git -c user.name=relay-runner -c user.email=runner@invalid -c commit.gpgsign=false -C "$STATUS_DIR" "$@"; }
+# Every git call in the status checkout: a fixed identity, set in the environment as
+# well as the configuration (GIT_AUTHOR_NAME and the like in the runner's own
+# environment would otherwise win), and no signing.
+status_git() {
+  env GIT_AUTHOR_NAME=relay-runner GIT_AUTHOR_EMAIL=runner@invalid \
+      GIT_COMMITTER_NAME=relay-runner GIT_COMMITTER_EMAIL=runner@invalid \
+    git -c user.name=relay-runner -c user.email=runner@invalid -c commit.gpgsign=false -C "$STATUS_DIR" "$@"
+}
+# The same, for a call that talks to origin: it is stopped after STATUS_TIMEOUT seconds.
+status_net() {
+  if command -v timeout >/dev/null 2>&1; then
+    env GIT_AUTHOR_NAME=relay-runner GIT_AUTHOR_EMAIL=runner@invalid \
+        GIT_COMMITTER_NAME=relay-runner GIT_COMMITTER_EMAIL=runner@invalid \
+      timeout "$STATUS_TIMEOUT" git -c user.name=relay-runner -c user.email=runner@invalid -c commit.gpgsign=false -C "$STATUS_DIR" "$@"
+  else
+    status_git "$@"
+  fi
+}
 
 # status_mark ID STATE TRIES CLASS: queue a marker. Refuses a line that is not of the
 # fixed shape, so a caller's mistake can not put other text on the branch.
@@ -280,56 +304,83 @@ status_mark() {
   printf '%s\n' "$line" > "$STATUS_QUEUE/.$1.tmp" && mv "$STATUS_QUEUE/.$1.tmp" "$STATUS_QUEUE/$1"
 }
 
-# status_probe: can this runner push? One dry-run push at start. Sets STATUS_PUSH.
-status_probe() {
-  STATUS_PUSH=0
-  [ "$RUNNER_STATUS" = 1 ] || return 0
-  if git -C "$REPO" push --dry-run -q origin "refs/remotes/origin/main:refs/heads/runner/push-probe" >/dev/null 2>&1; then
-    STATUS_PUSH=1
-  else
-    log "status: a dry-run push failed, so no marker will be pushed in this run; markers are kept in the local queue and relays run as before"
-  fi
-}
-
 # status_checkout: bring STATUS_DIR to origin's status branch, or to an empty orphan
 # branch if origin has none yet. Returns 1 if origin can not be read.
 status_checkout() {
   local url
+  # Always the runner's clone's own push address, as it is now.
+  url=$(git -C "$REPO" remote get-url --push origin 2>/dev/null) || return 1
   if [ ! -d "$STATUS_DIR/.git" ]; then
-    url=$(git -C "$REPO" remote get-url origin 2>/dev/null) || return 1
     git init -q "$STATUS_DIR" 2>/dev/null || return 1
     status_git remote add origin "$url" 2>/dev/null || return 1
+  else
+    status_git remote set-url origin "$url" 2>/dev/null || return 1
   fi
-  if status_git fetch -q origin "+refs/heads/$STATUS_BRANCH:refs/remotes/origin/status" 2>/dev/null; then
+  if status_net fetch -q origin "+refs/heads/$STATUS_BRANCH:refs/remotes/origin/status" 2>/dev/null; then
     status_git checkout -q -B status refs/remotes/origin/status 2>/dev/null || return 1
-  elif status_git ls-remote -q origin >/dev/null 2>&1; then
+  elif status_net ls-remote -q origin >/dev/null 2>&1; then
     # origin answers and has no status branch: start one with no history.
-    status_git checkout -q --orphan status 2>/dev/null || status_git checkout -q status 2>/dev/null || return 1
-    status_git read-tree --empty 2>/dev/null
+    if status_git rev-parse -q --verify refs/heads/status >/dev/null 2>&1; then
+      status_git checkout -q status 2>/dev/null || return 1    # this runner's own, not pushed yet
+    else
+      status_git checkout -q --orphan status 2>/dev/null || return 1
+      status_git read-tree --empty 2>/dev/null
+    fi
     return 0
   else
     return 1
   fi
 }
 
+# status_alive: write this runner's liveness file into the checkout and commit it.
+status_alive() {
+  [ -n "$STATUS_ENGINE" ] || return 0
+  mkdir -p "$STATUS_DIR/runners"
+  date -u +%Y-%m-%dT%H:%MZ > "$STATUS_DIR/runners/$STATUS_ENGINE"
+  status_git add "runners/$STATUS_ENGINE"
+  status_git diff --cached --quiet || status_git commit -q -m "runner $STATUS_ENGINE: alive"
+}
+
+# status_probe: can this runner push to the status branch? Once per start: a dry-run
+# push of the status checkout to that branch itself (not to some other name a branch
+# rule might treat differently). The answer is kept in a file, because the probe runs
+# in the background and the loop must not wait for it. If it fails: one log line, and
+# nothing is pushed until the runner is started again; markers stay queued.
+status_probe() {
+  STATUS_PUSH=0
+  [ "$RUNNER_STATUS" = 1 ] || return 0
+  if status_checkout && status_alive &&
+     status_net push --dry-run -q origin "status:refs/heads/$STATUS_BRANCH" >/dev/null 2>&1; then
+    STATUS_PUSH=1
+  else
+    log "status: a dry-run push to $STATUS_BRANCH failed, so no marker will be pushed in this run; markers are kept in the local queue and relays run as before"
+  fi
+  echo "$STATUS_PUSH" > "$STATE/status-can-push"
+}
+
 # status_push: push every queued marker, and this runner's liveness at most once an
-# hour. Called once per cycle, from the loop only. Never forced; if another runner
-# pushed first, it fetches and replays, a bounded number of times.
+# hour. Never forced; if another runner pushed first, it fetches and replays, a
+# bounded number of times. Every call to origin is bounded by STATUS_TIMEOUT. The only
+# ref it ever pushes to is refs/heads/runner/status.
 status_push() {
-  local try f id line engine_name now last pushed
-  [ "$RUNNER_STATUS" = 1 ] && [ "${STATUS_PUSH:-0}" = 1 ] || return 0
+  local try f id line now last pushed queued live="$STATE/status-liveness-${STATUS_ENGINE:-none}"
+  [ "$RUNNER_STATUS" = 1 ] || return 0
+  [ "$(cat "$STATE/status-can-push" 2>/dev/null)" = 1 ] || return 0
   mkdir -p "$STATUS_QUEUE"
-  engine_name="${ONLY:-all}"
-  now=$(date +%s); last=$(cat "$STATE/status-liveness" 2>/dev/null || echo 0)
+  now=$(date +%s); last=$(cat "$live" 2>/dev/null || echo 0)
+  [ -n "$STATUS_ENGINE" ] || last=$now
   if [ -z "$(ls "$STATUS_QUEUE" 2>/dev/null)" ] && [ $((now - last)) -lt 3600 ]; then return 0; fi
   for try in 1 2 3; do
-    status_checkout || { log "status: origin could not be read; markers stay queued"; return 0; }
-    mkdir -p "$STATUS_DIR/relays" "$STATUS_DIR/runners"
+    status_checkout || { log "status: origin could not be read in time; markers stay queued"; return 0; }
+    mkdir -p "$STATUS_DIR/relays"
     pushed=""
     for f in "$STATUS_QUEUE"/*; do
       [ -f "$f" ] || continue
       id=${f##*/}; line=$(cat "$f")
-      printf '%s\n' "$line" | grep -Eqx "$STATUS_LINE" || { rm -f "$f"; continue; }
+      case "$id" in ""|*[!0-9]*) continue ;; esac
+      if ! printf '%s\n' "$line" | grep -Eqx "$STATUS_LINE"; then
+        mv "$f" "$STATUS_QUEUE/.refused-$id" 2>/dev/null; continue
+      fi
       printf '%s\n' "$line" > "$STATUS_DIR/relays/$id"
       status_git add "relays/$id"
       if ! status_git diff --cached --quiet; then
@@ -337,47 +388,107 @@ status_push() {
       fi
       pushed="$pushed $id"
     done
-    if [ $((now - last)) -ge 3600 ]; then
-      date -u +%Y-%m-%dT%H:%MZ > "$STATUS_DIR/runners/$engine_name"
-      status_git add "runners/$engine_name"
-      status_git diff --cached --quiet || status_git commit -q -m "runner $engine_name: alive" || return 0
-    fi
-    if status_git push -q origin "status:refs/heads/$STATUS_BRANCH" >/dev/null 2>&1; then
-      # Drop a queued marker only if it is still the one that was pushed.
+    if [ $((now - last)) -ge 3600 ]; then status_alive || return 0; fi
+    if status_net push -q origin "status:refs/heads/$STATUS_BRANCH" >/dev/null 2>&1; then
+      # A queued marker is finished with only if it is still the one that was pushed.
       for id in $pushed; do
-        if [ "$(cat "$STATUS_QUEUE/$id" 2>/dev/null)" = "$(cat "$STATUS_DIR/relays/$id")" ]; then rm -f "$STATUS_QUEUE/$id"; fi
+        queued="$STATUS_QUEUE/$id"
+        if [ "$(cat "$queued" 2>/dev/null)" = "$(cat "$STATUS_DIR/relays/$id")" ]; then
+          mv "$queued" "$STATUS_QUEUE/.pushed" 2>/dev/null
+        fi
       done
-      [ $((now - last)) -ge 3600 ] && echo "$now" > "$STATE/status-liveness"
+      [ $((now - last)) -ge 3600 ] && echo "$now" > "$live"
       return 0
     fi
   done
-  log "status: the push was refused three times; markers stay queued"
+  log "status: the push was refused or timed out three times; markers stay queued"
+  return 0
+}
+
+# status_cycle: the loop's one call. All status work runs in the background, one at a
+# time, so a slow or silent origin can never delay a relay being scheduled.
+status_cycle() {
+  [ "$RUNNER_STATUS" = 1 ] || return 0
+  find "$STATE" -maxdepth 1 -name status.lock -type d -mmin +15 -exec rmdir {} \; 2>/dev/null
+  mkdir "$STATE/status.lock" 2>/dev/null || return 0
+  (
+    [ -e "$STATE/status-can-push" ] || status_probe
+    status_push
+    rmdir "$STATE/status.lock" 2>/dev/null
+  ) </dev/null >/dev/null 2>&1 &
+}
+
+# ── Locks ─────────────────────────────────────────────────────────────────────
+# A coder's lock is a directory holding the process id of the run that took it.
+# lock_hold LOCK: record this run in the lock it has just taken.
+lock_hold() { echo "${BASHPID:-$$}" > "$1/pid"; }
+# lock_release LOCK: give the lock back, only if it is still this run's.
+lock_release() {
+  [ "$(cat "$1/pid" 2>/dev/null)" = "${BASHPID:-$$}" ] || return 0
+  : > "$1/pid"; mv "$1/pid" "$STATE/.released-pid" 2>/dev/null; rmdir "$1" 2>/dev/null
+}
+# expire_locks: a lock left by a reboot or a killed run would keep its coder "busy"
+# for ever, so a lock older than LOCK_STALE_MIN minutes is cleared: but only if the
+# run that holds it is gone. A run that is still alive after that long keeps its
+# lock; clearing it would start a second run in the same folder, and count the first
+# as interrupted.
+expire_locks() {
+  local lock pid
+  find "$STATE" -maxdepth 1 -name 'lock-*' -type d -mmin +"${LOCK_STALE_MIN:-240}" 2>/dev/null |
+  while IFS= read -r lock; do
+    pid=$(cat "$lock/pid" 2>/dev/null)
+    case "$pid" in ""|*[!0-9]*) pid="" ;; esac
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then continue; fi
+    [ ! -e "$lock/pid" ] || mv "$lock/pid" "$STATE/.released-pid" 2>/dev/null
+    rmdir "$lock" 2>/dev/null
+  done
   return 0
 }
 
 # ── A relay's own bookkeeping ─────────────────────────────────────────────────
 # return_target SECTION: the RETURN file and the branch the queue line names, as
 # `path TAB branch`, from the form  RETURN `Plans/RETURN-x.md` on `branch`. Nothing
-# if the line does not name both in that form.
+# if the line does not have that form. The branch is whatever stands between the
+# backticks; relay_outcome decides whether it is a branch name.
 return_target() {
-  printf '%s\n' "$1" | sed -n 's/.*RETURN `\(Plans\/[A-Za-z0-9._-]*\.md\)` on `\([A-Za-z0-9._\/-]*\)`.*/\1	\2/p' | head -n 1
+  printf '%s\n' "$1" | sed -n 's/.*RETURN `\(Plans\/[A-Za-z0-9._-]*\.md\)` on `\([^`	]*\)`.*/\1	\2/p' | head -n 1
 }
 
-# relay_outcome ID RC SECTION: how the run ended, as `done <class>` or `failed <class>`.
-# Done means the RETURN file the queue line names is on the branch it names, on
-# origin: not "the reply held something that looks like a commit". Only when the line
-# names no file and branch in the known form does the old rule apply (exit 0 and a hex
-# string in the reply), and then the class is unverified-done.
+# origin_git ARGS: a git call from the runner's clone to origin, bounded in time.
+origin_git() {
+  if command -v timeout >/dev/null 2>&1; then timeout "$STATUS_TIMEOUT" git -C "$REPO" "$@"
+  else git -C "$REPO" "$@"; fi
+}
+
+# relay_outcome ID RC SECTION: how the run ended: `done <class>`, `failed <class>` or
+# `pending -`.
+#   done     the RETURN file the queue line names is a file on the branch it names,
+#            on origin: not "the reply held something that looks like a commit".
+#   failed   it is not there (the branch does not exist on origin, or holds no file
+#            at that path), or the line's branch is not a branch name.
+#   pending  origin could not be asked. That is not "absent": the RETURN may have
+#            been pushed. The relay is not run again and no try is counted; the
+#            question is asked again next cycle (settle_pending).
+# Only a line that names no file and branch in the known form uses the old rule (exit
+# 0 and a hex string in the reply), and then the class is unverified-done.
 relay_outcome() {
-  local id="$1" rc="$2" target path branch last="$STATE/relay-$1.last" named=0
+  local id="$1" rc="$2" target path branch last="$STATE/relay-$1.last" named=0 seen
   if [ "$rc" -eq 0 ] && grep -qE '\b[0-9a-f]{7,40}\b' "$last" 2>/dev/null; then named=1; fi
   target=$(return_target "$3")
   if [ -n "$target" ]; then
     path=${target%%	*}; branch=${target#*	}
-    if git check-ref-format --branch "$branch" >/dev/null 2>&1 &&
-       git -C "$REPO" fetch -q origin "+refs/heads/$branch:refs/relay-check/$id" 2>/dev/null &&
-       git -C "$REPO" cat-file -e "refs/relay-check/$id:$path" 2>/dev/null; then
-      echo "done -"; return
+    if git check-ref-format --branch "$branch" >/dev/null 2>&1; then
+      seen=0
+      origin_git ls-remote --exit-code -q origin "refs/heads/$branch" >/dev/null 2>&1 || seen=$?
+      if [ "$seen" -eq 0 ]; then
+        origin_git fetch -q origin "+refs/heads/$branch:refs/relay-check/$id" 2>/dev/null || { echo "pending -"; return; }
+        # A file, not just any object: a directory of that name is not a RETURN.
+        if [ "$(git -C "$REPO" cat-file -t "refs/relay-check/$id:$path" 2>/dev/null)" = blob ]; then
+          echo "done -"; return
+        fi
+      elif [ "$seen" -ne 2 ]; then
+        echo "pending -"; return                   # 2 is "no such branch"; anything else is "could not ask"
+      fi
     fi
   elif [ "$named" = 1 ]; then
     echo "done unverified-done"; return
@@ -403,13 +514,18 @@ begin_relay() {
   status_mark "$1" running "$(cat "$STATE/tries-$1" 2>/dev/null || echo 0)" -
 }
 
-# end_relay ID OUTCOME CLASS: the run finished. A try is counted here, when a run
+# end_relay ID OUTCOME CLASS [RC]: the run finished. A try is counted here, when a run
 # finishes without a RETURN, not when it starts.
 end_relay() {
   local tries
   tries=$(cat "$STATE/tries-$1" 2>/dev/null || echo 0)
   rm -f "$STATE/started-$1"
-  if [ "$2" = done ]; then
+  if [ "$2" = pending ]; then
+    # Origin could not be asked whether the RETURN is there. Keep the exit status and
+    # ask again next cycle: no try is counted and the relay is not run again.
+    [ -e "$STATE/recheck-$1" ] || log "relay $1: origin could not be asked whether its RETURN is there; asking again next cycle, without running it again"
+    echo "${4:-0}" > "$STATE/recheck-$1"
+  elif [ "$2" = done ]; then
     echo "$1" >> "$STATE/done"
     status_mark "$1" done "$tries" "$3"
   else
@@ -438,6 +554,21 @@ given_up() {
   return 0
 }
 
+# settle_pending ID SECTION: true while a finished run's RETURN still could not be
+# looked for on origin, so the relay must not be started. Once origin answers, the
+# run is settled as done or failed exactly as it would have been.
+settle_pending() {
+  local rc outcome
+  [ -e "$STATE/recheck-$1" ] || return 1
+  rc=$(cat "$STATE/recheck-$1" 2>/dev/null); case "$rc" in ""|*[!0-9]*) rc=1 ;; esac
+  outcome=$(relay_outcome "$1" "$rc" "$2")
+  [ "${outcome% *}" = pending ] && return 0
+  mv "$STATE/recheck-$1" "$STATE/.settled" 2>/dev/null
+  log "relay $1: ${outcome% *} (${outcome#* }), settled once origin answered"
+  end_relay "$1" "${outcome% *}" "${outcome#* }" "$rc"
+  return 0
+}
+
 # no_folder ID DIR: true when the coder has no folder, so the relay can not run. It is
 # said once, on the status branch and in the log. The relay is looked at again every
 # cycle and runs as soon as the folder is there; this notice has its own flag, so a
@@ -456,16 +587,13 @@ no_folder() {
 if [ "${RELAY_RUNNER_LIB:-}" = 1 ]; then return 0 2>/dev/null || exit 0; fi
 
 [ -d "$REPO/.git" ] || git clone -q https://github.com/SecondStageTurbine/LogansOS.git "$REPO"
-git -C "$REPO" fetch -q origin main 2>>"$LOG"
-status_probe
+[ ! -e "$STATE/status-can-push" ] || mv "$STATE/status-can-push" "$STATE/.probe-again"   # probe again on every start
 
 while true; do
-  # A lock left by a reboot or a killed run would keep its coder "busy" for ever. No relay
-  # runs this long, so clear locks older than LOCK_STALE_MIN minutes.
-  find "$STATE" -maxdepth 1 -name 'lock-*' -type d -mmin +"${LOCK_STALE_MIN:-240}" -exec rmdir {} \; 2>/dev/null
+  expire_locks
   prune_outputs
   if low_on_space; then
-    status_push; sleep "$INTERVAL"; continue
+    status_cycle; sleep "$INTERVAL"; continue
   fi
   if git -C "$REPO" fetch -q origin main 2>>"$LOG"; then
     # Queue lines: RELAY <id> | <coder> | <model> | <effort> | <dispatch path> | <section>
@@ -475,6 +603,7 @@ while true; do
       effort=$(echo $effort); dispatch=$(echo $dispatch); section=$(echo $section)
       grep -qx "$id" "$STATE/done" && continue
       [ -n "$ONLY" ] && [ "$(engine "$model")" != "$ONLY" ] && continue
+      settle_pending "$id" "$section" && continue
       given_up "$id" && continue                       # the status branch and the log say why; the PM re-queues it
       dir="$WORKERS/$coder"
       no_folder "$id" "$dir" && continue
@@ -483,6 +612,7 @@ while true; do
       lock="$STATE/lock-$coder"
       mkdir "$lock" 2>/dev/null || { log "relay $id: $coder busy, next cycle"; continue; }
       (
+      lock_hold "$lock"
       prompt="You are $coder. Relay #$id. Run: git fetch origin && git show origin/main:$dispatch . Do $section of that dispatch exactly as written: check out the branch it names, write the RETURN file it names, commit and push it. Reply with the RETURN commit SHA."
       begin_relay "$id"
       log "relay $id: start ($coder, $model/$effort)"
@@ -512,16 +642,16 @@ while true; do
       esac
       log "relay $id: exit $rc"
       clean_after_relay "$coder" "$id"                   # still inside this coder's lock
-      rmdir "$lock" 2>/dev/null
+      lock_release "$lock"
       # Done only if the RETURN the queue line names is on origin (relay_outcome).
       outcome=$(relay_outcome "$id" "$rc" "$section")
       log "relay $id: ${outcome% *} (${outcome#* })"
-      end_relay "$id" "${outcome% *}" "${outcome#* }"
+      end_relay "$id" "${outcome% *}" "${outcome#* }" "$rc"
       ) < /dev/null &
     done
   else
     log "fetch failed"
   fi
-  status_push
+  status_cycle
   sleep "$INTERVAL"
 done

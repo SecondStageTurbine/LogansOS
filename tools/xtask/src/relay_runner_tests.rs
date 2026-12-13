@@ -413,12 +413,10 @@ fn the_free_space_floor() {
     // not spend a try; and it cleans before it releases the coder's lock.
     let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
     let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("`{needle}`"));
-    let floor = at("  if low_on_space; then\n    status_push; sleep \"$INTERVAL\"; continue");
+    let floor = at("  if low_on_space; then\n    status_cycle; sleep \"$INTERVAL\"; continue");
     assert!(floor < at("if git -C \"$REPO\" fetch -q origin main"));
     assert!(floor < at("      begin_relay \"$id\""));
-    assert!(
-        at("      clean_after_relay \"$coder\" \"$id\"") < at("      rmdir \"$lock\" 2>/dev/null")
-    );
+    assert!(at("      clean_after_relay \"$coder\" \"$id\"") < at("      lock_release \"$lock\""));
     for never in ["rm -rf", "rm -r ", "--force", "worktree remove -f"] {
         assert!(!script.contains(never), "the runner must not use `{never}`");
     }
@@ -766,12 +764,12 @@ fn a_give_up_is_pushed_to_the_status_branch() {
     );
     assert_eq!(log.matches("refused a marker").count(), 2, "{log}");
     // The queue is empty once pushed.
-    assert_eq!(
-        fs::read_dir(b.root.join("workers/.relay-runner/status-queue"))
-            .unwrap()
-            .count(),
-        0
-    );
+    let queued = fs::read_dir(b.root.join("workers/.relay-runner/status-queue"))
+        .unwrap()
+        .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .count();
+    assert_eq!(queued, 0);
 
     // The commits: fixed author, committer and message; no code from main.
     let commits = git(
@@ -890,7 +888,12 @@ fn a_runner_that_cannot_push_carries_on() {
          status_push; status_push",
     );
     assert_eq!(code, 0, "{log}");
-    assert_eq!(log.matches("a dry-run push failed").count(), 1, "{log}");
+    assert_eq!(
+        log.matches("a dry-run push to runner/status failed")
+            .count(),
+        1,
+        "{log}"
+    );
     assert!(b.status_branch().is_empty());
     let queued = b.state("status-queue/7").expect("the marker stays queued");
     assert!(
@@ -1055,9 +1058,8 @@ fn done_means_the_return_is_on_origin() {
     check(0, unnamed, "pushed abc1234", "done unverified-done");
     check(0, unnamed, "blocked", "failed no-commit-in-reply");
     check(1, unnamed, "pushed abc1234", "failed exit-nonzero");
-    // A branch name that is not one is never passed to git as a ref: one
-    // that starts with a dash is refused, and one with other characters is
-    // not read as a name at all.
+    // A branch name that is not one is never passed to git as a ref, and is
+    // never "done by the old rule" either: the line did name a RETURN.
     check(
         0,
         "RETURN `Plans/RETURN-1.md` on `-x`",
@@ -1068,7 +1070,7 @@ fn done_means_the_return_is_on_origin() {
         0,
         "RETURN `Plans/RETURN-1.md` on `--upload-pack=x`",
         "abc1234",
-        "done unverified-done",
+        "failed return-not-on-origin",
     );
 
     // end_relay records it: done goes to `done` and to the status queue.
@@ -1141,5 +1143,290 @@ fn a_missing_folder_is_reported_once_and_hides_nothing() {
     );
     let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
     assert!(script.contains("      no_folder \"$id\" \"$dir\" && continue"));
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+// ── Relay 854 (Atlas): the reviewer's concrete inputs ───────────────────────
+
+/// Item 1. The status branch is not taken from the environment
+/// (`STATUS_BRANCH=main` once pushed status commits to main); the liveness
+/// file's name is one of four fixed words, never `ONLY`'s text; the commit's
+/// identity is fixed even when the runner's environment sets one; and two
+/// engines sharing one state folder each write their own liveness.
+#[cfg(unix)]
+#[test]
+fn the_status_branch_and_identity_cannot_be_set_from_outside() {
+    let b = Scratch::new("status-env", &["chad"]).with_runner_repo();
+    let main_before = git(
+        &b.root.join("remote.git"),
+        &["rev-parse", "refs/heads/main"],
+    );
+    let hostile = [
+        ("STATUS_BRANCH", "main"),
+        ("ONLY", "reviewer"),
+        ("GIT_AUTHOR_NAME", "reviewer"),
+        ("GIT_AUTHOR_EMAIL", "reviewer@example.invalid"),
+        ("GIT_COMMITTER_NAME", "reviewer"),
+        ("GIT_COMMITTER_EMAIL", "reviewer@example.invalid"),
+    ];
+    let (code, log) = b.sh(
+        &hostile,
+        "[ \"$STATUS_BRANCH\" = runner/status ] || exit 3\n\
+         STATUS_BRANCH=main 2>/dev/null; [ \"$STATUS_BRANCH\" = runner/status ] || exit 4\n\
+         status_probe; status_mark 1 gave-up 3 unknown; status_push; exit 0",
+    );
+    assert_eq!(code, 0, "{log}");
+    // main is untouched, whatever happened to the status branch.
+    assert_eq!(
+        git(
+            &b.root.join("remote.git"),
+            &["rev-parse", "refs/heads/main"]
+        ),
+        main_before
+    );
+    let refs = git(
+        &b.root.join("remote.git"),
+        &["for-each-ref", "--format=%(refname)"],
+    );
+    assert!(
+        refs.lines()
+            .all(|r| r == "refs/heads/main" || r == "refs/heads/runner/status"),
+        "{refs}"
+    );
+    assert!(
+        b.status_branch()
+            .iter()
+            .all(|(name, _)| !name.contains("reviewer")),
+        "{:?}",
+        b.status_branch()
+    );
+
+    // With a real engine name and the same hostile identity: fixed identity.
+    let mut env = hostile.to_vec();
+    env[1] = ("ONLY", "codex");
+    let (code, log) = b.sh(
+        &env,
+        "status_probe; status_mark 2 gave-up 3 unknown; status_push",
+    );
+    assert_eq!(code, 0, "{log}");
+    // A second engine sharing the same state folder writes its own liveness
+    // in the same hour.
+    env[1] = ("ONLY", "deepseek");
+    let (code, log) = b.sh(&env, "status_probe; status_push");
+    assert_eq!(code, 0, "{log}");
+    let names: Vec<String> = b.status_branch().into_iter().map(|(n, _)| n).collect();
+    // (relays/1 was queued by the runner with the odd ONLY, which could not
+    // push; the next runner sharing the state folder pushed it.)
+    assert_eq!(
+        names,
+        ["relays/1", "relays/2", "runners/codex", "runners/deepseek"],
+        "{log}"
+    );
+    let commits = git(
+        &b.root.join("read-status"),
+        &["log", "--format=%an <%ae>|%cn <%ce>|%s"],
+    );
+    assert!(!commits.contains("reviewer"), "{commits}");
+    assert!(
+        commits
+            .lines()
+            .all(|l| l.starts_with("relay-runner <runner@invalid>|relay-runner <runner@invalid>|")),
+        "{commits}"
+    );
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+/// Item 2. Status work cannot delay a relay: every call to origin is
+/// stopped after STATUS_TIMEOUT seconds, and the loop's one call
+/// (`status_cycle`) returns at once and does the work in the background.
+/// The dry-run probe pushes to the status branch itself.
+#[cfg(unix)]
+#[test]
+fn a_silent_origin_does_not_delay_the_loop() {
+    let b = Scratch::new("status-slow", &["chad"]).with_runner_repo();
+    // A git that hangs on anything that talks to origin.
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    let slow = b.root.join("bin/git");
+    fs::write(
+        &slow,
+        format!(
+            "#!/usr/bin/env bash\nfor a in \"$@\"; do case \"$a\" in fetch|push|ls-remote) sleep 30 ;; esac; done\nexec '{real}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    Command::new("chmod").arg("+x").arg(&slow).status().unwrap();
+    let (code, log) = b.sh(
+        &[("STATUS_TIMEOUT", "1")],
+        "status_mark 3 gave-up 3 unknown\n\
+         SECONDS=0; status_cycle; [ \"$SECONDS\" -le 1 ] || exit 3\n\
+         SECONDS=0; status_probe; [ \"$SECONDS\" -le 8 ] || exit 4\n\
+         [ \"$STATUS_PUSH\" = 0 ] || exit 5",
+    );
+    fs::remove_file(&slow).unwrap();
+    assert_eq!(code, 0, "{log}");
+    assert!(
+        b.state("status-queue/3").is_some(),
+        "the marker stays queued"
+    );
+    assert!(b.status_branch().is_empty());
+    let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
+    assert!(
+        script.contains("status_net push --dry-run -q origin \"status:refs/heads/$STATUS_BRANCH\"")
+    );
+    assert!(!script.contains("push-probe"));
+    // The loop calls status_cycle, never the synchronous functions.
+    let the_loop = &script[script.find("\nwhile true; do").unwrap()..];
+    assert!(
+        the_loop.contains("status_cycle")
+            && !the_loop.contains("status_push")
+            && !the_loop.contains("status_probe")
+    );
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+/// Item 3. A lock older than the stale limit is cleared only if the run
+/// that holds it is gone. A CLI still alive after 240 minutes keeps its
+/// lock, so no second run starts in its folder and it is not counted as
+/// interrupted; and a run gives back only its own lock.
+#[cfg(unix)]
+#[test]
+fn a_run_that_is_still_alive_keeps_its_lock() {
+    let b = Scratch::new("locks", &["chad"]).with_runner_repo();
+    let (code, log) = b.sh(
+        &[],
+        "sleep 60 & alive=$!\n\
+         mkdir \"$STATE/lock-alive\" \"$STATE/lock-dead\" \"$STATE/lock-nopid\" \"$STATE/lock-young\"\n\
+         echo $alive > \"$STATE/lock-alive/pid\"\n\
+         ( exit 0 ) & dead=$!; wait $dead; echo $dead > \"$STATE/lock-dead/pid\"\n\
+         echo $dead > \"$STATE/lock-young/pid\"\n\
+         touch -d '300 minutes ago' \"$STATE/lock-alive\" \"$STATE/lock-dead\" \"$STATE/lock-nopid\"\n\
+         expire_locks\n\
+         [ -d \"$STATE/lock-alive\" ] || { kill $alive; exit 3; }\n\
+         [ ! -e \"$STATE/lock-dead\" ] || { kill $alive; exit 4; }\n\
+         [ ! -e \"$STATE/lock-nopid\" ] || { kill $alive; exit 5; }\n\
+         [ -d \"$STATE/lock-young\" ] || { kill $alive; exit 6; }\n\
+         lock_release \"$STATE/lock-alive\"; [ -d \"$STATE/lock-alive\" ] || { kill $alive; exit 7; }\n\
+         kill $alive\n\
+         mkdir \"$STATE/lock-mine\"; lock_hold \"$STATE/lock-mine\"; lock_release \"$STATE/lock-mine\"\n\
+         [ ! -e \"$STATE/lock-mine\" ] || exit 8",
+    );
+    assert_eq!(code, 0, "{log}");
+    let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
+    let the_loop = &script[script.find("\nwhile true; do").unwrap()..];
+    assert!(the_loop.contains("  expire_locks\n"));
+    assert!(the_loop.contains("      lock_hold \"$lock\"\n"));
+    assert!(
+        !the_loop.contains("-exec rmdir"),
+        "the loop still clears locks by age alone"
+    );
+    let _ = fs::remove_dir_all(&b.root);
+}
+
+/// Item 4. The RETURN must be a file at the named path: a directory of that
+/// name is not one. A branch name with `+` in it is a branch name and is
+/// checked. And when origin can't be asked, the run is neither done nor
+/// failed: no try is counted, the relay is not started again, and it is
+/// settled, without running it, once origin answers.
+#[cfg(unix)]
+#[test]
+fn the_return_must_be_a_file_and_an_unreachable_origin_is_not_absence() {
+    let b = Scratch::new("done-854", &["chad"]).with_runner_repo();
+    let chad = b.coder("chad");
+    // A tree at Plans/RETURN-1.md, with a child beneath it, and no file there.
+    git(&chad, &["checkout", "-q", "-b", "codex/tree-chad"]);
+    fs::create_dir_all(chad.join("Plans/RETURN-1.md")).unwrap();
+    fs::write(chad.join("Plans/RETURN-1.md/child"), "x").unwrap();
+    git(&chad, &["add", "-A"]);
+    git(&chad, &["commit", "-q", "-m", "a directory"]);
+    git(&chad, &["push", "-q", "origin", "codex/tree-chad"]);
+    // A real RETURN on a branch whose name has a plus in it.
+    git(
+        &chad,
+        &["checkout", "-q", "-b", "feature/with+plus", "origin/main"],
+    );
+    fs::create_dir_all(chad.join("Plans")).unwrap();
+    fs::write(chad.join("Plans/RETURN-1.md"), "pass").unwrap();
+    git(&chad, &["add", "-A"]);
+    git(&chad, &["commit", "-q", "-m", "RETURN"]);
+    git(&chad, &["push", "-q", "origin", "feature/with+plus"]);
+
+    let check = |env: &[(&str, &str)], section: &str, want: &str| {
+        let mut all = env.to_vec();
+        all.push(("WANT", want));
+        let (code, log) = b.sh(
+            &all,
+            &format!(
+                "printf abc1234 > \"$STATE/relay-9.last\"\n[ \"$(relay_outcome 9 0 '{section}')\" = \"$WANT\" ]"
+            ),
+        );
+        assert_eq!(code, 0, "`{section}` should be `{want}`: {log}");
+    };
+    check(
+        &[],
+        "RETURN `Plans/RETURN-1.md` on `codex/tree-chad`",
+        "failed return-not-on-origin",
+    );
+    check(
+        &[],
+        "RETURN `Plans/RETURN-1.md` on `feature/with+plus`",
+        "done -",
+    );
+    check(
+        &[],
+        "RETURN `Plans/RETURN-2.md` on `feature/with+plus`",
+        "failed return-not-on-origin",
+    );
+
+    // Origin is briefly unreachable just after the CLI pushed its RETURN.
+    let repo = b.root.join("workers/relay-runner-repo");
+    let url = git(&repo, &["remote", "get-url", "origin"]);
+    let section = "RETURN `Plans/RETURN-1.md` on `feature/with+plus`";
+    git(
+        &repo,
+        &["remote", "set-url", "origin", "/nonexistent/remote.git"],
+    );
+    check(&[], section, "pending -");
+    let body = format!(
+        "printf abc1234 > \"$STATE/relay-9.last\"\n\
+         begin_relay 9; out=$(relay_outcome 9 0 '{section}'); end_relay 9 \"${{out% *}}\" \"${{out#* }}\" 0\n\
+         settle_pending 9 '{section}' || exit 3\n\
+         settle_pending 9 '{section}' || exit 3\n\
+         given_up 9 && exit 4; exit 0"
+    );
+    let (code, log) = b.sh(&[], &body);
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(
+        b.state("tries-9"),
+        None,
+        "an unreachable origin cost a try: {log}"
+    );
+    assert!(b.state("recheck-9").is_some());
+    assert!(b.state("started-9").is_none());
+    assert_eq!(log.matches("origin could not be asked").count(), 1, "{log}");
+    // Origin answers again: settled as done, without the relay being run.
+    git(&repo, &["remote", "set-url", "origin", &url]);
+    let (code, log) = b.sh(
+        &[],
+        &format!("settle_pending 9 '{section}' || exit 3; settle_pending 9 '{section}' && exit 4; grep -qx 9 \"$STATE/done\""),
+    );
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(b.state("tries-9"), None);
+    assert_eq!(b.state("interrupts-9"), None, "{log}");
+    assert!(
+        log.contains("relay 9: done (-), settled once origin answered"),
+        "{log}"
+    );
+    // The loop asks before it would start the relay again.
+    let script = fs::read_to_string(workspace_root().join("scripts/relay-runner.sh")).unwrap();
+    let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("`{needle}`"));
+    assert!(
+        at("      settle_pending \"$id\" \"$section\" && continue")
+            < at("      given_up \"$id\" && continue")
+    );
+    assert!(script.contains("cat-file -t \"refs/relay-check/$id:$path\" 2>/dev/null)\" = blob"));
     let _ = fs::remove_dir_all(&b.root);
 }
