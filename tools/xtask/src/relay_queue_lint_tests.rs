@@ -287,7 +287,17 @@ fn an_open_relay_queued_long_ago_is_overdue() {
     .unwrap();
     commit_at(&dir, T0 + 20 * HOUR);
     let at = |hours: u64| (T0 + hours * HOUR).to_string();
-    let run = |args: &[&str]| lint(&dir, args);
+    // Off unless asked: the lint does not go red because time passed.
+    let (code, out, err) = lint(&dir, &["--now", &at(400)]);
+    assert_eq!((code, out.as_str()), (0, ""), "{err}");
+    // The rest of this test asks, at the twelve hours `--overdue` uses.
+    let run = |args: &[&str]| {
+        let mut all = vec!["--stale-hours", "12"];
+        all.extend_from_slice(args);
+        lint(&dir, &all)
+    };
+    let (_, out, _) = lint(&dir, &["--now", &at(21), "--overdue"]);
+    assert_eq!(out.lines().count(), 1, "{out}");
 
     // 21 hours after the first commit: relay 1 is 21 hours old, relay 5 one.
     let (code, out, err) = run(&["--now", &at(21)]);

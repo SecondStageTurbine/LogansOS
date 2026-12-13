@@ -20,8 +20,11 @@
 #      checked. "Mentions" is the number as a whole number anywhere in the
 #      file, so a number inside a longer one (a date, a SHA) does not count.
 #
-#   6. a RELAY line that has been in the queue for more than --stale-hours
-#      (default 12) with no RETURNED and no WITHDRAWN note: an overdue relay.
+#   6. only when asked (--stale-hours N, or --overdue): a RELAY line that
+#      has been in the queue for more than N hours with no RETURNED and no
+#      WITHDRAWN note: an overdue relay. It is off unless asked for, so that
+#      the lint never goes red just because time passed;
+#      scripts/overdue-relays.sh is the check that asks.
 #      The runner gives up on a relay after three tries and only its own log
 #      on the box says so; five relays (800, 801, 803, 806, 812) sat like
 #      that for days. The queue line carries no time, so the age is taken
@@ -56,11 +59,13 @@
 #   --queue FILE  read this file as the queue instead of REF's
 #                 Plans/RELAY-QUEUE.md (files are still looked up in REF).
 #                 A file has no history, so check 6 is not made.
-#   --stale-hours N  the age, in hours, past which an open relay is overdue
-#                 (default 12; 0 turns check 6 off)
+#   --stale-hours N  make check 6, with N hours as the age past which an
+#                 open relay is overdue (0, the default, leaves it off)
 #   --now EPOCH   the time to measure ages against, in seconds since 1970
 #                 (default: now)
-#   --overdue     print only check 6's findings (scripts/overdue-relays.sh)
+#   --overdue     make check 6 (at 12 hours unless --stale-hours says
+#                 otherwise) and print only its findings: this is what
+#                 scripts/overdue-relays.sh runs
 #
 # Output (stdout): one line per finding, `relay <id>: <reason>`, in queue
 # order, then a count on stderr.
@@ -75,7 +80,8 @@ set -euo pipefail
 ref="origin/main"
 from=0
 queue=""
-stale_hours=12
+stale_hours=0
+stale_given=0
 now="$(date +%s)"
 only_overdue=0
 usage() {
@@ -90,7 +96,7 @@ while [[ $# -gt 0 ]]; do
         --ref) ref="$2" ;;
         --from) from="$2" ;;
         --queue) queue="$2" ;;
-        --stale-hours) stale_hours="$2" ;;
+        --stale-hours) stale_hours="$2"; stale_given=1 ;;
         --now) now="$2" ;;
       esac
       shift 2 ;;
@@ -102,6 +108,7 @@ if ! grep -qx '[0-9]\+' <<<"$from"; then
   echo "relay-queue-lint: --from takes a relay number" >&2
   exit 2
 fi
+if [[ "$only_overdue" -eq 1 && "$stale_given" -eq 0 ]]; then stale_hours=12; fi
 if ! grep -qx '[0-9]\+' <<<"$stale_hours" || ! grep -qx '[0-9]\+' <<<"$now"; then
   echo "relay-queue-lint: --stale-hours and --now take whole numbers" >&2
   exit 2

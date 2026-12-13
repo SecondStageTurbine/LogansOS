@@ -5,7 +5,9 @@
 # back. A relay the runner gave up on (three tries) says so only in the
 # runner's own log on the box; this reads it off the queue instead.
 #
-# It is check 6 of scripts/relay-queue-lint.sh, printed on its own: a RELAY
+# It is check 6 of scripts/relay-queue-lint.sh, which the lint leaves off
+# unless asked (a lint must not go red just because time passed), run here
+# and printed on its own: a RELAY
 # line that has been in Plans/RELAY-QUEUE.md for more than --stale-hours
 # (default 12) with no RETURNED and no WITHDRAWN note. Read-only, no
 # network: fetch first.
