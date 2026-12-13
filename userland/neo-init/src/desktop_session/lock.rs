@@ -742,9 +742,10 @@ mod test {
     /// Arthur to take a lend (boot 1, Dexter D3) or a reply (boot 2, Chad 5);
     /// and the re-check 3 leg, each boot: a done's reply Arthur takes late;
     /// and the re-check 4 leg: the lock while a yield's (boot 1) or a
-    /// destroy's (boot 2) reply is owed.
+    /// destroy's (boot 2) reply is owed; and the late-grant leg's idle lock
+    /// (boot 1, Janus 820), matched by a last Super+L in boot 2.
     #[cfg(feature = "arthur-actions-test")]
-    pub const UNLOCKS: u32 = 8;
+    pub const UNLOCKS: u32 = 9;
     /// `login_arthur_contained` (OT-133): one unlock per locked stall leg
     /// (six), and the healthy Arthur's at the end.
     #[cfg(all(
