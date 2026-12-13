@@ -9060,15 +9060,19 @@ mod socket_lineage_tests {
     /// Where the legs are, one line each (#235's first boot stalled with
     /// nothing printed): `[ neo-init ] net_socket_lineage at=<leg>`.
     /// Close a listener with the call that closes one (`SYS_SOCKET_CLOSE`;
-    /// `SYS_CLOSE` refuses socket kinds), and fail the leg if it doesn't.
-    fn close_listener(l: TcpListenerHandle, leg: &[u8]) -> Result<(), i32> {
+    /// `SYS_CLOSE` refuses socket kinds), and check the answer the lineage
+    /// rule predicts: a live listener closes (0); one a revoke has already
+    /// removed is an empty slot (EBADF). Anything else fails the leg (relay
+    /// 1002: T11r's and T11a's listeners are revoked, not live).
+    fn close_listener(l: TcpListenerHandle, leg: &[u8], gone: bool) -> Result<(), i32> {
         // SAFETY: SYS_SOCKET_CLOSE takes one handle index.
         let r = unsafe { libneo::raw3(libneo::SYS_SOCKET_CLOSE, u64::from(l.0), 0, 0) };
-        if r == 0 {
+        let want = if gone { EBADF } else { 0 };
+        if r == want {
             return Ok(());
         }
         let msg = alloc::format!(
-            "[ neo-init ] net_socket_lineage FAILED listener close at={} errno={r}\n",
+            "[ neo-init ] net_socket_lineage FAILED listener close at={} errno={r} want={want}\n",
             core::str::from_utf8(leg).unwrap_or("?")
         );
         let _ = sys_write(1, msg.as_ptr(), msg.len());
@@ -9210,7 +9214,7 @@ mod socket_lineage_tests {
         .ok_or(27)?;
         let t10 = match listen(b, NO_LISTEN_PORT) {
             Ok(l) => {
-                close_listener(l, b"T10")?;
+                close_listener(l, b"T10", false)?;
                 "ok"
             }
             Err(e) => errno_word(e),
@@ -9255,7 +9259,9 @@ mod socket_lineage_tests {
             Err(_) => "open",
         };
         let t11r = alloc::format!("{}/{}", again, gone_or_open(accepted));
-        close_listener(listener, b"T11r")?;
+        // K1 parented the listener to L, so L1's revoke removed it; without
+        // K1 it is a root listener and still open.
+        close_listener(listener, b"T11r", K1)?;
         mark(b"T11a");
         // T11a: an inline seam between the accept's dequeue and its install
         // revokes the listener's own handle. Both kernels parent an accepted
@@ -9288,7 +9294,8 @@ mod socket_lineage_tests {
             },
             peer.ask(ACCEPT_PORT, nth)?
         );
-        close_listener(listener_a, b"T11a")?;
+        // The seam revoked the listener's own handle, on both kernels.
+        close_listener(listener_a, b"T11a", true)?;
         let _ = sys_revoke(la.0);
         mark(b"T11i");
         // T11i: a worker's accept is parked after its listener lookup until
