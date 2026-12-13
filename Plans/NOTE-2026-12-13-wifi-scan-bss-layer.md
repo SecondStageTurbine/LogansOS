@@ -188,7 +188,10 @@ host (a test in `tools/wifi-scan-logic-tests`):
    - the dump mode's output goes under a `wifi-captures/` directory, which `.gitignore` ignores wherever it
      sits; no capture is copied anywhere else in the tree;
    - the real-air replay reports **class counts only**: no BSSID, SSID, frame bytes or example list (the
-     synthetic examples printed for the committed corpus don't apply to it);
+     synthetic examples printed for the committed corpus don't apply to it). The type enforces it: a capture
+     run uses `replay_counts`, whose `ClassCounts` holds seven integers (six class counts and the number of
+     unclassified differences) and nothing else. The detailed report, with example addresses and descriptions,
+     is private to the test crate and runs on the invented corpus only (relay 914 item 6);
    - nothing from a capture goes into a RETURN, a PR, a commit message or a relay beyond those counts.
 
 **What counts as the same output.** For each sequence, compare three things:
@@ -266,12 +269,24 @@ afterwards):
   restated as functions, each citing its lines. Its header says it is never edited to make a replay pass.
 - `replay.rs`: runs both paths, compares the recorded list, each BSS's SSID and channel, and the candidates in
   order, and puts each difference into D1-D6. Anything else is listed as unclassified. It also checks the
-  `malformed` counter against the frames the new parser rejects.
+  `malformed` counter against the frames the new parser rejects. **Each difference needs a cause of its own**
+  (relay 914 item 2), taken from the two paths' per-frame traces, never from what else happened in the sequence:
+  - a network the new path lacks is D5 only if the new table turned that network away or evicted it, and D1
+    only if the new parser rejected every frame of it;
+  - a network only the new path has is D5 only if the old cap turned that network away;
+  - a changed channel or SSID is D3 only if that network had a later good sighting, and D1 only if the old path
+    took it from a frame the new parser rejects;
+  - two networks in a different order are D1 only if one of those two was first recorded by the old path from
+    a rejected frame (the new table's eviction keeps the survivors' order, so nothing else can move them); two
+    candidates in a different order need one of the two to have its own changed channel or moved position.
 - `corpus.rs`: a frame builder (IEEE layouts, invented addresses) and the designed sequences, each with the class
   counts it must produce.
 - `replay_tests.rs`: the designed sequences give exactly their classes; the mutation sweep and prefix cuts give no
   unclassified difference, and the sweep must see both agreeing and differing cases; a tampered new output
-  (swapped candidate order, a moved single-sighting channel, a lost network, a wrong counter) is caught.
+  (swapped candidate order, a moved single-sighting channel, a lost network, a wrong counter) is caught. The
+  reviewer's two cases are tests too: a reordered mesh beside an unrelated malformed beacon, and a lost
+  network beside an unrelated full-table event, both unclassified. A test checks that the count-only result
+  matches the detailed counts and prints no name or address.
 - The kernel switch-over waits for the PM's word and a runner window.
 
 ## 5. Traps to carry into step 1's bank (from the MT7601U lane)

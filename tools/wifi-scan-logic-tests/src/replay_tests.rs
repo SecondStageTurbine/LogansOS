@@ -5,7 +5,9 @@
 
 use crate::corpus::{B, Sec, cases, frame, sweep_frames};
 use crate::frames;
-use crate::replay::{CLASSES, Class, Step, classify, replay, run_new, run_old};
+use crate::replay::{
+    CLASSES, Class, ClassCounts, Step, classify, replay, replay_counts, run_new, run_old,
+};
 
 /// The `rx_logic` beacon fixture from `tools/ai-ops-tests/src/lib.rs`
 /// (`mt7601u_w1_rx_beacon_oracle`), byte for byte: SSID "Test" and an empty
@@ -82,7 +84,7 @@ fn designed_sequences_give_their_classes() {
 #[test]
 fn flood_counts_on_the_new_path() {
     let case = cases().into_iter().find(|c| c.name == "flood").unwrap();
-    let (_, c, _) = run_new(&case.steps, case.ssid, case.stay);
+    let c = run_new(&case.steps, case.ssid, case.stay).counters;
     assert_eq!(
         (c.table_full, c.evicted, c.replaced, c.malformed),
         (6, 1, 0, 0)
@@ -95,7 +97,7 @@ fn malformed_counter_matches() {
         .into_iter()
         .find(|c| c.name == "malformed_ds")
         .unwrap();
-    let (_, c, _) = run_new(&case.steps, case.ssid, case.stay);
+    let c = run_new(&case.steps, case.ssid, case.stay).counters;
     assert_eq!(c.malformed, 1);
 }
 
@@ -170,40 +172,122 @@ fn prefix_cuts_are_classified() {
 
 /// The classifier must catch a new path that differs for no deliberate
 /// reason: a swapped candidate order, a moved single-sighting channel, a lost
-/// network.
+/// network, a wrong counter.
 #[test]
 fn tampered_output_is_unclassified() {
     let all = cases();
     let mesh = all.iter().find(|c| c.name == "mesh").unwrap();
     let old = run_old(&mesh.steps, mesh.ssid, mesh.stay);
-    let (new, c, infos) = run_new(&mesh.steps, mesh.ssid, mesh.stay);
-    assert!(
-        classify(&mesh.steps, &old, &new, &infos, &c)
-            .unclassified
-            .is_empty()
-    );
+    let trace = run_new(&mesh.steps, mesh.ssid, mesh.stay);
+    let new = &trace.out;
+    let unclassified = |out| classify(&mesh.steps, &old, out, &trace).unclassified;
+    assert!(unclassified(new).is_empty());
 
     let mut swapped = new.clone();
     swapped.candidates.reverse();
-    let r = classify(&mesh.steps, &old, &swapped, &infos, &c);
-    assert!(!r.unclassified.is_empty(), "swapped order not caught");
+    assert!(
+        !unclassified(&swapped).is_empty(),
+        "swapped order not caught"
+    );
 
     let mut moved = new.clone();
     moved.recorded[0].channel = 7;
-    let r = classify(&mesh.steps, &old, &moved, &infos, &c);
-    assert!(!r.unclassified.is_empty(), "moved channel not caught");
+    assert!(!unclassified(&moved).is_empty(), "moved channel not caught");
 
     let mut lost = new.clone();
     let gone = lost.recorded.remove(1).bssid;
     lost.candidates.retain(|(b, _)| *b != gone);
-    let r = classify(&mesh.steps, &old, &lost, &infos, &c);
-    assert!(!r.unclassified.is_empty(), "lost network not caught");
+    assert!(!unclassified(&lost).is_empty(), "lost network not caught");
 
-    let mut bad_count = c.clone();
-    bad_count.malformed = 1;
-    let r = classify(&mesh.steps, &old, &new, &infos, &bad_count);
+    let mut bad_count = trace.clone();
+    bad_count.counters.malformed = 1;
+    let r = classify(&mesh.steps, &old, new, &bad_count);
     assert!(
         !r.unclassified.is_empty(),
         "wrong malformed counter not caught"
     );
+}
+
+/// Relay 914 item 2, first example: the mesh's candidates reordered, in a
+/// sequence that also holds an unrelated malformed beacon. The malformed
+/// frame belongs to another network, so it explains nothing about the order.
+#[test]
+fn a_reorder_beside_an_unrelated_malformed_frame_is_unclassified() {
+    let mesh = cases().into_iter().find(|c| c.name == "mesh").unwrap();
+    let mut steps = mesh.steps.clone();
+    let mut cut = frame(&B::new(0x50, b"other", None, Sec::Open));
+    cut.extend_from_slice(&[3, 2, 6]);
+    steps.push(Step {
+        frame: cut,
+        tuned: 6,
+    });
+
+    let old = run_old(&steps, mesh.ssid, mesh.stay);
+    let trace = run_new(&steps, mesh.ssid, mesh.stay);
+    assert_eq!(trace.counters.malformed, 1);
+    // Honest: the malformed frame is D1 for its own network, nothing else.
+    let r = classify(&steps, &old, &trace.out, &trace);
+    assert!(r.unclassified.is_empty(), "{:?}", r.unclassified);
+    assert_eq!(r.count(Class::D1Malformed), 2);
+
+    let mut swapped = trace.out.clone();
+    swapped.candidates.reverse();
+    let r = classify(&steps, &old, &swapped, &trace);
+    assert!(!r.unclassified.is_empty(), "reorder absorbed by D1");
+    assert_eq!(
+        r.count(Class::D1Malformed),
+        2,
+        "no extra D1 for the reorder"
+    );
+}
+
+/// Relay 914 item 2, second example: a good recorded network lost, in a
+/// sequence with a full-table event that concerns other networks.
+#[test]
+fn a_lost_network_beside_an_unrelated_full_table_event_is_unclassified() {
+    let flood = cases().into_iter().find(|c| c.name == "flood").unwrap();
+    let old = run_old(&flood.steps, flood.ssid, flood.stay);
+    let trace = run_new(&flood.steps, flood.ssid, flood.stay);
+    assert!(trace.counters.table_full + trace.counters.evicted > 0);
+    let r = classify(&flood.steps, &old, &trace.out, &trace);
+    assert!(r.unclassified.is_empty(), "{:?}", r.unclassified);
+
+    // A spam network the table neither turned away nor evicted.
+    let victim = crate::corpus::bssid(150);
+    assert!(!trace.turned_away.contains(&victim) && !trace.removed.contains(&victim));
+    let mut lost = trace.out.clone();
+    lost.recorded.retain(|x| x.bssid != victim);
+    let r = classify(&flood.steps, &old, &lost, &trace);
+    assert!(!r.unclassified.is_empty(), "loss absorbed by D5");
+    assert_eq!(r.count(Class::D5Full), 3, "no extra D5 for the loss");
+}
+
+/// Relay 914 item 6: the real-capture result is counts only.
+#[test]
+fn the_count_only_result_holds_no_address_or_name() {
+    // Seven integers: no room for a 6-byte address next to the counts, and no
+    // pointer for a name or a string.
+    assert_eq!(core::mem::size_of::<ClassCounts>(), 7 * 4);
+    for case in cases() {
+        let counts = replay_counts(&case.steps, case.ssid, case.stay);
+        let (r, _, _, _) = replay(&case.steps, case.ssid, case.stay);
+        assert!(counts.pass(), "{}", case.name);
+        for k in CLASSES {
+            assert_eq!(counts.get(k), r.count(k), "{}: {k:?}", case.name);
+        }
+        // What it prints: names of fields and numbers, never the SSID or a
+        // BSSID (invented ones start 02:5c, printed as `2, 92`).
+        let shown = format!("{counts:?}");
+        assert!(
+            !shown.contains("home") && !shown.contains("spam"),
+            "{shown}"
+        );
+        assert!(!shown.contains("2, 92, 0, 0"), "{shown}");
+        assert!(
+            shown
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || " {}[]:,_".contains(c)),
+            "{shown}"
+        );
+    }
 }
