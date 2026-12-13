@@ -2598,7 +2598,7 @@ fn arthur_session_turns(
     // idle-lock view will.
     #[cfg(feature = "settings-standin-test")]
     let _ = settings::set_wm(scene, settings_core::Key::IdleLockMinutes.id(), 5);
-    #[cfg(feature = "arthur-actions-test")]
+    #[cfg(any(feature = "arthur-actions-test", feature = "grants-owed-test"))]
     permission::note_client(process);
     #[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
     lock::note_arthur(process);
@@ -2878,6 +2878,15 @@ fn arthur_session_turns(
                 Ok(()) => !arthur_reply::owed(),
                 Err(_) => break 'serve Some(24),
             };
+            // OT-127 I1a: Super+G, served only with nothing owed to Arthur.
+            // The view itself is the next rung (#185's panel); until then the
+            // request is taken and reported.
+            #[cfg(feature = "sak-grants")]
+            if !arthur_turn {
+                grants_request::hold_for_owed();
+            } else if grants_request::take() {
+                grants_request::report_served();
+            }
             if arthur_turn {
                 match try_recv_request(surface) {
                     Ok(Some(incoming)) => break incoming,
@@ -4307,6 +4316,17 @@ mod park_rule {
             PendingWork::OpenWithReleasable,
             apps.held_open_with.is_some() && !super::lock::locking(),
         );
+        // OT-127 I1a: Super+G, and SAK bits carried from an unlock.
+        #[cfg(feature = "sak-grants")]
+        let pending = pending
+            .note(
+                neo_atrium::park::PendingWork::GrantsRequested,
+                super::grants_request::pending() && !super::arthur_reply::owed(),
+            )
+            .note(
+                neo_atrium::park::PendingWork::SakCarried,
+                super::grants_request::carried(),
+            );
         #[cfg(feature = "atrium-apps")]
         let _ = apps;
         pending
@@ -4369,6 +4389,11 @@ mod park_rule {
                 .s(b"\n")
                 .emit();
         }
+        // OT-127 I1a: a Super+G not yet served is Arthur's session's; it
+        // isn't carried past a Yield or the session's end (CARRY is: the next
+        // take anywhere sees those bits).
+        #[cfg(feature = "sak-grants")]
+        super::grants_request::drop(why);
         let _ = (scene, why);
     }
 }
@@ -8510,6 +8535,230 @@ fn setup_menu_due() -> bool {
 #[cfg(feature = "login")]
 mod lock;
 
+/// The WM's only reads of the kernel's SAK latch (OT-127 I1a; Chad, relay
+/// 612): every take notes its bits to every reader of them, the lock (Super+L
+/// and the activity bit) and, with `sak-grants`, the grants request, so no
+/// take path can swallow a chord the others need. xtask's
+/// `neo_init_sak_latch_reads_only_in_sak_latch` fails on a direct read
+/// anywhere else in `neo-init`.
+mod sak_latch {
+    /// Take the latch's bits (and any carried from an unlock) and note them.
+    /// Negative: the take's errno, nothing noted.
+    pub fn take() -> i64 {
+        let taken = libneo::sys_input_sak_take();
+        #[cfg(feature = "sak-grants")]
+        let taken = super::grants_request::with_carry(taken);
+        if taken > 0 {
+            note(taken as u8);
+        }
+        taken
+    }
+
+    /// Bits the latch handed over another way (the lock route's register op
+    /// on a kernel without the route takes the latch instead).
+    pub fn note(bits: u8) {
+        #[cfg(feature = "login")]
+        super::lock::note_sak(bits);
+        // After the lock, so a lock in the same take wins.
+        #[cfg(feature = "sak-grants")]
+        super::grants_request::note_sak(bits);
+        #[cfg(not(any(feature = "login", feature = "sak-grants")))]
+        let _ = bits;
+    }
+
+    /// Home's last take, as it leaves the front: Super+G is dropped, the
+    /// other bits carried to the next [`take`].
+    #[cfg(feature = "sak-grants")]
+    pub fn drain_leaving_home() {
+        let bits = libneo::sys_input_sak_take();
+        if bits > 0 {
+            super::grants_request::defer_leaving_home(bits as u8);
+        }
+    }
+
+    /// The unlock's take, while the lock is still up: Super+G is dropped,
+    /// the other bits carried to the next [`take`].
+    #[cfg(all(feature = "login", feature = "sak-grants"))]
+    pub fn drain_at_unlock() {
+        let bits = libneo::sys_input_sak_take();
+        if bits > 0 {
+            super::grants_request::defer_at_unlock(bits as u8);
+        }
+    }
+}
+
+/// OT-127 I1a: Super+G asks for *What Arthur holds*
+/// (`docs/THINK-2026-12-04-interface-i1-capabilities.md` §1), the kernel's
+/// `sak-grants` chord. The latch is read by every take of the SAK bits,
+/// whoever takes them, so a take that drops its action (a wait, Home's
+/// drain, the installer) can't drop the request with it; it's served by the
+/// session loop at its next turn with nothing owed to Arthur. The lock wins:
+/// a request taken while the lock is asked for or up is dropped, never
+/// carried past an unlock. Off = today's WM exactly (the kernel's chord bit
+/// is then never set, and nothing reads it).
+#[cfg(feature = "sak-grants")]
+mod grants_request {
+    use super::log;
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    /// The request was held at least one turn for a reply owed to Arthur
+    /// (reported with the serve, so a boot test can tell it waited).
+    static WAITED: AtomicBool = AtomicBool::new(false);
+    /// SAK bits taken at an unlock, other than Super+G, handed to the next
+    /// take unchanged.
+    static CARRY: AtomicU8 = AtomicU8::new(0);
+    /// Home is in front (inside [`HomeFront`]): Super+G is dropped.
+    static HOME: AtomicBool = AtomicBool::new(false);
+
+    /// Home is in front while this lives ([`super::home::read_intent`]).
+    /// Leaving it, the latch is drained while Home still counts as in front:
+    /// a Super+G typed over Home but not yet taken is dropped, the other
+    /// bits carried to the next take, which notes them as they were.
+    pub struct HomeFront(());
+
+    impl HomeFront {
+        pub fn enter() -> Self {
+            HOME.store(true, Ordering::Release);
+            HomeFront(())
+        }
+    }
+
+    impl Drop for HomeFront {
+        fn drop(&mut self) {
+            super::sak_latch::drain_leaving_home();
+            HOME.store(false, Ordering::Release);
+        }
+    }
+
+    /// [`super::sak_latch::drain_leaving_home`]'s bits: Super+G dropped,
+    /// the rest carried.
+    pub fn defer_leaving_home(bits: u8) {
+        if bits & libneo::SAK_GRANTS != 0 {
+            log(b"GRANTS request dropped reason=home\n");
+        }
+        CARRY.fetch_or(bits & !libneo::SAK_GRANTS, Ordering::AcqRel);
+    }
+
+    /// The lock is asked for or up.
+    fn locking() -> bool {
+        #[cfg(feature = "login")]
+        {
+            super::lock::locking()
+        }
+        #[cfg(not(feature = "login"))]
+        {
+            false
+        }
+    }
+
+    /// From `pointer::take_sak`, after the lock has seen the same bits (so
+    /// Super+L and Super+G in one take lock, and drop the request).
+    pub fn note_sak(bits: u8) {
+        if bits & libneo::SAK_GRANTS == 0 {
+            return;
+        }
+        if locking() {
+            log(b"GRANTS request dropped reason=lock\n");
+            return;
+        }
+        // Home in front: nothing the user sees or grants is queued behind
+        // Home, so a view never opens on Arthur's next turn for a key typed
+        // over another screen.
+        if HOME.load(Ordering::Acquire) {
+            log(b"GRANTS request dropped reason=home\n");
+            return;
+        }
+        if !REQUESTED.swap(true, Ordering::AcqRel) {
+            log(b"GRANTS requested\n");
+        }
+    }
+
+    /// [`super::sak_latch::drain_at_unlock`]'s bits, taken before the lock
+    /// comes down. The lock screen reads no SAK bits, so a Super+G typed at
+    /// it is still latched: dropped here, never served after the unlock. The
+    /// other bits are carried, unnoted, to the next take, which notes them
+    /// as they were.
+    #[cfg(feature = "login")]
+    pub fn defer_at_unlock(bits: u8) {
+        if bits & libneo::SAK_GRANTS != 0 {
+            log(b"GRANTS request dropped reason=lock\n");
+        }
+        CARRY.fetch_or(bits & !libneo::SAK_GRANTS, Ordering::AcqRel);
+    }
+
+    /// [`super::sak_latch::take`]'s take with the bits carried from an
+    /// unlock.
+    pub fn with_carry(taken: i64) -> i64 {
+        let carry = CARRY.swap(0, Ordering::AcqRel);
+        match (taken, carry) {
+            (_, 0) => taken,
+            (t, c) if t <= 0 => i64::from(c),
+            (t, c) => t | i64::from(c),
+        }
+    }
+
+    /// Whether a request waits to be served: the session loop's park must
+    /// not sleep on it (nothing else wakes the loop once the latch is taken).
+    pub fn pending() -> bool {
+        REQUESTED.load(Ordering::Acquire)
+    }
+
+    /// The session loop hands the screen to Home or ends: a request not yet
+    /// served is dropped with it, never served on Arthur's return.
+    pub fn drop(why: &[u8]) {
+        WAITED.store(false, Ordering::Release);
+        if REQUESTED.swap(false, Ordering::AcqRel) {
+            super::Line::new()
+                .s(b"GRANTS request dropped reason=")
+                .s(why)
+                .s(b"\n")
+                .emit();
+        }
+    }
+
+    /// Whether SAK bits taken at an unlock wait in [`CARRY`] for the next
+    /// take: the kernel's latch is already empty, so the park must not sleep
+    /// on them either.
+    pub fn carried() -> bool {
+        CARRY.load(Ordering::Acquire) != 0
+    }
+
+    /// The session loop's turn, called only with nothing owed to Arthur
+    /// (the view holds the client, so a request made while a reply is owed
+    /// waits for it): whether to open the view now. A request is dropped if
+    /// the lock came up meanwhile.
+    pub fn take() -> bool {
+        if !REQUESTED.load(Ordering::Acquire) {
+            return false;
+        }
+        if locking() {
+            REQUESTED.store(false, Ordering::Release);
+            log(b"GRANTS request dropped reason=lock\n");
+            return false;
+        }
+        REQUESTED.swap(false, Ordering::AcqRel)
+    }
+
+    /// The session loop's turn with a reply owed to Arthur: a pending
+    /// request waits, and is marked as having waited.
+    pub fn hold_for_owed() {
+        if REQUESTED.load(Ordering::Acquire) {
+            WAITED.store(true, Ordering::Release);
+        }
+    }
+
+    /// Report a served request: `waited=1` if it was held for an owed
+    /// reply.
+    pub fn report_served() {
+        log(if WAITED.swap(false, Ordering::AcqRel) {
+            b"GRANTS served view=pending waited=1\n"
+        } else {
+            b"GRANTS served view=pending waited=0\n"
+        });
+    }
+}
+
 /// L1.3a: Arthur's actions behind the WM's permission prompt.
 #[cfg(feature = "arthur-actions")]
 mod permission;
@@ -8709,6 +8958,9 @@ mod home {
     /// returns it to the field). Returns the intent; empty means "the chip":
     /// resume the held Arthur, or launch one with no intent.
     pub fn read_intent(scene: &mut Scene, focus: &HomeFocus) -> Result<Line<MAX_INTENT>, i32> {
+        // OT-127 I1a: Super+G over Home is dropped, never served later.
+        #[cfg(feature = "sak-grants")]
+        let _front = super::grants_request::HomeFront::enter();
         let field = rect(scene.chrome.layout.field);
         let field_glow = rect(scene.chrome.layout.field_glow);
         let spine = rect(scene.chrome.layout.spine);
@@ -9746,7 +9998,7 @@ mod pointer {
     use libneo::{
         EAGAIN, Handle, INPUT_EVENT_POINTER_REC, INPUT_EVENT_V1_LEN, POINTER_RESYNC,
         POINTER_ROUTE_EXPIRED, SAK_ESCAPE, SAK_SPACE, SAK_TAB, sys_input_focus_recv,
-        sys_input_pointer_claim, sys_input_pointer_forward, sys_input_sak_take, sys_revoke,
+        sys_input_pointer_claim, sys_input_pointer_forward, sys_revoke,
     };
 
     // The WM's record decision and the kernel's record format agree.
@@ -10456,14 +10708,13 @@ mod pointer {
         if sak_held() {
             return None;
         }
-        let pending = sys_input_sak_take();
+        // OT-66 L2 and OT-127 I1a: the take notes Super+L, the activity bit
+        // (the idle time) and Super+G.
+        let pending = super::sak_latch::take();
         if pending <= 0 {
             return None;
         }
         let pending = pending as u8;
-        // OT-66 L2: Super+L, and the activity bit (the idle time).
-        #[cfg(feature = "login")]
-        super::lock::note_sak(pending);
         if arthur_focused && pending & (SAK_ESCAPE | SAK_SPACE) != 0 {
             return Some(Action::Escape(b"sak"));
         }
