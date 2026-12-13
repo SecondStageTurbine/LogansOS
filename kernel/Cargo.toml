@@ -2480,6 +2480,13 @@ neo-test-usb-storage-read = ["neo-test-phase3-fat32", "usb-storage"]
 # xHCI): the EHCI driver enumerates it at high speed and msc reads it through
 # usb::host (docs/THINK-2026-12-04-ehci-80e3.md).
 neo-test-usb-ehci-hs = ["neo-test-phase3-fat32", "usb-storage", "usb-ehci"]
+# B-23 QEMU B (docs/THINK-2026-12-13-usb-halt-recovery.md §4): a raw 30-byte
+# bulk-out probe on the EHCI stick, outside the Bulk-Only command path, halts
+# the pipe; with recovery on usb-service restarts it, with it off the pipe
+# stays stopped. Counters show the old storage recovery never ran (H17).
+neo-test-usb-halt-msc-probe = ["neo-test", "usb-storage", "usb-ehci"]
+neo-test-usb-halt-msc = ["neo-test-usb-halt-msc-probe", "usb-halt-recovery"]
+neo-test-usb-halt-msc-off = ["neo-test-usb-halt-msc-probe"]
 # OT-123 E1: a usb-mouse and a usb-kbd on QEMU usb-ehci (no xHCI): real HMP
 # motion, a click and a key arrive through the EHCI interrupt queues.
 neo-test-usb-ehci-hid = ["neo-test", "usb-hid-mouse", "usb-ehci"]
