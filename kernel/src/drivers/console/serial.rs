@@ -53,6 +53,8 @@ fn print_stopped(args: fmt::Arguments) {
         // writes bytes.
         let mut port = unsafe { SerialPort::new(COM1) };
         let _ = port.write_fmt(args);
+        #[cfg(feature = "neo-test-serial-probe-hooks")]
+        note_com1_write();
     });
 }
 
@@ -73,34 +75,51 @@ static READY: AtomicBool = AtomicBool::new(false);
 /// Initialize the serial port. Must be called exactly once, very early
 /// in `_start`, before any `serial_println!`.
 pub fn init() {
-    // Serial phase A: a COM1 that does not answer is never written (see
-    // `presence`). Feature off: today's unconditional init.
+    // Serial phase A: a COM1 that does not answer is not programmed or
+    // written after the probe (see `presence`); its report waits for the
+    // mirror and the sink. Feature off: today's unconditional init.
     // (`serial_probe_absent`'s control: today's init, no probe.)
     #[cfg(all(
         feature = "serial-probe",
         not(feature = "neo-test-serial-probe-absent-control")
     ))]
     if !presence::probe() {
-        presence::report();
+        #[cfg(feature = "neo-test-serial-probe-hooks")]
+        COM1_WRITES.store(0, Ordering::Release);
         return;
     }
     let mut port = unsafe { SerialPort::new(COM1) };
     port.init();
-    *SERIAL.lock() = Some(port);
-    #[cfg(feature = "fb-progress-console")]
-    READY.store(true, Ordering::Release);
+    // Serial phase A: the UART's one delivery of the report, on the port
+    // just programmed, before anything else can print.
     #[cfg(all(
         feature = "serial-probe",
         not(feature = "neo-test-serial-probe-absent-control")
     ))]
-    presence::report();
+    presence::deliver_to_uart(&mut port);
+    *SERIAL.lock() = Some(port);
+    #[cfg(feature = "fb-progress-console")]
+    READY.store(true, Ordering::Release);
+    // The probe scenarios count COM1 writes from here (the epoch, in the
+    // probe build and its control alike).
+    #[cfg(feature = "neo-test-serial-probe-hooks")]
+    COM1_WRITES.store(0, Ordering::Release);
 }
 
-/// `serial_probe_absent`: whether COM1 was programmed (a port object exists,
-/// so prints write it).
-#[cfg(feature = "neo-test-serial-probe-absent")]
-pub fn port_programmed_for_test() -> bool {
-    SERIAL.lock().is_some()
+/// Serial phase A test hook: COM1 writes since the end of `init` (every
+/// writer counts, whatever its path).
+#[cfg(feature = "neo-test-serial-probe-hooks")]
+static COM1_WRITES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg(feature = "neo-test-serial-probe-hooks")]
+#[inline]
+pub fn note_com1_write() {
+    COM1_WRITES.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(feature = "neo-test-serial-probe-hooks")]
+pub fn com1_writes_after_probe_for_test() -> u64 {
+    COM1_WRITES.load(Ordering::Acquire)
 }
 
 /// `serial_probe_absent`: with no UART, the transcript goes to QEMU's debug
@@ -176,7 +195,7 @@ pub mod presence {
     }
 
     /// The report line's arguments, from the stored verdict (never the port).
-    fn with_line(f: impl FnOnce(fmt::Arguments)) {
+    fn with_line<R>(f: impl FnOnce(fmt::Arguments) -> R) -> R {
         let state = STATE.load(Ordering::Acquire);
         let word = match state {
             PRESENT => "present",
@@ -188,49 +207,82 @@ pub mod presence {
             word,
             SCR_OK.load(Ordering::Relaxed),
             LSR.load(Ordering::Relaxed)
-        ));
+        ))
     }
 
-    /// The verdict, through every recipient that is up (at `init`, the UART
-    /// alone when present).
-    pub fn report() {
-        with_line(super::_print);
+    /// Successful deliveries, per recipient (each at most one).
+    static DELIVERED_UART: AtomicU8 = AtomicU8::new(0);
+    static DELIVERED_MIRROR: AtomicU8 = AtomicU8::new(0);
+    static DELIVERED_SINK: AtomicU8 = AtomicU8::new(0);
+    /// The mirror delivery ran and did not draw every glyph.
+    static MIRROR_FAILED: AtomicU8 = AtomicU8::new(0);
+
+    /// The UART's delivery: on the port `init` just programmed, before it is
+    /// published (only the BSP runs; no lock is needed).
+    pub fn deliver_to_uart(port: &mut uart_16550::SerialPort) {
+        use core::fmt::Write;
+        with_line(|args| {
+            let _ = port.write_fmt(args);
+        });
+        DELIVERED_UART.store(1, Ordering::Release);
     }
 
-    /// The verdict to the boot mirror, which starts after the probe.
+    /// The mirror's delivery, from `progress::start` (BSP, before any AP):
+    /// exclusive and acknowledged (every glyph drawn).
     #[cfg(feature = "fb-progress-console")]
-    pub fn report_to_mirror() {
-        with_line(crate::drivers::fb::progress::write_fmt);
-        #[cfg(feature = "neo-test-serial-probe-absent")]
-        MIRROR_REPORTED.store(
-            crate::drivers::fb::progress::active_for_test(),
-            Ordering::Release,
-        );
+    pub fn deliver_to_mirror() {
+        // `serial_probe_absent`'s control has no probe and so no report.
+        if cfg!(feature = "neo-test-serial-probe-absent-control") {
+            return;
+        }
+        if with_line(crate::drivers::fb::progress::write_fmt_exclusive) {
+            DELIVERED_MIRROR.store(1, Ordering::Release);
+        } else {
+            MIRROR_FAILED.store(1, Ordering::Release);
+        }
     }
 
-    /// `serial_probe_absent`: the report reached the mirror while it was on.
-    #[cfg(feature = "neo-test-serial-probe-absent")]
-    static MIRROR_REPORTED: core::sync::atomic::AtomicBool =
-        core::sync::atomic::AtomicBool::new(false);
-
-    #[cfg(feature = "neo-test-serial-probe-absent")]
-    pub fn mirror_reported_for_test() -> bool {
-        MIRROR_REPORTED.load(Ordering::Acquire)
+    /// The sink's delivery, from a successful `install` (normal context,
+    /// IF=1): staged in the sink, or failed if the sink is degraded.
+    pub fn deliver_to_sink() {
+        if cfg!(feature = "neo-test-serial-probe-absent-control") {
+            return;
+        }
+        if with_line(crate::log::block_sink::write_fmt_waiting) {
+            DELIVERED_SINK.store(1, Ordering::Release);
+        }
     }
 
-    /// `serial_probe_absent`: the verdict (`None` before the probe ran).
-    #[cfg(feature = "neo-test-serial-probe-absent")]
+    /// The mirror delivery's outcome, for the boot summary: `ok`, `failed`,
+    /// or `none` (the mirror never started).
+    pub fn mirror_delivery() -> &'static str {
+        if DELIVERED_MIRROR.load(Ordering::Acquire) != 0 {
+            "ok"
+        } else if MIRROR_FAILED.load(Ordering::Acquire) != 0 {
+            "failed"
+        } else {
+            "none"
+        }
+    }
+
+    /// The probe scenarios: deliveries (uart, mirror, sink).
+    #[cfg(feature = "neo-test-serial-probe-hooks")]
+    pub fn deliveries_for_test() -> (u8, u8, u8) {
+        (
+            DELIVERED_UART.load(Ordering::Acquire),
+            DELIVERED_MIRROR.load(Ordering::Acquire),
+            DELIVERED_SINK.load(Ordering::Acquire),
+        )
+    }
+
+    /// The probe scenarios: the verdict (`None` before the probe ran).
+    #[cfg(feature = "neo-test-serial-probe-hooks")]
     pub fn verdict_for_test() -> Option<bool> {
         match STATE.load(Ordering::Acquire) {
             PRESENT => Some(true),
             ABSENT => Some(false),
             _ => None,
         }
-    }
-
-    /// The verdict to a block log sink that has just been installed.
-    pub fn report_to_sink() {
-        with_line(crate::log::write_fmt);
     }
 }
 
@@ -259,6 +311,8 @@ fn print_panicking(args: fmt::Arguments) {
             Some(mut guard) => {
                 if let Some(port) = guard.as_mut() {
                     let _ = port.write_fmt(args);
+                    #[cfg(feature = "neo-test-serial-probe-hooks")]
+                    note_com1_write();
                 }
             }
             None if READY.load(Ordering::Acquire) => {
@@ -266,6 +320,8 @@ fn print_panicking(args: fmt::Arguments) {
                 // second, lock-free handle only writes the transmit register.
                 let mut port = unsafe { SerialPort::new(COM1) };
                 let _ = port.write_fmt(args);
+                #[cfg(feature = "neo-test-serial-probe-hooks")]
+                note_com1_write();
             }
             None => {}
         }
@@ -351,6 +407,8 @@ pub fn _print(args: fmt::Arguments) {
             // `write_fmt` on SerialPort is infallible in practice (writes go
             // to a hardware FIFO), so we ignore the Result.
             let _ = port.write_fmt(args);
+            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            note_com1_write();
         }
     });
     // Serial phase A: the same write, timed (lock wait included: the caller
@@ -361,6 +419,8 @@ pub fn _print(args: fmt::Arguments) {
         let wrote = crate::arch::x86_64::without_interrupts(|| {
             if let Some(port) = SERIAL.lock().as_mut() {
                 let _ = port.write_fmt(args);
+                #[cfg(feature = "neo-test-serial-probe-hooks")]
+                note_com1_write();
                 true
             } else {
                 false
@@ -404,6 +464,8 @@ pub fn print_except_progress(args: fmt::Arguments) {
     crate::arch::x86_64::without_interrupts(|| {
         if let Some(port) = SERIAL.lock().as_mut() {
             let _ = port.write_fmt(args);
+            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            note_com1_write();
         }
     });
     #[cfg(feature = "neo-test")]
@@ -436,6 +498,8 @@ pub fn _print_isr(args: fmt::Arguments) {
     crate::arch::x86_64::without_interrupts(|| {
         if let Some(port) = SERIAL.lock().as_mut() {
             let _ = port.write_fmt(args);
+            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            note_com1_write();
         }
     });
     // The dump's own output re-arms the silence window, which is what makes
@@ -454,6 +518,8 @@ pub fn write_bytes(bytes: &[u8]) {
             for &b in bytes {
                 port.send(b);
             }
+            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            note_com1_write();
         }
     });
     // Serial phase A: timed, as in `_print`.
@@ -465,6 +531,8 @@ pub fn write_bytes(bytes: &[u8]) {
                 for &b in bytes {
                     port.send(b);
                 }
+                #[cfg(feature = "neo-test-serial-probe-hooks")]
+                note_com1_write();
                 true
             } else {
                 false
@@ -495,6 +563,19 @@ pub fn try_read_byte() -> Option<u8> {
         // mutex keeps the port register access serialized with writers.
         port.try_receive().ok()
     })
+}
+
+/// Serial phase A: a line to the UART alone (no sink, no mirror, not
+/// timed); nothing when there is no port.
+#[cfg(feature = "serial-timing")]
+fn write_uart_only(args: fmt::Arguments) {
+    crate::arch::x86_64::without_interrupts(|| {
+        if let Some(port) = SERIAL.lock().as_mut() {
+            let _ = port.write_fmt(args);
+            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            note_com1_write();
+        }
+    });
 }
 
 /// Serial phase A (`docs/THINK-2026-12-13-serial-phase-a.md` section 2): what
@@ -548,83 +629,95 @@ pub mod timing {
         }
     }
 
-    /// One `serial-timing:` line: microseconds when the TSC rate is known,
-    /// cycles (and `tsc_hz=0`) when it is not.
-    pub fn summary(when: &str) {
+    /// The TSC rate (0 = unknown) and whether CPUID says the TSC is
+    /// invariant (leaf 0x80000007, EDX bit 8): without it the mirror half,
+    /// measured across a possible migration, is not comparable.
+    fn rate() -> (u64, bool) {
         #[cfg(feature = "lapic-timer")]
         let hz = crate::arch::x86_64::lapic_timer::tsc_hz();
         #[cfg(not(feature = "lapic-timer"))]
         let hz = 0;
+        let invariant = {
+            use core::arch::x86_64::__cpuid;
+            // SAFETY: CPUID is always available on x86_64.
+            let max = unsafe { __cpuid(0x8000_0000) }.eax;
+            max >= 0x8000_0007 && unsafe { __cpuid(0x8000_0007) }.edx & (1 << 8) != 0
+        };
+        (hz, invariant)
+    }
+
+    /// Format the summary from a snapshot into `f` (called once per
+    /// recipient with the same values).
+    fn with_line<R>(
+        when: &str,
+        f: impl Fn(core::fmt::Arguments) -> R,
+        last: impl FnOnce(R) -> R,
+    ) -> R {
+        let (hz, invariant) = rate();
         let (un, ut, uw) = UART.snapshot();
         let (mn, mt, mw) = MIRROR.snapshot();
+        #[cfg(feature = "serial-probe")]
+        let probe = super::presence::mirror_delivery();
+        #[cfg(not(feature = "serial-probe"))]
+        let probe = "none";
         use crate::drivers::console::serial_logic::cycles_to_us;
-        match (
+        let r = match (
             cycles_to_us(ut, hz),
             cycles_to_us(uw, hz),
             cycles_to_us(mt, hz),
             cycles_to_us(mw, hz),
         ) {
-            (Some(ut), Some(uw), Some(mt), Some(mw)) => {
-                crate::serial_println!(
-                    "serial-timing: at={} uart n={} total_us={} worst_us={} mirror n={} total_us={} worst_us={} tsc_hz={}",
-                    when,
-                    un,
-                    ut,
-                    uw,
-                    mn,
-                    mt,
-                    mw,
-                    hz
-                );
-            }
-            _ => {
-                crate::serial_println!(
-                    "serial-timing: at={} uart n={} total_cycles={} worst_cycles={} mirror n={} total_cycles={} worst_cycles={} tsc_hz=0",
-                    when,
-                    un,
-                    ut,
-                    uw,
-                    mn,
-                    mt,
-                    mw
-                );
-            }
-        }
+            (Some(ut), Some(uw), Some(mt), Some(mw)) => f(format_args!(
+                "serial-timing: at={} uart n={} total_us={} worst_us={} mirror n={} total_us={} worst_us={} tsc_hz={} tsc_invariant={} probe_mirror={}\n",
+                when, un, ut, uw, mn, mt, mw, hz, invariant as u8, probe
+            )),
+            _ => f(format_args!(
+                "serial-timing: at={} uart n={} total_cycles={} worst_cycles={} mirror n={} total_cycles={} worst_cycles={} tsc_hz=0 tsc_invariant={} probe_mirror={}\n",
+                when, un, ut, uw, mn, mt, mw, invariant as u8, probe
+            )),
+        };
+        last(r)
     }
-}
 
-/// Serial phase A (`print-throttle`): a per-site print budget. The first
-/// `limit` calls print `args`; the next prints one line saying the rest are
-/// suppressed (`site` names it; the site's own counter keeps the total);
-/// later calls print nothing. Lock-free: callable under any lock or from an
-/// ISR. Returns whether it printed anything.
-#[cfg(feature = "print-throttle")]
-pub fn throttled(
-    throttle: &crate::drivers::console::serial_logic::Throttle,
-    site: &str,
-    args: fmt::Arguments,
-) -> bool {
-    use crate::drivers::console::serial_logic::Verdict;
-    // `print_throttle_sites`' control: every line, as before.
-    let verdict = if cfg!(feature = "neo-test-print-throttle-sites-control") {
-        Verdict::Print
-    } else {
-        throttle.check()
-    };
-    match verdict {
-        Verdict::Print => {
-            crate::serial_println!("{}", args);
-            true
+    /// The test-exit summary, through every recipient (`_print`), before the
+    /// exit's final `log::flush`.
+    pub fn summary(when: &str) {
+        with_line(when, super::_print, |r| r);
+    }
+
+    /// How long the boot summary tries the console before giving up (the
+    /// panic takeover's bound: well over a millisecond).
+    const SUMMARY_MIRROR_TRIES: u32 = 2_000_000;
+
+    /// The boot summary (image A, just before the mirror stops): one
+    /// snapshot, written to the UART alone (if present), then to the mirror
+    /// with an acknowledged bounded write. When the mirror did not draw it,
+    /// a second UART line says so (with no UART, the photo just lacks it).
+    /// Returns whether the mirror drew it.
+    pub fn boot_summary() -> bool {
+        let drawn = with_line(
+            "boot",
+            |args| {
+                super::write_uart_only(args);
+                #[cfg(feature = "fb-progress-console")]
+                let drawn =
+                    crate::drivers::fb::progress::write_fmt_drawn(args, SUMMARY_MIRROR_TRIES);
+                #[cfg(not(feature = "fb-progress-console"))]
+                let drawn = false;
+                drawn
+            },
+            |r| r,
+        );
+        if !drawn {
+            super::write_uart_only(format_args!("serial-timing: mirror=not-drawn\n"));
         }
-        Verdict::Suppress => {
-            crate::serial_println!(
-                "{}: lines throttled after {} (its counter keeps the total)",
-                site,
-                throttle.limit()
-            );
-            true
-        }
-        Verdict::Silent => false,
+        drawn
+    }
+
+    /// The probe scenarios run the boot summary (the mirror stays on).
+    #[cfg(feature = "neo-test-serial-probe-hooks")]
+    pub fn boot_summary_for_test() -> bool {
+        boot_summary()
     }
 }
 

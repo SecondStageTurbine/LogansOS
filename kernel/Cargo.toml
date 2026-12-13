@@ -230,18 +230,15 @@ i2c-hid-bar-assign = ["i2c-hid-touchpad"]
 fb-progress-console = []
 # Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md). `serial-probe`:
 # test COM1 (scratch register, saved and restored; LSR not all ones) before
-# programming it; an absent UART is never written, and the verdict line
-# (`uart: com1 present|absent`) is replayed to the boot mirror and to a block
-# log sink when each starts. `serial-timing`: TSC counters for the UART and
-# mirror halves of a print, summarised at the end of the boot console and at
-# test exit. `print-after-lock`: the admission traces of `complete` and
-# `cancel_pid` print after QUEUES drops. `print-throttle`: per-completion
-# lines (USB HID, CDC-ECM errors; virtio-accel completions) print 8, then one
-# suppression line. All in image A; off => not compiled (today's code).
+# programming it; no COM1 writes after the probe when it is absent, and the
+# verdict line (`uart: com1 present|absent`) is delivered once to each of the
+# UART (when present), the boot mirror and a block log sink, as each becomes
+# ready. `serial-timing`: TSC counters for the UART and mirror halves of a
+# print, summarised as the boot console's last line (written to the mirror
+# with an acknowledged write) and at test exit. Both in image A; off => not
+# compiled (today's code).
 serial-probe = []
 serial-timing = []
-print-after-lock = []
-print-throttle = []
 # L7.1: the boot-time numbers. The kernel stamps the TSC at entry and at
 # desktop start, reads the firmware's boot timestamps (FPDT/FBPT), prints
 # one `[ boot ] time:` line as the boot console's last, and serves them
@@ -1086,25 +1083,19 @@ neo-test-audio-hda-off = ["neo-test"]
 # `i2c_hid_probed_without_match`.
 neo-test-i2c-hid-absent = ["neo-test", "i2c-hid-touchpad", "atrium-input-routing"]
 neo-test-i2c-hid-absent-control = ["neo-test-i2c-hid-absent"]
-# Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md). `serial_probe_absent`:
-# QEMU with no COM1 (transcript on debugcon 0xE9); the probe says absent, COM1
-# is never programmed, and the verdict line reaches the boot mirror and a sink
-# installed after it. Control: no probe (must FAIL uart_programmed).
-neo-test-serial-probe-absent = ["neo-test", "serial-probe", "fb-progress-console"]
+# Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md). The hooks both
+# probe scenarios share (delivery counters, the post-probe COM1 write count);
+# not a scenario.
+neo-test-serial-probe-hooks = ["serial-probe", "serial-timing", "fb-progress-console"]
+# `serial_probe_absent`: QEMU with no COM1 (transcript on debugcon 0xE9). The
+# probe says absent, no COM1 write after it, and the verdict line is delivered
+# exactly once to the mirror and to a sink installed later. Control: no probe
+# (must FAIL com1_written_after_probe).
+neo-test-serial-probe-absent = ["neo-test", "neo-test-serial-probe-hooks"]
 neo-test-serial-probe-absent-control = ["neo-test-serial-probe-absent"]
-# `admission_trace_outside_lock`: `complete` and `cancel_pid` print their
-# traces after QUEUES drops (counted by the lock-owner record). Control: the
-# old under-lock print (must FAIL traces_under_queues).
-neo-test-admission-trace-outside-lock = ["neo-test", "kernel-diagnostic", "print-after-lock"]
-neo-test-admission-trace-outside-lock-control = ["neo-test-admission-trace-outside-lock"]
-# `print_throttle_sites`: 32 calls through each throttled site (USB HID
-# keyboard and mouse errors, CDC-ECM bulk errors both ways, virtio-accel
-# completions) print 8 lines and one suppression line each; the counters keep
-# 32. It also carries `serial-timing` (its exit summary checked for shape)
-# and `serial-probe` (QEMU's COM1 must read `present`). Control: every line
-# (xtask's count check must FAIL).
-neo-test-print-throttle-sites = ["neo-test", "print-throttle", "serial-timing", "serial-probe", "usb-hid", "usb-hid-mouse", "virtio-accel"]
-neo-test-print-throttle-sites-control = ["neo-test-print-throttle-sites"]
+# `serial_probe_present`: QEMU's COM1 with the mirror on; the line exactly once
+# on the UART, the mirror and the sink.
+neo-test-serial-probe-present = ["neo-test", "neo-test-serial-probe-hooks"]
 neo-test-arthur-console = ["neo-test", "framebuffer-console", "usb-hid"]
 neo-test-v1-console-liveness = ["neo-test", "framebuffer-console", "usb-hid"]
 # Atrium G1 compositor slice-1 (Rung 0, OT-63/OT-52): the two ratified kernel

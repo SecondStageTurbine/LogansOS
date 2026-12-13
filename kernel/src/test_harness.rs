@@ -977,10 +977,8 @@ const SCENARIO: &str = "iwl_be211_absent";
 const SCENARIO: &str = "i2c_hid_absent";
 #[cfg(feature = "neo-test-serial-probe-absent")]
 const SCENARIO: &str = "serial_probe_absent";
-#[cfg(feature = "neo-test-admission-trace-outside-lock")]
-const SCENARIO: &str = "admission_trace_outside_lock";
-#[cfg(feature = "neo-test-print-throttle-sites")]
-const SCENARIO: &str = "print_throttle_sites";
+#[cfg(feature = "neo-test-serial-probe-present")]
+const SCENARIO: &str = "serial_probe_present";
 #[cfg(feature = "neo-test-input-queue-flood")]
 const SCENARIO: &str = "input_queue_flood";
 #[cfg(feature = "neo-test-hid-contention")]
@@ -1813,8 +1811,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-iwl-be211-absent",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-serial-probe-absent",
-    feature = "neo-test-admission-trace-outside-lock",
-    feature = "neo-test-print-throttle-sites",
+    feature = "neo-test-serial-probe-present",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
     feature = "neo-test-wait-any-core",
@@ -2230,8 +2227,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-iwl-be211-absent",
         feature = "neo-test-i2c-hid-absent",
         feature = "neo-test-serial-probe-absent",
-        feature = "neo-test-admission-trace-outside-lock",
-        feature = "neo-test-print-throttle-sites",
+        feature = "neo-test-serial-probe-present",
         feature = "neo-test-ipc-rendezvous-translate-fault",
         feature = "neo-test-phase3-pci-virtio-blk-probe-smoke",
         feature = "neo-test-phase3-virtio-blk-raw-rw-smoke",
@@ -5859,12 +5855,11 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_iwl_be211_absent();
     #[cfg(feature = "neo-test-i2c-hid-absent")]
     run_i2c_hid_absent();
-    #[cfg(feature = "neo-test-serial-probe-absent")]
-    run_serial_probe_absent();
-    #[cfg(feature = "neo-test-admission-trace-outside-lock")]
-    run_admission_trace_outside_lock();
-    #[cfg(feature = "neo-test-print-throttle-sites")]
-    run_print_throttle_sites();
+    #[cfg(any(
+        feature = "neo-test-serial-probe-absent",
+        feature = "neo-test-serial-probe-present"
+    ))]
+    run_serial_probe();
 
     #[cfg(feature = "neo-test-input-queue-flood")]
     run_input_queue_flood();
@@ -11527,6 +11522,8 @@ pub fn syscall_msr_trap(kind: SyscallMsrTrap, sf: &InterruptStackFrame, err: u64
             for &b in part.as_bytes() {
                 com1.send(b);
             }
+            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            crate::drivers::console::serial::note_com1_write();
         }
         write_debug_exit_port(EXIT_FAILURE);
         crate::arch::halt_forever();
@@ -32622,38 +32619,27 @@ fn run_ps2_key_repeat() -> ! {
     pass("ps2_key_repeat=ok held=repeats(k>=500ms+k/30s) release=stops escape=no_repeat");
 }
 
-/// Serial phase A, `serial_probe_absent`: QEMU has no COM1 (`-serial none`;
-/// the transcript is the debug console at 0xE9). The probe must say absent,
-/// COM1 must never be programmed (so no print writes it), and the verdict line
-/// must reach the boot mirror (started after the probe) and a block log sink
-/// installed after it (virtio disk 0, its sealed header provisioned by
-/// xtask). The control (`neo-test-serial-probe-absent-control`) skips the
-/// probe: COM1 is programmed and FAILs `uart_programmed`.
-#[cfg(feature = "neo-test-serial-probe-absent")]
-fn run_serial_probe_absent() -> ! {
+/// Serial phase A, `serial_probe_absent` / `serial_probe_present`
+/// (`docs/THINK-2026-12-13-serial-phase-a.md` section 1.2). The probe's
+/// verdict (the scenario's premise: absent with QEMU's `-serial none`,
+/// present otherwise), its report delivered exactly once to each recipient
+/// (the UART when present, the boot mirror, then the sink installed here on
+/// virtio disk 0, its sealed header provisioned by xtask), the line exactly
+/// once in the sink, and no COM1 write after the probe when absent. The boot
+/// summary's acknowledged mirror write is exercised too. The control
+/// (`neo-test-serial-probe-absent-control`) skips the probe: COM1 is
+/// written and FAILs `com1_written_after_probe`.
+#[cfg(any(
+    feature = "neo-test-serial-probe-absent",
+    feature = "neo-test-serial-probe-present"
+))]
+fn run_serial_probe() -> ! {
     use crate::drivers::block::DmaBuffer;
-    use crate::drivers::console::serial;
+    use crate::drivers::console::serial::{self, presence};
     use crate::log::block_sink::{
         BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE, HEADER_SIZE,
     };
-    let verdict = serial::presence::verdict_for_test();
-    let programmed = serial::port_programmed_for_test();
-    let mirror = serial::presence::mirror_reported_for_test();
-    serial_println!(
-        "serial_probe_absent verdict={:?} programmed={} mirror_reported={}",
-        verdict,
-        programmed,
-        mirror
-    );
-    if programmed {
-        fail("reason=uart_programmed");
-    }
-    if verdict != Some(false) {
-        fail("reason=premise_uart_not_absent");
-    }
-    if !mirror {
-        fail("reason=mirror_not_reported");
-    }
+    let want_present = cfg!(feature = "neo-test-serial-probe-present");
     let Some(device) = crate::drivers::block::get_device(0) else {
         fail("reason=no_sink_disk");
     };
@@ -32662,12 +32648,14 @@ fn run_serial_probe_absent() -> ! {
     if sink.install().is_err() {
         fail("reason=sink_install");
     }
+    let mirror_summary = serial::timing::boot_summary_for_test();
     crate::log::flush();
-    // The region's first data block, right after the header.
+    let (uart, mirror, sink_n) = presence::deliveries_for_test();
+    let writes = serial::com1_writes_after_probe_for_test();
+    // The region's first 4 KiB of data, in one read (as the sink reads its
+    // header).
     let block = device.geometry().logical_block_size as u64;
     let lba = (DEFAULT_REGION_OFFSET + HEADER_SIZE as u64) / block;
-    // The first 4 KiB of the region's data, in one read (as the sink reads its
-    // header).
     let buffer = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=sink_dma"));
     if device
         .read_block(lba, core::slice::from_ref(&buffer))
@@ -32677,75 +32665,35 @@ fn run_serial_probe_absent() -> ! {
     }
     // SAFETY: filled by the read; not shared with a request.
     let bytes = unsafe { buffer.as_slice() };
-    if !bytes.windows(17).any(|w| w == b"uart: com1 absent") {
-        fail("reason=sink_has_no_uart_line");
-    }
-    pass("uart=absent programmed=no mirror=reported sink=reported");
-}
-
-/// Serial phase A, `admission_trace_outside_lock`: admission traces print
-/// after QUEUES drops. Three principals on one device: P1 admitted, P2 and
-/// P3 deferred; `complete(P1)` admits P2, `cancel_pid(P3)` withdraws P3. The
-/// lock-owner record counts traces printed while this CPU held QUEUES: 0.
-/// The control (`-control`) prints under the lock: FAIL `traces_under_queues`.
-#[cfg(feature = "neo-test-admission-trace-outside-lock")]
-fn run_admission_trace_outside_lock() -> ! {
-    use crate::ai::admission::{self, Decision, TRACES_TOTAL, TRACES_UNDER_QUEUES};
-    use crate::ai::tensor::Device;
-    use crate::sched::process::ProcessId;
-    let device = Device::Accel(7);
-    let (p1, p2, p3) = (ProcessId(9101), ProcessId(9102), ProcessId(9103));
-    if !matches!(admission::submit(device, p1, 1, false), Decision::Admit) {
-        fail("reason=p1_not_admitted");
-    }
-    if !matches!(admission::submit(device, p2, 1, false), Decision::Defer(_)) {
-        fail("reason=p2_not_deferred");
-    }
-    if !matches!(admission::submit(device, p3, 1, false), Decision::Defer(_)) {
-        fail("reason=p3_not_deferred");
-    }
-    if admission::complete(device, p1) != Some(p2) {
-        fail("reason=p2_not_admitted_on_complete");
-    }
-    let _ = admission::cancel_pid(p3);
-    let under = TRACES_UNDER_QUEUES.load(core::sync::atomic::Ordering::Relaxed);
-    let total = TRACES_TOTAL.load(core::sync::atomic::Ordering::Relaxed);
+    let needle: &[u8] = b"uart: com1 ";
+    let in_sink = bytes.windows(needle.len()).filter(|w| *w == needle).count();
     serial_println!(
-        "admission_trace_outside_lock traces_total={} traces_under_queues={}",
-        total,
-        under
+        "serial_probe verdict={:?} deliveries uart={} mirror={} sink={} sink_lines={} com1_writes_after_probe={} boot_summary_mirror={}",
+        presence::verdict_for_test(),
+        uart,
+        mirror,
+        sink_n,
+        in_sink,
+        writes,
+        mirror_summary
     );
-    if total < 5 {
-        fail("reason=too_few_traces");
+    if !want_present && writes != 0 {
+        fail("reason=com1_written_after_probe");
     }
-    if under != 0 {
-        fail("reason=traces_under_queues");
+    if presence::verdict_for_test() != Some(want_present) {
+        fail("reason=premise_verdict");
     }
-    pass("traces_under_queues=0");
-}
-
-/// Serial phase A, `print_throttle_sites`: 32 calls through each throttled
-/// print site. xtask counts the lines: 8 plus one suppression line per site;
-/// the counters keep every call. The control prints every line, and xtask's
-/// count check FAILs.
-#[cfg(feature = "neo-test-print-throttle-sites")]
-fn run_print_throttle_sites() -> ! {
-    const N: u32 = 32;
-    let keyboard = crate::drivers::usb::hid_keyboard::completion_errors_for_test(N);
-    let mouse = crate::drivers::usb::hid_mouse::completion_errors_for_test(N);
-    let ecm = crate::drivers::usb::cdc_ecm::completion_errors_for_test(N);
-    crate::drivers::accel::virtio_accel::completion_lines_for_test(N);
-    serial_println!(
-        "print_throttle_sites calls={} hid_keyboard_ep_errors={} hid_mouse_ep_errors={} cdc_ecm_ep_errors={}",
-        N,
-        keyboard,
-        mouse,
-        ecm
-    );
-    if keyboard != u64::from(N) || mouse != u64::from(N) || ecm != 2 * u64::from(N) {
-        fail("reason=counter_lost_calls");
+    let want_uart = if want_present { 1 } else { 0 };
+    if uart != want_uart || mirror != 1 || sink_n != 1 {
+        fail("reason=delivery_counts");
     }
-    pass("calls=32");
+    if in_sink != 1 {
+        fail("reason=sink_line_count");
+    }
+    if !mirror_summary {
+        fail("reason=boot_summary_not_drawn");
+    }
+    pass("deliveries=exact sink_lines=1");
 }
 
 /// I2C-HID touchpad lane: the driver on a machine that is not the Zenbook

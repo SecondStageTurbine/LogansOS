@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Host KATs for `kernel/src/drivers/console/serial_logic.rs` (serial phase
-//! A): the UART presence verdict, the print throttle, the timing conversion.
+//! A): the UART presence verdict and the timing conversion.
 
 #[path = "../../../kernel/src/drivers/console/serial_logic.rs"]
 mod serial_logic;
 
 #[cfg(test)]
 mod tests {
-    use super::serial_logic::{Throttle, Verdict, cycles_to_us, presence_verdict, verdict_for};
+    use super::serial_logic::{cycles_to_us, presence_verdict};
 
     #[test]
     fn presence_needs_scratch_and_a_line_status_that_is_not_all_ones() {
@@ -18,28 +18,6 @@ mod tests {
         assert!(!presence_verdict(false, 0xff));
         assert!(!presence_verdict(true, 0xff));
         assert!(!presence_verdict(false, 0x60));
-    }
-
-    #[test]
-    fn throttle_prints_the_limit_then_one_suppression_then_nothing() {
-        let t = Throttle::new(8);
-        let got: Vec<Verdict> = (0..32).map(|_| t.check()).collect();
-        assert_eq!(got.iter().filter(|v| **v == Verdict::Print).count(), 8);
-        assert_eq!(got[8], Verdict::Suppress);
-        assert!(got[9..].iter().all(|v| *v == Verdict::Silent));
-        assert!(got[..8].iter().all(|v| *v == Verdict::Print));
-        assert_eq!(t.calls(), 32);
-    }
-
-    #[test]
-    fn throttle_limit_zero_suppresses_at_once() {
-        assert_eq!(verdict_for(0, 0), Verdict::Suppress);
-        assert_eq!(verdict_for(1, 0), Verdict::Silent);
-    }
-
-    #[test]
-    fn throttle_saturates_instead_of_wrapping() {
-        assert_eq!(verdict_for(u32::MAX, 8), Verdict::Silent);
     }
 
     #[test]

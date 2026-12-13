@@ -6998,24 +6998,11 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
-    // Serial phase A: `complete` and `cancel_pid` print their admission
-    // traces after QUEUES drops. Control:
-    // NEO_TEST_EXTRA_FEATURES=neo-test-admission-trace-outside-lock-control
-    // (the under-lock print; must FAIL traces_under_queues).
+    // Serial phase A: QEMU's COM1 with the mirror on: the `uart: com1
+    // present` line exactly once on the UART, the mirror and the sink.
     TestScenario {
-        name: "admission_trace_outside_lock",
-        feature: "neo-test-admission-trace-outside-lock",
-        user_feature: None,
-        ignored: false,
-        limine_kaslr: None,
-    },
-    // Serial phase A: 32 calls through each throttled print site print 8
-    // lines and one suppression line (xtask counts them). Control:
-    // NEO_TEST_EXTRA_FEATURES=neo-test-print-throttle-sites-control (every
-    // line; must FAIL the count).
-    TestScenario {
-        name: "print_throttle_sites",
-        feature: "neo-test-print-throttle-sites",
+        name: "serial_probe_present",
+        feature: "neo-test-serial-probe-present",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -9636,13 +9623,10 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // the Zenbook's Windows NVMe is never touched.
     "power-cap",
     // Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md): the COM1
-    // presence probe and its `uart: com1` line on the boot console; what a
-    // print costs (the last boot-console line); admission traces printed
-    // after QUEUES drops; per-completion lines throttled.
+    // presence probe and its `uart: com1` line on the boot console, and what
+    // a print costs (the boot console's last line).
     "serial-probe",
     "serial-timing",
-    "print-after-lock",
-    "print-throttle",
 ];
 
 /// The product image's kernel opt-level (Arthur latency NOTE, fix 1). The
@@ -20376,6 +20360,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "ot90_stuck_sink_off"
         || scenario.name == "ot90_stuck_sink_restart"
         || scenario.name == "serial_probe_absent"
+        || scenario.name == "serial_probe_present"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -20627,6 +20612,7 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
     if scenario_name == "ot90_stuck_sink_off"
         || scenario_name == "ot90_stuck_sink_restart"
         || scenario_name == "serial_probe_absent"
+        || scenario_name == "serial_probe_present"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =
@@ -23516,55 +23502,56 @@ fn parse_test_serial(serial: &str, scenario_name: &str) -> ParsedSerial {
     }
 }
 
-/// Serial phase A, `print_throttle_sites`: per site, the line it prints for
-/// each call (8 of them), and its suppression line (once).
-const PRINT_THROTTLE_SITES: &[(&str, &str)] = &[
-    (
-        "hid-keyboard: interrupt completion code=",
-        "hid-keyboard: completion errors: lines throttled after 8",
-    ),
-    (
-        "hid-mouse: interrupt completion code=",
-        "hid-mouse: completion errors: lines throttled after 8",
-    ),
-    (
-        "cdc-ecm: bulk-in completion code=",
-        "cdc-ecm: bulk-in completion errors: lines throttled after 8",
-    ),
-    (
-        "cdc-ecm: bulk-out completion code=",
-        "cdc-ecm: bulk-out completion errors: lines throttled after 8",
-    ),
-    (
-        "[ kernel ] virtio-accel: completion bdf=",
-        "[ kernel ] virtio-accel: completion: lines throttled after 8",
-    ),
-];
-
-fn check_print_throttle_sites(serial: &str) -> Result<(), String> {
-    if !serial.contains("print_throttle_sites calls=32 ") {
-        return Err("no `print_throttle_sites calls=32` line".to_string());
-    }
-    // `serial-probe` on a machine with a UART (QEMU's COM1).
-    if !serial.contains("uart: com1 present scr_ok=1 ") {
-        return Err("no `uart: com1 present scr_ok=1` line".to_string());
-    }
-    // `serial-timing`'s exit summary: the UART half counted (QEMU has COM1),
-    // the mirror half idle (no boot mirror in this build). Values not judged.
-    let timing = serial
+/// Serial phase A: the host-visible half of `serial_probe_*`.
+/// - present: the `uart: com1 present` line exactly once on the UART (the
+///   probe's own delivery; nothing replays it there), and the exit timing
+///   line exactly once with a counted UART half;
+/// - absent: the transcript is the debug console, which only `_print`
+///   writes, so the probe line (delivered to the UART, mirror and sink
+///   directly) is never in it; the exit timing line has `uart n=0`.
+fn check_serial_probe_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    let probe_lines = serial
         .lines()
-        .find(|l| l.contains("serial-timing: at=exit uart n="))
-        .ok_or("no `serial-timing: at=exit` line")?;
-    if timing.contains("uart n=0 ") || !timing.contains(" mirror n=0 ") {
-        return Err(format!("unexpected serial-timing summary `{timing}`"));
+        .filter(|l| l.starts_with("uart: com1 "))
+        .count();
+    let timing: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("serial-timing: at=exit "))
+        .collect();
+    if timing.len() != 1 {
+        return Err(format!(
+            "{} `serial-timing: at=exit` lines (want 1)",
+            timing.len()
+        ));
     }
-    for (line, suppression) in PRINT_THROTTLE_SITES {
-        let printed = serial.lines().filter(|l| l.contains(line)).count();
-        let suppressed = serial.lines().filter(|l| l.contains(suppression)).count();
-        if printed != 8 || suppressed != 1 {
-            return Err(format!(
-                "site `{line}` printed {printed} lines and {suppressed} suppression lines for 32 calls (want 8 and 1)"
-            ));
+    let timing = timing[0];
+    if !timing.contains(" mirror n=") || timing.contains(" mirror n=0 ") {
+        return Err(format!("the mirror half was not counted: `{timing}`"));
+    }
+    match scenario {
+        "serial_probe_present" => {
+            let want = serial
+                .lines()
+                .filter(|l| l.starts_with("uart: com1 present scr_ok=1 "))
+                .count();
+            if probe_lines != 1 || want != 1 {
+                return Err(format!(
+                    "{probe_lines} `uart: com1` lines on the UART (want exactly 1 `present`)"
+                ));
+            }
+            if timing.contains("uart n=0 ") {
+                return Err(format!("the UART half was not counted: `{timing}`"));
+            }
+        }
+        _ => {
+            if probe_lines != 0 {
+                return Err(format!(
+                    "{probe_lines} `uart: com1` lines in the debugcon transcript (want 0: it is delivered directly)"
+                ));
+            }
+            if !timing.contains("uart n=0 ") {
+                return Err(format!("a UART half was counted with no UART: `{timing}`"));
+            }
         }
     }
     Ok(())
@@ -23581,28 +23568,12 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     }
     require_parked_by_default(scenario, observed)?;
     require_observed_terminal_pass(scenario, observed)?;
-    // Serial phase A: the admission traces are the same lines in the same
-    // order whether they print under QUEUES (control) or after it.
-    if scenario.name == "admission_trace_outside_lock" {
-        require_serial_sequence(
-            scenario,
-            observed,
-            &[
-                "principal=PID9101 device=0x80000007 priority=1 ADMITTED",
-                "principal=PID9102 device=0x80000007 DEFERRED",
-                "principal=PID9103 device=0x80000007 DEFERRED",
-                "principal=PID9102 device=0x80000007 priority=1 ADMITTED",
-                "principal=PID9103 device=0x80000007 WITHDRAWN",
-            ],
-            "print-after-lock keeps the admission traces and their order",
-        )?;
-    }
-    // Serial phase A: each throttled site printed 8 lines and one suppression
-    // line for 32 calls (the control prints all 32 and fails here).
-    if scenario.name == "print_throttle_sites" {
+    // Serial phase A: the probe line exactly once on each recipient that can
+    // be read from the host (the kernel checks the mirror and the sink).
+    if scenario.name == "serial_probe_present" || scenario.name == "serial_probe_absent" {
         let serial = fs::read_to_string(&observed.serial_log)
             .map_err(|e| format!("read {}: {e}", observed.serial_log.display()))?;
-        check_print_throttle_sites(&serial).map_err(|e| {
+        check_serial_probe_transcript(scenario.name, &serial).map_err(|e| {
             format!(
                 "`{}`: {e}; serial={}",
                 scenario.name,
@@ -32092,32 +32063,27 @@ mod tests {
     /// F7: xtask's module ceiling is the kernel's early-boot extent capacity.
     /// R1-4: the provisioning header goes only to a regular file.
     #[test]
-    fn print_throttle_sites_wants_eight_lines_and_one_suppression_per_site() {
-        let mut ok =
-            String::from("uart: com1 present scr_ok=1 lsr=0x60\nprint_throttle_sites calls=32 x\n");
-        ok.push_str("serial-timing: at=exit uart n=40 total_us=1 worst_us=1 mirror n=0 total_us=0 worst_us=0 tsc_hz=1\n");
-        for (line, suppression) in PRINT_THROTTLE_SITES {
-            for _ in 0..8 {
-                ok.push_str(line);
-                ok.push_str("4\n");
-            }
-            ok.push_str(suppression);
-            ok.push_str(" (its counter keeps the total)\n");
-        }
-        assert_eq!(check_print_throttle_sites(&ok), Ok(()));
-        // The control: every call printed, no suppression line.
-        let mut control = String::from("print_throttle_sites calls=32 x\n");
-        control.push_str("serial-timing: at=exit uart n=40 total_us=1 worst_us=1 mirror n=0 total_us=0 worst_us=0 tsc_hz=1\n");
-        for (line, _) in PRINT_THROTTLE_SITES {
-            for _ in 0..32 {
-                control.push_str(line);
-                control.push_str("4\n");
-            }
-        }
-        assert!(check_print_throttle_sites(&control).is_err());
-        // No timing line.
-        let no_timing = ok.replace("serial-timing: at=exit", "serial-timing: at=boot");
-        assert!(check_print_throttle_sites(&no_timing).is_err());
+    fn serial_probe_transcripts_want_the_line_exactly_once_or_never() {
+        let exit = "serial-timing: at=exit uart n=40 total_us=1 worst_us=1 mirror n=9 total_us=1 worst_us=1 tsc_hz=1 tsc_invariant=1\n";
+        let present = format!("uart: com1 present scr_ok=1 lsr=0x60\nx\n{exit}");
+        assert_eq!(
+            check_serial_probe_transcript("serial_probe_present", &present),
+            Ok(())
+        );
+        let twice = format!(
+            "uart: com1 present scr_ok=1 lsr=0x60\nuart: com1 present scr_ok=1 lsr=0x60\n{exit}"
+        );
+        assert!(check_serial_probe_transcript("serial_probe_present", &twice).is_err());
+        let absent_exit = exit.replace("uart n=40 ", "uart n=0 ");
+        assert_eq!(
+            check_serial_probe_transcript("serial_probe_absent", &absent_exit),
+            Ok(())
+        );
+        assert!(check_serial_probe_transcript("serial_probe_absent", exit).is_err());
+        let leaked = format!("uart: com1 absent scr_ok=0 lsr=0xff\n{absent_exit}");
+        assert!(check_serial_probe_transcript("serial_probe_absent", &leaked).is_err());
+        let no_mirror = absent_exit.replace("mirror n=9 ", "mirror n=0 ");
+        assert!(check_serial_probe_transcript("serial_probe_absent", &no_mirror).is_err());
     }
 
     #[test]

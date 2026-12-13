@@ -62,9 +62,9 @@ pub fn start() {
         rows
     );
     // Serial phase A: the UART verdict was decided before the mirror was on;
-    // replay it here so an absent UART's report reaches the screen.
+    // its one delivery to the screen, right after the line above.
     #[cfg(feature = "serial-probe")]
-    crate::drivers::console::serial::presence::report_to_mirror();
+    crate::drivers::console::serial::presence::deliver_to_mirror();
     super::log_identity();
 }
 
@@ -182,7 +182,7 @@ impl Write for NewlineCounter {
 /// `attempts` tries instead of dropping the line; false when the console is
 /// off, a panic owns the screen, the lock stayed busy, or any glyph cell was
 /// not drawn.
-#[cfg(feature = "dma-isolation")]
+#[cfg(any(feature = "dma-isolation", feature = "serial-timing"))]
 pub fn write_fmt_drawn(args: fmt::Arguments, attempts: u32) -> bool {
     if !ACTIVE.load(Ordering::Acquire) || panicking() {
         return false;
@@ -202,6 +202,30 @@ pub fn write_fmt_drawn(args: fmt::Arguments, attempts: u32) -> bool {
         core::hint::spin_loop();
     }
     false
+}
+
+/// Serial phase A: draw one line holding the console exclusively and report
+/// whether every glyph was drawn. Only `start`'s own delivery uses it: the BSP,
+/// before any AP is up, with interrupts off for the draw, so the console and
+/// framebuffer locks are free (every other user only tries them).
+#[cfg(feature = "serial-probe")]
+pub fn write_fmt_exclusive(args: fmt::Arguments) -> bool {
+    debug_assert!(
+        crate::arch::x86_64::smp::no_ap_ready(),
+        "write_fmt_exclusive after an AP came up"
+    );
+    if !ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    crate::arch::x86_64::without_interrupts(|| {
+        let mut guard = CONSOLE.lock();
+        let Some(console) = guard.as_mut() else {
+            return false;
+        };
+        console.undrawn = 0;
+        let _ = console.write_fmt(args);
+        console.undrawn == 0
+    })
 }
 
 /// `write_fmt`, reporting whether the mirror was on (serial phase A's timing
@@ -324,8 +348,7 @@ pub fn panic_cells_for_test() -> usize {
 /// `fb_progress_console`: whether the mirror is drawing.
 #[cfg(any(
     feature = "neo-test-fb-progress",
-    feature = "neo-test-fb-panic-holding-serial",
-    feature = "neo-test-serial-probe-absent"
+    feature = "neo-test-fb-panic-holding-serial"
 ))]
 pub fn active_for_test() -> bool {
     ACTIVE.load(Ordering::Acquire)

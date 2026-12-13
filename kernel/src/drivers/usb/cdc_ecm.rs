@@ -641,13 +641,8 @@ impl Inner {
                 .tx_last_completion_code
                 .store(code as u64, Ordering::Relaxed);
             if code != CC_SUCCESS && code != CC_SHORT_PACKET {
-                #[cfg(not(feature = "print-throttle"))]
-                {
-                    stats.ep_errors.fetch_add(1, Ordering::Relaxed);
-                    crate::serial_println!("cdc-ecm: bulk-out completion code={} (E5)", code);
-                }
-                #[cfg(feature = "print-throttle")]
-                note_completion_error(stats, Direction::Out, code);
+                stats.ep_errors.fetch_add(1, Ordering::Relaxed);
+                crate::serial_println!("cdc-ecm: bulk-out completion code={} (E5)", code);
             }
             if let Some(buffer) = self.tx_table[index].take() {
                 self.tx_free.push(buffer);
@@ -679,13 +674,8 @@ impl Inner {
                 }
                 stats.rx_zero_len.fetch_add(1, Ordering::Relaxed);
             } else {
-                #[cfg(not(feature = "print-throttle"))]
-                {
-                    stats.ep_errors.fetch_add(1, Ordering::Relaxed);
-                    crate::serial_println!("cdc-ecm: bulk-in completion code={} (E5)", code);
-                }
-                #[cfg(feature = "print-throttle")]
-                note_completion_error(stats, Direction::In, code);
+                stats.ep_errors.fetch_add(1, Ordering::Relaxed);
+                crate::serial_println!("cdc-ecm: bulk-in completion code={} (E5)", code);
             }
             // Error or empty: repost the buffer directly.
             let _ = self.post_rx(buffer);
@@ -940,60 +930,4 @@ pub fn debug_bulk_in_route() -> Option<(u8, u8)> {
         let inner = device.inner.lock();
         Some((inner._claimed.as_xhci()?.slot_id, inner.bulk_in.xhci_dci()?))
     })
-}
-
-/// Which bulk pipe a completion came from.
-#[cfg(feature = "print-throttle")]
-#[derive(Clone, Copy)]
-enum Direction {
-    In,
-    Out,
-}
-
-/// A failed bulk completion: counted in `ep_errors`, and printed through the
-/// pipe's throttle (serial phase A, `print-throttle`: the first 8 per
-/// direction, then one suppression line; it runs under the device's lock,
-/// once per completion). Feature off: the call site prints every one.
-#[cfg(feature = "print-throttle")]
-fn note_completion_error(stats: &DeviceStats, dir: Direction, code: u32) {
-    stats.ep_errors.fetch_add(1, Ordering::Relaxed);
-    match dir {
-        Direction::Out => {
-            crate::drivers::console::serial::throttled(
-                &OUT_ERROR_LINES,
-                "cdc-ecm: bulk-out completion errors",
-                format_args!("cdc-ecm: bulk-out completion code={} (E5)", code),
-            );
-        }
-        Direction::In => {
-            crate::drivers::console::serial::throttled(
-                &IN_ERROR_LINES,
-                "cdc-ecm: bulk-in completion errors",
-                format_args!("cdc-ecm: bulk-in completion code={} (E5)", code),
-            );
-        }
-    }
-}
-
-#[cfg(feature = "print-throttle")]
-static OUT_ERROR_LINES: crate::drivers::console::serial_logic::Throttle =
-    crate::drivers::console::serial_logic::Throttle::new(
-        crate::drivers::console::serial_logic::SITE_LIMIT,
-    );
-#[cfg(feature = "print-throttle")]
-static IN_ERROR_LINES: crate::drivers::console::serial_logic::Throttle =
-    crate::drivers::console::serial_logic::Throttle::new(
-        crate::drivers::console::serial_logic::SITE_LIMIT,
-    );
-
-/// `print_throttle_sites`: `n` failed completions on each pipe through the
-/// real error path, on a device-less stats block. Returns its `ep_errors`.
-#[cfg(feature = "neo-test-print-throttle-sites")]
-pub fn completion_errors_for_test(n: u32) -> u64 {
-    let stats = DeviceStats::new(LINK_UNKNOWN, false);
-    for _ in 0..n {
-        note_completion_error(&stats, Direction::In, 4);
-        note_completion_error(&stats, Direction::Out, 4);
-    }
-    stats.ep_errors.load(Ordering::Relaxed)
 }
