@@ -25,14 +25,19 @@ Drivers covered: CDC-ECM (all three pipes), HID keyboard, HID mouse, on xHCI and
 
 | Commit | Step |
 |---|---|
-| 8686d10c9 | 1. `halt_logic.rs` and host tests |
-| 3941a8c84 | 2. xHCI: identity-routed EP0 and command waits, the command owner, the two-clock `Bound`, slot generation |
-| c8bd78c5b | 3-4. xHCI and EHCI hard paths, `usb/halt.rs`, `usb-service`, CDC-ECM |
-| 5eeaf4bb8 | 4. QEMU A; a stalled device clear accepted after the EP0 repair (change from r3, below) |
-| 6e5cfa978 | 5a. HID keyboard and mouse, `withdraw()` |
-| 20367bb12 | 5b. QEMU B (EHCI raw probe) |
-| aafd80caa | recovery waits capped; H16 checks of the real waits |
-| 7a33d11ff | `usb-halt-recovery` pulls in `tick-sleep` (CP-81) |
+| 37909b841 | 1. `halt_logic.rs` and host tests |
+| 3e2ef68ed | 2. xHCI: identity-routed EP0 and command waits, the command owner, the two-clock `Bound`, slot generation |
+| 8c2a1a6bc | 3-4. xHCI and EHCI hard paths, `usb/halt.rs`, `usb-service`, CDC-ECM |
+| 496dde899 | 4. QEMU A; a stalled device clear accepted after the EP0 repair (change from r3, below) |
+| 46ede5f77 | 5a. HID keyboard and mouse, `withdraw()` |
+| 3a28fcae2 | 5b. QEMU B (EHCI raw probe) |
+| 7563019d6 | recovery waits capped; H16 checks of the real waits |
+| 89cd72694 | `usb-halt-recovery` pulls in `tick-sleep` (CP-81) |
+| e2f5e3af7 | `ai-ops-tests` declares the feature (workspace clippy cfg check) |
+| 33e73d880 | the module-wide `dead_code` allow in `halt_logic` removed (weakening guard) |
+
+Branch `claude/usb-halt-recovery-r3`, on main `5e1e8f074`. The earlier `claude/usb-halt-recovery`, `-r1` and
+`-r2` are superseded (rebases; force-push is refused from this seat).
 
 ## One change from note r3 (needs the reviewer's eye)
 
@@ -138,7 +143,14 @@ upstream contribution.
 - QEMU A (system QEMU 8.2.2; the local QEMU 10 build lacks slirp): `usb_halt_ecm`, `usb_halt_ecm_off`,
   `usb_halt_ecm_norecord` PASS.
 - QEMU B (QEMU 10.2.3): `usb_halt_msc`, `usb_halt_msc_off` PASS.
-- Regression, feature off, at the branch head: see the RETURN.
+- Regression at the code of `a32c832be` (identical outside `halt_logic.rs`'s attribute and the
+  `ai-ops-tests` manifest): `usb_enumerate`, `usb_hid_mouse`, `usb_hotplug`, `usb_storage_read`,
+  `usb_msc_write`, `usb_storage_unplug`, `usb_ehci_hs`, `usb_ehci_hid`, `usb_storm`, `usb_xhci_select`,
+  `input_path_console`, `usb_persist_unplug_midwrite`, `usb_ethernet` PASS, and the five new scenarios PASS.
+  `hid_contention` FAILs (`hid_contention_place_holder_failed`) and fails the same way on main `02ee028eb`
+  locally, so it is this machine's QEMU setup, not the branch.
+- Close-gate satisfied at `33e73d880` on main `5e1e8f074`; the test-weakening guard reports 9 flagged, all
+  named (the neo-test seams' `#[allow(dead_code)]` and one `too_many_arguments`).
 - Kernel clippy with `-D warnings`: default, product, product with the feature, usb-storage, mt7601u (only
   the old `rng` dead-code errors), usb-hotplug with usb-hid, usb-ehci sets, the scenario features.
 
