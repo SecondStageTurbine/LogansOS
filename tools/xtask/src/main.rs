@@ -34767,6 +34767,26 @@ mod net_socket_lineage_line_tests {
                 assert!(cfg.contains(kernel), "{name} is not compiled in {kernel}");
             }
         }
+        // #235's second boot: T9 closes a dial cap, which SYS_CLOSE allowed
+        // only on `net-dial-public-only` kernels (code 25 on both).
+        let close = &syscall[syscall.find("fn sys_close_impl(").expect("close")..];
+        let close = &close[..close.find("\n}\n").expect("end")];
+        for arm in [
+            "        Handle::NetDial { .. } => true,",
+            "        Ok(Handle::NetDial { .. }) => 0,",
+        ] {
+            let at = close.find(arm).unwrap_or_else(|| panic!("{arm}"));
+            let cfg = &close[close[..at].rfind("#[cfg(").expect("cfg")..at];
+            for kernel in [
+                "neo-test-net-socket-lineage\"",
+                "neo-test-net-socket-lineage-off\"",
+            ] {
+                assert!(
+                    cfg.contains(kernel),
+                    "SYS_CLOSE of a NetDial is not compiled in {kernel}"
+                );
+            }
+        }
     }
 
     /// 842 F8: the one-CPU scenario's frames carry the on-kernel's name, and

@@ -8360,7 +8360,13 @@ fn sys_close_impl(fd: u32) -> i64 {
     // revoke still reaches them. Off, SYS_CLOSE is unchanged.
     let removed = process::close_handle(&proc, fd, |h| match h {
         Handle::File { .. } | Handle::Channel { .. } => true,
-        #[cfg(feature = "net-dial-public-only")]
+        // K1's scenarios close a dial capability (T9, CP-88: the socket
+        // re-parents to the cap's parent), so both their kernels allow it too.
+        #[cfg(any(
+            feature = "net-dial-public-only",
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
         Handle::NetDial { .. } => true,
         // L1a.1 step 2a: a pipe end closes; `close_handle` releases its
         // endpoint after the table and CAP_GRAPH locks (the last one of an
@@ -8372,7 +8378,11 @@ fn sys_close_impl(fd: u32) -> i64 {
     });
     match removed {
         Ok(Handle::File { .. }) => 0,
-        #[cfg(feature = "net-dial-public-only")]
+        #[cfg(any(
+            feature = "net-dial-public-only",
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
         Ok(Handle::NetDial { .. }) => 0,
         Ok(Handle::Channel { channel, side, .. }) => {
             // Explicit endpoint drop has the same observable peer semantics
