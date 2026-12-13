@@ -172,7 +172,8 @@ pub const SYS_THREAD_DETACH: u64 = 0x49;
 #[cfg(any(
     feature = "browser-runtime",
     feature = "atrium-pointer-forward",
-    feature = "desktop-session"
+    feature = "desktop-session",
+    feature = "neo-test-exit-codes-bounded"
 ))]
 pub const SYS_SCHED_YIELD: u64 = 0x4A;
 #[cfg(feature = "browser-runtime")]
@@ -1197,7 +1198,8 @@ extern "C" fn syscall_dispatch(
         #[cfg(any(
             feature = "browser-runtime",
             feature = "atrium-pointer-forward",
-            feature = "desktop-session"
+            feature = "desktop-session",
+            feature = "neo-test-exit-codes-bounded"
         ))]
         SYS_SCHED_YIELD => sys_sched_yield_impl(),
         #[cfg(feature = "browser-runtime")]
@@ -9124,7 +9126,8 @@ fn sys_thread_detach_impl(tid: u64) -> i64 {
 #[cfg(any(
     feature = "browser-runtime",
     feature = "atrium-pointer-forward",
-    feature = "desktop-session"
+    feature = "desktop-session",
+    feature = "neo-test-exit-codes-bounded"
 ))]
 fn sys_sched_yield_impl() -> i64 {
     crate::sched::yield_now();

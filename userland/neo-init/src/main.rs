@@ -10158,7 +10158,18 @@ mod exit_codes_tests {
         false
     }
 
+    /// The polls below yield between reads; a yield that answers anything
+    /// but 0 (ENOSYS: not in this kernel) would make them busy polls whose
+    /// bound is only an iteration count (CP-80, CP-81).
+    fn yield_works() -> bool {
+        // SAFETY: SYS_SCHED_YIELD() takes no arguments and touches no memory.
+        unsafe { libneo::raw3(libneo::SYS_SCHED_YIELD, 0, 0, 0) == 0 }
+    }
+
     fn steps() -> Result<(), i32> {
+        if !yield_works() {
+            return Err(60);
+        }
         // 1. A parent that never waits on 15 of its 16 children.
         let (ch, p) = worker()?;
         if sys_send(ch, b"P") < 0 {

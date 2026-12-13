@@ -2726,6 +2726,12 @@ fn exit_codes_worker() -> i32 {
     match buf[0] {
         b'C' => 7,
         b'P' => {
+            // exit_codes_exited yields between polls: the yield must be in
+            // this kernel, or the wait is a busy poll (CP-80, CP-81).
+            // SAFETY: SYS_SCHED_YIELD() takes no arguments and touches no memory.
+            if unsafe { libneo::raw3(libneo::SYS_SCHED_YIELD, 0, 0, 0) } != 0 {
+                return 6;
+            }
             let mut kids = [ProcessHandle(0); 16];
             for kid in kids.iter_mut() {
                 let Ok((mine, theirs)) = sys_chan_create() else {
