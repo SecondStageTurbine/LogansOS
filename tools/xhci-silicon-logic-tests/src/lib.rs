@@ -629,5 +629,11 @@ mod tests {
             "usb-summary: ehci 00:12.2 1022:7808 present, NOT driven: cannot reach the dma arena - USB 2.0 sockets don't work"
         );
         assert!(!row.to_string().contains(" driven ("));
+        // A controller stopped after it ran (relay 1018 item 1).
+        row.not_driven = Some("stopped after a host system error");
+        assert_eq!(
+            row.to_string(),
+            "usb-summary: ehci 00:12.2 1022:7808 present, NOT driven: stopped after a host system error - USB 2.0 sockets don't work"
+        );
     }
 }
