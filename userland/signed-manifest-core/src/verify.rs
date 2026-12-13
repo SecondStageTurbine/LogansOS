@@ -160,7 +160,15 @@ impl TrustedRoot {
 pub struct Device<'a> {
     pub product: &'a [u8; LABEL_LEN],
     pub platform: &'a [u8; LABEL_LEN],
-    /// The sequence number of the installed release; 0 if none is installed.
+    /// The release key version the device has committed to (the trust
+    /// record's [`Record::release_key_version`]); 0 if nothing is installed.
+    ///
+    /// [`Record::release_key_version`]: crate::trust::Record::release_key_version
+    pub installed_release_key_version: u32,
+    /// The highest sequence marked good under that key version (the trust
+    /// record's `good_sequence`); 0 if nothing is installed. Sequences are
+    /// numbered within a release key version: this is never compared with a
+    /// release under another one.
     pub installed_sequence: u64,
     /// The policy epoch the device has reached. Never lowered.
     pub policy_epoch: u32,
@@ -210,10 +218,24 @@ pub fn verify_release(
     if manifest.kernel_root_version > trusted.root_version {
         return Err(Error::KernelRoot);
     }
-    if manifest.sequence <= device.installed_sequence {
+    // Sequences are ordered within a release key version, and the key
+    // version here is authenticated: the root names it and the pair that
+    // signed. Ordering is (release key version, sequence).
+    if manifest.release_key_version < device.installed_release_key_version {
         return Err(Error::Rollback);
     }
-    if device.installed_sequence < manifest.min_installed_sequence {
+    if manifest.release_key_version == device.installed_release_key_version {
+        if manifest.sequence <= device.installed_sequence {
+            return Err(Error::Rollback);
+        }
+        if device.installed_sequence < manifest.min_installed_sequence {
+            return Err(Error::TooOldToUpgrade);
+        }
+    } else if manifest.min_installed_sequence != 0 {
+        // The first release under a new key version starts a new numbering
+        // (any sequence from 1; zero is malformed). It cannot name a
+        // release it must be applied over: the installed sequence is in
+        // the old numbering.
         return Err(Error::TooOldToUpgrade);
     }
     if &manifest.product != device.product || &manifest.platform != device.platform {

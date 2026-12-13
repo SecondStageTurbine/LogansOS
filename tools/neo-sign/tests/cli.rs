@@ -142,7 +142,7 @@ const RELEASE: [&str; 29] = [
     "boot-image:boot.iso:boot.iso",
 ];
 
-const VERIFY: [&str; 15] = [
+const VERIFY: [&str; 17] = [
     "verify",
     "--root",
     "root_v1.bin",
@@ -152,6 +152,8 @@ const VERIFY: [&str; 15] = [
     "logansos",
     "--platform",
     "x86_64-uefi",
+    "--installed-key-version",
+    "1",
     "--installed-sequence",
     "5",
     "--policy-epoch",
@@ -287,6 +289,10 @@ fn verify_refuses_what_the_contract_refuses() {
         fails(&d, &args, expected);
     };
     refused(&[("--installed-sequence", "7")], "Rollback");
+    refused(&[("--installed-key-version", "2")], "Rollback");
+    // Under a lower installed key version the release starts a new
+    // numbering, and may not name a release it applies over.
+    refused(&[("--installed-key-version", "0")], "TooOldToUpgrade");
     refused(&[("--installed-sequence", "2")], "TooOldToUpgrade");
     refused(&[("--policy-epoch", "2")], "PolicyEpoch");
     refused(&[("--product", "otheros")], "WrongDevice");

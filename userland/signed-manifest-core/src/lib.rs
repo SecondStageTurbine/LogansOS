@@ -79,9 +79,13 @@ pub enum Error {
     /// The manifest is not signed by the release pair the trusted root
     /// authorises, or names a release key version that root has retired.
     UntrustedReleaseKey,
-    /// The sequence number is not above the installed one.
+    /// The sequence number is not above the installed one under the same
+    /// release key version, or the release key version is below the
+    /// installed one.
     Rollback,
-    /// The installed release is older than this one may be applied over.
+    /// The installed release is older than this one may be applied over;
+    /// or the release is the first under a new release key version and
+    /// names a release it must be applied over, which it may not.
     TooOldToUpgrade,
     /// The policy epoch is below the installed one or the root's.
     PolicyEpoch,

@@ -33,7 +33,7 @@ pub extern "C" fn probe(root: *const u8, root_len: usize, rot: *const u8, rot_le
     let Ok(anchor) = TrustedRoot::anchor(s(root, root_len), stack) else { return 1 };
     let mut product = [0u8; 16]; product[..8].copy_from_slice(b"logansos");
     let mut platform = [0u8; 16]; platform[..11].copy_from_slice(b"x86_64-uefi");
-    let device = Device { product: &product, platform: &platform, installed_sequence: 5, policy_epoch: 1 };
+    let device = Device { product: &product, platform: &platform, installed_release_key_version: 1, installed_sequence: 5, policy_epoch: 1 };
     let Ok(release) = verify_release(&anchor, s(rel, rel_len), &device, None, stack) else { return 3 };
     if release.check_artifact(signed_manifest_core::release::ArtifactKind::Kernel, b"kernel", s(art, art_len)).is_err() { return 4 }
     let Ok(_next) = anchor.advance(s(rot, rot_len), stack) else { return 2 };

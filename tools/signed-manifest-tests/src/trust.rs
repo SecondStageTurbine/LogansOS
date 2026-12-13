@@ -7,6 +7,7 @@
 use std::sync::LazyLock;
 
 use sha2::{Digest, Sha512};
+use signed_manifest_core::Error;
 use signed_manifest_core::envelope::Role;
 use signed_manifest_core::root::RootMetadata;
 use signed_manifest_core::sign::{sign, sign_rotation};
@@ -14,10 +15,12 @@ use signed_manifest_core::trust::{
     Admitted, BASE_OFFSET, CopyId, HEADER_LEN, LiveState, MAX_LEN, MAX_ROTATIONS, MIN_LEN,
     ROOT_OBJECT_LEN, ROTATION_LEN, Record, Refusal, SLOT_LEN, Slot, SlotId, check_step, select,
 };
-use signed_manifest_core::verify::TrustedRoot;
+use signed_manifest_core::verify::{Device, TrustedRoot, verify_release};
 
 use crate::oracle;
-use crate::tests::{big, release_1, root_a, root_v1, st};
+use crate::tests::{
+    big, device, manifest, release_1, release_2, root_a, root_b, root_v1, signed_release, st,
+};
 
 use SlotId::{A, B};
 
@@ -123,10 +126,21 @@ fn step(old: &Record, new: Result<Record, Refusal>) -> Record {
 
 /// Take a whole update through: placing, placed, trial, good.
 fn update(record: &Record, slot: SlotId, admitted: Admitted, pending: &[&[u8]]) -> Record {
+    update_at(record, slot, admitted, pending, record.policy_epoch())
+}
+
+/// The same, with the manifest's policy epoch given.
+fn update_at(
+    record: &Record,
+    slot: SlotId,
+    admitted: Admitted,
+    pending: &[&[u8]],
+    policy_epoch: u32,
+) -> Record {
     let placing = step(record, record.placing(slot, admitted.anchor_version));
     let placed = step(&placing, placing.placed(slot, admitted, pending));
     let trial = step(&placed, placed.trial(slot));
-    step(&trial, trial.good(slot, trial.policy_epoch()))
+    step(&trial, trial.good(slot, policy_epoch))
 }
 
 /// Slot A good at anchor 5 and running, slot B good at anchor 3, base 3,
@@ -337,7 +351,19 @@ fn a_record_that_breaks_a_rule_is_not_read() {
     // are a record: nothing else in them was wrong.
     assert!(Record::decode(&with(&with(&no_good, SLOT_A, &[4]), 24, &[6])).is_ok());
     inconsistent("a good slot above good_sequence", with(&bytes, 24, &[4]));
-    inconsistent("a placed slot not above it", with(&bytes, 24, &[7]));
+    // The fixture's slot B is under release key version 2 and the chain is
+    // at version 1, so B's sequence is not compared with the floor: the
+    // same bytes with the floor at B's 7 are a record. The comparison
+    // within one key version is refused below, on the one-pair chain.
+    assert!(Record::decode(&with(&bytes, 24, &[7])).is_ok());
+    let same_key = Record::first(root_object(1), A, 5, hash(5), 1).expect("first");
+    let same_key = step(&same_key, same_key.placing(B, 1));
+    let same_key = step(&same_key, same_key.placed(B, release(1, 2, 7), &rots(1, 2)));
+    assert!(Record::decode(&with(&same_key.encode(), 24, &[6])).is_ok());
+    inconsistent(
+        "a placed slot not above it",
+        with(&same_key.encode(), 24, &[7]),
+    );
     inconsistent(
         "an anchor above the admitted root",
         with(&bytes, SLOT_A + 4, &[2]),
@@ -765,6 +791,425 @@ fn cap_refuses_one_update_with_nine_rotations() {
     assert_eq!(eight.encode().len(), MAX_LEN);
 }
 
+// ------------------------------------- the floor across a release key change
+//
+// Sequences are ordered within a release key version: (release key version,
+// sequence). The floor is replaced, even by a lower number, only when a
+// release under a root-authorised higher key version is marked good.
+// The roots here are rung 2a's fixture roots: version 1 names release pair
+// 1 at key version 1; the rotation to version 2 changes both pairs and
+// names release pair 2 at key version 2, policy epoch 2.
+
+/// The old floor: near the top of the range.
+const OLD_FLOOR: u64 = u64::MAX - 1;
+
+fn key_1() -> Record {
+    Record::first(&oracle::root_v1_object(), A, OLD_FLOOR, hash(0xA5), 1).expect("first")
+}
+
+/// A release admitted under root 2 (key version 2).
+fn under_key_2(sequence: u64) -> Admitted {
+    release(1, 2, sequence)
+}
+
+/// Key version 1 good in A at `OLD_FLOOR`; the first release under key
+/// version 2, sequence 1, in B and in `trial`, with the rotation pending.
+fn crossing_trial() -> Record {
+    let first = key_1();
+    let placing = step(&first, first.placing(B, 1));
+    let rotation = oracle::root_v2_rotation();
+    let placed = step(&placing, placing.placed(B, under_key_2(1), &[&rotation]));
+    step(&placed, placed.trial(B))
+}
+
+fn crossed() -> Record {
+    let trial = crossing_trial();
+    step(&trial, trial.good(B, 2))
+}
+
+/// A manifest signed by release pair 2 at key version 2, epoch 2.
+fn key_2_release(sequence: u64, applies_over: u64) -> Vec<u8> {
+    let mut manifest = manifest();
+    manifest.release_pair_id = release_2().public().pair_id();
+    manifest.release_key_version = 2;
+    manifest.policy_epoch = 2;
+    manifest.sequence = sequence;
+    manifest.min_installed_sequence = applies_over;
+    signed_release(&manifest, &release_2())
+}
+
+/// What the record tells the verifier about the device.
+fn device_of(record: &Record) -> Device<'static> {
+    Device {
+        installed_release_key_version: record.release_key_version(),
+        policy_epoch: record.policy_epoch(),
+        ..device(record.good_sequence(), 0)
+    }
+}
+
+fn root_2() -> TrustedRoot {
+    TrustedRoot::anchor(&oracle::root_v1_object(), st())
+        .expect("root 1")
+        .advance(&oracle::root_v2_rotation(), st())
+        .expect("root 2")
+}
+
+#[test]
+fn a_release_under_a_new_key_version_is_admitted_trialled_and_marked_good() {
+    big(|| {
+        let first = key_1();
+        assert_eq!(
+            (first.release_key_version(), first.good_sequence()),
+            (1, OLD_FLOOR)
+        );
+        let verify = |record: &Record, object: &[u8]| {
+            verify_release(&root_2(), object, &device_of(record), None, st()).map(|_| ())
+        };
+
+        // Admission: sequence 1 under key version 2, over a floor near the
+        // top of the range under key version 1.
+        assert_eq!(verify(&first, &key_2_release(1, 0)), Ok(()));
+        // The release that crosses may not name a release it applies over:
+        // the installed sequence is in the old numbering.
+        assert_eq!(
+            verify(&first, &key_2_release(5, 3)),
+            Err(Error::TooOldToUpgrade)
+        );
+
+        // The record: the floor and the key version stay until good.
+        let placing = step(&first, first.placing(B, 1));
+        let rotation = oracle::root_v2_rotation();
+        let placed = step(&placing, placing.placed(B, under_key_2(1), &[&rotation]));
+        let trial = step(&placed, placed.trial(B));
+        for record in [&placing, &placed, &trial] {
+            assert_eq!(
+                (record.release_key_version(), record.good_sequence()),
+                (1, OLD_FLOOR)
+            );
+        }
+        let good = step(&trial, trial.good(B, 2));
+        assert_eq!(
+            (good.release_key_version(), good.good_sequence()),
+            (2, 1),
+            "the floor is the newly good release's own sequence"
+        );
+        assert_eq!(good.policy_epoch(), 2);
+        // The old slot's entry is as it was: its signed sequence is not
+        // rewritten.
+        assert_eq!(good.slot(A), first.slot(A));
+        assert_eq!(state_of(&good, B), Some(LiveState::Good));
+
+        // Within key version 2 the floor works as before.
+        assert_eq!(verify(&good, &key_2_release(1, 0)), Err(Error::Rollback));
+        assert_eq!(verify(&good, &key_2_release(2, 0)), Ok(()));
+        assert_eq!(verify(&good, &key_2_release(2, 1)), Ok(()));
+        assert_eq!(
+            verify(&good, &key_2_release(3, 2)),
+            Err(Error::TooOldToUpgrade)
+        );
+        let again = step(&good, good.placing(A, 1));
+        assert_eq!(again.placed(A, under_key_2(1), &[]), Err(Refusal::Rollback));
+        assert!(again.placed(A, under_key_2(2), &[]).is_ok());
+    });
+}
+
+#[test]
+fn an_old_key_release_is_refused_after_the_change_whatever_its_sequence() {
+    big(|| {
+        let good = crossed();
+        // Signed by release pair 1 at key version 1, the largest sequence.
+        // Its policy epoch is the device's, so the epoch is not what
+        // refuses it.
+        let mut old = manifest();
+        old.sequence = u64::MAX;
+        old.min_installed_sequence = 0;
+        old.policy_epoch = 2;
+        let old = signed_release(&old, &release_1());
+        // Under the device's root (2) the pair is retired.
+        assert_eq!(
+            verify_release(&root_2(), &old, &device_of(&good), None, st()).map(|_| ()),
+            Err(Error::UntrustedReleaseKey)
+        );
+        // Under root 1, where its signatures verify, its key version is
+        // below the device's.
+        let root_1 = TrustedRoot::anchor(&oracle::root_v1_object(), st()).expect("root 1");
+        assert_eq!(
+            verify_release(&root_1, &old, &device_of(&good), None, st()).map(|_| ()),
+            Err(Error::Rollback)
+        );
+        // The record: a release admitted under root 1 is under key version 1.
+        let placing = step(&good, good.placing(A, 1));
+        assert_eq!(
+            placing.placed(A, release(1, 1, u64::MAX), &[]),
+            Err(Refusal::Rollback)
+        );
+    });
+}
+
+/// A rotation to root version 2 that changes the root pair and keeps
+/// release pair 1 at key version 1.
+fn root_only_rotation() -> Vec<u8> {
+    let body = RootMetadata {
+        root_version: 2,
+        root: root_b().public(),
+        ..root_v1()
+    }
+    .encode();
+    sign_rotation(&body, &root_b(), &root_a(), st()).expect("rotate")
+}
+
+#[test]
+fn nothing_else_lowers_the_floor() {
+    big(|| {
+        let first = key_1();
+        let placing = step(&first, first.placing(B, 1));
+        let unchanged = |record: &Record| {
+            assert_eq!(
+                (record.release_key_version(), record.good_sequence()),
+                (1, OLD_FLOOR)
+            );
+        };
+
+        // 1. A rotation that changes only the root pair. The chain accepts
+        //    it; the release key version is still 1, so a low sequence is
+        //    a rollback, and a release marked good leaves the floor where
+        //    the old numbering puts it.
+        let root_only = root_only_rotation();
+        let anchor = TrustedRoot::anchor(&oracle::root_v1_object(), st()).expect("root 1");
+        let advanced = anchor.advance(&root_only, st()).expect("a valid rotation");
+        assert_eq!(advanced.metadata().release_key_version, 1);
+        let mut low = manifest();
+        low.sequence = 1;
+        low.min_installed_sequence = 0;
+        let low = signed_release(&low, &release_1());
+        assert_eq!(
+            verify_release(&advanced, &low, &device_of(&first), None, st()).map(|_| ()),
+            Err(Error::Rollback)
+        );
+        assert_eq!(
+            placing.placed(B, release(1, 2, 1), &[&root_only]),
+            Err(Refusal::Rollback)
+        );
+        let placed = step(
+            &placing,
+            placing.placed(B, release(1, 2, u64::MAX), &[&root_only]),
+        );
+        let trial = step(&placed, placed.trial(B));
+        let good = step(&trial, trial.good(B, 1));
+        assert_eq!(
+            (good.release_key_version(), good.good_sequence()),
+            (1, u64::MAX)
+        );
+
+        // 2. A version the manifest claims for itself: release pair 1
+        //    signing "key version 2". Refused under either root; and the
+        //    record takes a release's key version from the root it was
+        //    admitted under, so there is nothing for a manifest to claim.
+        let mut claims = manifest();
+        claims.release_key_version = 2;
+        claims.policy_epoch = 2;
+        claims.sequence = 1;
+        claims.min_installed_sequence = 0;
+        let claims = signed_release(&claims, &release_1());
+        for root in [&anchor, &root_2()] {
+            assert_eq!(
+                verify_release(root, &claims, &device_of(&first), None, st()).map(|_| ()),
+                Err(Error::UntrustedReleaseKey)
+            );
+        }
+        assert_eq!(
+            placing.placed(B, release(1, 1, 1), &[]),
+            Err(Refusal::Rollback)
+        );
+
+        // 3. A kernel's compiled anchor: a kernel built against root 2,
+        //    offered with a release admitted under root 1, or alone.
+        let anchored = step(&first, first.placing(B, 2));
+        unchanged(&anchored);
+        assert_eq!(
+            anchored.placed(B, release(2, 1, 1), &[]),
+            Err(Refusal::RootNotReached)
+        );
+        assert_eq!(
+            anchored.placed(B, release(2, 1, 1), &[&oracle::root_v2_rotation()]),
+            Err(Refusal::RootNotReached)
+        );
+
+        // 4. A rotation that is only pending: alone it is refused; with
+        //    its release it is recorded, and the floor stays through
+        //    `placed` and `trial`; if the update is abandoned the rotation
+        //    goes and the floor is still the old one.
+        assert_eq!(
+            first.stage_rotations(&[&oracle::root_v2_rotation()]),
+            Err(Refusal::RotationWithoutRelease)
+        );
+        let rotation = oracle::root_v2_rotation();
+        let placed = step(&placing, placing.placed(B, under_key_2(1), &[&rotation]));
+        unchanged(&placed);
+        let trial = step(&placed, placed.trial(B));
+        unchanged(&trial);
+        let abandoned = step(&trial, trial.placing(B, 1));
+        unchanged(&abandoned);
+        assert_eq!(abandoned.pending().len(), 0);
+        // After it, sequence 1 under key version 1 is still a rollback.
+        assert_eq!(
+            abandoned.placed(B, release(1, 1, 1), &[]),
+            Err(Refusal::Rollback)
+        );
+    });
+}
+
+#[test]
+fn a_committed_key_version_does_not_reset_its_floor_again() {
+    big(|| {
+        // Key version 2 reaches sequence 4.
+        let mut record = crossed();
+        for (slot, sequence) in [(A, 2), (B, 3), (A, 4)] {
+            record = update(&record, slot, under_key_2(sequence), &[]);
+        }
+        assert_eq!(
+            (record.release_key_version(), record.good_sequence()),
+            (2, 4)
+        );
+        // Its first release again, alone and with the rotation it came with.
+        assert_eq!(
+            verify_release(
+                &root_2(),
+                &key_2_release(1, 0),
+                &device_of(&record),
+                None,
+                st()
+            )
+            .map(|_| ()),
+            Err(Error::Rollback)
+        );
+        let placing = step(&record, record.placing(B, 1));
+        assert_eq!(
+            placing.placed(B, under_key_2(1), &[]),
+            Err(Refusal::Rollback)
+        );
+        assert_eq!(
+            placing.placed(B, under_key_2(1), &[&oracle::root_v2_rotation()]),
+            Err(Refusal::RootNotReached)
+        );
+    });
+}
+
+#[test]
+fn a_key_change_does_not_lower_the_policy_epoch() {
+    // The limit this change does not remove: the release signer can raise
+    // the policy epoch floor, and a new release key does not lower it.
+    big(|| {
+        let first = key_1();
+        let poisoned = update_at(&first, B, release(1, 1, u64::MAX), &[], u32::MAX);
+        assert_eq!(poisoned.policy_epoch(), u32::MAX);
+        assert_eq!(
+            verify_release(
+                &root_2(),
+                &key_2_release(1, 0),
+                &device_of(&poisoned),
+                None,
+                st()
+            )
+            .map(|_| ()),
+            Err(Error::PolicyEpoch)
+        );
+        let placing = step(&poisoned, poisoned.placing(A, 1));
+        let rotation = oracle::root_v2_rotation();
+        let placed = step(&placing, placing.placed(A, under_key_2(1), &[&rotation]));
+        let trial = step(&placed, placed.trial(A));
+        assert_eq!(trial.good(A, 2), Err(Refusal::PolicyEpoch));
+        // At the poisoned epoch the new key's release is taken, and the
+        // sequence floor is its own.
+        let good = step(&trial, trial.good(A, u32::MAX));
+        assert_eq!((good.release_key_version(), good.good_sequence()), (2, 1));
+    });
+}
+
+/// The hand-laid record with three fields changed by hand: the floor and
+/// slot A's sequence at `OLD_FLOOR`, slot B's sequence 1. It is the record
+/// the state changes make for a release that crosses to key version 2:
+/// the layout has no new field.
+#[test]
+fn the_hand_laid_record_of_a_key_change() {
+    let old_floor = OLD_FLOOR.to_le_bytes();
+    assert_eq!(old_floor, [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    let mut bytes = hand_laid();
+    bytes[24..32].copy_from_slice(&old_floor);
+    bytes[SLOT_A + 16..SLOT_A + 24].copy_from_slice(&old_floor);
+    bytes[SLOT_B + 16..SLOT_B + 24].copy_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0]);
+    let bytes = reseal(bytes);
+
+    let first =
+        Record::first(&oracle::root_v1_object(), A, OLD_FLOOR, [0xA5; 64], 1).expect("first");
+    let placing = step(&first, first.placing(B, 1));
+    let admitted = Admitted {
+        manifest_sha512: [0xB7; 64],
+        ..under_key_2(1)
+    };
+    let placed = step(
+        &placing,
+        placing.placed(B, admitted, &[&oracle::root_v2_rotation()]),
+    );
+    assert_eq!(placed.encode(), bytes);
+    assert_eq!(Record::decode(&bytes), Ok(placed));
+}
+
+#[test]
+fn check_step_lets_the_floor_fall_only_at_good_under_a_new_key_version() {
+    let trial = crossing_trial();
+    let good = crossed();
+    assert_eq!(check_step(&trial, &good), Ok(()));
+    let altered = |offset: usize, value: &[u8]| {
+        Record::decode(&with(&good.encode(), offset, value)).expect("still a record")
+    };
+    let refused = |what: &str, old: &Record, new: &Record| {
+        assert_eq!(check_step(old, new), Err(Refusal::Inconsistent), "{what}");
+    };
+    // The floor must be the newly good release's own sequence, not above.
+    refused("another floor", &trial, &altered(24, &[2]));
+    // The other slot's entry must be untouched.
+    refused(
+        "the other slot changed",
+        &trial,
+        &altered(SLOT_A + 24, &[0x11]),
+    );
+    // The slot's own entry must be the one that was on trial.
+    refused("another manifest", &trial, &altered(SLOT_B + 24, &[0x11]));
+    // From `placed`, not from `trial`: the generation is made to fit.
+    let placed = {
+        let first = key_1();
+        let placing = step(&first, first.placing(B, 1));
+        let rotation = oracle::root_v2_rotation();
+        step(&placing, placing.placed(B, under_key_2(1), &[&rotation]))
+    };
+    let generation = (placed.generation() + 1).to_le_bytes();
+    refused("not from trial", &placed, &altered(16, &generation));
+
+    // Within one key version the floor never falls: a valid record with a
+    // higher floor, then a valid next record with a lower one.
+    let start = a5_b3(); // floor 2, both slots good
+    let high = Record::decode(&with(&start.encode(), 24, &[9])).expect("floor 9");
+    let next = step(&high, high.placing(B, 5));
+    let lower = Record::decode(&with(&next.encode(), 24, &[2])).expect("floor 2");
+    assert_eq!(check_step(&high, &next), Ok(()));
+    refused("the floor fell under one key version", &high, &lower);
+
+    // The committed key version never falls: the good record with its
+    // chain cut back to root 1 and slot B emptied is a record of its own.
+    let mut back = good.encode();
+    back.truncate(BASE_OFFSET + ROOT_OBJECT_LEN);
+    back.extend_from_slice(&[0; 64]);
+    back[37] = 0;
+    back[SLOT_B..SLOT_B + SLOT_LEN].fill(0);
+    back[16..24].copy_from_slice(&(good.generation() + 1).to_le_bytes());
+    back[24..32].copy_from_slice(&OLD_FLOOR.to_le_bytes());
+    back[32..36].copy_from_slice(&2u32.to_le_bytes());
+    let back = Record::decode(&reseal(back)).expect("a record under key version 1");
+    assert_eq!(back.release_key_version(), 1);
+    refused("the key version fell", &good, &back);
+}
+
 // ------------------------------------------------------------- step rules
 
 #[test]
@@ -1048,6 +1493,43 @@ fn a_power_cut_in_the_model_leaves_the_old_record_or_the_new_one() {
     // The model ran: a floor on the number of cuts, so an empty loop
     // cannot pass.
     assert!(cuts > 3_000, "only {cuts} cuts were tried");
+}
+
+/// The writes around a release key change: the old key's install, the
+/// first release under the new key through to good, and one more update.
+fn key_change_history() -> Vec<Record> {
+    let first = key_1();
+    let placing = step(&first, first.placing(B, 1));
+    let rotation = oracle::root_v2_rotation();
+    let placed = step(&placing, placing.placed(B, under_key_2(1), &[&rotation]));
+    let trial = step(&placed, placed.trial(B));
+    let good = step(&trial, trial.good(B, 2));
+    let after = step(&good, good.placing(A, 1));
+    let after_placed = step(&after, after.placed(A, under_key_2(2), &[]));
+    vec![first, placing, placed, trial, good, after, after_placed]
+}
+
+#[test]
+fn a_power_cut_around_a_key_change_leaves_the_old_floor_or_the_new_one() {
+    let records = key_change_history();
+    // Every record has the old key with the old floor or the new key with
+    // its own: there is no record with one's key and the other's floor.
+    let pairs: Vec<(u32, u64)> = records
+        .iter()
+        .map(|record| (record.release_key_version(), record.good_sequence()))
+        .collect();
+    let old = (1, OLD_FLOOR);
+    assert_eq!(pairs, [old, old, old, old, (2, 1), (2, 1), (2, 1)]);
+    // And a cut at any write leaves the record before it or the one after.
+    let mut store = Store::new();
+    let mut rng = Lcg(0x4B45_595F_4348_4E47);
+    let mut old: Option<&Record> = None;
+    let mut cuts = 0;
+    for new in &records {
+        cuts += write_with_cuts(&mut store, old, new, &mut rng);
+        old = Some(new);
+    }
+    assert!(cuts > 1_000, "only {cuts} cuts were tried");
 }
 
 #[test]
