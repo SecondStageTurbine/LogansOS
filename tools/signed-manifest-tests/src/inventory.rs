@@ -138,8 +138,10 @@ fn algorithms_are_named_and_sized() {
     assert_eq!(id(find("ML-DSA-87")), Algorithm::MlDsa87.id());
 }
 
-/// The kill-switch: only the host signer and this test crate link the
-/// contract, and signing is behind a feature that is off by default.
+/// The kill-switch: the host signer and this test crate link the contract;
+/// the kernel links it only behind `verify-stack` (rung 2b.3), which no
+/// default build turns on, and never with signing. Signing is behind a
+/// feature that is off by default.
 #[test]
 fn nothing_else_depends_on_the_contract() {
     let lock = std::fs::read_to_string(repo_root().join("Cargo.lock")).unwrap();
@@ -165,10 +167,48 @@ fn nothing_else_depends_on_the_contract() {
             })
             .collect()
     };
-    // The host signer and this test crate. Neither is in an image.
+    // The host signer and this test crate are in no image. The kernel is
+    // the one image crate, and only with its feature.
     assert_eq!(
         dependents("signed-manifest-core"),
-        ["neo-sign", "signed-manifest-tests"]
+        ["neo-sign", "neoplutarch-kernel", "signed-manifest-tests"]
+    );
+    let kernel = std::fs::read_to_string(repo_root().join("kernel/Cargo.toml")).unwrap();
+    let lines_with = |needle: &str| -> Vec<&str> {
+        kernel
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#') && l.contains(needle))
+            .collect()
+    };
+    // Optional, verify only (no `sign`), turned on by exactly one feature.
+    assert_eq!(
+        lines_with("signed-manifest-core"),
+        [
+            r#"signed-manifest-core = { path = "../userland/signed-manifest-core", optional = true }"#,
+            r#"verify-stack = ["dep:signed-manifest-core"]"#,
+        ]
+    );
+    // Nothing a default build has turns that feature on.
+    let default = kernel
+        .lines()
+        .find(|l| l.starts_with("default = ["))
+        .expect("the kernel's default features");
+    let mut reached: Vec<&str> = default.split('"').skip(1).step_by(2).collect();
+    let mut next = 0;
+    while next < reached.len() {
+        let prefix = format!("{} = [", reached[next]);
+        if let Some(line) = kernel.lines().find(|l| l.starts_with(&prefix)) {
+            for feature in line.split('"').skip(1).step_by(2) {
+                if !reached.contains(&feature) {
+                    reached.push(feature);
+                }
+            }
+        }
+        next += 1;
+    }
+    assert!(
+        !reached.contains(&"verify-stack") && !reached.contains(&"dep:signed-manifest-core"),
+        "a default kernel build must not link the verifier: {reached:?}"
     );
 
     let manifest =
