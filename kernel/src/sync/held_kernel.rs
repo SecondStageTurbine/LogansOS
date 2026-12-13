@@ -98,7 +98,11 @@ pub fn acquire(charge: &Charge) {
     if cfg!(feature = "neo-test-irq-window-count-off-control") {
         return;
     }
-    if !charge.take(current_counter()) {
+    let counter = current_counter();
+    // Only the charge that poisons the counter is a new leak; a thread
+    // already poisoned keeps taking locks (it never gets a window again).
+    let was_poisoned = is_poisoned(counter.load(Ordering::Relaxed));
+    if !charge.take(counter) && !was_poisoned {
         note_total(POISONED.fetch_add(1, Ordering::Relaxed) + 1);
         debug_assert!(false, "held-spin count over its limit: a lock leak");
     }
@@ -132,6 +136,25 @@ pub fn current() -> u32 {
 #[inline(always)]
 pub fn thread_count() -> Option<u32> {
     if !gs_usable() || BOOT.load(Ordering::Acquire) != 0 {
+        return None;
+    }
+    let p = per_cpu::current_per_cpu().held_spin.load(Ordering::Relaxed);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: as in `current_counter`.
+    Some(unsafe { &*p }.load(Ordering::Relaxed))
+}
+
+/// The interrupted thread's own counter, read through this CPU's published
+/// pointer, for a handler entered on the kernel GS (the timer). Unlike
+/// [`current`], it never falls back to the shared boot counter, so a balance
+/// check across the handler compares this thread's count with itself even if
+/// another CPU marks GS unknown meanwhile. `None` before readiness or with no
+/// thread published.
+#[allow(dead_code)]
+pub fn interrupted_thread_count() -> Option<u32> {
+    if STATE.load(Ordering::Acquire) & READY == 0 {
         return None;
     }
     let p = per_cpu::current_per_cpu().held_spin.load(Ordering::Relaxed);

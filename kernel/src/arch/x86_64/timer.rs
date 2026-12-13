@@ -353,7 +353,7 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
     // THINK long-IF=0 §5.2: a handler charges the interrupted thread's
     // counter and must release before it may switch away.
     #[cfg(debug_assertions)]
-    let held_on_entry = crate::sync::held::current();
+    let held_on_entry = crate::sync::held::interrupted_thread_count();
     TICKS.fetch_add(1, Ordering::Relaxed);
     // OT-61 C1.1 hang discriminator: count ticks PER CPU. The expectation is
     // that every AP reads 0 — this is PIC IRQ0 (vector 32), delivered to the
@@ -418,10 +418,10 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
     }
     #[cfg(debug_assertions)]
     {
-        let now = crate::sync::held::current();
+        let now = crate::sync::held::interrupted_thread_count();
         assert!(
             now == held_on_entry,
-            "timer: the handler left the held-spin count at {now}, entered at {held_on_entry}"
+            "timer: the handler left the held-spin count at {now:?}, entered at {held_on_entry:?}"
         );
     }
     sched::on_tick();

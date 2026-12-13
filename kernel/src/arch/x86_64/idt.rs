@@ -1429,7 +1429,8 @@ extern "C" fn spurious_interrupt_body(from_ring3: u64) {
 extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     // Relay 973 F6: an NMI may arrive with the user's GS base live (from ring
     // 3, or in a swapgs transition), so before any lock: no lock reads GS from
-    // here on. This handler halts.
+    // here on. This handler halts. (Its control skips this, to show the fault.)
+    #[cfg(not(feature = "neo-test-irq-window-nmi-control"))]
     crate::sync::held::enter_unknown_gs();
     // OT-90 P3b: during a shutdown, a CPU that never took the STOP IPI is
     // parked here, quietly (no dump: it would take the serial lock).
