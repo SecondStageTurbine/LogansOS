@@ -444,6 +444,32 @@ audio-hda = ["tick-sleep", "dma-isolation"]
 # mastering, never writes an MMIO register, binds no driver. Its `iwl:` lines
 # are re-printed above the touchpad check for the photo. Off => not compiled.
 iwl-be211-probe = []
+# OT-126 rung 1B: install the playback root cap into neo-init. Only the
+# neo-test playback fixture pulls it (PM decision, 2026-12-05): no product
+# process gets audio authority in this rung.
+audio-playback-root = ["audio-hda"]
+# OT-126 rung 3: capture (the microphone) and its kernel-drawn indicator.
+# Default off. With it off no capture code is compiled; the default kernel
+# (no audio features) is byte-identical to rung 2's, and an `audio-hda`
+# kernel differs only by the CP-37 driver-lock fix and the stream's
+# direction field.
+audio-capture = ["audio-hda"]
+# OT-126 rung 3: install the capture root into neo-init. Only neo-test
+# capture fixtures and `audio-bringup-capture` pull it; forbidden alongside
+# `product` (main.rs).
+audio-capture-root = ["audio-capture"]
+# OT-126 R2A, PM decision A (2026-12-05): the Lenovo bring-up image. The
+# playback root goes only to neo-init's fixed bring-up step (its
+# `audio-bringup` feature), which plays the R2 acceptance program and
+# closes the root before anything else starts. Forbidden alongside
+# `product` (main.rs compile_error!): no image a user runs holds the root.
+audio-bringup = ["audio-hda", "audio-playback-root", "fb-progress-console"]
+# OT-126 rung 3 (plan §7): the bring-up image for the Lenovo capture
+# acceptance. neo-init's bring-up step (`audio-bringup-capture`) also holds
+# the capture root: after the three plays it captures 2 s with the speaker
+# playing 1 kHz and 2 s quiet, prints measures only (no samples), then closes
+# both roots before anything else starts. Forbidden alongside `product`.
+audio-bringup-capture = ["audio-bringup", "audio-capture-root"]
 # When enabled, kernel writes verbose diagnostics to serial.
 # Off in release builds.
 verbose-boot = []
@@ -1065,6 +1091,68 @@ neo-test-audio-hda-storm = ["neo-test", "audio-hda", "vtd", "accel-sim"]
 # The kill-switch: an HDA function attached, `audio-hda` off. Nothing
 # touched it: MSI not enabled, rings not running, no DMA arena reserved.
 neo-test-audio-hda-off = ["neo-test"]
+# OT-126 rung 1B: the playback cell, under intel-iommu. neo-init (built with
+# `audio-playback-test`) holds only the playback cap; QEMU records the codec's
+# output to a WAV that xtask's oracle (tools/audio-wav-oracle) checks.
+neo-test-audio-hda-playback = ["neo-test", "audio-hda", "vtd", "audio-playback-root"]
+# OT-126 rung 1B, design §4.3 underflow and STOP/restart rows: neo-init
+# (`audio-recovery-test`) plays A (starved into XRUN), B (stopped mid-tone),
+# C (a different program, underruns) and leaves D running at exit; xtask
+# matches the WAV against them in order. Then the kernel injects a FIFO error
+# and a late service pass (a possible lap) on a stream of silence.
+neo-test-audio-hda-recovery = ["neo-test", "audio-hda", "vtd", "audio-playback-root"]
+# OT-126 R1B, Dexter F4: the playback cell's program and WAV oracle with no
+# IOMMU in the machine: DMA in the fenced arena alone (the note-5 ruling).
+neo-test-audio-hda-playback-arena = ["neo-test-audio-hda-playback"]
+# OT-126 R1B, relays 550/551: the revoke bound (DMA stops within 100 ms of
+# the service pass that sees a revoke; a starved service's residual is
+# recorded), the two-CPU write/revoke race, and START after a failed unmute.
+# Kernel-side, through the real cap graph; needs CPUs 1 and 2 (NEO_SMP>=3).
+neo-test-audio-hda-revoke = ["neo-test", "audio-hda", "vtd", "audio-playback-root"]
+# OT-126 R2A: the bring-up step on QEMU (three repeats, then the root
+# closed); the kernel checks the counts and that the root is gone.
+neo-test-audio-hda-bringup = ["neo-test", "audio-bringup", "vtd"]
+# OT-126 rung 3: the bring-up step with its capture legs on QEMU (the path
+# only: QEMU's input is silence, D1); then both roots closed.
+neo-test-audio-hda-bringup-capture = ["neo-test", "audio-bringup-capture", "vtd"]
+# PM ruling on the capture cell: the controls (lost laps injected into the
+# playback bring-up; a period lost unaccounted, a phantom overrun counted).
+neo-test-audio-hda-bringup-laps1 = ["neo-test", "audio-bringup", "vtd"]
+neo-test-audio-hda-bringup-capture-lose = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-phantom = ["neo-test", "audio-bringup-capture", "vtd"]
+# Relay 856 and the tightened cell: one capture lap lost (handled, and the
+# cell fails it); capture restarts over the bound; a canary left in a staged
+# period; an indicator/DMA ordering violation.
+neo-test-audio-hda-bringup-capture-lap = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-overbound = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-canary = ["neo-test", "audio-bringup-capture", "vtd"]
+neo-test-audio-hda-bringup-capture-order = ["neo-test", "audio-bringup-capture", "vtd"]
+# OT-126 rung 3: the capture cells. The fixture (`audio-capture-test`) reads
+# the microphone through the public calls; QEMU's input is digital silence
+# (its `none` backend), so the cells prove the path, the indicator and the
+# privacy rules, not the content (PM decision D1).
+neo-test-audio-hda-capture = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "audio-playback-root"]
+# The capture cap alone: START refused while the indicator isn't shown,
+# STOP's discard, and a revoke of the cap above a running stream.
+# OT-126 (relay 845 ruling): R3's raw overrun leg drains nothing with no
+# lap lost; the kernel must refuse that.
+neo-test-audio-hda-capture-empty = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "audio-playback-root"]
+neo-test-audio-hda-capture-privacy = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "ipc-try-send"]
+# OT-126 R3, Janus relay 712: the failure paths, kernel-side through the
+# real cap graph. stopfail (F1, and F2 at quarantine): every capture stop
+# and the controller-wide engine stop fail; the indicator must stay on and
+# red, RUN stays set, START again changes nothing, staging is scrubbed.
+neo-test-audio-hda-capture-stopfail = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
+# F2: non-zero staging, the first capture stop fails (quarantine's retry
+# succeeds); the cap above the stream is revoked / the holder is killed.
+# The slot must reach destruction with its staging scrubbed (backing storage
+# read volatile).
+neo-test-audio-hda-capture-scrub-revoke = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
+neo-test-audio-hda-capture-scrub-kill = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
+# F3: with both consoles, console, progress-console, fill and scroll writes
+# while the indicator is on (before any capture, then during capture) must
+# leave every pixel of the strip intact.
+neo-test-audio-hda-capture-console = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "framebuffer-console", "fb-progress-console", "atrium-compositor-g1"]
 # I2C-HID touchpad lane: the driver on QEMU (no matching firmware): no match,
 # nothing probed, plus the no-controller bounded-timeout proof and the I-14(a)
 # ISR-under-locks check. The control forces the match: the driver must fail

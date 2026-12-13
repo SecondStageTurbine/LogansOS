@@ -54,6 +54,18 @@ pub mod atrium_launch;
 pub mod atrium_lend;
 pub mod atrium_protocol;
 pub mod atrium_wm;
+/// OT-126 rung 1B: the audio playback ABI (numbers, `AudioConfigV1`,
+/// selectors), one source with the kernel.
+#[path = "../../../kernel/src/drivers/audio/abi_logic.rs"]
+#[allow(dead_code)]
+pub mod audio_abi;
+/// OT-126 rung 1B: the playback fixture's integer tone program.
+pub mod audio_fixture;
+/// OT-126 rung 3: the bring-up step's capture measures (RMS and tone
+/// amplitudes; no samples printed).
+pub mod audio_measure;
+/// OT-126 R3B: capture's 48 kHz stereo to 16 kHz mono (pure, integer).
+pub mod audio_resample;
 /// L7.1: the `SYS_BOOT_TIMES` record and the boot-time lines, one source
 /// with the kernel's encoder.
 #[path = "../../../kernel/src/boot_time_logic.rs"]
@@ -1651,6 +1663,233 @@ pub fn boot_summary_line(what: &str) -> Option<alloc::string::String> {
 pub fn sys_power(action: u64) -> i64 {
     // SAFETY: SYS_POWER takes two scalars and touches no user memory.
     unsafe { raw3(power_abi::SYS_POWER, action, 0, 0) }
+}
+
+/// OT-126 rung 1B: open a playback stream from the playback cap `cap` with
+/// an `AudioConfigV1`. The new stream handle, or `ENOTSUP` / `EINVAL` /
+/// `EBUSY` / `ENODEV` / `EPERM` / `EBADF`; `ENOSYS` without `audio-hda`.
+///
+/// The audio calls require every unused argument register to be zero, so
+/// these wrappers pass all six (`raw3` leaves r10, r8 and r9 as they were).
+pub fn sys_audio_open(cap: u32, config: &[u8; audio_abi::CONFIG_V1_SIZE]) -> i64 {
+    // SAFETY: the kernel reads exactly 32 bytes from `config`.
+    unsafe {
+        raw6(
+            audio_abi::SYS_AUDIO_OPEN,
+            cap as u64,
+            config.as_ptr() as u64,
+            config.len() as u64,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// Queue interleaved S16LE stereo `pcm` (whole frames). Frames taken (at
+/// most one period), or `EAGAIN` when the queue is full.
+pub fn sys_audio_write(stream: u32, pcm: &[u8]) -> i64 {
+    // SAFETY: the kernel reads at most `pcm.len()` bytes (whole frames).
+    unsafe {
+        raw6(
+            audio_abi::SYS_AUDIO_WRITE,
+            stream as u64,
+            pcm.as_ptr() as u64,
+            (pcm.len() / 4) as u64,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// [`audio_abi::ACTION_START`] (needs two queued periods, else `EAGAIN`) or
+/// [`audio_abi::ACTION_STOP`].
+pub fn sys_audio_control(stream: u32, action: u64) -> i64 {
+    // SAFETY: two scalars; no user memory.
+    unsafe {
+        raw6(
+            audio_abi::SYS_AUDIO_CONTROL,
+            stream as u64,
+            action,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// One of the `audio_abi::QUERY_*` selectors.
+pub fn sys_audio_query(stream: u32, selector: u64) -> i64 {
+    // SAFETY: two scalars; no user memory.
+    unsafe {
+        raw6(
+            audio_abi::SYS_AUDIO_QUERY,
+            stream as u64,
+            selector,
+            0,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// OT-126 rung 3: read up to `buf.len() / 4` captured frames (at most one
+/// period) from a capture stream. Frames copied, `EAGAIN` when no completed
+/// period is staged, `EPERM` on a playback stream; `ENOSYS` without
+/// `audio-capture`.
+pub fn sys_audio_read(stream: u32, buf: &mut [u8]) -> i64 {
+    // SAFETY: the kernel writes at most `buf.len()` bytes (whole frames).
+    unsafe {
+        raw6(
+            audio_abi::SYS_AUDIO_READ,
+            stream as u64,
+            buf.as_mut_ptr() as u64,
+            (buf.len() / 4) as u64,
+            0,
+            0,
+            0,
+        )
+    }
+}
+
+/// OT-126 R3B: a capture stream read as 16 kHz mono, the rate recognition
+/// and wake models take ([`audio_resample`]). Opened from a capture cap;
+/// stopped and closed when dropped normally. Each [`Capture16k::read`] asks
+/// the kernel for no more frames than the caller's buffer can take after
+/// decimation, and clears its private copy of the samples before returning.
+///
+/// **On a panic, `Drop` does not run:** the workspace builds with
+/// `panic = "abort"`, and a process's panic handler exits (neo-init's calls
+/// `sys_exit(255)`). The kernel ends the stream instead: process teardown
+/// releases the handle table (`Detached::release` →
+/// `HandleTable::release_audio`), the stream's last table entry goes
+/// (`AudioStream::release` → `kill`), and the audio service's next pass sees
+/// it dead and runs `capture::teardown` (RUN read back clear, muted, ring and
+/// staging zeroed, then the indicator off).
+pub struct Capture16k {
+    stream: u32,
+    dec: audio_resample::Decimator,
+    /// The kernel's overrun count already reported to the caller.
+    overruns_seen: u64,
+}
+
+impl Capture16k {
+    /// Open a capture stream (48 kHz stereo S16LE, 480 x 4) from `cap`.
+    pub fn open(cap: u32) -> Result<Self, i64> {
+        let cfg = audio_abi::encode_config(
+            audio_abi::DIRECTION_CAPTURE,
+            audio_abi::Config {
+                rate_hz: audio_abi::SUPPORTED_RATE_HZ,
+                channels: audio_abi::SUPPORTED_CHANNELS,
+                period_frames: audio_abi::SUPPORTED_PERIOD_FRAMES,
+                period_count: audio_abi::SUPPORTED_PERIOD_COUNT,
+            },
+        );
+        let s = sys_audio_open(cap, &cfg);
+        if s < 0 {
+            return Err(s);
+        }
+        Ok(Self {
+            stream: s as u32,
+            dec: audio_resample::Decimator::new(),
+            overruns_seen: 0,
+        })
+    }
+
+    /// The stream handle (for queries).
+    pub fn stream(&self) -> u32 {
+        self.stream
+    }
+
+    /// START, with fresh filter history.
+    pub fn start(&mut self) -> i64 {
+        self.dec.reset();
+        sys_audio_control(self.stream, audio_abi::ACTION_START)
+    }
+
+    pub fn stop(&mut self) -> i64 {
+        sys_audio_control(self.stream, audio_abi::ACTION_STOP)
+    }
+
+    /// Overruns (and lost laps) reported so far: one per `EPIPE` returned.
+    pub fn overruns(&self) -> u64 {
+        self.overruns_seen
+    }
+
+    /// Read up to one period and decimate it into `out`. `Ok(n)` samples
+    /// written (0 is possible: a read too short to complete a sample);
+    /// `Err(EAGAIN)` with nothing staged, or the read's errno.
+    ///
+    /// **An overrun is reported before any sample after it** (relays 802,
+    /// 832, 845). Each read first asks the kernel how many overruns (and
+    /// lost laps) the stream has had. While any is unreported, the read
+    /// returns `Err(EPIPE)` (ALSA's error for an xrun) and delivers no
+    /// samples: it first discards everything the kernel has staged, because
+    /// a START after an XRUN keeps the frames staged before the gap and the
+    /// client can't tell them from the frames after it. So every sample
+    /// returned before an `EPIPE` is from before that gap, and every sample
+    /// after it is from after. The filter history is reset at each `EPIPE`,
+    /// so no output sample mixes the two sides. Call
+    /// [`Capture16k::start`] to capture again.
+    ///
+    /// **One `EPIPE` per overrun:** if the stream overran more than once
+    /// between reads (the caller restarted it without reading), each read
+    /// returns `EPIPE` until every overrun has been reported, so
+    /// [`Capture16k::overruns`] equals the kernel's count once the `EPIPE`s
+    /// are taken. ALSA has no count here: its `-EPIPE` reports the XRUN
+    /// *state*, and a second xrun can only follow a `prepare`, so it never
+    /// meets this case; we report each one so the caller can't undercount.
+    /// Like ALSA, the frames staged before an overrun are dropped, not
+    /// delivered (up to 40 ms).
+    ///
+    /// The kernel's count saturates at `COUNTER_MAX` (`i64::MAX`) rather
+    /// than wrapping; overruns past that ceiling can't be told apart and
+    /// are not reported one by one.
+    pub fn read(&mut self, out: &mut [i16]) -> Result<usize, i64> {
+        let mut buf = [0u8; 1920];
+        let q = sys_audio_query(self.stream, audio_abi::QUERY_OVERRUNS);
+        let res = if q < 0 {
+            Err(q)
+        } else if q as u64 > self.overruns_seen {
+            // Drop what is staged: some of it is from before the gap. The
+            // staging holds at most 40 ms, so a bounded drain always gets
+            // past it; anything left after the bound is from after the gap.
+            for _ in 0..64 {
+                if sys_audio_read(self.stream, &mut buf) <= 0 {
+                    break;
+                }
+            }
+            self.overruns_seen += 1;
+            self.dec.reset();
+            Err(EPIPE)
+        } else {
+            let frames = self.dec.frames_fitting(out.len()).min(480);
+            let r = sys_audio_read(self.stream, &mut buf[..frames * 4]);
+            if r < 0 {
+                Err(r)
+            } else {
+                let (n, dropped) = self.dec.process(&buf[..r as usize * 4], out);
+                debug_assert_eq!(dropped, 0);
+                Ok(n)
+            }
+        };
+        // The buffer held microphone samples.
+        for b in buf.iter_mut() {
+            // SAFETY: an in-bounds write; volatile so it isn't elided.
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        res
+    }
+}
+
+impl Drop for Capture16k {
+    fn drop(&mut self) {
+        let _ = self.stop();
+        let _ = sys_close(FileHandle(self.stream));
+    }
 }
 
 /// OT-61 C2.2: the caller's memory account. A `mem-quota` kernel only.

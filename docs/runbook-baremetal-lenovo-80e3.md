@@ -212,6 +212,77 @@ the disk-write tests.
 - The installer image and its exact steps are a separate dispatch. This runbook gets that section once the first
   USB boot has passed.
 
+## The audio run (OT-126 R2 acceptance; later, needs J.c.)
+
+The driver is `audio-hda` (default off). The plan is on PR #157 ("OT-126 R2A plan"). This run is the acceptance step
+for the internal speaker and the headphone jack. It needs a non-product image built with the kernel feature `audio-bringup` (it pulls `audio-hda`,
+the playback root and `fb-progress-console`) and neo-init's feature `audio-bringup`. neo-init plays the program as
+its first step, closes the playback root and checks it is gone, then idles: **nothing else starts in this image**
+(no desktop). The line `audio-bringup: played=3 root=closed` says the program played whole three times and the
+root is gone. The kernel refuses to build the root into the product
+image.
+
+**Containment:** this machine has no IOMMU, so the audio controller's DMA runs in the fenced arena only, and the
+no-IOMMU notice says so on screen. The full I-14 guarantee isn't claimed here.
+
+**Procedure:**
+1. Boot with nothing in the headphone jack. Our driver sets the gain itself, starting 20 dB below each amp's 0 dB
+   point, so the laptop's volume keys do nothing here.
+2. The program plays three times: 0.5 s of 1 kHz on the left, 0.5 s of 1.5 kHz on the right, 0.5 s of both, 0.5 s of
+   silence, then STOP.
+3. Listen: left then right then both, no pop at start or stop, silence after. Photograph the `audio-hda:` lines.
+4. Plug headphones in during a repeat: a `jack ... hp=in` line and a `route switch to=hp` line appear, and the
+   sound moves to the headphones. Unplug: `hp=out`, back to the speaker. Photograph those lines.
+5. Warm reboot (from the OS, no power-off) and repeat step 3 once.
+
+**What the audio lines mean (boot order):**
+
+| Line | Normal | If it goes wrong | Bank |
+|---|---|---|---|
+| `audio-hda: controller 1022:780d ... at 00:14.2` | The FCH controller | `is not a supported controller, not bound` names what was found instead | A3 |
+| `audio-hda: snoop 0x42=0x.. (was 0x..) set, read back` | Low three bits read `010` | `did not read back`, then `dma=refused (snoop-not-set) ... rings=never-started`: no DMA was started | A1 |
+| `dma-isolation: ... no-iommu ...` | The platform notice | Missing: photograph the early lines | |
+| `audio-hda: codec cad=0 14f1510f ssid=17aa:....` | The Conexant CX20751/2 | Only an HDMI codec, or none: A2/A3. The `ssid` is new evidence for us: record it | A2, A3 |
+| `audio-hda: w .. caps=.. pin=.. cfg=.. conn=[..]` | One line per widget: the real graph | Photograph all of them on the first run; they replace the research shape in the host fixture | A4 |
+| `audio-hda: graph differs from CX20751/2 profile: <what>` | Absent | Present: the BIOS pin configs differ from the expected shape; the route still uses the generic choice | A4 |
+| `audio-hda: jack pin=0x16 sense=0x........ hp=out` | `hp=out` with nothing plugged in | `hp=in` with nothing plugged in: sense stuck or inverted | A8 |
+| `audio-hda: route spk pin=0x17 ...`, `route hp pin=0x16 ...`, `active=spk ... attenuation_qdb=80` | Both routes found | `route none (...)` names the reason | A4 |
+| `audio-hda: readback <what> nid=.. got=.. want=..` | Absent | A setting that didn't take: the node and the values point at power, select, pin control, EAPD, format, stream or an amp | A5, A6 |
+| `audio-hda: stream ... closed stopped=true completed=...` | After each program | `stopped=false`, then `quarantined`: the stream wouldn't stop | |
+
+**Silent with no readback line:** the stream ran and every setting took, so suspect EAPD polarity (A6) or the
+physical amplifier, not the driver's route. Say so in the run's notes.
+
+## The microphone run (OT-126 R3 acceptance; later, needs J.c.)
+
+The same bring-up image, built with the kernel feature `audio-bringup-capture` (it adds the capture root to
+`audio-bringup`) and neo-init's feature `audio-bringup-capture`. After the three plays above, the step:
+1. turns the microphone indicator on (a red `MIC` strip, top right) before any capture starts;
+2. plays 1 kHz through the speaker for 2 s while recording 2 s from the internal microphone;
+3. records 2 s more with the speaker quiet;
+4. stops, turns the indicator off, closes the capture root, then the playback root.
+
+It prints measures only, never a sample: the RMS level and the 1 kHz and 1.5 kHz amplitudes of the left channel,
+over the last 1.75 s of each leg. QEMU's microphone input is silence, so the emulator proves the path and the
+privacy rules but not the content (PM decision D1); **the content is proven here**.
+
+**Procedure:** nothing in the headphone jack; the room quiet; the lid open. Boot, wait for the `audio-bringup: done`
+line. Photograph the indicator while the capture legs run (it is on for about 4 s), and the lines below.
+
+| Line | Normal | If it goes wrong |
+|---|---|---|
+| `audio-hda: capture route adc=0x13 path=[13] pin=0x1a device=10 pin_control=0x20 amps=2 sd=0` | ADC 0x13 from the internal mic 0x1a (the exact codec facts note) | `capture none (...)` names why; another pin or ADC: photograph the `w` lines |
+| `audio-hda: mic indicator on gen=N shown=true` | Before each `capture gen=.. running` line | `shown=false` then `capture refused: indicator not shown`: no capture ran |
+| `audio-hda: capture gen=.. running` | Twice (tone, quiet) | Absent: the START failed; the line before it names why |
+| `audio-hda: mic indicator off` | After each leg's STOP | Missing, or the strip stays on: photograph it. `mic indicator stays on (capture stop not proven)` means the stream wouldn't stop and the controller quarantined |
+| `audio-bringup: capture tone rms=.. a1000=.. a1500=..` | `a1000` well above the quiet leg's | All zero: the ADC delivered silence; check the readback lines and the route |
+| `audio-bringup: capture quiet rms=.. a1000=..` | Near the noise floor | High: a noisy room or a feedback path |
+| `audio-bringup: capture content=PASS` | 1 kHz heard (at least 8x quiet, 4x the 1.5 kHz figure) | `FAIL`: record both legs' figures in the notes |
+
+**Privacy check on the first period (bank C1, snoop):** the first period read after a fresh START must not repeat
+the previous session's audio; with snoop read back as set (R2A) and the ring zeroed at each STOP, a repeat would show
+as a tone figure in the quiet leg. Record the quiet leg's figures every run.
+
 ## Recording a run
 
 Add a row below in the PR that reads the run's photos.

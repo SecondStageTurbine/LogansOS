@@ -76,6 +76,9 @@ pub mod reg {
     pub const SD_LPIB: usize = 0x04;
     /// Cyclic buffer length (32-bit).
     pub const SD_CBL: usize = 0x08;
+    /// FIFO size in bytes (16-bit, read-only): how far the link position
+    /// can run ahead of what has reached memory (rung 3 capture).
+    pub const SD_FIFOS: usize = 0x10;
     /// Last valid index (16-bit).
     pub const SD_LVI: usize = 0x0c;
     /// Stream format (16-bit).
@@ -219,6 +222,7 @@ impl Stage {
             Stage::Verb(VerbError::Unexpected) => "verb-unexpected-response",
             Stage::Verb(VerbError::Invalid) => "verb-transport-invalid",
             Stage::Verb(VerbError::BadField) => "verb-bad-field",
+            Stage::Verb(VerbError::Unfenced) => "verb-recovery-unfenced",
             Stage::MalformedCodec => "malformed-codec",
         }
     }
@@ -271,6 +275,12 @@ impl Gcap {
         } else {
             None
         }
+    }
+
+    /// Descriptor index of input stream `n` (rung 3): input descriptors come
+    /// first.
+    pub const fn input_index(self, n: u8) -> Option<u8> {
+        if n < self.iss { Some(n) } else { None }
     }
 
     /// Descriptor index of output stream `n`. The first output descriptor
@@ -408,6 +418,9 @@ pub enum VerbError {
     Invalid,
     /// The command's fields do not pack.
     BadField,
+    /// A ring restart with nothing to re-synchronise against (no answer of
+    /// this codec known yet): recovery is refused (Chad, relay 552).
+    Unfenced,
 }
 
 /// Responses consumed per poll pass, at most.
@@ -491,7 +504,13 @@ pub fn send_verb<H: Hw>(hw: &mut H, t: &mut Transport, word: u32) -> Result<u32,
     hw.corb_put(slot, word);
     hw.w16(reg::CORBWP, slot);
     t.corb_wp = slot;
+    await_response(hw, t, cad)
+}
 
+/// Wait for the next solicited response from `cad` (one verb outstanding).
+/// Unsolicited entries are counted and skipped; a solicited one from
+/// another codec, an overrun or the deadline invalidates the transport.
+fn await_response<H: Hw>(hw: &mut H, t: &mut Transport, cad: u8) -> Result<u32, VerbError> {
     let mut left = polls(VERB_DEADLINE_US);
     loop {
         let status = hw.r8(reg::RIRBSTS) | hw.take_irq_rirbsts();
@@ -527,6 +546,83 @@ pub fn send_verb<H: Hw>(hw: &mut H, t: &mut Transport, word: u32) -> Result<u32,
         }
         left -= 1;
         hw.delay_us(POLL_STEP_US);
+    }
+}
+
+/// Late answers a fence discards before it gives up.
+pub const FENCE_STALE_MAX: u32 = 4;
+
+/// After a ring restart, re-synchronise with codec `cad` before any real
+/// verb: HDA responses carry no tag, so a late answer to a verb abandoned
+/// before the restart would otherwise complete the next verb. For each
+/// `(parameter, answer)` in `known` (root-node GetParameter values already
+/// read from this codec: its vendor id, then its revision id when known),
+/// send that query and discard solicited answers until the known one
+/// arrives, at most `FENCE_STALE_MAX` per step (counted in `t.stray`). A
+/// codec answers in order, so everything before a known answer is stale.
+/// The second step closes the case where a late answer happens to equal
+/// the first known value (QEMU's codec answers its subsystem id with its
+/// vendor id): the first step's own answer is then still in line, and the
+/// second step discards it. Anything else invalidates the transport.
+pub fn fence<H: Hw>(
+    hw: &mut H,
+    t: &mut Transport,
+    cad: u8,
+    known: &[(u8, u32)],
+) -> Result<(), VerbError> {
+    for &(param, value) in known {
+        let Some(word) = verb12(cad, 0, VERB_GET_PARAMETER, param) else {
+            return Err(VerbError::BadField);
+        };
+        let mut answer = send_verb(hw, t, word)?;
+        let mut stale = 0;
+        while answer != value {
+            if stale == FENCE_STALE_MAX {
+                t.invalid = true;
+                return Err(VerbError::Unexpected);
+            }
+            stale += 1;
+            t.stray += 1;
+            answer = await_response(hw, t, cad)?;
+        }
+    }
+    Ok(())
+}
+
+/// After a ring restart, before any verb is resent to codec `cad`: fence
+/// with what is known of it (see [`fence`]), or, when nothing is known yet,
+/// refuse. Before the first vendor answer there is no reply whose value
+/// tells this codec's answers apart: a retried vendor query's own late
+/// answer could complete the next, different verb (Chad, relay 552), so the
+/// transport is invalidated and the codec's identification fails.
+pub fn resync<H: Hw>(
+    hw: &mut H,
+    t: &mut Transport,
+    cad: u8,
+    known: &[(u8, u32)],
+) -> Result<(), VerbError> {
+    if known.is_empty() {
+        t.invalid = true;
+        return Err(VerbError::Unfenced);
+    }
+    fence(hw, t, cad, known)
+}
+
+/// What a fence can check for codec `cad`: its vendor id once read, and its
+/// revision id too when read and different from the vendor id. Returns the
+/// steps and how many are used (none when nothing is known yet).
+pub fn fence_known(vendor: Option<u32>, revision: Option<u32>) -> ([(u8, u32); 2], usize) {
+    let mut v = [(0, 0); 2];
+    let Some(vendor) = vendor else {
+        return (v, 0);
+    };
+    v[0] = (PARAM_VENDOR_ID, vendor);
+    match revision.filter(|&r| r != vendor) {
+        Some(revision) => {
+            v[1] = (PARAM_REVISION_ID, revision);
+            (v, 2)
+        }
+        None => (v, 1),
     }
 }
 
@@ -1185,4 +1281,66 @@ pub const fn bind_command(current: u16) -> u16 {
     const MEMORY: u16 = 1 << 1;
     const INTX_DISABLE: u16 = 1 << 10;
     (current | MEMORY | INTX_DISABLE) & !(IO | PCI_COMMAND_BUS_MASTER)
+}
+
+// --- AMD/ATI snoop (rung 2A) -------------------------------------------------------------------
+
+/// PCI vendors whose HD Audio controllers keep a snoop control in config
+/// byte `0x42` (ATI SB450 onward and AMD "Hudson" FCH, `1022:780d`).
+pub const SNOOP_VENDORS: [u16; 2] = [0x1002, 0x1022];
+/// The config byte, the bits it owns (2:0) and the "snoop on" value.
+/// Provenance: FreeBSD `sys/dev/sound/pci/hda/hdac.c` (`hdac_pcie_snoop`:
+/// register 0x42, keep mask 0xf8, enable 0x02; BSD-2-Clause) at
+/// `de89d4ab0773cc0b68ed191c2184621e2db060f6` (file SHA-256
+/// `7f6069563b2c3bf21c45632f8700d285c4a80a65baebacfc8085c60fe7dc394a`,
+/// fetched raw); Linux's HDA controller
+/// driver agrees (read for behaviour only).
+pub const SNOOP_REG: u8 = 0x42;
+pub const SNOOP_KEEP: u8 = 0xf8;
+pub const SNOOP_ON: u8 = 0x02;
+
+/// The byte to write: bits 7:3 kept, bits 2:0 set to "snoop on".
+pub const fn snoop_byte(current: u8) -> u8 {
+    (current & SNOOP_KEEP) | SNOOP_ON
+}
+
+/// Whether a readback shows snoop on.
+pub const fn snoop_is_on(readback: u8) -> bool {
+    readback & !SNOOP_KEEP == SNOOP_ON
+}
+
+// --- capture positions (rung 3) --------------------------------------------------------------
+
+/// How many capture periods are finished and safe to copy, counted from
+/// period `next` (the first not yet taken) around a ring of `periods`
+/// periods of `period_bytes`.
+///
+/// The device's link position `lpib` is measured forward from the start of
+/// `next`; a period counts only once the position is past its end by the
+/// FIFO size (`fifos`), so every byte of it has reached memory. Measuring
+/// from `next` (not "lpib - fifos" around the ring) keeps a position just
+/// past a period's start, held back by the FIFO, from reading as nearly a
+/// whole lap done (QEMU, rung 3: at START, LPIB 0 counted three periods
+/// the device had not written; the canary caught it). The device can't be
+/// a lap ahead unseen: the service stops a stream whose pass came a lap
+/// late.
+pub const fn capture_done(
+    lpib: u32,
+    fifos: u32,
+    period_bytes: u32,
+    periods: u32,
+    next: u32,
+) -> u32 {
+    if period_bytes == 0 || periods == 0 || next >= periods {
+        return 0;
+    }
+    let Some(cbl) = period_bytes.checked_mul(periods) else {
+        return 0;
+    };
+    let start = next * period_bytes;
+    let ahead = (lpib % cbl + cbl - start) % cbl;
+    if ahead < fifos {
+        return 0;
+    }
+    (ahead - fifos) / period_bytes
 }

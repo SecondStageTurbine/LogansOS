@@ -41,6 +41,12 @@ pub enum HandleKind {
     /// The `.arthur` gate: an `ArthurStore` (the record never says which
     /// tree).
     ArthurStore,
+    /// OT-126 rung 1B: the authority to open a playback stream.
+    AudioPlayback,
+    /// OT-126 rung 1B: an open playback stream (rung 3: or capture stream).
+    AudioStream,
+    /// OT-126 rung 3: the authority to open a capture (microphone) stream.
+    AudioCapture,
     /// A code this decoder does not know (a newer kernel).
     Unknown(u32),
 }
@@ -69,6 +75,9 @@ impl HandleKind {
             19 => Self::PowerControl,
             20 => Self::Pipe,
             21 => Self::ArthurStore,
+            22 => Self::AudioPlayback,
+            23 => Self::AudioStream,
+            24 => Self::AudioCapture,
             other => Self::Unknown(other),
         }
     }

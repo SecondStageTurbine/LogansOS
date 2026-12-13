@@ -748,6 +748,7 @@ fn every_stage_has_a_distinct_label() {
         Stage::Verb(VerbError::Unexpected),
         Stage::Verb(VerbError::Invalid),
         Stage::Verb(VerbError::BadField),
+        Stage::Verb(VerbError::Unfenced),
         Stage::MalformedCodec,
     ];
     let mut labels: Vec<&str> = stages.iter().map(|s| s.label()).collect();
@@ -1042,6 +1043,7 @@ fn every_refusal_has_a_distinct_label() {
     let all = [
         FirmwareTablesUnreadable,
         IsolationUnknown,
+        SnoopNotSet,
         NoVtd,
         NotInitialised,
         MultipleUnits,
@@ -1143,9 +1145,31 @@ fn ring_bases_reach_the_controller_only_as_fenced_addresses() {
     assert!(start_rings.contains("corb: FencedDmaAddr"));
     assert!(start_rings.contains("rirb: FencedDmaAddr"));
     assert!(start_rings.contains("logic::rings_start("));
-    // No stream is programmed or run by production code in this rung.
-    assert_eq!(production.matches("logic::stream_program(").count(), 0);
-    assert_eq!(production.matches("SD_CTL_RUN").count(), 0);
+    // Rung 1B programs and runs one stream. The stream's descriptor list
+    // reaches the controller only as the fenced `bdl_addr`, from exactly one
+    // production call; RUN is set in exactly one place; and the list's
+    // entries are written only from a `FencedDmaAddr` (the PCM span).
+    assert_eq!(production.matches("logic::stream_program(").count(), 1);
+    let program = fn_body("fn program_stream(");
+    assert!(program.contains("logic::stream_program("));
+    assert!(program.contains("bdl: FencedDmaAddr"));
+    assert!(program.contains("dma_arena::fence(bdl.phys(), list_bytes)"));
+    assert!(program.contains("bdl_base: whole.phys()"));
+    // Every caller passes the controller's fenced list.
+    assert_eq!(
+        HDA_RS.matches(".program_stream(").count(),
+        HDA_RS.matches("ctrl.bdl_addr)").count()
+    );
+    assert!(HDA_RS.contains("bdl_addr: FencedDmaAddr,"));
+    let start = fn_body("fn hw_start(");
+    assert!(start.contains("bit::SD_CTL_RUN"));
+    // SD_CTL_RUN is set (OR-ed into a write) only in `hw_start`; elsewhere it
+    // is only cleared or read.
+    assert_eq!(production.matches("bit::SD_CTL_RUN | ").count(), 1);
+    let bdl = fn_body("fn write_playback_bdl(");
+    assert!(bdl.contains("pcm: FencedDmaAddr"));
+    assert!(bdl.contains("logic::bdl_entry_bytes("));
+    assert_eq!(production.matches("logic::bdl_entry_bytes(").count(), 1);
     // The raw module exists only under the scenario's feature.
     let gate = production
         .rfind("#[cfg(feature = \"neo-test-audio-hda-dma-fault\")]")
@@ -1156,4 +1180,401 @@ fn ring_bases_reach_the_controller_only_as_fenced_addresses() {
             .ends_with("#[cfg(feature = \"neo-test-audio-hda-dma-fault\")]")
     );
     assert!(test_only.contains("logic::rings_start("));
+}
+
+#[test]
+fn a_fence_discards_late_answers_before_the_known_one() {
+    // Depak #157 note 2: after a ring restart, late answers to abandoned
+    // verbs arrive before the fence's own; they are discarded, counted, and
+    // the next real verb gets its own answer.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x0000_0001, 0x0000_0040];
+    hw.rint_cnt = 3;
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1af4_0022)]),
+        Ok(())
+    );
+    assert_eq!(t.stray, 2);
+    hw.rint_cnt = 1;
+    let word = verb12(0, 0, VERB_GET_PARAMETER, PARAM_REVISION_ID).unwrap();
+    assert_eq!(send_verb(&mut hw, &mut t, word), Ok(0x0010_0101));
+
+    // Without the fence, the first late answer would complete the verb.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x0000_0001];
+    hw.rint_cnt = 2;
+    assert_eq!(send_verb(&mut hw, &mut t, word), Ok(0x0000_0001));
+
+    // More late answers than the bound, or a codec that never gives the
+    // known one: the transport is invalid, never resynchronised by guess.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![1; FENCE_STALE_MAX as usize + 1];
+    hw.rint_cnt = 1;
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1af4_0022)]),
+        Err(VerbError::Unexpected)
+    );
+    assert_eq!(send_verb(&mut hw, &mut t, word), Err(VerbError::Invalid));
+    // The known answer never comes: the fence waits for it, times out, and
+    // the transport is invalid.
+    let (mut hw, mut t) = started();
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1234_5678)]),
+        Err(VerbError::Timeout)
+    );
+    assert_eq!(send_verb(&mut hw, &mut t, word), Err(VerbError::Invalid));
+}
+
+#[test]
+fn chads_ordered_sequence_during_first_identify_is_fenced() {
+    // Chad, relay 550 item 6: during codec 0's first identify the vendor
+    // query succeeds, the revision query is abandoned at a ring restart, and
+    // its late answer is waiting; the retry's own answer is slow.
+    let vendor_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_VENDOR_ID).unwrap();
+    let revision_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_REVISION_ID).unwrap();
+    let nodes_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_SUB_NODE_COUNT).unwrap();
+
+    // Unfenced (what R1B did before a codec was cached): the retry takes
+    // the late answer, its own answer completes the node-count query, and
+    // that is decoded as start=0x10, count=1. Every reply is solicited,
+    // from codec 0 and in order.
+    let (mut hw, mut t) = started();
+    assert_eq!(send_verb(&mut hw, &mut t, vendor_q), Ok(0x1af4_0022));
+    hw.stale_first = vec![0x0010_0101];
+    hw.defer_next = true;
+    hw.rint_cnt = 2;
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x0010_0101));
+    hw.rint_cnt = 2;
+    let wrong = send_verb(&mut hw, &mut t, nodes_q).unwrap();
+    assert_eq!(wrong, 0x0010_0101);
+    assert_eq!(sub_nodes(wrong), Some((0x10, 1)));
+
+    // Fenced with what identify has read (the vendor id): the late answer
+    // is discarded before the fence's own, and every later query gets its
+    // own answer.
+    let (mut hw, mut t) = started();
+    assert_eq!(send_verb(&mut hw, &mut t, vendor_q), Ok(0x1af4_0022));
+    hw.stale_first = vec![0x0010_0101];
+    hw.rint_cnt = 2;
+    let (known, n) = fence_known(Some(0x1af4_0022), None);
+    assert_eq!(n, 1);
+    assert_eq!(fence(&mut hw, &mut t, 0, &known[..n]), Ok(()));
+    assert_eq!(t.stray, 1);
+    hw.rint_cnt = 1;
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x0010_0101));
+    assert_eq!(send_verb(&mut hw, &mut t, nodes_q), Ok(0x0001_0001));
+}
+
+#[test]
+fn a_late_answer_equal_to_the_vendor_id_is_caught_by_the_second_step() {
+    // QEMU's codec answers its subsystem id with its vendor id. If that
+    // answer is the late one, the vendor step ends on it with its own
+    // answer still in line; the revision step discards that.
+    let nodes_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_SUB_NODE_COUNT).unwrap();
+    let (mut hw, mut t) = started();
+    // The late answer is waiting, and the fence's own vendor answer is
+    // slow: it arrives only once the next query is posted.
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 3; // the late answer, then both steps' own
+    let (known, n) = fence_known(Some(0x1af4_0022), Some(0x0010_0101));
+    assert_eq!(n, 2);
+    assert_eq!(fence(&mut hw, &mut t, 0, &known[..n]), Ok(()));
+    hw.rint_cnt = 1;
+    assert_eq!(send_verb(&mut hw, &mut t, nodes_q), Ok(0x0001_0001));
+    // With the vendor step alone, the next verb would get the vendor id.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 3;
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1af4_0022)]),
+        Ok(())
+    );
+    assert_eq!(send_verb(&mut hw, &mut t, nodes_q), Ok(0x1af4_0022));
+    // Nothing known: no steps. A revision equal to the vendor adds none.
+    assert_eq!(fence_known(None, Some(1)).1, 0);
+    assert_eq!(fence_known(Some(7), Some(7)).1, 1);
+}
+
+#[test]
+fn relay552_first_vendor_retry_leaks_into_revision() {
+    // Chad, relay 552: codec 0's first vendor query timed out and the rings
+    // restarted. The original query's late answer is waiting, and a retry's
+    // own answer would be slow.
+    let vendor_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_VENDOR_ID).unwrap();
+    let revision_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_REVISION_ID).unwrap();
+
+    // What an unfenced vendor retry did: it takes the late answer, and its
+    // own answer completes the revision query (0x1af40022, not 0x00100101).
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 2;
+    assert_eq!(send_verb(&mut hw, &mut t, vendor_q), Ok(0x1af4_0022));
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x1af4_0022));
+
+    // Now: nothing is known of codec 0, so the re-synchronisation refuses.
+    // No verb is resent; every later verb is refused, never answered with a
+    // wrong value (the driver quarantines on this error).
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 2;
+    let (known, n) = fence_known(None, None);
+    assert_eq!(n, 0);
+    let sent_before = hw.commands.len();
+    assert_eq!(
+        resync(&mut hw, &mut t, 0, &known[..n]),
+        Err(VerbError::Unfenced)
+    );
+    assert_eq!(hw.commands.len(), sent_before);
+    assert_eq!(
+        send_verb(&mut hw, &mut t, vendor_q),
+        Err(VerbError::Invalid)
+    );
+    assert_eq!(
+        send_verb(&mut hw, &mut t, revision_q),
+        Err(VerbError::Invalid)
+    );
+
+    // With the vendor id known, the same restart re-synchronises through
+    // the fence and the revision query gets its own answer.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.rint_cnt = 2;
+    let (known, n) = fence_known(Some(0x1af4_0022), None);
+    assert_eq!(resync(&mut hw, &mut t, 0, &known[..n]), Ok(()));
+    hw.rint_cnt = 1;
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x0010_0101));
+}
+
+#[test]
+fn the_driver_recovers_only_through_resync() {
+    // The driver's verb path resends nothing until `resync` succeeded, and
+    // quarantines when it doesn't: no vendor-query exception remains.
+    let body = &HDA_RS[HDA_RS.find("    fn verb(&mut self, word: u32)").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let resync_at = body
+        .find("if let Err(e) = logic::resync(&mut bus, &mut self.transport, cad, &known[..n]) {")
+        .expect("resync");
+    let resend_at = body
+        .find("let second = logic::send_verb(&mut bus, &mut self.transport, word);")
+        .expect("resend");
+    assert!(resync_at < resend_at);
+    assert!(body[resync_at..resend_at].contains("self.quarantine(Stage::Verb(e).label());"));
+    assert!(!body.contains("vendor_query"));
+    assert!(!body.contains("logic::fence("));
+    assert!(body.contains("None => match self.identifying {"));
+    let identify = &HDA_RS[HDA_RS.find("    fn identify(&mut self, cad: u8)").unwrap()..];
+    let vendor_at = identify
+        .find("self.identifying = Some((cad, Some(vendor), None));")
+        .unwrap();
+    let revision_read = identify
+        .find("let revision = get(self, 0, logic::PARAM_REVISION_ID)?;")
+        .unwrap();
+    assert!(vendor_at < revision_read);
+}
+
+// --- rung 2A: AMD/ATI snoop ---------------------------------------------------------------------
+
+#[test]
+fn the_snoop_byte_keeps_bits_7_to_3_and_sets_2_to_0_to_on() {
+    // Values from FreeBSD hdac.c's table (reg 0x42, keep 0xf8, enable
+    // 0x02), not from the builder.
+    assert_eq!((SNOOP_REG, SNOOP_KEEP, SNOOP_ON), (0x42, 0xf8, 0x02));
+    assert_eq!(snoop_byte(0x00), 0x02);
+    assert_eq!(snoop_byte(0xff), 0xfa);
+    assert_eq!(snoop_byte(0x05), 0x02);
+    assert_eq!(snoop_byte(0xa8), 0xaa);
+    assert!(snoop_is_on(0xaa));
+    assert!(snoop_is_on(0x02));
+    assert!(!snoop_is_on(0x00));
+    assert!(!snoop_is_on(0x03)); // another low value is not "on"
+    assert!(!snoop_is_on(0xf8));
+    assert_eq!(SNOOP_VENDORS, [0x1002, 0x1022]);
+}
+
+#[test]
+fn rung_2a_controller_and_codec_rules_hold_in_the_source() {
+    // TCSEL (PCI config 0x44) is never written: Linux skips it for the AMD
+    // preset, and nothing here needs it.
+    assert!(!HDA_RS.contains("TCSEL"));
+    assert!(!HDA_RS.contains("config_write16(dev, 0x44"));
+    // The snoop byte is written in one place, only for the snoop vendors,
+    // and refuses DMA when it doesn't read back.
+    assert_eq!(HDA_RS.matches("set_snoop(dev)").count(), 1);
+    assert!(HDA_RS.contains("if logic::SNOOP_VENDORS.contains(&dev.vendor_id) {"));
+    assert!(HDA_RS.contains("return Err(Refused::Dma(Refusal::SnoopNotSet));"));
+    // Attenuation 0 (unity) only in a neo-test build.
+    let unity = HDA_RS
+        .find("const START_ATTENUATION: u32 = 0;")
+        .expect("test attenuation");
+    assert!(HDA_RS[..unity].ends_with("#[cfg(feature = \"neo-test\")]\n"));
+    assert!(HDA_RS.contains(
+        "#[cfg(not(feature = \"neo-test\"))]\nconst START_ATTENUATION: u32 = codec::START_ATTENUATION_QDB;"
+    ));
+}
+
+const CODEC_RS: &str = include_str!("../../../kernel/src/drivers/audio/codec_logic.rs");
+
+#[test]
+fn no_vendor_verb_is_sent() {
+    // Every 12-bit verb the codec module names is in the specification's
+    // generic range (0x7xx set, 0xfxx get); the 4-bit ones are 0x2, 0x3,
+    // 0xa and 0xb. A vendor verb (e.g. Linux's 0x410 headset mode for this
+    // codec) would fall outside.
+    let verbs = &CODEC_RS[CODEC_RS.find("pub mod verb {").unwrap()..];
+    let verbs = &verbs[..verbs.find("\n}\n").unwrap()];
+    for line in verbs.lines().filter(|l| l.contains("pub const")) {
+        let value = line.split('=').nth(1).unwrap().trim().trim_end_matches(';');
+        let v = u16::from_str_radix(value.trim_start_matches("0x"), 16).unwrap();
+        let generic = (0x700..=0x7ff).contains(&v)
+            || (0xf00..=0xfff).contains(&v)
+            || [0x2, 0x3, 0xa, 0xb].contains(&v);
+        assert!(generic, "non-generic verb: {line}");
+        assert_ne!(v, 0x410);
+    }
+    // And the driver builds verbs only from that module or the transport's
+    // GetParameter.
+    assert!(!HDA_RS.contains("0x410"));
+}
+
+#[test]
+fn no_image_a_user_runs_holds_the_playback_root() {
+    // PM decision A (2026-12-05): the root goes only to a neo-test fixture
+    // or the Lenovo bring-up step, and never into the product image.
+    let cargo = include_str!("../../../kernel/Cargo.toml");
+    let main = include_str!("../../../kernel/src/main.rs");
+    assert!(main.contains(
+        "#[cfg(all(feature = \"audio-playback-root\", feature = \"product\"))]\ncompile_error!("
+    ));
+    // Every feature that pulls the root is a neo-test cell or audio-bringup.
+    for line in cargo.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let Some((name, deps)) = line.split_once(" = [") else {
+            continue;
+        };
+        if deps.contains("\"audio-playback-root\"") || deps.contains("\"audio-bringup\"") {
+            let name = name.trim();
+            // Rung 3 adds the capture variant of the same bring-up image.
+            assert!(
+                name.starts_with("neo-test-audio-hda-")
+                    || name == "audio-bringup"
+                    || name == "audio-bringup-capture",
+                "`{name}` pulls the playback root"
+            );
+        }
+    }
+    // And the product feature list names neither.
+    let start = cargo.find("\nproduct = [").expect("product feature");
+    let product = &cargo[start..];
+    let product = &product[..product.find(']').expect("product list end")];
+    assert!(product.lines().count() > 1, "the product list spans lines");
+    assert!(!product.contains("audio-playback-root") && !product.contains("audio-bringup"));
+}
+
+#[test]
+fn the_driver_fails_closed_around_the_route_transitions() {
+    // Janus, relay 557 F1: a readback that lost the transport fails START
+    // before RUN, and fails discovery before Running is published.
+    let start = fn_body_method("    fn hw_start(&mut self, play: &Playback) -> bool {");
+    let open = start.find("codec::start_route(").expect("start_route");
+    let err = start.find("Err(_) => {").expect("start failure arm");
+    let last = start
+        .find("if state() != State::Running {")
+        .expect("state check");
+    let run = start
+        .find("bit::SD_CTL_RUN | bit::SD_CTL_IOCE")
+        .expect("RUN write");
+    assert!(open < err && err < last && last < run);
+    let discover =
+        fn_body_method("    fn discover_route(&mut self) -> Result<Playback, &'static str> {");
+    assert!(discover.contains(".map_err(|_| \"readback-transport\")?;"));
+    let bring = &HDA_RS[HDA_RS.find("fn bring_up(dev: Device)").unwrap()..];
+    let quarantined = bring
+        .find("// A readback during discovery may have quarantined it")
+        .unwrap();
+    let running = bring.find("set_state(State::Running);").unwrap();
+    assert!(quarantined < running);
+    // F2: every stop and quarantine turns the tracked amplifiers off first,
+    // while the rings run.
+    let stop = fn_body_method("    fn stop_engines(&mut self) -> bool {");
+    let off = stop.find("self.eapd_off_all();").expect("eapd off");
+    assert!(off < stop.find("regs.w32(reg::INTCTL, 0);").unwrap());
+    assert!(off < stop.find("logic::rings_stop(").unwrap());
+    // F5: the route is recorded only in the switch's success arm.
+    let switch =
+        fn_body_method("    fn switch_route(&mut self, play: &mut Playback, to: codec::Output) {");
+    let ok_arm = switch
+        .find("Ok(bad) if state() == State::Running => {")
+        .unwrap();
+    let commit = switch.find("play.route = next;").unwrap();
+    let fail_arm = switch
+        .find("self.quarantine(\"route-switch-failed\");")
+        .unwrap();
+    assert!(ok_arm < commit && commit < fail_arm);
+    assert_eq!(switch.matches("play.route = ").count(), 1);
+}
+
+/// The body of an `impl` method whose signature line is `signature`.
+fn fn_body_method(signature: &str) -> &'static str {
+    let start = HDA_RS
+        .find(signature)
+        .unwrap_or_else(|| panic!("`{signature}` not found in hda.rs"));
+    let rest = &HDA_RS[start..];
+    let end = rest.find("\n    }\n").expect("method end");
+    &rest[..end]
+}
+
+#[test]
+fn the_bring_up_step_is_the_only_thing_its_image_runs() {
+    // PM, relay 557 item 7: with `audio-bringup`, neo-init runs no other
+    // scenario after the step (it idles; the QEMU cell ends with the
+    // verdict), and the root is closed and probed on every path.
+    let init = include_str!("../../../userland/neo-init/src/main.rs");
+    let start = &init[init.find("pub extern \"C\" fn _start() -> ! {").unwrap()..];
+    let start = &start[..start.find("\n}\n").unwrap()];
+    // The Lenovo image: the step, then idle; no scenario in that branch.
+    let lenovo = start
+        .find("#[cfg(all(feature = \"audio-bringup\", not(feature = \"audio-bringup-test\")))]\n    {\n        audio_bringup::run();\n        audio_bringup::idle()\n    }")
+        .expect("the Lenovo branch: run, then idle");
+    let others = start
+        .find(
+            "#[cfg(not(all(feature = \"audio-bringup\", not(feature = \"audio-bringup-test\"))))]",
+        )
+        .unwrap();
+    assert!(lenovo < others);
+    assert_eq!(start.matches("run_selected_scenario()").count(), 1);
+    assert!(start[others..].contains("let code = run_selected_scenario();"));
+    let module = &init[init.find("mod audio_bringup {").unwrap()..];
+    let inner = &module[module.find("fn run_inner()").unwrap()..];
+    let inner = &inner[..inner.find("\n    }\n").unwrap()];
+    // After the repeats, no `?` or `return` before the close and the probe.
+    let after_loop = &inner[inner.find("RESTARTS.store(").unwrap()..];
+    let close = after_loop
+        .find("let closed = sys_close(FileHandle(cap)) == 0;")
+        .unwrap();
+    let probe = after_loop
+        .find("let gone = sys_audio_open(cap, &config()) == EBADF")
+        .unwrap();
+    assert!(close < probe);
+    let code = |text: &str| -> String {
+        text.lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let before_probe = code(&after_loop[..probe]);
+    assert!(!before_probe.contains("return") && !before_probe.contains('?'));
+    // The repeats loop breaks, never returns, on failure, and a repeat that
+    // lost audio is not played again (PM, 2026-12-13: the retry came out).
+    let repeats = &inner
+        [inner.find("for _ in 0..REPEATS {").unwrap()..inner.find("RESTARTS.store(").unwrap()];
+    let repeats = code(repeats);
+    assert!(!repeats.contains("return") && !repeats.contains('?'));
+    assert!(!repeats.contains("LOST_AUDIO") && !repeats.contains("continue"));
+    // A repeat counts only when every frame completed.
+    let play = &module[module.find("fn play_once(cap: u32)").unwrap()..];
+    assert!(play.contains("if done >= fixture::FRAMES as i64 {\n                break;"));
+    assert!(play.contains("if sys_audio_control(s, abi::ACTION_STOP) != 0 {"));
 }

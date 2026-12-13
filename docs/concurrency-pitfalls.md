@@ -80,7 +80,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-34 | Feature-exclusive root-cap assembly: every single-feature test green, the composed product broken | Capability assembly / cfg | **Was EXPOSED → repaired (C1.1 fix-forward; re-gate pending)** | **Yes (`threads_cap_compose`)** |
 | CP-35 | A wake that RELOCATES a thread breaks per-CPU accounting unless it transfers the reservation | Scheduler / cross-CPU migration | **Was EXPOSED → repaired (re-gate pending)** | **Yes (`smp_c11_migration_reservation`)** |
 | CP-36 | Ready→Running window is invisible to BOTH kill scans; generation checks ownership, not lifetime ⇒ UAF | Teardown / cross-CPU force-kill | **Was EXPOSED → repaired (re-gate pending)** | **Partial — see the 2(b) gap** |
-| CP-37 | Non-IRQ-safe spin lock taken from BOTH a preemptible and an IF=0 context ⇒ unbreakable same-CPU deadlock | Lock discipline / mm page tables | **Was EXPOSED → repaired (re-gate pending); EXPOSED again by the `net-tick`/`net-rx` threads (IF-on vs syscalls, then IF-off vs the IF-on registry takers, 2026-10-29) → net steps IF-off, registries `IrqSafeMutex`; by construction in OT-97** | **Yes (bounded-spin owner-naming panic on `Pmap::inner`; `socket_teardown` with `wire-rx`)** |
+| CP-37 | Non-IRQ-safe spin lock taken from BOTH a preemptible and an IF=0 context ⇒ unbreakable same-CPU deadlock | Lock discipline / mm page tables | **Was EXPOSED → repaired (re-gate pending); EXPOSED again by the `net-tick`/`net-rx` threads (IF-on vs syscalls, then IF-off vs the IF-on registry takers, 2026-10-29) → net steps IF-off, registries `IrqSafeMutex`; by construction in OT-97** | **Yes (bounded-spin owner-naming panic on `Pmap::inner`; `socket_teardown` with `wire-rx`)** |; **EXPOSED again by the HD Audio driver lock `CTRL` (service thread IF-on vs the audio syscalls at IF=0; found by the rung-3 capture cell, OT-126 R3, 2026-12-06) → `IrqSafeMutex`, and the framebuffer lock kept out from under it**
 | CP-38 | Hand-written IRQ entry stub saves GP regs only; the SSE-compiled Rust body clobbers the interrupted kernel context's xmm | Interrupt entry / FPU state | **Was EXPOSED → repaired (re-gate pending)** | **Yes (`irq_xmm_preserve`)** |
 | CP-39 | Interrupt stub enters a SysV Rust body with RFLAGS.DF still set from ring 3 ⇒ `rep movs`/`stos` run backwards | Interrupt entry / ABI state | **Was EXPOSED → repaired (re-gate pending)** | **Yes (`irq_xmm_preserve`, DF leg + timer leg)** |
 | CP-40 | Interrupt stub or exception handler entered with RFLAGS.AC still set from ring 3 ⇒ SMAP suspended for the whole handler | Interrupt + exception entry / SMAP | **Was EXPOSED → repaired (re-gate pending)** | **Yes (`irq_xmm_preserve` AC leg + timer leg; `exception_entry_flags`; `threads_guard_fault` ring-3 #PF leg)** |
@@ -159,6 +159,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-115 | **A lock on another CPU taken from an interrupt handler, then held for slow work** (OT-tick-1, #102 review, 2026-12-04). An ISR that `try_lock`s another CPU's scheduler lock cannot deadlock, but if it then prints (serial is slow), formats or allocates while holding it, that CPU spins for its own lock for milliseconds behind the ISR: the latency it adds can be the very gap being measured | Test diagnostics run from the timer tick (`scheduler::tick_diag_dump`, `neo-test-tick-diag`); any ISR-side reader of per-CPU scheduler state | **Guard: try, never wait (a busy lock is reported, not waited on); under the lock, only copy fixed-size values into a stack buffer (bounded rows, a count of the rest); release the lock, then print. Accepted from the tick only for test-only diagnostics** | **Review item (the copy-then-print shape is checkable by reading: no print, format or allocation between `try_lock` and the guard's drop); `tick_preempt_ring3` runs it at SMP=4** |
 | CP-116 | **A driver that starts its service thread from its boot probe, before the scheduler exists** (OT-126 rung 1A, 2026-12-04). Device probes run before `sched::init_bsp()`; a `sched::spawn` from one panics (`current_scheduler: cpu_id=0 not initialized`). The interrupt side has the mirror trap: the device can interrupt from the moment the probe enables it, long before any thread exists to service it | Any driver with a service thread and a boot-time probe | **Guarded (HD Audio):** the probe only publishes state; `start_service()` runs after `init_bsp`, once; the handler masks the controller on entry, so interrupts taken before the service exists leave it masked, not storming | **Yes (every `audio_hda_*` scenario boots through the probe; `audio_hda_codec_identity` requires the service's first re-enable, `rearms > 0`)** |
 | CP-117 | **A park that sleeps on work it already read** (park audit, 2026-12-07; #197's batch red). An event loop reads its input (consuming it), notes work for its next turn instead of doing it now, then parks on a wait set that no longer has anything ready: the work waits for an unrelated wake (a key, a client message, the idle deadline). On an idle desktop that is never | Any level-triggered event loop that consumes its wake source before it acts: the WM's session loop (`apps::turns` → pointer tick → park), Home's loops, the lock | **Guarded (WM, the one park rule):** every kind of read-but-not-done work is one `neo_atrium::park::PendingWork` variant; the loop's park deadline is 0 while any is pending; work that can't run in the next turn (the screen changed hands) is dropped or answered at that exit, never carried. Events with no wake source at all get a bounded watch, scoped to while they can happen, not a global tick (CP-58) | **Yes: `desktop_park_latch_boot` (H1), `login_windows_open_with_yield` (relay 739), `login_lock_no_pointer` (H6), `desktop_lens_exit_boot` (H3); each fails without its fix; host tests walk `PendingWork::ALL`** |
+| CP-122 | **Authority checked at lookup, used after the revoke returned** (OT-126 rung 1B, 2026-12-05). A syscall copies a handle's object out of the table (a transient `Arc`), then works outside the table lock; a revoke on another CPU removes the handle and returns, and the syscall then publishes through its copy. The object's lifetime is not its authority | Any handle whose object a syscall uses after dropping the table lock (streams, sockets, pipes) | **Designed out (audio streams):** table membership carries the count; the last removal clears ALIVE and waits out any publish already in its IF-off window; a publish starts only while ALIVE. No lock in the release path (CP-37), no hardware (the service stops the converter) | **Yes (`audio_hda_playback`: the stream revoked, then the cap above a second stream granted to another process: every later write and query is EBADF in both)** |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. The bank has entries up to CP-112; #110 adds CP-113 and #115 adds CP-114 when they land.
 
@@ -1460,6 +1461,22 @@ its guard was *re-implemented* by blocker F below, so it too is re-proven on the
   `cpu=0 tid=6 unmap_user_range`, waiter `cpu=0 tid=11 allocate_user_region_guarded`, same `Pmap`.
   **Lesson: "parked and never woken" is the symptom of a lost wakeup AND of a wait-free deadlock upstream of
   the wakeup. Do not let the symptom pick the subsystem.**
+- **EXPOSED again: the HD Audio driver lock (OT-126 R3, 2026-12-06).** `hda::CTRL` was a plain `SwitchMutex`,
+  taken by the audio service thread (a preemptible kernel thread, `IF=1`) and by the audio syscalls at the
+  syscall's `IF=0`. Latent since rung 1B; rung 3's capture pass made the holder's section long enough to be hit
+  (each pass copies a period and redraws the microphone indicator through slow framebuffer writes):
+  `audio_hda_capture` hung about one run in ten at `NEO_SMP=4`, the guest silent with all four vCPUs busy. The
+  QEMU monitor dump (`NEO_QEMU_MONITOR_PORT` + `NEO_QEMU_TIMEOUT_DUMP=1`) showed the BSP at `RFL=0x02` spinning
+  in `SwitchMutex::lock` under `capture::with_slot`. **Fix:** `CTRL` is an `IrqSafeMutex` (nothing under it
+  sleeps or waits cross-CPU), and the framebuffer lock, which the compositor's present holds `IF=1` and
+  preemptible, is never taken under `CTRL` (CP-56 one level out): the indicator draws only in
+  `indicator::sync`, with interrupts on and no driver lock held. **Discriminators:** 30/30 clean
+  `audio_hda_capture` runs after the fix (was ~1 in 10 hung); source guards
+  `the_driver_lock_is_held_with_interrupts_off` and
+  `the_framebuffer_lock_is_never_taken_under_the_driver_lock` (`tools/audio-hda-logic-tests`). A test seam
+  had to follow: the revoke cell's race leg holds `CTRL` inside a publish window for as long as the test
+  chooses, so the service now pauses off the lock for that leg (`hda::debug_pause_service`); a service waiting
+  on an `IrqSafeMutex` on the timer CPU stops the ticks the leg's own waits use.
 - **The grep-able rule this leaves behind.** For any lock that does **not** mask interrupts, no critical section
   may contain a call that can enable interrupts, block, park, or wait cross-CPU. Candidates to audit are
   `spin::Mutex` (not `IrqSafeMutex`) critical sections that call into TLB shootdown, the frame allocator's
@@ -4987,3 +5004,30 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   notice the exit), and H2's `desktop_behind_home_boot` and `desktop_files_behind_home_boot`.
 - **Source.** Ours. The principle is the lost-wakeup rule (CP-14) seen from the waiter: a waiter that
   consumes the event before it parks has to count its own pending work as a reason not to sleep.
+
+### CP-122 — Authority checked at lookup, used after the revoke returned
+
+- **Shape.** A syscall looks a handle up under the table lock, clones its object (`Arc`) and drops the lock, then
+  does slow work (a user copy, a wait for another lock). Meanwhile a revoke on another CPU removes the handle and
+  returns. The syscall still holds a live object and publishes through it: data that the revoker believes can no
+  longer arrive does arrive. Object lifetime (the `Arc`) is not authority, and a check at lookup is stale by the time
+  of use.
+- **The trap inside the fix.** Revalidating under the driver's lock in the release path looks natural, but the
+  release path (`Detached`'s) runs with interrupts off while the driver lock's holders run with interrupts on: a
+  holder preempted on the same CPU never gets back to release it (CP-37). And a revoke must not touch hardware
+  under `CAP_GRAPH` (design §3.3).
+- **Guard (audio streams, OT-126 rung 1B).** Table membership carries a count (`retain_audio` / `release_audio`, the
+  pipe and GEM `handle_count` model); a transient copy carries none. The last removal calls `AudioStream::kill`:
+  clear ALIVE, then wait until no publish is in its window. A publish (`AudioStream::publish`) runs with interrupts
+  off, enters only while ALIVE (a compare-and-swap that also counts it), and does one bounded copy into staging, under
+  the driver lock it already held. So a publish either completed before the revoke returned or never happens; the
+  wait is bounded by one copy on another CPU and takes no lock (no CP-2: the publisher can't be on this CPU, which
+  has interrupts off). The service thread notices the dead stream and stops the converter within one pass.
+- **Discriminator.** `audio_hda_playback`: after the stream is revoked its write and query are EBADF; a second stream
+  granted (without CONTROL) to another process loses its authority there when the playback cap above it is revoked,
+  and the kernel then finds both streams torn down and the converter stopped. `audio_hda_recovery`: a process exiting
+  with its stream running tears it down the same way.
+- **The general rule.** Use after lookup must re-prove authority at the point of publication, in a window the revoke
+  waits out, without taking a lock the revoke's context can't safely spin on.
+- **Source.** Ours (design §3.3 asked for the linearization; the shape is the classic TOCTOU between capability check
+  and use).

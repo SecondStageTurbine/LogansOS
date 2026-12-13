@@ -957,6 +957,49 @@ const SCENARIO: &str = "rtl8125_absent";
 const SCENARIO: &str = "rtl8125_vtd";
 #[cfg(feature = "neo-test-audio-hda-codec-identity")]
 const SCENARIO: &str = "audio_hda_codec_identity";
+#[cfg(all(
+    feature = "neo-test-audio-hda-playback",
+    not(feature = "neo-test-audio-hda-playback-arena")
+))]
+const SCENARIO: &str = "audio_hda_playback";
+#[cfg(feature = "neo-test-audio-hda-playback-arena")]
+const SCENARIO: &str = "audio_hda_playback_arena";
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+const SCENARIO: &str = "audio_hda_revoke";
+#[cfg(feature = "neo-test-audio-hda-bringup")]
+const SCENARIO: &str = "audio_hda_bringup";
+#[cfg(feature = "neo-test-audio-hda-bringup-laps1")]
+const SCENARIO: &str = "audio_hda_bringup_laps1";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-lose")]
+const SCENARIO: &str = "audio_hda_bringup_capture_lose";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-phantom")]
+const SCENARIO: &str = "audio_hda_bringup_capture_phantom";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-lap")]
+const SCENARIO: &str = "audio_hda_bringup_capture_lap";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-overbound")]
+const SCENARIO: &str = "audio_hda_bringup_capture_overbound";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-canary")]
+const SCENARIO: &str = "audio_hda_bringup_capture_canary";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-order")]
+const SCENARIO: &str = "audio_hda_bringup_capture_order";
+#[cfg(feature = "neo-test-audio-hda-capture")]
+const SCENARIO: &str = "audio_hda_capture";
+#[cfg(feature = "neo-test-audio-hda-capture-privacy")]
+const SCENARIO: &str = "audio_hda_capture_privacy";
+#[cfg(feature = "neo-test-audio-hda-capture-empty")]
+const SCENARIO: &str = "audio_hda_capture_empty";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture")]
+const SCENARIO: &str = "audio_hda_bringup_capture";
+#[cfg(feature = "neo-test-audio-hda-capture-stopfail")]
+const SCENARIO: &str = "audio_hda_capture_stopfail";
+#[cfg(feature = "neo-test-audio-hda-capture-scrub-revoke")]
+const SCENARIO: &str = "audio_hda_capture_scrub_revoke";
+#[cfg(feature = "neo-test-audio-hda-capture-scrub-kill")]
+const SCENARIO: &str = "audio_hda_capture_scrub_kill";
+#[cfg(feature = "neo-test-audio-hda-capture-console")]
+const SCENARIO: &str = "audio_hda_capture_console";
+#[cfg(feature = "neo-test-audio-hda-recovery")]
+const SCENARIO: &str = "audio_hda_recovery";
 #[cfg(feature = "neo-test-audio-hda-no-iommu")]
 const SCENARIO: &str = "audio_hda_no_iommu";
 #[cfg(feature = "neo-test-audio-hda-no-vtd")]
@@ -1805,6 +1848,25 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-storm",
     feature = "neo-test-audio-hda-off",
     feature = "neo-test-iwl-be211-absent",
+    feature = "neo-test-audio-hda-playback",
+    feature = "neo-test-audio-hda-recovery",
+    feature = "neo-test-audio-hda-revoke",
+    feature = "neo-test-audio-hda-bringup",
+    feature = "neo-test-audio-hda-capture",
+    feature = "neo-test-audio-hda-capture-privacy",
+    feature = "neo-test-audio-hda-capture-empty",
+    feature = "neo-test-audio-hda-bringup-capture",
+    feature = "neo-test-audio-hda-bringup-laps1",
+    feature = "neo-test-audio-hda-bringup-capture-lose",
+    feature = "neo-test-audio-hda-bringup-capture-phantom",
+    feature = "neo-test-audio-hda-bringup-capture-lap",
+    feature = "neo-test-audio-hda-bringup-capture-overbound",
+    feature = "neo-test-audio-hda-bringup-capture-canary",
+    feature = "neo-test-audio-hda-bringup-capture-order",
+    feature = "neo-test-audio-hda-capture-stopfail",
+    feature = "neo-test-audio-hda-capture-scrub-revoke",
+    feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-console",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
@@ -4619,6 +4681,675 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             after
         );
         debug_exit(EXIT_FAILURE);
+    }
+
+    // OT-126 rung 1B: neo-init holds only the playback cap. It proves the
+    // ABI's refusals, plays the 2.000 s program through the public calls
+    // (xtask's oracle checks the WAV QEMU captured), then revokes the stream
+    // and the cap. Afterwards the driver must hold no stream: both were
+    // torn down, the converter is stopped, and nothing was quarantined.
+    #[cfg(feature = "neo-test-audio-hda-playback")]
+    {
+        use crate::drivers::audio::{hda, stream};
+        let exit_code = _ipc_smoke();
+        // The service tears a dead stream down within a pass; give it a few.
+        let mut report = hda::playback_report();
+        for _ in 0..50 {
+            if !report.open {
+                break;
+            }
+            crate::sched::tick_sleep::sleep_ticks(1);
+            report = hda::playback_report();
+        }
+        serial_println!(
+            "[ kernel ] audio-playback: code={} route={:?} open={} starts={} stops={} teardowns={} periods={} laps_lost={} converter_running={} kills={} quarantined_pages={}",
+            exit_code,
+            report.route,
+            report.open,
+            report.starts,
+            report.stops,
+            report.teardowns,
+            report.periods,
+            report.laps_lost,
+            report.converter_running,
+            stream::kills(),
+            hda::quarantined_pages()
+        );
+        let fail = |why: &str| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason={} code={}",
+                SCENARIO,
+                why,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        if exit_code != 0 {
+            fail("audio_playback_fixture");
+        }
+        if report.route != Some((0x03, 0x02)) {
+            fail("audio_playback_route");
+        }
+        // Dexter F4: the same program, in arena-only mode (no IOMMU), plays
+        // the same WAV; the remapped run is remapped.
+        let mode = hda::report().map(|r| r.admitted.mode);
+        #[cfg(feature = "neo-test-audio-hda-playback-arena")]
+        let want = hda::DmaMode::ArenaOnlyNoIommu;
+        #[cfg(not(feature = "neo-test-audio-hda-playback-arena"))]
+        let want = hda::DmaMode::Iommu;
+        serial_println!("[ kernel ] audio-playback: dma_mode={:?}", mode);
+        if mode != Some(want) {
+            fail("audio_playback_dma_mode");
+        }
+        if report.open || report.converter_running {
+            fail("audio_playback_stream_left_open");
+        }
+        if report.teardowns < 2 || stream::kills() < 2 {
+            fail("audio_playback_teardowns");
+        }
+        if report.laps_lost != 0 {
+            fail("audio_playback_lap_lost");
+        }
+        // Rung 2A: every setting with a get form read back as set, at
+        // setup and after each START, and the emulated codec (no jack
+        // detect) never switched route.
+        serial_println!(
+            "[ kernel ] audio-playback: readback_mismatches={} route_switches={}",
+            report.readback_mismatches,
+            report.route_switches
+        );
+        if report.readback_mismatches != 0 {
+            fail("audio_playback_readback_mismatch");
+        }
+        if report.route_switches != 0 {
+            fail("audio_playback_route_switched");
+        }
+        if hda::quarantined_pages() != 0 {
+            fail("audio_playback_quarantined");
+        }
+        // 96,000 frames is 200 periods.
+        if report.periods < 200 {
+            fail("audio_playback_periods");
+        }
+        pass("audio_playback=ran refusals=ok program=96000 revoke=ok teardowns=2");
+    }
+
+    // OT-126 rung 1B, design §4.3: neo-init's recovery legs (xtask checks
+    // the WAV), then the exit with D running must have torn the stream down;
+    // then two injected faults on a kernel-held stream of silence.
+    #[cfg(feature = "neo-test-audio-hda-recovery")]
+    {
+        use crate::drivers::audio::abi_logic as abi;
+        use crate::drivers::audio::{hda, stream};
+        let exit_code = _ipc_smoke();
+        let fail = |why: &str| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason={} code={}",
+                SCENARIO,
+                why,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        let settle = |pred: &dyn Fn(&hda::PlaybackReport) -> bool| {
+            let mut r = hda::playback_report();
+            for _ in 0..100 {
+                if pred(&r) {
+                    break;
+                }
+                crate::sched::tick_sleep::sleep_ticks(1);
+                r = hda::playback_report();
+            }
+            r
+        };
+        // The exit ended D's authority; the service stopped it.
+        let report = settle(&|r| !r.open);
+        serial_println!(
+            "[ kernel ] audio-recovery: code={} open={} starts={} stops={} teardowns={} kills={} converter_running={} laps_lost={}",
+            exit_code,
+            report.open,
+            report.starts,
+            report.stops,
+            report.teardowns,
+            stream::kills(),
+            report.converter_running,
+            report.laps_lost
+        );
+        if exit_code != 0 {
+            fail("audio_recovery_fixture");
+        }
+        if report.open || report.converter_running || report.teardowns != 1 || stream::kills() != 1
+        {
+            fail("audio_recovery_exit_teardown");
+        }
+        // A, B, C and D each started once.
+        if report.starts != 4 {
+            fail("audio_recovery_starts");
+        }
+
+        // Injected faults, on a stream of silence the kernel holds.
+        let cfg = abi::Config {
+            rate_hz: 48_000,
+            channels: 2,
+            period_frames: 480,
+            period_count: 4,
+        };
+        let obj = hda::open(cfg).unwrap_or_else(|_| fail("audio_recovery_kernel_open"));
+        let silence = [0u8; 1920];
+        for _ in 0..4 {
+            if hda::write(&obj, &silence) != Ok(480) {
+                fail("audio_recovery_kernel_write");
+            }
+        }
+        if hda::control(&obj, abi::ACTION_START).is_err() {
+            fail("audio_recovery_kernel_start");
+        }
+        // A FIFO error is counted, and nothing stops.
+        hda::debug_inject_fifo_error();
+        crate::sched::tick_sleep::sleep_ticks(3);
+        if hda::query(&obj, abi::QUERY_OVERRUNS) != Ok(1) {
+            fail("audio_recovery_fifo_error_not_counted");
+        }
+        // Keep it fed, then make one service pass come 6 ticks late: the
+        // ring could have lapped, so the stream stops as an underrun rather
+        // than refill a period the controller may be reading.
+        for _ in 0..4 {
+            let _ = hda::write(&obj, &silence);
+        }
+        let laps_before = hda::playback_report().laps_lost;
+        hda::debug_stall_service(6);
+        let after = settle(&|r| r.laps_lost > laps_before && !r.converter_running);
+        if after.laps_lost != laps_before + 1 || after.converter_running {
+            fail("audio_recovery_lap_not_caught");
+        }
+        if hda::query(&obj, abi::QUERY_STATE) != Ok(abi::State::Xrun as u64)
+            || hda::query(&obj, abi::QUERY_UNDERRUNS) != Ok(1)
+        {
+            fail("audio_recovery_lap_state");
+        }
+        if hda::quarantined_pages() != 0 {
+            fail("audio_recovery_quarantined");
+        }
+        hda::abandon(&obj);
+        let end = settle(&|r| !r.open);
+        if end.open || end.converter_running {
+            fail("audio_recovery_kernel_teardown");
+        }
+
+        // Last: a stream that won't stop, on the service's own stop path
+        // (Chad, relay 550 item 4): a late pass stops it as a lost lap, RUN
+        // doesn't read back clear, so the stream ends FAILED (not XRUN) and
+        // the controller is quarantined, keeping exactly its spans and
+        // allocating nothing. The service had the slot taken out when it
+        // quarantined, so this is also the detached-slot case.
+        let used = crate::drivers::dma_arena::used_pages();
+        let obj = hda::open(cfg).unwrap_or_else(|_| fail("audio_recovery_stuck_open"));
+        for _ in 0..4 {
+            let _ = hda::write(&obj, &silence);
+        }
+        if hda::control(&obj, abi::ACTION_START).is_err() {
+            fail("audio_recovery_stuck_start");
+        }
+        for _ in 0..4 {
+            let _ = hda::write(&obj, &silence);
+        }
+        hda::debug_stuck_stream(true);
+        hda::debug_stall_service(6);
+        for _ in 0..100 {
+            if hda::state() == hda::State::Quarantined {
+                break;
+            }
+            crate::sched::tick_sleep::sleep_ticks(1);
+        }
+        if hda::query(&obj, abi::QUERY_STATE) != Ok(abi::State::Failed as u64) {
+            fail("audio_recovery_stuck_not_failed");
+        }
+        if hda::state() != hda::State::Quarantined
+            || hda::quarantined_pages() != hda::DMA_PAGES
+            || crate::drivers::dma_arena::used_pages() != used
+        {
+            fail("audio_recovery_stuck_balance");
+        }
+        if hda::open(cfg).err() != Some(hda::CallError::NoDevice) {
+            fail("audio_recovery_open_after_quarantine");
+        }
+        pass(
+            "audio_recovery=ran a=underrun b=stopped c=underrun d=exit-teardown fifo=counted lap=caught stuck=quarantined",
+        );
+    }
+
+    // OT-126 R2A (PM decision A): neo-init's bring-up step played the
+    // program three times, one stream each, closed each, then closed the
+    // root and checked it was gone (its verdict is the exit code).
+    //
+    // Tightened (PM, 2026-12-13): the lost laps this cell used to see were
+    // the driver's own (the lap clock started before RUN; the microphone
+    // strip was drawn on the service thread), so on QEMU the pass is zero
+    // lost laps and zero restarts, and a lost repeat is not retried. The
+    // control injects one lost lap: the driver stops the stream and counts
+    // it (`laps_lost`; the START refused after it, `lap_lost_refused`), and
+    // the step fails with its "lost audio" verdict (23).
+    #[cfg(any(
+        feature = "neo-test-audio-hda-bringup",
+        feature = "neo-test-audio-hda-bringup-laps1"
+    ))]
+    {
+        use crate::drivers::audio::{hda, stream};
+        #[cfg(feature = "neo-test-audio-hda-bringup-laps1")]
+        hda::debug_lose_laps(1);
+        let exit_code = _ipc_smoke();
+        let report = hda::playback_report();
+        let streams = stream::kills();
+        let restarts = report.starts.saturating_sub(streams);
+        serial_println!(
+            "[ kernel ] audio-bringup: code={} starts={} teardowns={} kills={} restarts={} xruns={} laps_lost={} lap_lost_refused={} periods={} open={} readback_mismatches={}",
+            exit_code,
+            report.starts,
+            report.teardowns,
+            streams,
+            restarts,
+            report.xruns,
+            report.laps_lost,
+            report.lap_lost_refused,
+            report.periods,
+            report.open,
+            report.readback_mismatches
+        );
+        let accounted = report.starts >= streams
+            && restarts <= report.xruns
+            && !report.open
+            && report.readback_mismatches == 0
+            && hda::quarantined_pages() == 0;
+        #[cfg(feature = "neo-test-audio-hda-bringup")]
+        let ok = exit_code == 0
+            && accounted
+            && streams == 3
+            && restarts == 0
+            && report.laps_lost == 0
+            && report.lap_lost_refused == 0
+            && report.teardowns >= streams
+            && report.periods >= 600;
+        #[cfg(feature = "neo-test-audio-hda-bringup-laps1")]
+        // The first repeat loses its lap and nothing else happens: one
+        // stream, torn down; the one restart is the one after the lost lap.
+        let ok = exit_code == 23
+            && accounted
+            && streams == 1
+            && report.teardowns == 1
+            && restarts == 1
+            && report.laps_lost == 1
+            && report.lap_lost_refused == 1;
+        if ok {
+            pass("audio_bringup=played3 root=closed restarts=none");
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=audio_bringup code={}",
+            SCENARIO,
+            exit_code
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+
+    // OT-126 rung 3: the capture cells. neo-init reads the microphone
+    // through the public calls. QEMU's input is digital silence, so the
+    // ring is filled with a canary at each START: a staged period still
+    // holding it was never written by the device (PM decision D1: the
+    // path and the privacy rules here, the content on the Lenovo).
+    // Afterwards: no stream, RUN clear, the ring zeroed, the indicator off,
+    // and the recorded order of indicator and DMA steps obeys the rule.
+    #[cfg(any(
+        feature = "neo-test-audio-hda-capture",
+        feature = "neo-test-audio-hda-capture-privacy",
+        feature = "neo-test-audio-hda-capture-empty"
+    ))]
+    {
+        use crate::drivers::audio::{hda, indicator, indicator_logic};
+        hda::debug_canary(true);
+        // The control for R3's raw overrun leg: its overrun leaves nothing
+        // staged with no lap lost.
+        #[cfg(feature = "neo-test-audio-hda-capture-empty")]
+        hda::debug_empty_overrun();
+        // The privacy cell's first START finds the indicator not shown.
+        #[cfg(feature = "neo-test-audio-hda-capture-privacy")]
+        hda::debug_hide_indicator();
+        let exit_code = _ipc_smoke();
+        let mut report = hda::capture_report();
+        for _ in 0..50 {
+            if !report.open {
+                break;
+            }
+            crate::sched::tick_sleep::sleep_ticks(1);
+            report = hda::capture_report();
+        }
+        let events = indicator::events();
+        let ordering = indicator_logic::ordering(&events);
+        serial_println!(
+            "[ kernel ] audio-capture: last_lpib={} running_passes={} sd_ctl={:#x} sd_sts={:#x} state={} playback={:?}",
+            report.last_lpib,
+            report.running_passes,
+            report.sd_ctl,
+            report.sd_sts,
+            report.state,
+            hda::playback_report()
+        );
+        serial_println!(
+            "[ kernel ] audio-capture: code={} route={:?} open={} running={} starts={} periods={} teardowns={} indicator_on={} shown={} refusals={} ring_zero={} canary_left={} quarantined_pages={}",
+            exit_code,
+            report.route,
+            report.open,
+            report.running,
+            report.starts,
+            report.periods,
+            report.teardowns,
+            report.indicator_on,
+            indicator::shown_count(),
+            report.indicator_refusals,
+            report.ring_zero,
+            hda::debug_canary_left(),
+            hda::quarantined_pages()
+        );
+        serial_println!(
+            "[ kernel ] audio-capture: events={} ordering={:?}",
+            core::str::from_utf8(&events).unwrap_or("?"),
+            ordering
+        );
+        let fail = |why: &str| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason={} code={}",
+                SCENARIO,
+                why,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        // The fixture's raw overrun leg may drain nothing only when the
+        // driver lost a lap with nothing staged (relay 845 ruling): exit
+        // EMPTY_DRAIN (200) passes only then.
+        const EMPTY_DRAIN: i32 = 200;
+        #[cfg(not(feature = "neo-test-audio-hda-capture-empty"))]
+        if exit_code == EMPTY_DRAIN && report.empty_laps_lost == 0 {
+            fail("audio_capture_empty_overrun_unexplained");
+        }
+        if exit_code != 0 && exit_code != EMPTY_DRAIN {
+            fail("audio_capture_fixture");
+        }
+        // QEMU's hda-duplex: ADC 0x04 from its input pin 0x05.
+        if report.route != Some((0x04, 0x05)) {
+            fail("audio_capture_route");
+        }
+        if report.open || report.running {
+            fail("audio_capture_stream_left_open");
+        }
+        if report.indicator_on {
+            fail("audio_capture_indicator_left_on");
+        }
+        if !report.ring_zero {
+            fail("audio_capture_ring_not_zeroed");
+        }
+        if ordering.is_err() {
+            fail("audio_capture_ordering");
+        }
+        if hda::debug_canary_left() != 0 {
+            fail("audio_capture_canary_staged");
+        }
+        if hda::quarantined_pages() != 0 {
+            fail("audio_capture_quarantined");
+        }
+        // Every START that ran was preceded by a shown indicator.
+        if indicator::shown_count() < report.starts || report.teardowns == 0 {
+            fail("audio_capture_counts");
+        }
+        #[cfg(feature = "neo-test-audio-hda-capture")]
+        {
+            // Seven runs (main + duplex, overrun, revoke, the R3B 16 kHz
+            // client, its restart after the reported overrun, relay 845's
+            // restart with an overrun still unreported, and the restart
+            // between relay 832's two unread overruns); one second read,
+            // then half a second at 16 kHz.
+            if report.starts != 7 || report.periods < 150 || report.indicator_refusals != 0 {
+                fail("audio_capture_runs");
+            }
+            pass(
+                "audio_capture=ran read=48000 zeros=ok duplex=ok overrun=ok revoke=ok ordering=ok",
+            );
+        }
+        // The control: the general check above would refuse this run; here
+        // the refusal is the expected result.
+        #[cfg(feature = "neo-test-audio-hda-capture-empty")]
+        {
+            if exit_code == EMPTY_DRAIN && report.empty_laps_lost == 0 {
+                pass("audio_capture_empty=detected drained=0 empty_laps_lost=0");
+            }
+            fail("audio_capture_empty_not_detected");
+        }
+        #[cfg(feature = "neo-test-audio-hda-capture-privacy")]
+        {
+            if report.indicator_refusals != 1 || report.starts != 2 {
+                fail("audio_capture_privacy_runs");
+            }
+            pass(
+                "audio_capture_privacy=ran refused_unshown=ok stop_zeroed=ok cap_revoke=ok ordering=ok",
+            );
+        }
+    }
+
+    // OT-126 rung 3 (plan §7): the bring-up step with its capture legs.
+    // On QEMU the path only (D1): three plays, then a tone leg and a quiet
+    // leg of 2 s each, every read completed, both roots closed; the
+    // indicator and DMA ordering obeyed, nothing left running or on.
+    //
+    // Tightened (PM, 2026-12-13): on QEMU the pass is zero lost laps, zero
+    // capture or playback restarts and zero overruns; the lost laps the cell
+    // used to see were the driver's own. The recovery checks below stay,
+    // because real hardware can still lose a lap, and the controls prove the
+    // driver handles one (`capture_lap`) and that each check still fails on
+    // its fault:
+    // - the frame ledger balances: every frame the device completed was
+    //   read or discarded by an explicit STOP (`CaptureQueue::ledger`);
+    // - capture restarts are at most the printed bound, and the overrun
+    //   count equals the restart count exactly (relay 856: no overrun
+    //   without its restart, not even a final one); each leg checks its
+    //   own stream's counters too (the bring-up's verdict 42);
+    // - playback never restarts and loses no lap.
+    // The controls: a capture lap lost is recovered with every counter
+    // agreeing (`capture_lap`); a period lost unaccounted must break the
+    // ledger; an overrun counted without a stop must fail the leg's check
+    // (42); capture restarts over the bound fail the leg (43); a period
+    // still holding the canary, and an indicator/DMA ordering violation,
+    // fail their checks. Each control passes only if its own check failed
+    // and every other check is clean (relay 880 item 4).
+    #[cfg(any(
+        feature = "neo-test-audio-hda-bringup-capture",
+        feature = "neo-test-audio-hda-bringup-capture-lose",
+        feature = "neo-test-audio-hda-bringup-capture-phantom",
+        feature = "neo-test-audio-hda-bringup-capture-lap",
+        feature = "neo-test-audio-hda-bringup-capture-overbound",
+        feature = "neo-test-audio-hda-bringup-capture-canary",
+        feature = "neo-test-audio-hda-bringup-capture-order"
+    ))]
+    {
+        use crate::drivers::audio::{hda, indicator, indicator_logic, stream};
+        hda::debug_canary(true);
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-lap")]
+        hda::debug_capture_lose_laps(1);
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-overbound")]
+        hda::debug_capture_lose_laps(6);
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-canary")]
+        hda::debug_canary_period();
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-order")]
+        hda::debug_double_run();
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-lose")]
+        hda::debug_lose_period();
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-phantom")]
+        hda::debug_phantom_overrun();
+        let exit_code = _ipc_smoke();
+        let play = hda::playback_report();
+        let cap = hda::capture_report();
+        let events = indicator::events();
+        let ordering = indicator_logic::ordering(&events);
+        let (completed, read, discarded, staged) = cap.ledger;
+        #[allow(unused_variables)] // the lose control checks the deficit instead
+        let ledger_ok = completed == read + discarded + staged;
+        let cap_restarts = cap.starts.saturating_sub(2);
+        let play_restarts = play.starts.saturating_sub(play.teardowns);
+        serial_println!(
+            "[ kernel ] audio-bringup-capture: code={} play_starts={} play_restarts={} play_xruns={} kills={} capture_starts={} capture_restarts={} overruns={} ledger=completed:{}/read:{}/discarded:{}/staged:{} periods={} open={} running={} indicator_on={} ring_zero={} canary_left={} ordering={:?}",
+            exit_code,
+            play.starts,
+            play_restarts,
+            play.xruns,
+            stream::kills(),
+            cap.starts,
+            cap_restarts,
+            cap.overruns,
+            completed,
+            read,
+            discarded,
+            staged,
+            cap.periods,
+            cap.open,
+            cap.running,
+            cap.indicator_on,
+            cap.ring_zero,
+            hda::debug_canary_left(),
+            ordering
+        );
+        // Three plays plus the tone leg's playback; two capture legs of 4 s
+        // in all (400 periods). Relay 880 item 4: every control's verdict
+        // requires its own fault AND every other check clean, so a second
+        // fault can't hide behind the intended one.
+        let canary_ok = hda::debug_canary_left() == 0;
+        let left_clean = !play.open
+            && !cap.open
+            && !cap.running
+            && !cap.indicator_on
+            && cap.ring_zero
+            && hda::quarantined_pages() == 0;
+        // Playback is untouched by every capture fault: no restart, no lost
+        // lap, all four streams torn down.
+        let playback_clean = play_restarts == 0 && play.laps_lost == 0 && play.teardowns == 4;
+        let ordering_ok = ordering.is_ok();
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture")]
+        let ok = exit_code == 0
+            && ledger_ok
+            && left_clean
+            && canary_ok
+            && ordering_ok
+            && cap_restarts == 0
+            && cap.overruns == 0
+            && playback_clean
+            && cap.periods >= 400;
+        // One injected capture lap: the driver stops the stream as an
+        // overrun, neo-init restarts it once, every counter agrees and the
+        // ledger balances; the strict cell above would fail this run.
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-lap")]
+        let ok = exit_code == 0
+            && ledger_ok
+            && left_clean
+            && canary_ok
+            && ordering_ok
+            && cap_restarts == 1
+            && cap.overruns == 1
+            && playback_clean;
+        // A period lost unaccounted: the ledger is short by exactly 480.
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-lose")]
+        let ok = exit_code == 0
+            && completed == read + discarded + staged + 480
+            && left_clean
+            && canary_ok
+            && ordering_ok
+            && cap_restarts == 0
+            && cap.overruns == 0
+            && playback_clean;
+        // An overrun counted with no stop: the tone leg's own check fails
+        // (42) before the quiet leg runs.
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-phantom")]
+        let ok = exit_code == 42
+            && ledger_ok
+            && left_clean
+            && canary_ok
+            && ordering_ok
+            && cap_restarts == 0
+            && cap.overruns == 1
+            && playback_clean;
+        // Six capture laps lost in the quiet leg: five restarts, then the
+        // leg's bound (43).
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-overbound")]
+        let ok = exit_code == 43
+            && ledger_ok
+            && left_clean
+            && canary_ok
+            && ordering_ok
+            && cap_restarts == 5
+            && cap.overruns == 6
+            && playback_clean;
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-canary")]
+        let ok = exit_code == 0
+            && ledger_ok
+            && left_clean
+            && !canary_ok
+            && ordering_ok
+            && cap_restarts == 0
+            && cap.overruns == 0
+            && playback_clean;
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-order")]
+        let ok = exit_code == 0
+            && ledger_ok
+            && left_clean
+            && canary_ok
+            && !ordering_ok
+            && cap_restarts == 0
+            && cap.overruns == 0
+            && playback_clean;
+        if ok {
+            pass(
+                "audio_bringup_capture=played3 tone_leg=ran quiet_leg=ran roots=closed ordering=ok ledger=checked",
+            );
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=audio_bringup_capture code={}",
+            SCENARIO,
+            exit_code
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+
+    // OT-126 R3, Janus relay 712: the capture failure paths (F1, F2) and
+    // the indicator against every framebuffer writer (F3), kernel-side.
+    #[cfg(any(
+        feature = "neo-test-audio-hda-capture-stopfail",
+        feature = "neo-test-audio-hda-capture-scrub-revoke",
+        feature = "neo-test-audio-hda-capture-scrub-kill",
+        feature = "neo-test-audio-hda-capture-console"
+    ))]
+    match audio_capture_fail_legs() {
+        Ok(what) => pass(what),
+        Err(why) => {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=audio_capture_{}",
+                SCENARIO,
+                why
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+    }
+
+    // OT-126 R1B, relays 550/551: the revoke bound (Dexter F2), the
+    // two-CPU write/revoke race (F5) and START after a failed unmute (Chad
+    // item 4), all kernel-side through the real cap graph.
+    #[cfg(feature = "neo-test-audio-hda-revoke")]
+    match audio_revoke_legs() {
+        Ok(()) => pass(
+            "audio_revoke=ran bound=held stalled_service=recorded race=linearized start_fail=failed+quarantined",
+        ),
+        Err(why) => {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=audio_revoke_{}",
+                SCENARIO,
+                why
+            );
+            debug_exit(EXIT_FAILURE);
+        }
     }
 
     // Socket teardown: neo-init's legs (exit, kill, revoke) each retake the
@@ -31893,11 +32624,42 @@ fn run_audio_hda_admit_fail() -> ! {
         }
     }
     iommu::AUDIO_ADMIT_INJECT.store(0, Ordering::Release);
+    // Depak #157 note 3: the machine-wide states QEMU can't produce. Each
+    // refuses by name before anything is allocated.
+    {
+        use crate::drivers::dma_isolation_logic::Isolation;
+        for (forced, want) in [
+            (Isolation::Unreadable, "firmware-tables-unreadable"),
+            (Isolation::Unknown, "isolation-unknown"),
+        ] {
+            hda::debug_force_isolation(Some(forced));
+            hda::init();
+            let label = hda::last_refusal().map(|r| r.label()).unwrap_or("none");
+            if hda::state() != State::Refused || label != want {
+                fail(&format!(
+                    "reason=audio_hda_forced_isolation_refusal state={:?} got={} want={}",
+                    hda::state(),
+                    label,
+                    want
+                ));
+            }
+            if hda::bus_master_set(dev) || hda::bus_master_grants() != 0 {
+                fail("reason=audio_hda_bus_master_after_isolation_refusal");
+            }
+            if hda::debug_rings_running(dev) != Some((false, false)) {
+                fail("reason=audio_hda_rings_running_after_isolation_refusal");
+            }
+            if crate::drivers::dma_arena::used_pages() != 0 {
+                fail("reason=audio_hda_allocated_after_isolation_refusal");
+            }
+        }
+        hda::debug_force_isolation(None);
+    }
     hda::init();
     hda::start_service();
     audio_hda_running();
     pass(
-        "audio_hda=admit_fail unit_not_translating=refused invalidation_timeout=refused bus_master=clear_on_each rings=never_started allocations=0 uninjected=admitted",
+        "audio_hda=admit_fail unit_not_translating=refused invalidation_timeout=refused tables_unreadable=refused isolation_unknown=refused bus_master=clear_on_each rings=never_started allocations=0 uninjected=admitted",
     );
 }
 
@@ -51433,4 +52195,700 @@ fn run_dma_isolation() -> ! {
     }
     serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
     debug_exit(EXIT_SUCCESS);
+}
+
+// --- OT-126 R1B: the revoke cell (relays 550/551) ------------------------------------------
+
+/// A process holding the capture root, and a capture stream opened under
+/// it: `(process, root index, stream index, stream)`.
+#[cfg(any(
+    feature = "neo-test-audio-hda-capture-stopfail",
+    feature = "neo-test-audio-hda-capture-scrub-revoke",
+    feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-console"
+))]
+#[allow(clippy::type_complexity)]
+fn audio_capture_open(
+    name: &'static str,
+) -> Result<
+    (
+        alloc::sync::Arc<crate::sched::process::Process>,
+        u32,
+        u32,
+        alloc::sync::Arc<crate::drivers::audio::stream::AudioStream>,
+    ),
+    &'static str,
+> {
+    use crate::drivers::audio::{abi_logic as abi, hda};
+    use crate::sched::process::{self, CapRights, Handle, Process};
+    let pmap = crate::mm::pmap::Pmap::new().map_err(|_| "pmap")?;
+    let proc = process::register(Process::new_user(name, pmap));
+    let root = process::root_audio_capture_cap();
+    let (cap_id, rights) = match &root {
+        Handle::AudioCapture { cap_id, rights } => (*cap_id, *rights),
+        _ => return Err("root_kind"),
+    };
+    let root_idx = process::install_cap(&proc, root, None).map_err(|_| "root_install")?;
+    let cfg = abi::Config {
+        rate_hz: 48_000,
+        channels: 2,
+        period_frames: 480,
+        period_count: 4,
+    };
+    let obj = hda::open_capture(cfg).map_err(|_| "open")?;
+    let handle = Handle::AudioStream {
+        stream: obj.clone(),
+        cap_id: process::alloc_cap_id(),
+        rights: CapRights::new(rights.meta, abi::stream_rights(rights.semantic)),
+    };
+    let idx = process::install_cap(&proc, handle, Some(cap_id)).map_err(|_| "stream_install")?;
+    Ok((proc, root_idx, idx, obj))
+}
+
+/// Wait until at least one non-zero period is staged while the stream is
+/// still running (staging holds four periods: past that it stops itself as
+/// XRUN, a proven-quiet stop the failure legs must not start from).
+#[cfg(any(
+    feature = "neo-test-audio-hda-capture-stopfail",
+    feature = "neo-test-audio-hda-capture-scrub-revoke",
+    feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-console"
+))]
+fn audio_capture_await_staged(
+    obj: &crate::drivers::audio::stream::AudioStream,
+) -> Result<(), &'static str> {
+    use crate::drivers::audio::{abi_logic as abi, hda};
+    // The counter is cumulative across legs: wait for this run's own period.
+    let before = hda::debug_filled_periods();
+    for _ in 0..200 {
+        if hda::debug_filled_periods() > before {
+            break;
+        }
+        core::hint::spin_loop();
+        crate::sched::tick_sleep::sleep_ticks(1);
+    }
+    let running = hda::query(obj, abi::QUERY_STATE) == Ok(abi::State::Running as u64);
+    if hda::debug_filled_periods() == before
+        || hda::debug_staging_is_zero() != Some(false)
+        || !running
+        || !hda::capture_report().running
+    {
+        return Err("not_running_with_private_data_staged");
+    }
+    Ok(())
+}
+
+/// Every pixel of the microphone strip as the indicator draws it.
+#[cfg(any(
+    feature = "neo-test-audio-hda-capture-stopfail",
+    feature = "neo-test-audio-hda-capture-scrub-revoke",
+    feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-console"
+))]
+fn audio_mic_strip_intact() -> bool {
+    use crate::drivers::audio::indicator_logic as lamp;
+    let (w, h) = crate::drivers::fb::dimensions();
+    let Some((x, y, sw, sh)) = lamp::strip(w, h) else {
+        return false;
+    };
+    (0..sh).all(|dy| {
+        (0..sw)
+            .all(|dx| crate::drivers::fb::read_pixel(x + dx, y + dy) == Some(lamp::pixel(dx, dy)))
+    })
+}
+
+#[cfg(any(
+    feature = "neo-test-audio-hda-capture-stopfail",
+    feature = "neo-test-audio-hda-capture-scrub-revoke",
+    feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-console"
+))]
+fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
+    use crate::drivers::audio::{abi_logic as abi, hda, indicator, indicator_logic};
+    let sleep = crate::sched::tick_sleep::sleep_ticks;
+    let ordering = || indicator_logic::ordering(&indicator::events());
+    let report = || {
+        let r = hda::capture_report();
+        let (drops, held, dirty) = hda::debug_scrub_counts();
+        serial_println!(
+            "[ kernel ] audio-capture-fail: open={} running={} state={:?} quiet={} indicator_on={} strip_intact={} filled={} staging_zero={:?} drops={} held={} dirty={} ring_zero={} events={}",
+            r.open,
+            r.running,
+            hda::state(),
+            hda::mic_quiet(),
+            indicator::is_on(),
+            audio_mic_strip_intact(),
+            hda::debug_filled_periods(),
+            hda::debug_staging_is_zero(),
+            drops,
+            held,
+            dirty,
+            r.ring_zero,
+            core::str::from_utf8(&indicator::events()).unwrap_or("?")
+        );
+        r
+    };
+
+    #[cfg(feature = "neo-test-audio-hda-capture-console")]
+    {
+        // F3. Before any capture: the indicator on by itself, then every
+        // kind of framebuffer writer.
+        let spam = || {
+            let (w, h) = crate::drivers::fb::dimensions();
+            for i in 0..120 {
+                crate::drivers::fb::console::write_bytes(
+                    b"console line over the whole width of the screen, wrapping and scrolling ............................................................\n",
+                );
+                serial_println!("[ kernel ] audio-capture-console: progress line {}", i);
+            }
+            crate::drivers::fb::fill_rect(0, 0, w, 64, crate::drivers::fb::Color::rgb(1, 2, 3));
+            for x in 0..w {
+                crate::drivers::fb::plot(x, 10, crate::drivers::fb::Color::rgb(4, 5, 6));
+            }
+            let px = [0x7fu8; 4 * 64 * 32];
+            crate::drivers::fb::blit_rgba(w.saturating_sub(64), 0, 64, 32, &px);
+            let _ = h;
+        };
+        if !indicator::show() {
+            return Err("console_show");
+        }
+        spam();
+        if !audio_mic_strip_intact() {
+            report();
+            return Err("console_strip_erased_before_capture");
+        }
+        let (proc, _root, _idx, obj) = audio_capture_open("cap-console")?;
+        hda::control(&obj, abi::ACTION_START).map_err(|_| "console_start")?;
+        spam();
+        let ok = audio_mic_strip_intact();
+        hda::control(&obj, abi::ACTION_STOP).map_err(|_| "console_stop")?;
+        report();
+        if !ok {
+            return Err("console_strip_erased_during_capture");
+        }
+        if indicator::is_on() || ordering().is_err() {
+            return Err("console_ordering");
+        }
+        // Janus relay 741: a compositor frame copied over the strip while the
+        // indicator is on never lands on it, not even before the overlay
+        // that follows the batch.
+        #[cfg(feature = "atrium-compositor-g1")]
+        {
+            hda::control(&obj, abi::ACTION_START).map_err(|_| "present_start")?;
+            let (w, _h) = crate::drivers::fb::dimensions();
+            let black = alloc::vec![0u8; w * 4];
+            let inside = crate::drivers::fb::with_present(|t| {
+                let Some(t) = t else { return false };
+                for y in 0..40 {
+                    t.copy_row_px(0, y, &black);
+                }
+                // Read under the lock this batch holds, before the overlay.
+                t.mic_strip_shows_on()
+            });
+            hda::control(&obj, abi::ACTION_STOP).map_err(|_| "present_stop")?;
+            if !inside {
+                report();
+                return Err("present_copy_covered_the_strip");
+            }
+        }
+        // Depak relay 742, item 3: an XRUN keeps staged samples readable;
+        // a START whose acknowledgement then fails must not turn the
+        // indicator off while they still are.
+        hda::debug_fill(true);
+        hda::control(&obj, abi::ACTION_START).map_err(|_| "xrun_start")?;
+        let mut xrun = false;
+        for _ in 0..200 {
+            if hda::query(&obj, abi::QUERY_STATE) == Ok(abi::State::Xrun as u64) {
+                xrun = true;
+                break;
+            }
+            sleep(1);
+        }
+        if !xrun || hda::debug_staging_is_zero() != Some(false) {
+            report();
+            return Err("no_xrun_with_staged_data");
+        }
+        hda::debug_hide_indicator();
+        if hda::control(&obj, abi::ACTION_START).is_ok() {
+            return Err("start_should_be_refused");
+        }
+        let mut buf = [0u8; 1920];
+        let got = hda::read(&obj, 480, &mut buf);
+        if matches!(got, Ok(n) if n > 0) || buf.iter().any(|&b| b != 0) {
+            if !indicator::is_on() {
+                report();
+                return Err("staged_samples_readable_with_the_indicator_off");
+            }
+        }
+        if hda::debug_staging_is_zero() != Some(true) {
+            report();
+            return Err("refused_start_left_staged_samples");
+        }
+        hda::debug_fill(false);
+        // Depak check 4: a second reader after the first holder dies never
+        // sees the first holder's samples. Non-zero samples staged, the
+        // holder killed with them unread, then a fresh open.
+        hda::debug_fill(true);
+        hda::control(&obj, abi::ACTION_START).map_err(|_| "second_start")?;
+        audio_capture_await_staged(&obj)?;
+        drop(obj);
+        if crate::sched::process::terminate(proc.pid) != 0 {
+            return Err("second_kill");
+        }
+        drop(proc);
+        for _ in 0..100 {
+            if !hda::capture_report().open {
+                break;
+            }
+            sleep(1);
+        }
+        let (_drops, _held, dirty) = hda::debug_scrub_counts();
+        if hda::capture_report().open || dirty != 0 {
+            report();
+            return Err("first_holder_not_scrubbed");
+        }
+        let (proc2, _root2, _idx2, obj2) = audio_capture_open("cap-second")?;
+        let mut buf = [0u8; 1920];
+        let got = hda::read(&obj2, 480, &mut buf);
+        let r = report();
+        if hda::debug_staging_is_zero() != Some(true)
+            || !r.ring_zero
+            || matches!(got, Ok(n) if n > 0)
+            || buf.iter().any(|&b| b != 0)
+        {
+            return Err("second_reader_saw_previous_samples");
+        }
+        drop(obj2);
+        let _ = crate::sched::process::terminate(proc2.pid);
+        drop(proc2);
+        hda::debug_fill(false);
+        Ok(
+            "audio_capture_console=ran strip=intact_before_and_during_capture writers=console,progress,fill,plot,blit,present_copy refused_start=staged_discarded second_reader=clean",
+        )
+    }
+
+    #[cfg(feature = "neo-test-audio-hda-capture-stopfail")]
+    {
+        // F1 + F2 at quarantine: STOP times out everywhere.
+        let (_proc, _root, _idx, obj) = audio_capture_open("cap-stopfail")?;
+        hda::debug_fill(true);
+        hda::control(&obj, abi::ACTION_START).map_err(|_| "start")?;
+        audio_capture_await_staged(&obj)?;
+        hda::debug_stop_fails(u32::MAX);
+        hda::debug_engines_stuck(true);
+        if hda::control(&obj, abi::ACTION_STOP).is_ok() {
+            return Err("stop_should_fail");
+        }
+        sleep(2);
+        let r = report();
+        if hda::state() != hda::State::Quarantined {
+            return Err("not_quarantined");
+        }
+        if !r.running || hda::mic_quiet() || !indicator::is_on() || !audio_mic_strip_intact() {
+            return Err("indicator_or_run_after_failed_stop");
+        }
+        if hda::debug_staging_is_zero() != Some(true) {
+            return Err("staging_not_scrubbed_at_quarantine");
+        }
+        // START again: refused, and the indicator still on (Janus F1 step 3-4).
+        if hda::control(&obj, abi::ACTION_START).is_ok() {
+            return Err("start_after_quarantine_should_fail");
+        }
+        sleep(2);
+        report();
+        if !indicator::is_on() || !audio_mic_strip_intact() || hda::mic_quiet() {
+            return Err("indicator_off_after_failed_start");
+        }
+        // The record ends with capture unproven-stopped and the indicator
+        // on: the checker must call that unfinished, never clean.
+        if ordering().is_ok() {
+            return Err("ordering_called_a_live_mic_clean");
+        }
+        Ok(
+            "audio_capture_stopfail=ran indicator=stays_on run=still_set start_again=refused staging=scrubbed",
+        )
+    }
+
+    #[cfg(any(
+        feature = "neo-test-audio-hda-capture-scrub-revoke",
+        feature = "neo-test-audio-hda-capture-scrub-kill"
+    ))]
+    {
+        // F2: the authority ends with private data staged and the first
+        // capture stop failing; quarantine's retry stops the engines.
+        let (proc, root_idx, _idx, obj) = audio_capture_open("cap-scrub")?;
+        hda::debug_fill(true);
+        hda::control(&obj, abi::ACTION_START).map_err(|_| "start")?;
+        audio_capture_await_staged(&obj)?;
+        let (drops_before, _, _) = hda::debug_scrub_counts();
+        hda::debug_stop_fails(1);
+        drop(obj);
+        #[cfg(feature = "neo-test-audio-hda-capture-scrub-revoke")]
+        crate::sched::process::revoke_handle(proc.pid, root_idx).map_err(|_| "revoke")?;
+        #[cfg(feature = "neo-test-audio-hda-capture-scrub-kill")]
+        {
+            let _ = root_idx;
+            if crate::sched::process::terminate(proc.pid) != 0 {
+                return Err("kill");
+            }
+        }
+        drop(proc);
+        let mut r = report();
+        for _ in 0..100 {
+            if !r.open {
+                break;
+            }
+            sleep(1);
+            r = hda::capture_report();
+        }
+        let r = report();
+        let (drops, _held, dirty) = hda::debug_scrub_counts();
+        if r.open {
+            return Err("slot_not_torn_down");
+        }
+        if drops <= drops_before || dirty != 0 {
+            return Err("staging_not_scrubbed_at_destruction");
+        }
+        if hda::state() != hda::State::Quarantined {
+            return Err("first_stop_did_not_fail");
+        }
+        // Quarantine's retry stopped every engine: quiet is proven, the
+        // ring zeroed, and only then the indicator off.
+        if !hda::mic_quiet() || !r.ring_zero || indicator::is_on() || ordering().is_err() {
+            return Err("quiet_or_indicator");
+        }
+        #[cfg(feature = "neo-test-audio-hda-capture-scrub-revoke")]
+        return Ok(
+            "audio_capture_scrub_revoke=ran staged=nonzero first_stop=failed slot=scrubbed indicator=off_after_quiet",
+        );
+        #[cfg(feature = "neo-test-audio-hda-capture-scrub-kill")]
+        return Ok(
+            "audio_capture_scrub_kill=ran staged=nonzero first_stop=failed slot=scrubbed indicator=off_after_quiet",
+        );
+    }
+}
+
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+mod audio_revoke {
+    use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize};
+
+    /// The stream the race's writer publishes into (an `Arc` leaked for
+    /// the leg; the stream outlives it).
+    pub static STREAM: AtomicUsize = AtomicUsize::new(0);
+    pub static WRITE_RESULT: AtomicI64 = AtomicI64::new(i64::MIN);
+    pub static WRITE_DONE: AtomicU32 = AtomicU32::new(0);
+    pub static VICTIM_PID: AtomicU64 = AtomicU64::new(0);
+    pub static VICTIM_IDX: AtomicU32 = AtomicU32::new(0);
+    pub static REVOKE_STARTED: AtomicU32 = AtomicU32::new(0);
+    pub static REVOKE_DONE: AtomicU32 = AtomicU32::new(0);
+}
+
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+extern "C" fn audio_race_writer() -> ! {
+    use crate::drivers::audio::{hda, stream::AudioStream};
+    use audio_revoke::*;
+    // SAFETY: the leg leaked one `Arc` into STREAM and keeps the stream
+    // alive (its table entry) until this thread reports done.
+    let obj = unsafe { &*(STREAM.load(Ordering::SeqCst) as *const AudioStream) };
+    let r = hda::write(obj, &[0u8; 1920]).map_or(-1, |n| n as i64);
+    WRITE_RESULT.store(r, Ordering::SeqCst);
+    WRITE_DONE.store(1, Ordering::SeqCst);
+    crate::sched::exit();
+}
+
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+extern "C" fn audio_race_revoker() -> ! {
+    use crate::sched::process::{self, ProcessId};
+    use audio_revoke::*;
+    REVOKE_STARTED.store(1, Ordering::SeqCst);
+    let _ = process::revoke_handle(
+        ProcessId(VICTIM_PID.load(Ordering::SeqCst) as u32),
+        VICTIM_IDX.load(Ordering::SeqCst),
+    );
+    REVOKE_DONE.store(1, Ordering::SeqCst);
+    crate::sched::exit();
+}
+
+/// A process holding the playback root, and a stream opened under it the
+/// way `audio_open` does: `(process, stream index, stream)`.
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+fn audio_revoke_open(
+    name: &'static str,
+) -> Result<
+    (
+        alloc::sync::Arc<crate::sched::process::Process>,
+        u32,
+        alloc::sync::Arc<crate::drivers::audio::stream::AudioStream>,
+    ),
+    &'static str,
+> {
+    use crate::drivers::audio::{abi_logic as abi, hda};
+    use crate::sched::process::{self, CapRights, Handle, Process};
+    let pmap = crate::mm::pmap::Pmap::new().map_err(|_| "pmap")?;
+    let proc = process::register(Process::new_user(name, pmap));
+    let root = process::root_audio_playback_cap();
+    let (cap_id, rights) = match &root {
+        Handle::AudioPlayback { cap_id, rights } => (*cap_id, *rights),
+        _ => return Err("root_kind"),
+    };
+    process::install_cap(&proc, root, None).map_err(|_| "root_install")?;
+    let cfg = abi::Config {
+        rate_hz: 48_000,
+        channels: 2,
+        period_frames: 480,
+        period_count: 4,
+    };
+    let obj = hda::open(cfg).map_err(|_| "open")?;
+    let handle = Handle::AudioStream {
+        stream: obj.clone(),
+        cap_id: process::alloc_cap_id(),
+        rights: CapRights::new(rights.meta, abi::stream_rights(rights.semantic)),
+    };
+    let idx = process::install_cap(&proc, handle, Some(cap_id)).map_err(|_| "stream_install")?;
+    Ok((proc, idx, obj))
+}
+
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+fn audio_revoke_legs() -> Result<(), &'static str> {
+    use crate::drivers::audio::{abi_logic as abi, hda, stream};
+    use crate::sched::process;
+    let ticks = || crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+    let sleep = crate::sched::tick_sleep::sleep_ticks;
+    let silence = [0u8; 1920];
+    let running = || hda::playback_report().converter_running;
+    let start = |obj: &stream::AudioStream| -> Result<(), &'static str> {
+        for _ in 0..4 {
+            if hda::write(obj, &silence) != Ok(480) {
+                return Err("write");
+            }
+        }
+        hda::control(obj, abi::ACTION_START).map_err(|_| "start")?;
+        // Keep it fed for a few passes: it is really playing.
+        for _ in 0..6 {
+            let _ = hda::write(obj, &silence);
+            sleep(1);
+        }
+        if !running() {
+            return Err("not_running");
+        }
+        Ok(())
+    };
+    let wait_stopped = |limit: u64| -> bool {
+        for _ in 0..limit {
+            if !running() && !hda::playback_report().open {
+                return true;
+            }
+            sleep(1);
+        }
+        false
+    };
+
+    // 1. The bound (F2, option (i)): DMA stops (RUN reads back clear)
+    //    within 100 ms (10 ticks) of the service pass that sees the revoke.
+    //    Every mute verb after the stop stalls 300 ms: they aren't DMA and
+    //    sit outside the bound, so RUN must clear just as fast.
+    let (proc, idx, obj) = audio_revoke_open("audio-revoke-1")?;
+    start(&obj)?;
+    hda::debug_stall_mute(300);
+    process::revoke_handle(proc.pid, idx).map_err(|_| "revoke_1")?;
+    let killed = stream::race::last_kill_tick();
+    if obj.alive() {
+        return Err("alive_after_revoke");
+    }
+    if !wait_stopped(100) {
+        return Err("not_torn_down_1");
+    }
+    hda::debug_stall_mute(0);
+    let (seen, cleared) = hda::debug_revoke_ticks();
+    serial_println!(
+        "[ kernel ] audio-revoke: prompt killed={} seen={} run_clear={} kill_to_clear_ms={} seen_to_clear_ms={} mute_stall_ms=300",
+        killed,
+        seen,
+        cleared,
+        cleared.saturating_sub(killed) * 10,
+        cleared.saturating_sub(seen) * 10
+    );
+    if seen < killed || cleared < seen || cleared - seen > 10 {
+        return Err("bound_seen_to_clear");
+    }
+    // With the service running normally the whole residual is inside it.
+    if cleared - killed > 10 {
+        return Err("bound_kill_to_clear");
+    }
+    drop(obj);
+
+    // 2. A starved service (the I-14(b) class): 200 ms late. The residual
+    //    is recorded, not claimed to be 100 ms; RUN still clears on the
+    //    pass that sees the revoke.
+    let (proc, idx, obj) = audio_revoke_open("audio-revoke-2")?;
+    start(&obj)?;
+    // Arm the stall a pass ahead (Dexter N2): after two ticks the service
+    // has taken it and is inside its long nap when the revoke lands.
+    hda::debug_stall_service(20);
+    sleep(2);
+    process::revoke_handle(proc.pid, idx).map_err(|_| "revoke_2")?;
+    let killed = stream::race::last_kill_tick();
+    if !wait_stopped(200) {
+        return Err("not_torn_down_2");
+    }
+    let (seen, cleared) = hda::debug_revoke_ticks();
+    serial_println!(
+        "[ kernel ] audio-revoke: stalled-service killed={} seen={} run_clear={} kill_to_clear_ms={} (recorded, not bounded)",
+        killed,
+        seen,
+        cleared,
+        cleared.saturating_sub(killed) * 10
+    );
+    if cleared < seen || cleared - seen > 10 {
+        return Err("bound_seen_to_clear_stalled");
+    }
+    // It really was the stalled case: the residual is past the prompt bound.
+    if cleared.saturating_sub(killed) <= 10 {
+        return Err("stall_not_in_effect");
+    }
+    drop(obj);
+
+    // 3. The race (F5): a write on CPU 1 stops inside its publish window;
+    //    a revoke on CPU 2 must wait for it, then win: the in-window write
+    //    lands, the kill returns after it, and the next write is refused.
+    for cpu in [1, 2] {
+        let mut ready = false;
+        for _ in 0..100_000 {
+            if crate::sched::scheduler::cpu_scheduler_ready(cpu) {
+                ready = true;
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if !ready {
+            return Err("needs_cpus_1_and_2");
+        }
+    }
+    use audio_revoke::*;
+    let (proc, idx, obj) = audio_revoke_open("audio-revoke-3")?;
+    STREAM.store(
+        alloc::sync::Arc::into_raw(obj.clone()) as usize,
+        Ordering::SeqCst,
+    );
+    VICTIM_PID.store(proc.pid.0 as u64, Ordering::SeqCst);
+    VICTIM_IDX.store(idx, Ordering::SeqCst);
+    // The writer holds the driver lock inside the window until released;
+    // the service stays off that lock meanwhile (rung 3 made the lock
+    // interrupt-safe, CP-37: a service waiting on it on the timer CPU would
+    // stop the ticks this leg's waits use).
+    hda::debug_pause_service(true);
+    let mut paused = false;
+    for _ in 0..100 {
+        if hda::debug_service_paused() {
+            paused = true;
+            break;
+        }
+        sleep(1);
+    }
+    if !paused {
+        return Err("service_not_paused");
+    }
+    stream::race::arm();
+    let writer = crate::sched::thread::Thread::new("audio-race-w", audio_race_writer);
+    crate::sched::scheduler::place_thread_on_cpu(writer, 1).map_err(|_| "place_writer")?;
+    let mut reached = false;
+    for _ in 0..500 {
+        if stream::race::reached() {
+            reached = true;
+            break;
+        }
+        sleep(1);
+    }
+    if !reached {
+        return Err("writer_never_in_window");
+    }
+    let revoker = crate::sched::thread::Thread::new("audio-race-r", audio_race_revoker);
+    crate::sched::scheduler::place_thread_on_cpu(revoker, 2).map_err(|_| "place_revoker")?;
+    for _ in 0..500 {
+        if REVOKE_STARTED.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        sleep(1);
+    }
+    // The revoke must be held by the open window: the kill reports it saw
+    // a publish in progress and is waiting (structural, not a timing guess).
+    for _ in 0..500 {
+        if stream::race::kill_is_waiting() {
+            break;
+        }
+        sleep(1);
+    }
+    let held = stream::race::kill_is_waiting()
+        && REVOKE_DONE.load(Ordering::SeqCst) == 0
+        && stream::race::order().1 == 0;
+    stream::race::release();
+    for _ in 0..500 {
+        if WRITE_DONE.load(Ordering::SeqCst) == 1 && REVOKE_DONE.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        sleep(1);
+    }
+    hda::debug_pause_service(false);
+    let (published, killed) = stream::race::order();
+    let wrote = WRITE_RESULT.load(Ordering::SeqCst);
+    let after = hda::write(&obj, &silence);
+    serial_println!(
+        "[ kernel ] audio-revoke: race held={} write={} publish_seq={} kill_seq={} write_after={:?}",
+        held,
+        wrote,
+        published,
+        killed,
+        after
+    );
+    if !held {
+        return Err("revoke_not_held_by_window");
+    }
+    if wrote != 480 || published == 0 || killed == 0 || published >= killed {
+        return Err("race_order");
+    }
+    if after != Err(hda::CallError::Gone) {
+        return Err("write_after_revoke");
+    }
+    // SAFETY: the Arc leaked above; the writer has finished with it.
+    drop(unsafe {
+        alloc::sync::Arc::from_raw(STREAM.swap(0, Ordering::SeqCst) as *const stream::AudioStream)
+    });
+    if !wait_stopped(100) {
+        return Err("not_torn_down_3");
+    }
+    drop(obj);
+
+    // 4. Last (it quarantines): START whose unmute fails never writes RUN;
+    //    the stream reads FAILED and the controller is quarantined.
+    let starts = hda::playback_report().starts;
+    let (_proc, _idx, obj) = audio_revoke_open("audio-revoke-4")?;
+    for _ in 0..2 {
+        if hda::write(&obj, &silence) != Ok(480) {
+            return Err("write_4");
+        }
+    }
+    hda::debug_fail_unmute();
+    if hda::control(&obj, abi::ACTION_START) != Err(hda::CallError::NoDevice) {
+        return Err("start_should_fail");
+    }
+    let report = hda::playback_report();
+    serial_println!(
+        "[ kernel ] audio-revoke: start-fail state={:?} stream={:?} starts={} converter_running={}",
+        hda::state(),
+        hda::query(&obj, abi::QUERY_STATE),
+        report.starts,
+        report.converter_running
+    );
+    if hda::query(&obj, abi::QUERY_STATE) != Ok(abi::State::Failed as u64) {
+        return Err("start_fail_not_failed");
+    }
+    if hda::state() != hda::State::Quarantined
+        || report.starts != starts
+        || report.converter_running
+    {
+        return Err("start_fail_not_quarantined");
+    }
+    let _ = ticks;
+    Ok(())
 }

@@ -18,6 +18,8 @@
 //! controller the gate uses (it stops fetching commands when the response
 //! count is reached, until RINTFL is written back).
 
+extern crate alloc;
+
 // The kernel's logic files are included whole; the host tests do not call
 // every item the kernel does (a label, a helper the driver uses directly).
 #[allow(dead_code)]
@@ -27,6 +29,56 @@ mod hda_logic;
 #[allow(dead_code)]
 #[path = "../../../kernel/src/drivers/audio/admit_logic.rs"]
 mod audio_admit_logic;
+
+#[allow(dead_code)]
+#[path = "../../../kernel/src/drivers/audio/abi_logic.rs"]
+mod abi_logic;
+
+#[allow(dead_code)]
+#[path = "../../../kernel/src/drivers/audio/codec_logic.rs"]
+mod codec_logic;
+
+#[allow(dead_code)]
+#[path = "../../../kernel/src/drivers/audio/indicator_logic.rs"]
+mod indicator_logic;
+
+// The kernel's path to it, for `watchdog_paint_logic`.
+mod drivers {
+    pub mod audio {
+        pub(crate) use crate::indicator_logic;
+    }
+}
+
+// OT-126 R3 (relay 762): the freeze watchdog's raster. Only the tests call it.
+#[allow(dead_code)]
+#[path = "../../../kernel/src/watchdog_paint_logic.rs"]
+mod watchdog_paint_logic;
+
+/// The playback fixture's tables, which the capture measures correlate
+/// against (`crate::audio_fixture` in the file below).
+#[allow(dead_code)]
+#[path = "../../../userland/libneo/src/audio_fixture.rs"]
+mod audio_fixture;
+
+/// Rung 3: the bring-up step's capture measures (its tests run here; libneo
+/// itself can't build host tests).
+#[allow(dead_code)]
+#[path = "../../../userland/libneo/src/audio_measure.rs"]
+mod audio_measure;
+
+/// R3B: the capture resampler (its tests run here too).
+#[allow(dead_code)]
+#[path = "../../../userland/libneo/src/audio_resample.rs"]
+mod audio_resample;
+
+#[cfg(test)]
+mod abi_tests;
+
+#[cfg(test)]
+mod capture_tests;
+
+#[cfg(test)]
+mod codec_tests;
 
 #[cfg(test)]
 mod model;

@@ -457,6 +457,16 @@ pub const SYS_CLOCK_CONFIRM_REALTIME: u64 = 0x1C8;
 /// `rtc-offset`: `SYS_CLOCK_REALTIME_STATUS() -> 0 | 1` (unconfirmed /
 /// confirmed UTC).
 pub const SYS_CLOCK_REALTIME_STATUS: u64 = 0x1C9;
+/// OT-126 rung 1B (`audio-hda`): the playback ABI, design §3.2 as approved
+/// on 2026-12-05. `0x1D4` is `audio_read` (rung 3), dispatched only with
+/// `audio-capture` (ENOSYS otherwise). Every number is ENOSYS with
+/// `audio-hda` off.
+#[cfg(feature = "audio-capture")]
+pub use crate::drivers::audio::abi_logic::SYS_AUDIO_READ;
+#[cfg(feature = "audio-hda")]
+pub use crate::drivers::audio::abi_logic::{
+    SYS_AUDIO_CONTROL, SYS_AUDIO_OPEN, SYS_AUDIO_QUERY, SYS_AUDIO_WRITE,
+};
 #[cfg(feature = "wait-multiplex")]
 pub(crate) use crate::sched::wait_any_logic::{WAIT_KIND_CHANNEL, WAIT_KIND_INPUT, WAIT_KIND_SAK};
 /// CP-43 test-only: return with a kernel address in both `rcx` and `r11`, so
@@ -1516,6 +1526,12 @@ extern "C" fn syscall_dispatch(
         SYS_INSTALL_RUN => sys_install_run_impl(a0, a1, a2),
         SYS_CLOCK_CONFIRM_REALTIME => sys_clock_confirm_realtime_impl(a0 as i64),
         SYS_CLOCK_REALTIME_STATUS => sys_clock_realtime_status_impl(),
+        #[cfg(feature = "audio-hda")]
+        n @ (SYS_AUDIO_OPEN | SYS_AUDIO_WRITE | SYS_AUDIO_CONTROL | SYS_AUDIO_QUERY) => {
+            audio::dispatch(n, [a0, a1, a2, a3, a4, a5])
+        }
+        #[cfg(feature = "audio-capture")]
+        SYS_AUDIO_READ => audio::dispatch(SYS_AUDIO_READ, [a0, a1, a2, a3, a4, a5]),
         #[cfg(any(feature = "neo-test-desktop-idle", feature = "neo-test-login-cut"))]
         n @ (SYS_TEST_IDLE_TICKS | SYS_TEST_BLOCK_CUT) => test_idle_or_block_cut(n, a0),
         #[cfg(feature = "neo-test-threads-tls")]
@@ -2188,6 +2204,10 @@ fn sys_spawn_impl(
                         });
                     }
                     Some(Handle::File { .. }) => return Err(EPERM),
+                    // OT-126 rung 3 (Depak F5): microphone authority is
+                    // never passed at spawn, by its kind.
+                    #[cfg(feature = "audio-capture")]
+                    Some(h) if process::is_capture_authority(&h) => return Err(EPERM),
                     Some(h) if h.rights().has_meta(meta_rights::GRANT) => {
                         let parent = h.cap_id();
                         let child = h.clone().with_cap(process::alloc_cap_id(), h.rights());
@@ -6770,6 +6790,10 @@ fn ipc_lookup(
             Handle::PowerControl { .. } => Err(EBADF),
             #[cfg(feature = "pipe")]
             Handle::Pipe { .. } => Err(EBADF),
+            #[cfg(feature = "audio-hda")]
+            Handle::AudioPlayback { .. } | Handle::AudioStream { .. } => Err(EBADF),
+            #[cfg(feature = "audio-capture")]
+            Handle::AudioCapture { .. } => Err(EBADF),
             #[cfg(feature = "atrium-compositor-g1")]
             Handle::Buffer { .. }
             | Handle::InputFocus { .. }
@@ -6825,6 +6849,10 @@ fn channel_lookup(
             Handle::PowerControl { .. } => Err(EBADF),
             #[cfg(feature = "pipe")]
             Handle::Pipe { .. } => Err(EBADF),
+            #[cfg(feature = "audio-hda")]
+            Handle::AudioPlayback { .. } | Handle::AudioStream { .. } => Err(EBADF),
+            #[cfg(feature = "audio-capture")]
+            Handle::AudioCapture { .. } => Err(EBADF),
             #[cfg(feature = "atrium-compositor-g1")]
             Handle::Buffer { .. }
             | Handle::InputFocus { .. }
@@ -6896,6 +6924,10 @@ fn process_handle_lookup_pinned(
             Handle::PowerControl { .. } => Err(EBADF),
             #[cfg(feature = "pipe")]
             Handle::Pipe { .. } => Err(EBADF),
+            #[cfg(feature = "audio-hda")]
+            Handle::AudioPlayback { .. } | Handle::AudioStream { .. } => Err(EBADF),
+            #[cfg(feature = "audio-capture")]
+            Handle::AudioCapture { .. } => Err(EBADF),
             #[cfg(feature = "atrium-compositor-g1")]
             Handle::Buffer { .. }
             | Handle::InputFocus { .. }
@@ -7012,6 +7044,13 @@ fn sys_try_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         Err(e) => return e,
     };
     if !source.rights().has_meta(meta_rights::GRANT) {
+        channel.fail_recv_grant(side);
+        return EPERM;
+    }
+    // OT-126 rung 3 (Depak, relay 742): nor microphone authority, by its
+    // kind, as `sys_grant` refuses it.
+    #[cfg(feature = "audio-capture")]
+    if process::is_capture_authority(&source) {
         channel.fail_recv_grant(side);
         return EPERM;
     }
@@ -7895,6 +7934,18 @@ fn sys_close_impl(fd: u32) -> i64 {
             }
         }
     }
+    // OT-126 R1B (relays 550 item 5, 551 F1): an audio cap or stream
+    // closes from any slot, including the two below that stdin and stdout
+    // otherwise reserve. The last table entry naming a stream kills it
+    // (`release_audio`, after the table and CAP_GRAPH locks).
+    #[cfg(feature = "audio-hda")]
+    if fd <= STDOUT_FD {
+        if let Ok(proc) = current_process_for_syscall() {
+            if process::close_handle(&proc, fd, is_audio).is_ok() {
+                return 0;
+            }
+        }
+    }
     #[cfg(any(feature = "serial-stdin", feature = "usb-hid"))]
     if fd == STDIN_FD {
         return EBADF;
@@ -7932,6 +7983,10 @@ fn sys_close_impl(fd: u32) -> i64 {
         // end wakes both sides: EOF / EPIPE / EBADF).
         #[cfg(feature = "pipe")]
         Handle::Pipe { .. } => true,
+        #[cfg(feature = "audio-hda")]
+        Handle::AudioStream { .. } | Handle::AudioPlayback { .. } => true,
+        #[cfg(feature = "audio-capture")]
+        Handle::AudioCapture { .. } => true,
         // PR #15 review item 2 (`close-object-handles`).
         other => closes_object(other),
     });
@@ -7953,6 +8008,16 @@ fn sys_close_impl(fd: u32) -> i64 {
         Ok(_) => 0,
         Err(e) => e,
     }
+}
+
+/// An audio playback cap or stream (OT-126 R1B): both close like a file.
+#[cfg(feature = "audio-hda")]
+fn is_audio(h: &Handle) -> bool {
+    #[cfg(feature = "audio-capture")]
+    if matches!(h, Handle::AudioCapture { .. }) {
+        return true;
+    }
+    matches!(h, Handle::AudioStream { .. } | Handle::AudioPlayback { .. })
 }
 
 /// PR #15 review item 2: `SYS_CLOSE` also releases a buffer, an input-focus
@@ -9432,6 +9497,12 @@ fn sys_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         channel.fail_recv_grant(side);
         return EPERM;
     }
+    // OT-126 rung 3 (Depak F5): nor microphone authority, by its kind.
+    #[cfg(feature = "audio-capture")]
+    if process::is_capture_authority(&source) {
+        channel.fail_recv_grant(side);
+        return EPERM;
+    }
     // OT-87 R4.4: the installer authority moves only at spawn, to the shell;
     // never over a channel.
     #[cfg(feature = "installer")]
@@ -10744,3 +10815,313 @@ fn sak_op(op: u64, h: u32) -> i64 {
 /// A lock op's success (`sak_op`): above every latch value (a `u8`).
 #[cfg(feature = "sak-lock-route")]
 const SAK_LOCK_OK: i64 = 0x100;
+
+/// OT-126 rung 1B: the audio playback syscalls (design §3.2). Authority is
+/// the handle: a `AudioPlayback` cap to open, an `AudioStream` (its child) for
+/// the rest. PCM is copied from the caller's memory into a bounded kernel
+/// buffer before the driver lock is taken; the driver publishes it only
+/// while the stream's authority holds (`drivers::audio::stream`).
+#[cfg(feature = "audio-hda")]
+mod audio {
+    use super::*;
+    use crate::drivers::audio::abi_logic::{self as abi, AbiError, rights};
+    use crate::drivers::audio::hda::{self, CallError};
+    use crate::drivers::audio::stream::AudioStream;
+    use alloc::sync::Arc;
+
+    fn errno(e: CallError) -> i64 {
+        match e {
+            CallError::NoDevice => crate::errno::ENODEV,
+            CallError::Busy => EBUSY,
+            CallError::Gone => EBADF,
+            CallError::Abi(a) => abi_errno(a),
+        }
+    }
+
+    fn abi_errno(e: AbiError) -> i64 {
+        match e {
+            AbiError::Invalid => EINVAL,
+            AbiError::NotSupported => crate::errno::ENOTSUP,
+            AbiError::Again => EAGAIN,
+            AbiError::WrongDirection => EPERM,
+        }
+    }
+
+    pub(super) fn dispatch(n: u64, a: [u64; 6]) -> i64 {
+        // All unused arguments must be zero (design §3.2).
+        let used = if n == SYS_AUDIO_OPEN || n == SYS_AUDIO_WRITE || is_read(n) {
+            3
+        } else {
+            2
+        };
+        if a[used..].iter().any(|&x| x != 0) {
+            return EINVAL;
+        }
+        let Ok(h) = u32::try_from(a[0]) else {
+            return EBADF;
+        };
+        match n {
+            SYS_AUDIO_OPEN => open(h, a[1], a[2]),
+            SYS_AUDIO_WRITE => write(h, a[1], a[2]),
+            SYS_AUDIO_CONTROL => control(h, a[1]),
+            #[cfg(feature = "audio-capture")]
+            SYS_AUDIO_READ => read(h, a[1], a[2]),
+            _ => query(h, a[1]),
+        }
+    }
+
+    #[cfg(feature = "audio-capture")]
+    fn is_read(n: u64) -> bool {
+        n == SYS_AUDIO_READ
+    }
+
+    #[cfg(not(feature = "audio-capture"))]
+    fn is_read(_: u64) -> bool {
+        false
+    }
+
+    /// Rung 3: the caller's open cap and its direction. A capture cap opens
+    /// only capture streams (READ needed); a playback cap only playback
+    /// (SUBMIT needed). Which one the config asks for is checked after
+    /// parsing, so a direction mismatch is EPERM, not a parse error.
+    #[cfg(feature = "audio-capture")]
+    fn open_cap(h: u32) -> Result<(process::CapId, CapRights, bool), i64> {
+        crate::arch::x86_64::without_interrupts(|| {
+            let proc = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
+            let handle = proc.handles.lock().get(h).ok_or(EBADF)?;
+            match handle {
+                Handle::AudioCapture { cap_id, rights }
+                    if rights.has_meta(meta_rights::USE)
+                        && rights.has_semantic(abi::capture_rights::READ) =>
+                {
+                    Ok((cap_id, rights, true))
+                }
+                Handle::AudioCapture { .. } => Err(EPERM),
+                _ => playback_cap(h, rights::SUBMIT).map(|(c, r)| (c, r, false)),
+            }
+        })
+    }
+
+    #[cfg(not(feature = "audio-capture"))]
+    fn open_cap(h: u32) -> Result<(process::CapId, CapRights, bool), i64> {
+        playback_cap(h, rights::SUBMIT).map(|(c, r)| (c, r, false))
+    }
+
+    /// The caller's playback cap, with USE and `needed`.
+    fn playback_cap(h: u32, needed: u8) -> Result<(process::CapId, CapRights), i64> {
+        crate::arch::x86_64::without_interrupts(|| {
+            let proc = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
+            let handle = proc.handles.lock().get(h).ok_or(EBADF)?;
+            match handle {
+                Handle::AudioPlayback { cap_id, rights }
+                    if rights.has_meta(meta_rights::USE) && rights.has_semantic(needed) =>
+                {
+                    Ok((cap_id, rights))
+                }
+                Handle::AudioPlayback { .. } => Err(EPERM),
+                _ => Err(EBADF),
+            }
+        })
+    }
+
+    /// The caller's stream, with USE and `needed`. The Arc is a transient
+    /// copy: it carries no authority (the driver checks the stream is still
+    /// alive under its lock).
+    fn stream(h: u32, needed: u8) -> Result<Arc<AudioStream>, i64> {
+        crate::arch::x86_64::without_interrupts(|| {
+            let proc = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
+            let handle = proc.handles.lock().get(h).ok_or(EBADF)?;
+            match handle {
+                Handle::AudioStream { stream, rights, .. }
+                    if rights.has_meta(meta_rights::USE) && rights.has_semantic(needed) =>
+                {
+                    Ok(stream)
+                }
+                Handle::AudioStream { .. } => Err(EPERM),
+                _ => Err(EBADF),
+            }
+        })
+    }
+
+    fn open(cap: u32, config_ptr: u64, config_len: u64) -> i64 {
+        let (cap_id, cap_rights, capture_cap) = match open_cap(cap) {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        if config_len != abi::CONFIG_V1_SIZE as u64 {
+            return EINVAL;
+        }
+        if let Err(e) = validate_user_buf(config_ptr, abi::CONFIG_V1_SIZE) {
+            return e;
+        }
+        let mut bytes = [0u8; abi::CONFIG_V1_SIZE];
+        if let Err(e) = user_copy(
+            bytes.as_mut_ptr(),
+            config_ptr as *const u8,
+            abi::CONFIG_V1_SIZE,
+        ) {
+            return e;
+        }
+        let (direction, cfg) = match abi::parse_config_dir(&bytes, cfg!(feature = "audio-capture"))
+        {
+            Ok(c) => c,
+            Err(e) => return abi_errno(e),
+        };
+        // The cap decides the direction: a playback cap never opens the
+        // microphone, and a capture cap never plays.
+        if (direction == abi::DIRECTION_CAPTURE) != capture_cap {
+            return EPERM;
+        }
+        #[cfg(feature = "audio-capture")]
+        let opened = if capture_cap {
+            hda::open_capture(cfg)
+        } else {
+            hda::open(cfg)
+        };
+        #[cfg(not(feature = "audio-capture"))]
+        let opened = hda::open(cfg);
+        let obj = match opened {
+            Ok(o) => o,
+            Err(e) => return errno(e),
+        };
+        let Some(proc) = process::get(crate::sched::current_pid()) else {
+            hda::abandon(&obj);
+            return EINVAL;
+        };
+        // A child of the cap: revoking the cap reaches the stream wherever
+        // it was granted. Rights never exceed the cap's.
+        let handle = Handle::AudioStream {
+            stream: obj.clone(),
+            cap_id: process::alloc_cap_id(),
+            rights: CapRights::new(cap_rights.meta, abi::stream_rights(cap_rights.semantic)),
+        };
+        match process::install_cap(&proc, handle, Some(cap_id)) {
+            Ok(idx) => idx as i64,
+            // Design §3.2: an allocation or budget failure is ENOMEM
+            // (Chad, relay 550 item 1).
+            #[cfg(feature = "obj-quota")]
+            Err(process::InstallCapError::Quota) => {
+                hda::abandon(&obj);
+                ENOMEM
+            }
+            Err(_) => {
+                hda::abandon(&obj);
+                EBADF
+            }
+        }
+    }
+
+    fn write(h: u32, pcm_ptr: u64, frames: u64) -> i64 {
+        let obj = match stream(h, rights::SUBMIT) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        // Only the supported configuration opens, so one frame is 4 bytes
+        // and one period 480 frames. Malformed counts are refused before
+        // any user memory is touched.
+        let cfg = abi::Config {
+            rate_hz: abi::SUPPORTED_RATE_HZ,
+            channels: abi::SUPPORTED_CHANNELS,
+            period_frames: abi::SUPPORTED_PERIOD_FRAMES,
+            period_count: abi::SUPPORTED_PERIOD_COUNT,
+        };
+        let (n, len) = match abi::write_span(cfg, frames, cfg.period_frames) {
+            Ok(span) => span,
+            Err(e) => return abi_errno(e),
+        };
+        if n == 0 {
+            // Zero frames: zero, after authority and direction, and the
+            // stream must still be ours.
+            return match hda::query(&obj, abi::QUERY_STATE) {
+                Ok(_) => 0,
+                Err(e) => errno(e),
+            };
+        }
+        if let Err(e) = validate_user_buf(pcm_ptr, len as usize) {
+            return e;
+        }
+        let mut buf = [0u8; abi::STAGING_BYTES / abi::SUPPORTED_PERIOD_COUNT as usize];
+        if let Err(e) = user_copy(buf.as_mut_ptr(), pcm_ptr as *const u8, len as usize) {
+            return e;
+        }
+        match hda::write(&obj, &buf[..len as usize]) {
+            Ok(taken) => taken as i64,
+            Err(e) => errno(e),
+        }
+    }
+
+    /// `audio_read(stream, buf, frames)` (rung 3): at most one period of
+    /// completed, staged frames, copied into a kernel buffer under the
+    /// driver lock and then out to the caller. EAGAIN with nothing staged.
+    #[cfg(feature = "audio-capture")]
+    fn read(h: u32, buf_ptr: u64, frames: u64) -> i64 {
+        let obj = match stream(h, abi::capture_rights::READ) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        // Same supported geometry as write: one frame 4 bytes, one period
+        // 480 frames. Malformed counts are refused before user memory is
+        // touched.
+        let frame_bytes = abi::SUPPORTED_CHANNELS as u64 * abi::SAMPLE_BYTES as u64;
+        let Some(len) = frames.checked_mul(frame_bytes) else {
+            return EINVAL;
+        };
+        if len > isize::MAX as u64 {
+            return EINVAL;
+        }
+        let cap = (abi::SUPPORTED_PERIOD_FRAMES as u64 * frame_bytes).min(len) as usize;
+        if cap != 0 {
+            if let Err(e) = validate_user_buf(buf_ptr, cap) {
+                return e;
+            }
+            // A read consumes staged frames: refuse an unwritable buffer
+            // before taking them (the copy below still handles a fault).
+            if let Err(e) = check_user_writable(buf_ptr as *mut u8, cap) {
+                return e;
+            }
+        }
+        let mut buf = [0u8; abi::STAGING_BYTES / abi::SUPPORTED_PERIOD_COUNT as usize];
+        let n = match hda::read(&obj, frames, &mut buf[..cap]) {
+            Ok(n) => n,
+            Err(e) => return errno(e),
+        };
+        let bytes = n as usize * frame_bytes as usize;
+        let result = if bytes != 0 {
+            user_copy(buf_ptr as *mut u8, buf.as_ptr(), bytes).map(|_| n as i64)
+        } else {
+            Ok(0)
+        };
+        // The copy held microphone samples: clear it before returning.
+        for b in buf.iter_mut() {
+            // SAFETY: a plain in-bounds write; volatile so the clear isn't
+            // elided as a dead store.
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        match result {
+            Ok(v) => v,
+            Err(e) => e,
+        }
+    }
+
+    fn control(h: u32, action: u64) -> i64 {
+        let obj = match stream(h, rights::CONTROL) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        match hda::control(&obj, action) {
+            Ok(()) => 0,
+            Err(e) => errno(e),
+        }
+    }
+
+    fn query(h: u32, selector: u64) -> i64 {
+        let obj = match stream(h, rights::QUERY) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        match hda::query(&obj, selector) {
+            Ok(v) => v as i64,
+            Err(e) => errno(e),
+        }
+    }
+}
