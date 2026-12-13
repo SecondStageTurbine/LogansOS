@@ -2,7 +2,7 @@
 #
 # The Lenovo 80E3 run image (OT-123): the product image with Arthur's pinned
 # model and EHCI, built exactly as docs/runbook-baremetal-lenovo-80e3.md says
-# (`cargo xtask iso --with-model <neom> --usb-ehci`), so nobody has to build it
+# (`cargo xtask iso --with-model <neom> --usb-ehci --evidence-holds`), so nobody has to build it
 # on their own PC. The ISO goes up as a workflow artifact with RUN-IMAGE.txt
 # (the main commit, the command, the build id and the ISO's SHA-256).
 #

@@ -9504,7 +9504,7 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // Not here: `boot-evidence-holds` (the Zenbook bring-up's 5 s USB bind
     // wait, its 30 s holds and the 6 s input and touchpad checks). Image A
     // prints the same summary lines and does not wait; a bring-up image adds
-    // the feature back.
+    // the feature back (`iso --evidence-holds`, OT-123 C2).
     // HWP on, full range, performance preference, on every CPU that has it
     // (a CPU without HWP is left alone). Default since the Zenbook A/B of
     // 2026-10-25: A6 (off) ran CPU 0 at 1071 MHz and answered "What's 2+2?"
@@ -9613,6 +9613,9 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
     }
     if usb_ehci_image() {
         kernel_features.push("usb-ehci".to_string());
+    }
+    if evidence_holds_image() {
+        kernel_features.push("boot-evidence-holds".to_string());
     }
     let ub_checks_on = product_image_ub_checks_on();
     eprintln!(
@@ -10004,14 +10007,35 @@ fn usb_ehci_image() -> bool {
     USB_EHCI_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The product-image flags: `--boot-time` (L7.1), and the old
+/// OT-123 C2: `--evidence-holds` adds `boot-evidence-holds` to the product
+/// image, for a bring-up run whose evidence is a photo of the boot console
+/// (the Lenovo 80E3 has no serial port). Each hold is bounded (30 s at most,
+/// 5 s and 6 s for the bind wait and the input checks), ends early on a key
+/// press, and ends by itself with no input at all. Image A without it is
+/// unchanged and does not wait.
+const EVIDENCE_HOLDS_FLAG: &str = "--evidence-holds";
+static EVIDENCE_HOLDS_IMAGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn evidence_holds_image() -> bool {
+    EVIDENCE_HOLDS_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The product-image flags: `--boot-time` (L7.1), `--usb-ehci` and
+/// `--evidence-holds` (OT-123), and the old
 /// `--hwp-performance` and `--perf-probes`, both no-ops now (each feature is
 /// in image A).
 fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
     BOOT_TIME_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     USB_EHCI_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
+    EVIDENCE_HOLDS_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     for arg in args {
-        if arg == USB_EHCI_FLAG {
+        if arg == EVIDENCE_HOLDS_FLAG {
+            EVIDENCE_HOLDS_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[xtask] {command}: {EVIDENCE_HOLDS_FLAG}: image A with the boot evidence holds (each 30 s at most, a key press ends it)"
+            );
+        } else if arg == USB_EHCI_FLAG {
             USB_EHCI_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
             eprintln!("[xtask] {command}: {USB_EHCI_FLAG}: image A with the EHCI host driver");
         } else if arg == BOOT_TIME_FLAG {
@@ -10027,7 +10051,7 @@ fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
             );
         } else {
             return Err(format!(
-                "{command} takes only {BOOT_TIME_FLAG} and {USB_EHCI_FLAG} (got {args:?}); it builds the product image"
+                "{command} takes only {BOOT_TIME_FLAG}, {USB_EHCI_FLAG} and {EVIDENCE_HOLDS_FLAG} (got {args:?}); it builds the product image"
             ));
         }
     }
@@ -32451,7 +32475,19 @@ mod tests {
         assert!(!usb_ehci_image());
         let err = parse_image_flags(&["--features".to_string()], "t").unwrap_err();
         assert!(err.contains("--usb-ehci"), "{err}");
+        assert!(err.contains("--evidence-holds"), "{err}");
+        // OT-123 C2: `--evidence-holds` alone, then both, then off again.
+        parse_image_flags(&["--evidence-holds".to_string()], "t").unwrap();
+        assert!(evidence_holds_image());
+        assert!(!usb_ehci_image());
+        parse_image_flags(
+            &["--usb-ehci".to_string(), "--evidence-holds".to_string()],
+            "t",
+        )
+        .unwrap();
+        assert!(usb_ehci_image() && evidence_holds_image());
         parse_image_flags(&[], "t").unwrap();
+        assert!(!evidence_holds_image());
     }
 
     /// B1c: `iso --with-model` parsing and the size guard.

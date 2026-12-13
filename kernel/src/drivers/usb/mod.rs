@@ -522,17 +522,35 @@ pub fn input_evidence_hold_for(wait_ticks: u64, hold_ticks: u64, check_ticks: u6
         return true;
     }
     crate::serial_println!(
-        "usb-summary: NO keyboard or mouse after {} s - holding this screen up to {} s (plugging one in ends the hold)",
+        "usb-summary: NO keyboard or mouse after {} s - holding this screen up to {} s (plugging one in, or a key press, ends the hold)",
         wait_ticks / 100,
         hold_ticks / 100
     );
     crate::log::flush();
-    let late = wait_ticks_until(hold_ticks, bound);
+    // OT-123 C2: a machine whose own keyboard is PS/2 (the Lenovo 80E3) can
+    // end the hold with a key press. With no input at all it ends at the
+    // deadline: nothing here waits on a device.
+    let keys_before = ps2_key_bytes();
+    let ended = wait_ticks_until(hold_ticks, || bound() || ps2_key_bytes() != keys_before);
+    let late = bound();
     if late {
         crate::serial_println!("usb-summary: a device bound during the hold:");
         xhci::log_usb_summary();
+    } else if ended {
+        crate::serial_println!("usb-summary: hold ended by a key press");
+        crate::log::flush();
     }
     late
+}
+
+/// Bytes the PS/2 controller has delivered (0 without `ps2-keyboard`): a
+/// change means a key was pressed.
+#[cfg(feature = "xhci-silicon")]
+fn ps2_key_bytes() -> u64 {
+    #[cfg(feature = "ps2-keyboard")]
+    return crate::drivers::ps2::i8042::Counters::now().bytes;
+    #[cfg(not(feature = "ps2-keyboard"))]
+    0
 }
 
 #[cfg(feature = "xhci-silicon")]

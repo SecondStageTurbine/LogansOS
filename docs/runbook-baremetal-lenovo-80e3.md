@@ -109,7 +109,7 @@ The image is built by CI, not on the PL's PC. The PM runs the **Lenovo run image
    The image is the product image (`desktop` and the product extras, the same as the Zenbook's) plus the extras
    below, built with exactly:
 
-       cargo xtask iso --with-model <neom> --usb-ehci
+       cargo xtask iso --with-model <neom> --usb-ehci --evidence-holds
 
    `<neom>` is Arthur's pinned model, after `neomc import`, the same as the preview's and the Zenbook runs'. The
    workflow fetches it, checks its licence and its SHA-256 the way `preview-image.yml` does, and fails on any
@@ -118,9 +118,11 @@ The image is built by CI, not on the PL's PC. The PM runs the **Lenovo run image
    | Extra | Flag | Why | Without it |
    |---|---|---|---|
    | `usb-ehci` | `--usb-ehci` | The two USB 2.0 sockets, the card reader, the webcam and Bluetooth sit behind EHCI and its rate-matching hub (EHCI THINK, E1–E3) | The image still boots from the USB 3.0 socket; the USB 2.0 sockets stay `present, NOT driven` |
+   | `boot-evidence-holds` | `--evidence-holds` | This laptop has no serial port, so the evidence is a photo. The holds keep the USB and network summaries on screen long enough to take one (see **The held screens** below) | The same lines print, but the desktop replaces them within a second or two |
 
    `usb-ehci` stays out of the product default until this machine proves it on silicon (merge bar vs acceptance
-   bar). `dma-isolation` (the notice) is already in `desktop`. xtask refuses a flag it doesn't know, so a typo
+   bar). `boot-evidence-holds` stays out of image A because image A must not wait at boot. `dma-isolation` (the
+   notice) is already in `desktop`. xtask refuses a flag it doesn't know, so a typo
    fails the build instead of quietly leaving EHCI out.
 2. **Check the ISO** against `RUN-IMAGE.txt` before writing it:
    - on Windows, `Get-FileHash neoplutarch.iso -Algorithm SHA256`;
@@ -135,7 +137,7 @@ The image is built by CI, not on the PL's PC. The PM runs the **Lenovo run image
    image.
 
 **Alternative: building it locally** (only if CI can't). From a `main` checkout, with the model imported as above,
-run `cargo xtask iso --with-model <neom> --usb-ehci`. It produces `boot/neoplutarch.iso`. Then record
+run `cargo xtask iso --with-model <neom> --usb-ehci --evidence-holds`. It produces `boot/neoplutarch.iso`. Then record
 `git rev-parse HEAD` and the ISO's SHA-256 yourself, and continue at step 3.
 
 ## Booting the run (the PL, at the laptop)
@@ -152,7 +154,9 @@ run `cargo xtask iso --with-model <neom> --usb-ehci`. It produces `boot/neopluta
    desktop is up and the socket can take a mouse instead.
 5. Power on and press **F12** (or **Fn+F12**) at the Lenovo logo for the boot menu, or Novo → **Boot Menu**.
    Choose the stick's **EFI** entry.
-6. **Let it run to the end** (the desktop, or a stop), and don't interrupt it. Then take the photos below.
+6. **Let it run to the end** (the desktop, or a stop), and don't interrupt it. Just before the desktop the boot
+   **holds the screen twice, for up to 30 s each** (below). Take that photo during each hold, then press **Shift**
+   to go on, or wait. Then take the photos below.
 7. Power off, remove the stick, and undo the firmware settings if the laptop must go back to how it was.
 
 ## What to photograph, and when
@@ -174,10 +178,45 @@ of the area around the blank row if the text is small.
      boot-model preload).
    - Both frozen means a real hang.
 4. **The `usb-summary:` block**, just before the desktop takes the screen. It names the xHCI socket's device and
-   every EHCI controller that is `present, NOT driven`.
+   every EHCI controller that is `present, NOT driven`. With `--evidence-holds` this is **hold 1** and **hold 2**
+   below.
 5. **The `i8042:` lines**: the keyboard's, and the touchpad's `i8042: aux port2=… reset=… id=… report=… live=…`.
 6. At the desktop: whether **the touchpad moves the pointer** and **the keyboard types**, by eye. A photo of the
    pointer moved off-centre is enough.
+
+## The held screens (the `--evidence-holds` image)
+
+Just before the desktop, the boot stops twice so the summaries can be photographed. Each hold is **bounded**: it
+ends by itself after 30 s at most, and **Shift** (any key on the built-in keyboard) ends it at once. Neither waits
+for anything to be plugged in or pressed, so a run where nobody touches the laptop reaches the desktop about
+65 s later than image A would (QEMU, no input: 30.2 s and 30.1 s, then the desktop).
+
+| Hold | The bottom line says | What is on screen | Photo |
+|---|---|---|---|
+| 1 | `usb-summary: NO keyboard or mouse after 5 s - holding this screen up to 30 s (plugging one in, or a key press, ends the hold)` | The `usb-summary:` block: the controllers, each port, every device and the driver that took it | **Optional.** Hold 2 repeats it with more below it. Press Shift, or wait |
+| 2 | `i2c-hid: holding this screen 30 s for a photo (press Shift to continue)` | From the top: the `usb-summary:` block, `rtl8125: pci 10ec:8125 absent` (expected: this laptop has no RTL8125), the `net-summary:` lines, then the `i2c-hid:` lines | **Yes: the network photo.** Take it in the first few seconds, before the countdown lines push the top up. Then press Shift |
+
+Hold 1 is skipped when a USB keyboard or mouse is bound. An input check (6 s) runs instead: press a key and move the
+mouse when it says `INPUT CHECK`.
+
+**`i2c-hid: TOUCHPAD NOT WORKING … touchpad not present` is expected on this laptop.** Its touchpad is on the PS/2
+port (`i8042: aux …`), not I2C, and that check is the Zenbook's. The hold is useful here only because it keeps the
+network lines on screen.
+
+**The `net-summary:` lines** (OT-123 C1) say how far the USB network adapter got:
+
+| First line, `net-summary: eth0 status=` | Meaning | Next line(s) |
+|---|---|---|
+| `lease` | The adapter bound and DHCP gave an address | `net-summary: adapter host=… port=… vid=… pid=… claimed=cdc-ecm` |
+| `no-lease` | Bound, link up, but no address: `offers=0` means no reply at all; `offers` above `acks` means the server stopped answering | the `adapter` line |
+| `no-link` | Bound, but the adapter reports no cable link | the `adapter` line |
+| `no-device` | No adapter bound | Every USB device seen, `net-summary: usb i/n host=… vid=… pid=… class=… claimed=<driver>\|none` (eight at most, then a count), or `no usb devices enumerated` |
+| `not-run` | The bring-up didn't run | — |
+
+The counters after it (`dhcp_attempts=`, `rx_frames=`, `offers=`, `acks=`, `tx_complete=`, `fence_refusals=`) are
+the evidence for the next build. No line shows a MAC address, an IP address or a serial number. The `vid`/`pid`
+pair names the adapter model, so it can be checked against the network THINK
+(`docs/THINK-2026-12-13-lenovo-80e3-network.md`).
 
 ## What the screen means (boot order)
 
@@ -213,7 +252,7 @@ is the result.
 **Before power-on (no photos):**
 - [ ] Firmware settings recorded as found, then set as in the table above.
 - [ ] Image identity written down: the `main` commit, the ISO's SHA-256, and the command (with or without
-      `--usb-ehci`).
+      `--usb-ehci` and `--evidence-holds`).
 - [ ] The stick is in the **USB 3.0 socket**. A USB keyboard or mouse goes in only through a hub on that socket,
       or (in the `--usb-ehci` image) in a USB 2.0 socket.
 
@@ -229,11 +268,11 @@ is the result.
 | 8 | Other CPUs | On a stop | `smp: AP cpu_id=1..3 ready`, `AP ready-barrier cleared (3/3)` | An AP missing, or a hang after `starting AP n` | T8 |
 | 9 | Timer | On a stop | `timer: hpet … counter=32-bit`, `tsc rate=… (within 5%)`, `LAPIC tick mode=periodic` | `implausible period`, `rate MISMATCH`, `demoting`, `NO TICK SOURCE` | T7 |
 | 10 | Model preload | **The corner, twice, about 10 s apart**, if the console sits still | `BOOTMODEL preload … stage=start`, later `ok=true …` | Corner `t=` frozen in both photos: a hang. Moving: slow, wait | T12 |
-| 11 | USB summary | **Yes** | `usb-summary:` block: the stick on xHCI; `machine dma isolation=no-iommu`; EHCI `present, NOT driven` (or, with `--usb-ehci`, the `ehci:` lines: hub `0438:7900 ports=4`, then devices in the USB 2.0 sockets) | — | T1 |
+| 11 | USB and network summary (holds 1 and 2) | **Yes, during hold 2** | `usb-summary:` block, then the `net-summary:` lines (see **The held screens**). The `usb-summary:` block: the stick on xHCI; `machine dma isolation=no-iommu`; EHCI `present, NOT driven` (or, with `--usb-ehci`, the `ehci:` lines: hub `0438:7900 ports=4`, then devices in the USB 2.0 sockets) | — | T1 |
 | 12 | Desktop | **Yes**, plus one of the pointer moved off-centre | The desktop at the panel's resolution; the touchpad moves the pointer; the keyboard types | Cropped, stretched or blank while the console was fine: T17. Pointer doesn't move: photograph the `i8042: aux` line | T11, T17 |
 
 **Reading the result:**
-- **It booted:** stage 12 passed. Record the run with photos 3, 5, 11 and 12.
+- **It booted:** stage 12 passed. Record the run with photos 3, 5, 11 (hold 2) and 12.
 - **It stopped:** the last stage that passed, the stop photo (the newest line is just above the blank row), and
   photo 3. Each stop above names a trap, so the next build targets that trap.
 - **A stop the table doesn't name:** that's new knowledge, not a failed run. Photograph the screen, the corner

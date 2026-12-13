@@ -7,7 +7,7 @@
 # (fetched and licence-checked by the workflow into target/lenovo/model, the
 # same way the preview workflow does), then
 #
-#     cargo xtask iso --with-model <neom> --usb-ehci
+#     cargo xtask iso --with-model <neom> --usb-ehci --evidence-holds
 #
 # and write RUN-IMAGE.txt beside the ISO: the main commit, the command, the
 # kernel build id the screen's `build:` line will show, and the ISO's SHA-256.
@@ -28,7 +28,7 @@ target/release/neomc import "$model/$MODEL_FILE" \
 # Pin the kernel's build id to the commit being built, so the `build:` line on
 # the screen names it even if git inside the container can't read the tree.
 export NEO_BUILD_ID="$SHA"
-command=(cargo xtask iso --with-model "$model/model-qwen2.5-0.5b.neom" --usb-ehci)
+command=(cargo xtask iso --with-model "$model/model-qwen2.5-0.5b.neom" --usb-ehci --evidence-holds)
 echo "== ${command[*]} =="
 # xtask holds the .neom and the vocab to the kernel's own BLAKE3 pins and
 # refuses a flag it doesn't know, so a typo fails here.
@@ -45,7 +45,7 @@ LogansOS run image for the Lenovo 80E3 (OT-123)
 
 main commit:  ${SHA} (${REF})
 build id:     ${NEO_BUILD_ID}   (the screen's "build: id=" line)
-command:      cargo xtask iso --with-model model-qwen2.5-0.5b.neom --usb-ehci
+command:      cargo xtask iso --with-model model-qwen2.5-0.5b.neom --usb-ehci --evidence-holds
 ISO:          neoplutarch.iso
 ISO SHA-256:  ${iso_sha}
 ISO bytes:    $(stat -c %s "$out/neoplutarch.iso")
