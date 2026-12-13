@@ -6621,6 +6621,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-129 rung 2b.3: the 1 MiB layout. One frame steps further below
+    // the stack than the narrow layout's whole guard and is still named.
+    TestScenario {
+        name: "inference_stack_overflow_wide",
+        feature: "neo-test-inference-stack-overflow-wide",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // ...and the recursion with interrupts on: the named double fault, or
+    // the page fault an interrupt's frame copy meets in the guard.
+    TestScenario {
+        name: "inference_stack_overflow_irq",
+        feature: "neo-test-inference-stack-overflow-irq",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // B1c AAG J1 (CP-64): a real TLB shootdown from CPU 1 while the inference
     // stack's owner is parked on the BSP at syscall-entry IF=0: every IPI
     // ACKed, the BSP timer live, the owner preempted. Needs NEO_SMP>=2.
@@ -26736,6 +26754,50 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "BOOTMOD admitted guaranteed_order=9",
             "the admitted zone must supply the order its span guarantees",
         )?;
+    }
+    if scenario.name == "inference_stack_overflow_wide" {
+        for needle in [
+            "inference_stack layout guard_low=1048576",
+            "inference_stack step armed frames=50 then_one_frame=131072 narrow_guard=65536",
+            "[ trap  ] inference stack overflow guard=Low",
+            "trap=double_fault guard=low",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "a frame that steps past the narrow guard must fault in the wide one and be named",
+            )?;
+        }
+    }
+    if scenario.name == "inference_stack_overflow_irq" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "inference_stack layout guard_low=1048576",
+            "the interrupts-on overflow runs on the wide layout",
+        )?;
+        // Either way the machine stops in the guard; say which it was.
+        let serial = fs::read_to_string(&observed.serial_log)
+            .map_err(|e| format!("read {}: {e}", observed.serial_log.display()))?;
+        let named = serial.contains("trap=double_fault guard=low");
+        let copied = serial.contains("trap=page_fault guard=low");
+        if named == copied {
+            return Err(format!(
+                "`{}`: expected exactly one of the named double fault and the page fault in \
+                 the guard (double_fault={named}, page_fault={copied})",
+                scenario.name
+            ));
+        }
+        eprintln!(
+            "[xtask] neo-test: `{}` overflow stopped by {}",
+            scenario.name,
+            if named {
+                "the named double fault (a push on the stack itself reached the guard)"
+            } else {
+                "a page fault in the guard, taken on an interrupt's own stack"
+            }
+        );
     }
     if scenario.name == "inference_stack_overflow" {
         for needle in [

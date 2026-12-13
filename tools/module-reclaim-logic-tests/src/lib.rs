@@ -15,6 +15,9 @@ mod module_reclaim_logic;
 #[path = "../../../kernel/src/boot_model_logic.rs"]
 mod boot_model_logic;
 
+// The kernel picks its layout by a feature this crate does not have; both
+// layouts are tested here by name.
+#[allow(unexpected_cfgs)]
 #[path = "../../../kernel/src/mm/inference_stack_logic.rs"]
 mod inference_stack_logic;
 

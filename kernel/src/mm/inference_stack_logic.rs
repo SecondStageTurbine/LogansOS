@@ -36,9 +36,10 @@ pub const NARROW: Layout = Layout {
 pub const WIDE: Layout = Layout {
     guard_low: 1024 * 1024,
 };
-/// The layout this kernel is built with: wide with `signed-install`,
-/// otherwise the one every other build has always had.
-pub const LAYOUT: Layout = if cfg!(feature = "signed-install") {
+/// The layout this kernel is built with: wide with `signed-install` (which
+/// turns `inference-stack-wide-guard` on), otherwise the one every other
+/// build has always had.
+pub const LAYOUT: Layout = if cfg!(feature = "inference-stack-wide-guard") {
     WIDE
 } else {
     NARROW

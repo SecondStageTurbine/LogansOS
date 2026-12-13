@@ -871,8 +871,16 @@ const SCENARIO: &str = "boot_module_reclaim";
 const SCENARIO: &str = "real_lm_generate_boot";
 #[cfg(feature = "neo-test-real-lm-generate-guard")]
 const SCENARIO: &str = "real_lm_generate_guard";
-#[cfg(feature = "neo-test-inference-stack-overflow")]
+#[cfg(all(
+    feature = "neo-test-inference-stack-overflow",
+    not(feature = "neo-test-inference-stack-overflow-wide"),
+    not(feature = "neo-test-inference-stack-overflow-irq")
+))]
 const SCENARIO: &str = "inference_stack_overflow";
+#[cfg(feature = "neo-test-inference-stack-overflow-wide")]
+const SCENARIO: &str = "inference_stack_overflow_wide";
+#[cfg(feature = "neo-test-inference-stack-overflow-irq")]
+const SCENARIO: &str = "inference_stack_overflow_irq";
 #[cfg(feature = "neo-test-boot-model-load-stack")]
 const SCENARIO: &str = "boot_model_load_stack";
 #[cfg(all(feature = "neo-test-boot-model-ticks", feature = "boot-model-preload"))]
@@ -7055,6 +7063,25 @@ fn require_ring3_pf_traced_on_kernel_gs() {
 }
 
 pub fn handle_page_fault(_sf: &InterruptStackFrame, err: PageFaultErrorCode) {
+    // An overflow of the inference stack first met by an interrupt's frame
+    // copy: a page fault in the low guard, taken on the interrupt's own
+    // stack (so it is not the named double fault). It stops the machine too.
+    #[cfg(feature = "neo-test-inference-stack-overflow-irq")]
+    {
+        let cr2 = Cr2::read_raw();
+        if INFERENCE_STACK_OVERFLOW_ARMED.load(Ordering::Acquire)
+            && crate::mm::inference_stack::guard_hit(cr2)
+                == Some(crate::mm::inference_stack_logic::GuardHit::Low)
+        {
+            serial_println!(
+                "NEO_TEST/1 event=PASS name={} trap=page_fault guard=low cr2={:#x} below_bottom={} met_by=interrupt_frame_copy",
+                SCENARIO,
+                cr2,
+                crate::mm::inference_stack::stack_bottom().saturating_sub(cr2)
+            );
+            debug_exit(EXIT_SUCCESS);
+        }
+    }
     #[cfg(feature = "neo-test-threads-guard-fault-observability")]
     note_ring3_pf_trace(_sf);
 
@@ -48665,6 +48692,55 @@ fn inference_stack_burn(depth: usize) -> u64 {
     inference_stack_burn(depth - 1) + u64::from(core::hint::black_box(frame[7]))
 }
 
+/// The single frame of the wide layout's leg.
+#[cfg(feature = "neo-test-inference-stack-overflow-wide")]
+const INFERENCE_STACK_STEP_FRAME: usize = 128 * 1024;
+
+/// Recurse `depth` burn frames, then enter one frame of
+/// `INFERENCE_STACK_STEP_FRAME` bytes and write only its lowest byte.
+#[cfg(feature = "neo-test-inference-stack-overflow-wide")]
+#[inline(never)]
+fn inference_stack_step(depth: usize) -> u64 {
+    let mut frame = [0u8; INFERENCE_STACK_BURN_FRAME];
+    core::hint::black_box(&mut frame);
+    frame[depth % INFERENCE_STACK_BURN_FRAME] = depth as u8;
+    if depth == 0 {
+        return inference_stack_step_frame();
+    }
+    inference_stack_step(depth - 1) + u64::from(core::hint::black_box(frame[7]))
+}
+
+#[cfg(feature = "neo-test-inference-stack-overflow-wide")]
+#[inline(never)]
+fn inference_stack_step_frame() -> u64 {
+    let mut frame = core::mem::MaybeUninit::<[u8; INFERENCE_STACK_STEP_FRAME]>::uninit();
+    let lowest = frame.as_mut_ptr().cast::<u8>();
+    // SAFETY: the frame's first byte; the write is the point of the test,
+    // and faults when the frame reaches below the stack.
+    unsafe {
+        core::ptr::write_volatile(lowest, 1);
+        u64::from(core::ptr::read_volatile(lowest))
+    }
+}
+
+/// The burn, with a pause in every frame so that ticks arrive while the
+/// stack fills.
+#[cfg(feature = "neo-test-inference-stack-overflow-irq")]
+#[inline(never)]
+fn inference_stack_burn_slowly(depth: usize) -> u64 {
+    let mut frame = [0u8; INFERENCE_STACK_BURN_FRAME];
+    core::hint::black_box(&mut frame);
+    frame[depth % INFERENCE_STACK_BURN_FRAME] = depth as u8;
+    let ticks = crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    while crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire) == ticks {
+        core::hint::spin_loop();
+    }
+    if depth == 0 {
+        return u64::from(core::hint::black_box(frame[0]));
+    }
+    inference_stack_burn_slowly(depth - 1) + u64::from(core::hint::black_box(frame[7]))
+}
+
 #[cfg(feature = "neo-test-inference-stack-overflow")]
 fn run_inference_stack_overflow() -> ! {
     use crate::mm::inference_stack as stack;
@@ -48722,6 +48798,35 @@ fn run_inference_stack_overflow() -> ! {
     }
     serial_println!("inference_stack canary_control=detected");
 
+    serial_println!(
+        "inference_stack layout guard_low={} bottom={:#x}",
+        logic::LAYOUT.guard_low,
+        bottom
+    );
+
+    // (3, wide layout) One frame that steps over more than the narrow
+    // layout's whole guard: 50 frames down (>= 200 KiB), a frame of
+    // 128 KiB is entered and only its lowest byte is written, at least
+    // 72 KiB below the stack. No probe touches the pages in between. On
+    // the wide layout that is still unmapped, and the fault is named.
+    #[cfg(feature = "neo-test-inference-stack-overflow-wide")]
+    {
+        INFERENCE_STACK_OVERFLOW_ARMED.store(true, Ordering::Release);
+        serial_println!(
+            "inference_stack step armed frames=50 then_one_frame={} narrow_guard={}",
+            INFERENCE_STACK_STEP_FRAME,
+            logic::NARROW.guard_low
+        );
+        let sum =
+            stack::run(|| crate::arch::x86_64::without_interrupts(|| inference_stack_step(50)));
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=step_returned sum={}",
+            SCENARIO,
+            sum
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+
     // (3) The overflow: 100 frames (>= 400 KiB) on a 256 KiB stack.
     let overflow_frames = 100usize;
     INFERENCE_STACK_OVERFLOW_ARMED.store(true, Ordering::Release);
@@ -48730,6 +48835,19 @@ fn run_inference_stack_overflow() -> ! {
         overflow_frames,
         overflow_frames * INFERENCE_STACK_BURN_FRAME
     );
+    // With interrupts left on, whichever comes first stops the machine:
+    // the recursion's own push (the named double fault) or a tick's frame
+    // copy onto the nearly full stack (a page fault in the guard).
+    #[cfg(feature = "neo-test-inference-stack-overflow-irq")]
+    {
+        let sum = stack::run(|| inference_stack_burn_slowly(overflow_frames));
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=overflow_returned sum={}",
+            SCENARIO,
+            sum
+        );
+        debug_exit(EXIT_FAILURE);
+    }
     // The owner runs with interrupts on (CP-64), so mask them for the
     // overflow itself: a timer tick near the guard would fault in its frame
     // copy (a plain #PF, documented in `inference_stack`) instead of the
@@ -49236,11 +49354,24 @@ pub fn inference_stack_overflow_trap(
     cr2: u64,
 ) -> ! {
     let armed = INFERENCE_STACK_OVERFLOW_ARMED.load(Ordering::Acquire);
+    let below = crate::mm::inference_stack::stack_bottom().saturating_sub(cr2);
+    // The wide layout's leg: the fault must be further below the stack
+    // than the narrow layout's guard reaches.
+    #[cfg(feature = "neo-test-inference-stack-overflow-wide")]
+    if below <= crate::mm::inference_stack_logic::NARROW.guard_low {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=step_did_not_pass_the_narrow_guard below_bottom={}",
+            SCENARIO,
+            below
+        );
+        debug_exit(EXIT_FAILURE);
+    }
     if armed && hit == crate::mm::inference_stack_logic::GuardHit::Low {
         serial_println!(
-            "NEO_TEST/1 event=PASS name={} trap=double_fault guard=low cr2={:#x} high_water={}",
+            "NEO_TEST/1 event=PASS name={} trap=double_fault guard=low cr2={:#x} below_bottom={} high_water={}",
             SCENARIO,
             cr2,
+            below,
             crate::mm::inference_stack::high_water()
         );
         debug_exit(EXIT_SUCCESS);

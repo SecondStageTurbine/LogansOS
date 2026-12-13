@@ -1771,7 +1771,11 @@ installer = ["neofs-partition", "virtio-blk-size", "model-boot-module", "neofs-l
 # the inference lifecycle marker. This half verifies and CANNOT install: the
 # preflight refuses every medium, a valid one included. Off: the verifier is
 # not linked and the installer is today's, bit for bit.
-signed-install = ["installer", "inference-stack", "dep:signed-manifest-core"]
+signed-install = ["installer", "inference-stack", "inference-stack-wide-guard", "dep:signed-manifest-core"]
+# 1 MiB of unmapped address space below the inference stack instead of
+# 64 KiB (`inference_stack_logic::WIDE`). A feature of its own so the
+# overflow scenarios can build that layout without the installer.
+inference-stack-wide-guard = ["inference-stack"]
 # OT-87 R4.3: virtio-blk negotiates VIRTIO_BLK_F_BLK_SIZE and reports a
 # 4096-byte logical sector when the device has one (virtio 1.2 §5.2.4). Off:
 # the driver is bit-for-bit today's (512-byte geometry).
@@ -1797,6 +1801,15 @@ neo-test-arthur-boot-module-absent = ["neo-test-arthur-boot-module"]
 # B1c (PM ask 1): the inference stack's guard -> #DF fail-closed path, with a
 # deep-but-legal control and a canary control.
 neo-test-inference-stack-overflow = ["neo-test", "inference-stack"]
+# The same on the wide layout, with one frame that steps further below the
+# stack than the narrow layout's whole guard: it must still land in the
+# unmapped extent and be named.
+neo-test-inference-stack-overflow-wide = ["neo-test-inference-stack-overflow", "inference-stack-wide-guard"]
+# The recursion with interrupts left on: the overflow is stopped either by
+# the named double fault (a push on the stack itself reached the guard) or
+# by a page fault taken on an interrupt's own stack (its frame copy reached
+# the guard); the oracle accepts either and says which.
+neo-test-inference-stack-overflow-irq = ["neo-test-inference-stack-overflow", "inference-stack-wide-guard"]
 # Zenbook ask-freeze (b): BLAKE3 stack depth at the real model's size.
 # `real-lm` for its 768 MiB heap tier: the probe hashes an owned 485 MB buffer.
 neo-test-boot-model-load-stack = ["neo-test", "inference-stack", "real-lm"]
