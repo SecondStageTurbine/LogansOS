@@ -63,6 +63,11 @@ pub struct State {
     last_frame_ns: u64,
     moving: bool,
     max_gap_ns: u64,
+    /// The longest a park overslept its deadline while the level moved:
+    /// CP-14's own measure (a park that ignored the light's deadline sleeps
+    /// until some other event). A long frame gap with no oversleep is the WM
+    /// not being scheduled (other threads on every CPU), not a lost wakeup.
+    max_overslept_ns: u64,
 }
 
 /// OT-127 I3b-1: while Arthur works, the counter is read this often even
@@ -196,6 +201,17 @@ impl Scene {
         if self.presence.moving {
             let gap = now.saturating_sub(self.presence.last_frame_ns);
             self.presence.max_gap_ns = self.presence.max_gap_ns.max(gap);
+            if gap > 2 * FRAME_NS {
+                Line::new()
+                    .s(b"PRESENCE late gap_ms=")
+                    .n(gap / 1_000_000)
+                    .s(b" level=")
+                    .n(u64::from(self.presence.light.level))
+                    .s(b" working=")
+                    .n(u64::from(inputs.working))
+                    .s(b"\n")
+                    .emit();
+            }
         }
         self.presence.last_frame_ns = now;
         let before = self.presence.light.level;
@@ -241,6 +257,8 @@ impl Scene {
                 .n(turn)
                 .s(b" max_gap_ms=")
                 .n(core::mem::take(&mut self.presence.max_gap_ns) / 1_000_000)
+                .s(b" max_overslept_ms=")
+                .n(core::mem::take(&mut self.presence.max_overslept_ns) / 1_000_000)
                 .s(b"\n")
                 .emit();
         } else if level > 0
@@ -298,10 +316,23 @@ impl Scene {
                 .n(self.presence_turn())
                 .s(b" max_gap_ms=")
                 .n(core::mem::take(&mut self.presence.max_gap_ns) / 1_000_000)
+                .s(b" max_overslept_ms=")
+                .n(core::mem::take(&mut self.presence.max_overslept_ns) / 1_000_000)
                 .s(b" by=home\n")
                 .emit();
         }
         lit
+    }
+
+    /// After a park that began at `start` with `deadline`: while the level
+    /// moved, how far past the deadline the WM woke (CP-14's witness).
+    #[cfg_attr(not(feature = "desktop-park"), allow(dead_code))]
+    pub(super) fn presence_parked(&mut self, start: u64, deadline: u64) {
+        if !self.presence.moving || deadline == u64::MAX {
+            return;
+        }
+        let over = monotonic_ns().saturating_sub(deadline.max(start));
+        self.presence.max_overslept_ns = self.presence.max_overslept_ns.max(over);
     }
 
     /// The instant of the light's next frame (`u64::MAX`: none due; a
