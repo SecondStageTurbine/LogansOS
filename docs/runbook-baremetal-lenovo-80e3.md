@@ -46,9 +46,33 @@ An image without some of them still boots. It just shows less, as the trap bank 
 
 ## HARD RULE: the first boot writes nothing to the internal disk
 
-The write guard (`GuardedDevice`, PR #85/#88) is on in every image. The internal disk ships with Windows (or
-whatever the previous owner left), so its partition table protects every byte, and the first boot can't write it.
-The screen says so if anything tries: `block: WRITE REFUSED device=N … table=gpt …`. That's expected (trap T14).
+The write guard (`GuardedDevice`, PR #85/#88) is on in every image. **What protects a disk is the absence of our
+own sealed markers, not its partition table**, so a blank or wiped disk is as safe as one with Windows on it.
+
+This laptop's disk is a 1 TB spinning hard disk with no operating system on it (the seller's sheet, 2026-12-13).
+From the code at `main`:
+
+- **A device's writes are judged once, from its contents** (`write_guard_logic::judge`,
+  `kernel/src/drivers/block/write_guard_logic.rs:524-617`). A write reaches the driver only inside an extent one of
+  three sealed markers claims:
+  - a NeoFS superblock: magic plus a BLAKE3 seal (`:531-556`, `:162-163`);
+  - a `NEO_LOG_v1` log-sink header: magic, version 3, BLAKE3 seal (`:558-571`, `:184-188`);
+  - a valid scratch sector at the disk's end (`:573-582`).
+
+  The partition table only takes claims away (`:585-611`), never adds one. A blank, wiped or foreign disk carries
+  none of the three, so it has no claim, `writes_allowed()` is false (`kernel/src/drivers/block/mod.rs:466-468`),
+  and every write is refused.
+- **Nothing in the first-boot image tries to write it:**
+  - the image's kernel features have no `installer` (so no install claim, the one path past the guard) and no
+    block log sink (`PRODUCT_IMAGE_KERNEL_FEATURES`, `tools/xtask/src/main.rs:9457-9559`);
+  - the log sink, in an image that has it, refuses any disk without a sealed `NEO_LOG_v1` header before writing
+    (`kernel/src/log/block_sink.rs:165-184`);
+  - `boot-neofs` mounts device 0 only if it carries a valid NeoFS superblock, and otherwise logs
+    `boot-neofs: no valid NeoFS superblock; boot continues` (`kernel/src/fs/mod.rs:1626-1659`).
+- **The judgement runs at the first write**, not at boot, so on a first boot that writes nothing there may be no
+  `block:` line at all. If anything does try, the screen says:
+  `block: WRITE REFUSED device=N driver=… table=none blocked_by_table=0 - no sealed NeoPlutarch marker on free space; this disk is never written`
+  (`table=none` for a blank disk; a disk with a table says `gpt` or `mbr`). That's expected (trap T14).
 
 **The internal disk becomes a target only through the installer**, later, after the USB boot works. See
 *The installer run* below.
@@ -111,18 +135,20 @@ run `cargo xtask iso --with-model <neom> --usb-ehci`. It produces `boot/neopluta
 
 ## Booting the run (the PL, at the laptop)
 
-1. Power the laptop **off** fully.
-2. Put the stick in the **USB 3.0 socket**. It's normally the blue one; reviews put it on the left
+1. **Run on mains power**, with the charger plugged in for the whole run. The battery arrived at 14% and is at
+   78% health, so a run on battery could cut out mid-boot and look like a hang.
+2. Power the laptop **off** fully.
+3. Put the stick in the **USB 3.0 socket**. It's normally the blue one; reviews put it on the left
    (*search-only*). If unsure, try one socket, and if the screen's `usb-summary` shows the stick isn't on xHCI,
    move it.
-3. Nothing else needs plugging in: the keyboard and touchpad are built in. If you add a USB keyboard or mouse,
+4. Nothing else needs plugging in: the keyboard and touchpad are built in. If you add a USB keyboard or mouse,
    it must go **into the same USB 3.0 socket through a small hub**, since that's the only socket we drive. The
    kernel loads everything it needs from the stick into memory at boot, so the stick may come out after the
    desktop is up and the socket can take a mouse instead.
-4. Power on and press **F12** (or **Fn+F12**) at the Lenovo logo for the boot menu, or Novo → **Boot Menu**.
+5. Power on and press **F12** (or **Fn+F12**) at the Lenovo logo for the boot menu, or Novo → **Boot Menu**.
    Choose the stick's **EFI** entry.
-5. **Let it run to the end** (the desktop, or a stop), and don't interrupt it. Then take the photos below.
-6. Power off, remove the stick, and undo the firmware settings if the laptop must go back to how it was.
+6. **Let it run to the end** (the desktop, or a stop), and don't interrupt it. Then take the photos below.
+7. Power off, remove the stick, and undo the firmware settings if the laptop must go back to how it was.
 
 ## What to photograph, and when
 
@@ -161,7 +187,7 @@ of the area around the blank row if the text is small.
 | `pci: AHCI controller …` or `pci: storage controller … IDE (legacy) mode - not driven; set SATA mode to AHCI` | AHCI | The IDE line means: set AHCI in setup before the installer run | T9 |
 | `i8042: aux … live=true`, `i8042: present=yes … kbd=Ack` | Both | `live=false` with a reason (`absent`, `self-test-timeout`, …): no touchpad, keyboard fine | T10, T11 |
 | `BOOTMODEL preload … stage=start` … `ok=true … ticks=` | Can take a while (scalar code on this CPU) | Corner overlay frozen = hang; moving = wait | T12 |
-| `block: WRITE REFUSED … table=gpt` | Expected on the first boot | — | T14 |
+| `block: WRITE REFUSED … table=none …` (or `table=gpt`/`mbr`) | Only if something tries to write; a first boot may show no `block:` line at all. `table=none` is this laptop's blank disk | `writes armed device=N …` for the internal disk on the first boot: stop and photograph (no first-boot writer should arm it) | T14 |
 | `dma: isolation=no-iommu dmar=false ivrs=false iommu_pci=false …`, then `NOTICE: this machine can't isolate devices from memory (no IOMMU): device DMA runs in the fenced arena only` | Both, once (#171) | `isolation=iommu-not-driven` or `tables-unreadable`: the firmware tables or a PCI function aren't what the table at the top says. Photograph the `dma:` lines | — |
 | `usb-summary:` | The stick on xHCI root port 1; `machine dma isolation=no-iommu`. Without `--usb-ehci`: `ehci … present, NOT driven` twice | `keyboard=none mouse=none` is fine (built-in PS/2 is not USB) | T1 |
 | `ehci:` (the `--usb-ehci` image) | Per controller: `found … companions=0`, `handoff … smi=off`, `running … frame_list=dummy-qh(all 1024)`, then `port 1 hub … 0438:7900 ports=4 …`. A stick in a USB 2.0 socket: `… hub N port P address A high-speed …`; a USB keyboard or mouse: `… low-speed (split) …` / `full-speed (split)` | `… would not run`, `… schedules would not start`, `… reset did not enable the device (status=…)` or `… enumeration failed: <reason>`: photograph the `ehci:` lines | EHCI trap bank E1–E9 |
@@ -227,6 +253,10 @@ the disk-write tests.
   - the installer claims it and writes the new partition table and NeoFS volume.
   - After that, the guard's partition rule makes only the LogansOS partition writable.
   - No guard setting changes, and `PROTECTED_SERIALS` stays empty for this machine.
+- **The disk is a spinning hard disk** (1 TB, laptop class), not an SSD, so expect the installer's writes and any
+  later disk tests to be much slower than on the Zenbook's NVMe: every seek costs milliseconds, sequential writes
+  are on the order of 100 MB/s at best, and small scattered writes far less. A long pause at a write step is expected; the corner overlay's `t=` moving means slow, not
+  hung (as T12). Timeouts sized for NVMe may need checking against this disk before they're read as failures.
 - The installer image and its exact steps are a separate dispatch. This runbook gets that section once the first
   USB boot has passed.
 
