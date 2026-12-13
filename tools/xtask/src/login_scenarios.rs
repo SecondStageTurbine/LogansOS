@@ -69,6 +69,7 @@ pub const LOGIN_GRANTS_REVOKE_EARLY_SCENARIO: &str = "login_grants_revoke_early"
 pub const LOGIN_GRANTS_REVOKE_ONCE_SCENARIO: &str = "login_grants_revoke_once";
 pub const LOGIN_GRANTS_REVOKE_OVERLAP_SCENARIO: &str = "login_grants_revoke_overlap";
 pub const LOGIN_GRANTS_REVOKE_REGRANT_SCENARIO: &str = "login_grants_revoke_regrant";
+pub const LOGIN_GRANTS_REVOKE_UPSERT_SCENARIO: &str = "login_grants_revoke_upsert";
 pub const LOGIN_GRANTS_REVOKE_CRASH_NEW_SCENARIO: &str = "login_grants_revoke_crash_new";
 pub const LOGIN_GRANTS_REVOKE_CRASH_UNLINKED_SCENARIO: &str = "login_grants_revoke_crash_unlinked";
 pub const LOGIN_GRANTS_REVOKE_CRASH_RENAMED_SCENARIO: &str = "login_grants_revoke_crash_renamed";
@@ -125,6 +126,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | LOGIN_GRANTS_REVOKE_ONCE_SCENARIO
             | LOGIN_GRANTS_REVOKE_OVERLAP_SCENARIO
             | LOGIN_GRANTS_REVOKE_REGRANT_SCENARIO
+            | LOGIN_GRANTS_REVOKE_UPSERT_SCENARIO
             | LOGIN_GRANTS_REVOKE_CRASH_NEW_SCENARIO
             | LOGIN_GRANTS_REVOKE_CRASH_UNLINKED_SCENARIO
             | LOGIN_GRANTS_REVOKE_CRASH_RENAMED_SCENARIO
@@ -775,6 +777,40 @@ const fn concat_steps<const A: usize, const B: usize, const N: usize>(
     out
 }
 
+/// `login_grants_revoke_upsert` (Atlas 934 R1): as `_early`, but the read
+/// grant's revoke fails writing `.new`, so the record keeps both entries,
+/// and Arthur's DONE leaves the read grant owed to the record. Arthur then
+/// reads tobe.txt, which nothing grants: the picker suggests it, the owner
+/// moves down onto todo.txt and picks it "whenever". The record must still
+/// hold todo.txt's read once, and the grants view show it once. Esc,
+/// Super+L, the password.
+const GRANTS_REVOKE_UPSERT: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", b"\x80revokehold\n"),
+    step(b"DESKTOP arthur revoke hold armed", &[PAUSE, HMP_SUPER_G]),
+    step(
+        b"GRANTS view open lent=1 whenever=2 vault=not-set-up",
+        &[PAUSE, HMP_DOWN, PAUSE, HMP_DOWN, PAUSE, 0x08],
+    ),
+    step(b"GRANTS revoke result=failed", &[PAUSE, 0x1b]),
+    step(
+        b"PERMISSION done outcome=0 revoked=1",
+        b"\x80read /neofs/tobe.txt\n",
+    ),
+    step(
+        b"PERMISSION picker action=read path=/neofs/tobe.txt",
+        &[PAUSE, HMP_DOWN, PAUSE, b' ', b'\n'],
+    ),
+    step(b"PERMISSION done", &[PAUSE, HMP_SUPER_G]),
+    step(b"GRANTS view open", &[PAUSE, 0x1b]),
+    step(b"GRANTS view closed by=esc", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
 /// `login_grants_revoke_overlap` (Atlas 898 F1b): as `_early`, the write
 /// grant's revoke fails writing `.new`, and Arthur's DONE leaves it owed to
 /// the record. A new read is lent from the record's read entry; the write
@@ -1352,7 +1388,8 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         | LOGIN_GRANTS_REVOKE_EARLY_SCENARIO
         | LOGIN_GRANTS_REVOKE_ONCE_SCENARIO
         | LOGIN_GRANTS_REVOKE_OVERLAP_SCENARIO
-        | LOGIN_GRANTS_REVOKE_REGRANT_SCENARIO => {
+        | LOGIN_GRANTS_REVOKE_REGRANT_SCENARIO
+        | LOGIN_GRANTS_REVOKE_UPSERT_SCENARIO => {
             lock(scenario, attempt, &dir, &ovmf, &vars, &boot_disk, &data)?
         }
         SETTINGS_STORE_SCENARIO => {
@@ -1861,6 +1898,7 @@ fn lock(
     let revoke_once = scenario.name == LOGIN_GRANTS_REVOKE_ONCE_SCENARIO;
     let revoke_overlap = scenario.name == LOGIN_GRANTS_REVOKE_OVERLAP_SCENARIO;
     let revoke_regrant = scenario.name == LOGIN_GRANTS_REVOKE_REGRANT_SCENARIO;
+    let revoke_upsert = scenario.name == LOGIN_GRANTS_REVOKE_UPSERT_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
     let observed = boot(
         scenario,
@@ -1896,6 +1934,8 @@ fn lock(
             GRANTS_REVOKE_OVERLAP
         } else if revoke_regrant {
             GRANTS_REVOKE_REGRANT
+        } else if revoke_upsert {
+            GRANTS_REVOKE_UPSERT
         } else {
             LOCK_IDLE
         }),
@@ -1928,6 +1968,8 @@ fn lock(
         grants_revoke_overlap_checks(scenario, &observed)
     } else if revoke_regrant {
         grants_revoke_regrant_checks(scenario, &observed)
+    } else if revoke_upsert {
+        grants_revoke_upsert_checks(scenario, &observed)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -3222,6 +3264,55 @@ fn grants_revoke_overlap_checks(
         "ACTIONLOG record kind=8 action=1",
         0,
         "the read grant was never revoked",
+    )
+}
+
+/// Atlas 934 R1.
+fn grants_revoke_upsert_checks(
+    scenario: TestScenario,
+    observed: &ObservedTest,
+) -> Result<(), String> {
+    const READ: &str = "action=read path=/neofs/todo.txt";
+    let read = |what: &str| format!("{what} {READ}");
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            &read("PERMISSION lent from record"),
+            "FS replace failed step=write ret=-5 path=/neofs/.system/arthur-grants.json",
+            &read("PERMISSION grant revoke failed reason=record"),
+            "DESKTOP arthur revoke hold read=1\n",
+            // DONE takes the cap; the record still holds the read grant, so
+            // it stays owed to the record.
+            &read("PERMISSION grant revoke incomplete"),
+            "PERMISSION done outcome=0 revoked=1",
+            "PERMISSION picker action=read path=/neofs/tobe.txt",
+            "PERMISSION picked path=/neofs/todo.txt standing=1",
+            &read("PERMISSION answer=always"),
+            // The record holds todo.txt's read and write once each, and the
+            // view shows each once.
+            "GRANTS fill rows=2 standing=2 lent=0",
+            "GRANTS view open lent=0 whenever=2 vault=not-set-up",
+            "LOCK boot test done",
+        ],
+        "a grant recorded again while its entry survives is held, and shown, once (Atlas 934 R1)",
+    )?;
+    let serial = read_serial(observed)?;
+    require_absent(
+        scenario,
+        &serial,
+        &[
+            "grant revoked pending",
+            "record=failed",
+            "PERMISSION seed failed",
+        ],
+    )?;
+    require_count(
+        scenario,
+        &serial,
+        "ACTIONLOG record kind=8",
+        0,
+        "nothing was revoked: the owner's pick superseded the failed revoke",
     )
 }
 

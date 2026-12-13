@@ -3310,6 +3310,7 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_grants_revoke_once"
         | "login_grants_revoke_overlap"
         | "login_grants_revoke_regrant"
+        | "login_grants_revoke_upsert"
         | "login_grants_revoke_crash_new"
         | "login_grants_revoke_crash_unlinked"
         | "login_grants_revoke_crash_renamed"
@@ -5005,6 +5006,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::LOGIN_GRANTS_REVOKE_REGRANT_SCENARIO,
         feature: "neo-test-grants-revoke-regrant",
         user_feature: Some("grants-revoke-once-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Atlas 934 R1: a revoke that failed before the unlink leaves the
+        // entry; the owner then picks the same grant "whenever" (moving the
+        // picker onto it): the record and the view still hold it once.
+        name: login_scenarios::LOGIN_GRANTS_REVOKE_UPSERT_SCENARIO,
+        feature: "neo-test-grants-revoke-upsert",
+        user_feature: Some("grants-revoke-upsert-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10316,6 +10327,13 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "cap-rooted-open",
             "arthur-contained",
         ],
+        Some("grants-revoke-upsert-test") => vec![
+            "grants-revoke-upsert-test",
+            "desktop-busy",
+            "desktop-pointer",
+            "cap-rooted-open",
+            "arthur-contained",
+        ],
         Some("grants-revoke-once-test") => vec![
             "grants-revoke-once-test",
             "desktop-busy",
@@ -10563,6 +10581,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("grants-revoke-test")
         | Some("grants-revoke-early-test")
         | Some("grants-revoke-once-test")
+        | Some("grants-revoke-upsert-test")
         | Some("grants-revoke-crash-new")
         | Some("grants-revoke-crash-unlinked")
         | Some("grants-revoke-crash-renamed")
@@ -10925,6 +10944,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("grants-revoke-test")
         | Some("grants-revoke-early-test")
         | Some("grants-revoke-once-test")
+        | Some("grants-revoke-upsert-test")
         | Some("grants-revoke-crash-new")
         | Some("grants-revoke-crash-unlinked")
         | Some("grants-revoke-crash-renamed")

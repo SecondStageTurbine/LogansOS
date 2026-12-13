@@ -273,6 +273,9 @@ grants-revoke-early-test = ["grants-revoke-test"]
 # read and notes.txt's seeded; the first post-rename fsync and the first drain
 # fail; no cap revoke is refused.
 grants-revoke-once-test = ["grants-revoke-test"]
+# Boot test (`login_grants_revoke_upsert`, Atlas 934 R1): as the early leg,
+# plus tobe.txt, so the picker can be moved onto todo.txt.
+grants-revoke-upsert-test = ["grants-revoke-early-test"]
 # Boot test (`login_grants_revoke_crash`, Depak 721 F1): the WM stops, as a
 # crash would, between the record's unlink and its replacement's rename; the
 # next boot must complete the replace and not lend from the record.

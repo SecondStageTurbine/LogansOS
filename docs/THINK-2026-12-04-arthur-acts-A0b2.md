@@ -269,7 +269,7 @@ stated as a gap.
 nothing is lent from it, and the grants view (built from the record and the obligations) has no row for it. The only
 place it shows is the history ("What Arthur did"), which is built from the log and would list the grant as still
 active, with the failed revoke hidden (a `Refused` with detail 14 is not drawn as an action). So the owner sees a
-grant in the history that the grants view doesn't have. Backlog **B-17** records the fix: on the WM's start, compare
+grant in the history that the grants view doesn't have. Backlog **B-21** records the fix: on the WM's start, compare
 the record with the log, and log `GrantRevoked` for each grant the log has active and the record no longer holds,
 marked as found at start rather than done by hand.
 
@@ -295,6 +295,16 @@ just the latest, since the record never holds two entries for one grant. Host te
 `a_regranted_grant_revoked_once_is_revoked` (it fails on the earlier `from_log`); scenario
 `login_grants_revoke_regrant` checks the log those entries are built from: the failed revoke, the re-grant, then
 exactly one `GrantRevoked`.
+
+**One entry, one row, even when the old entry survived (Atlas 934 R1).** A revoke that failed before the unlink
+leaves `G`'s entry in the record. If the owner then picks `G` "whenever", for instance by moving the picker from a
+suggested file onto `G`'s, the WM used to append a second, identical entry. The view listed every record entry, so `G`
+showed twice. Recording is now an **upsert**: a grant already in the record is recorded as it stands, with nothing
+appended. The view also lists each record grant once, by (path, rights), in case a record written before the upsert
+holds one twice. `revoke_grant` already removes every copy. The history needs no change: the pick's `AllowedAlways`
+is a second grant event for `G`, active like the first, and §1c's all-entries rule revokes both together.
+`login_grants_revoke_upsert` is that sequence. On the code before the upsert it fails by name, with
+`GRANTS fill rows=3 standing=3`.
 
 **`GrantRevoked(G)` is logged exactly once per revoke of `G`.** It is appended only by the event that **ends `G`'s
 obligation, or ends a hand revoke with no obligation, with the record verified to lack `G`**. The obligation is

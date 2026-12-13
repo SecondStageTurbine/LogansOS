@@ -756,10 +756,19 @@ fn record(action: u16, path: &str) -> bool {
     let mut entries = [GrantEntry::EMPTY; grant_store::MAX_GRANTS];
     // A malformed record is replaced (it granted nothing anyway).
     let n = grant_store::parse_grants(&existing, &mut entries).unwrap_or(0);
+    let (scope, rights) = scope_rights(action);
+    // Atlas 934 R1: recording is an upsert. A grant already in the record
+    // (an entry a failed revoke left, picked again through the picker) is
+    // recorded: nothing is appended, so the record holds each grant once.
+    if entries[..n]
+        .iter()
+        .any(|e| e.scope == scope && e.resource == path)
+    {
+        return true;
+    }
     if n >= entries.len() {
         return false;
     }
-    let (scope, rights) = scope_rights(action);
     entries[n] = GrantEntry {
         scope,
         resource: path,
@@ -1527,6 +1536,15 @@ pub(super) mod hand {
             let mut entries = [GrantEntry::EMPTY; grant_store::MAX_GRANTS];
             if let Ok(n) = grant_store::parse_grants(&bytes, &mut entries) {
                 for e in &entries[..n] {
+                    // One row per grant (§1c): a record written before
+                    // recording was an upsert may hold a grant twice.
+                    let rights = e.rights.bits() as u16;
+                    if rows
+                        .iter()
+                        .any(|r: &Entry| r.path == e.resource && r.rights == rights)
+                    {
+                        continue;
+                    }
                     rows.push(row(
                         entry_action(e.scope, e.rights),
                         e.rights.bits() as u16,
@@ -1933,6 +1951,14 @@ pub fn seed_revoke() {
             ok &= login::read_small_up_to("/neofs/notes.txt", 64).is_some()
                 || login::write_whole("/neofs/notes.txt", b"buy milk");
         }
+    }
+    // Atlas 934 R1 (`login_grants_revoke_upsert`): a file that sorts just
+    // before todo.txt, so the picker suggesting it reaches todo.txt in one
+    // Down.
+    #[cfg(feature = "grants-revoke-upsert-test")]
+    {
+        ok &= login::read_small_up_to("/neofs/tobe.txt", 64).is_some()
+            || login::write_whole("/neofs/tobe.txt", b"to be read");
     }
     if !ok {
         Line::new()

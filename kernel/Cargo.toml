@@ -1347,6 +1347,8 @@ neo-test-grants-revoke-early = ["neo-test-grants-revoke"]
 neo-test-grants-revoke-once = ["neo-test-grants-revoke"]
 neo-test-grants-revoke-overlap = ["neo-test-grants-revoke"]
 neo-test-grants-revoke-regrant = ["neo-test-grants-revoke"]
+# Atlas 934 R1: the same kernel.
+neo-test-grants-revoke-upsert = ["neo-test-grants-revoke"]
 neo-test-grants-revoke-crash-new = ["neo-test-grants-revoke-crash"]
 neo-test-grants-revoke-crash-unlinked = ["neo-test-grants-revoke-crash"]
 neo-test-grants-revoke-crash-renamed = ["neo-test-grants-revoke-crash"]
