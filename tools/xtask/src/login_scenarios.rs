@@ -72,6 +72,8 @@ pub const LOGIN_TIER_FACTS_SCENARIO: &str = "login_tier_facts";
 /// cache must follow the landed record, so the setup menu's later writes keep
 /// the facts and boot 2 finds them.
 pub const LOGIN_TIER_FACTS_FSYNC_FAIL_SCENARIO: &str = "login_tier_facts_fsync_fail";
+/// OT-128 T0c-3c: a changed machine's notice, shown and acknowledged.
+pub const LOGIN_TIER_CHANGED_SCENARIO: &str = "login_tier_changed";
 pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
 pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
 pub const LOGIN_SETUP_TZ_REFUSED_SCENARIO: &str = "login_setup_tz_refused";
@@ -118,6 +120,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | LOGIN_SETUP_STORE_SCENARIO
             | LOGIN_TIER_FACTS_SCENARIO
             | LOGIN_TIER_FACTS_FSYNC_FAIL_SCENARIO
+            | LOGIN_TIER_CHANGED_SCENARIO
             | LOGIN_SETUP_TZ_SCENARIO
             | LOGIN_SETUP_TZ_SKIP_SCENARIO
             | LOGIN_SETUP_TZ_REFUSED_SCENARIO
@@ -678,6 +681,14 @@ const SETUP_STORE1: &[SerialScriptStep] = &[
 /// Boot 2: no menu (the record exists); sign in.
 const SETUP_STORE2: &[SerialScriptStep] = &[step(b"LOGIN prompt=password", P1)];
 
+/// `login_tier_changed`, boot 2 (fewer CPUs): sign in, open the machine card
+/// and acknowledge its notice.
+const TIER_CHANGED2: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=password", P1),
+    step(b"LOGIN session started view=home", b"machine\n"),
+    step(b"DESKTOP machine card shown via=typed", b"ok\n"),
+];
+
 /// `login_setup_tz` (F11 S3), boot 1: Begin; on the Time zone page type
 /// `new y` (Space types there), choose America/New_York, Up to Continue and
 /// leave (the one confirm); Comfort's Continue; Try; then the account. Keys
@@ -992,6 +1003,9 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         }
         LOGIN_SETUP_STORE_SCENARIO => {
             setup_store(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
+        }
+        LOGIN_TIER_CHANGED_SCENARIO => {
+            tier_changed(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
         }
         LOGIN_TIER_FACTS_SCENARIO | LOGIN_TIER_FACTS_FSYNC_FAIL_SCENARIO => {
             tier_facts(scenario, attempt, &ovmf, &vars, &boot_disk, &data)?
@@ -2989,6 +3003,97 @@ fn tier_facts(
         ("SETTINGS migrated", "the record exists"),
     ] {
         absent(scenario, &second, needle, why)?;
+    }
+    Ok(())
+}
+
+/// OT-128 T0c-3c: the three boots of `login_tier_changed`. Boot 1 stores
+/// the facts at 4 CPUs; boot 2 runs the same disk at 2 (A differs: class
+/// changed), so the notice is pending: the sign-in screen points to Home,
+/// the machine card says it, and `ok` acknowledges it in one write; boot 3,
+/// still at 2, is the same machine with nothing pending.
+fn tier_changed(
+    scenario: TestScenario,
+    attempt: usize,
+    ovmf: &vm_image::Ovmf,
+    vars: &Path,
+    boot_disk: &Path,
+    data: &Path,
+) -> Result<(), String> {
+    let run = |label: &str, steps, smp: &'static str| {
+        *super::SMP_OVERRIDE.lock().expect("smp override") = Some(smp);
+        let observed = boot(
+            scenario,
+            attempt,
+            label,
+            ovmf,
+            vars,
+            boot_disk,
+            data,
+            Some(steps),
+        );
+        *super::SMP_OVERRIDE.lock().expect("smp override") = None;
+        observed
+    };
+    let first = run("boot1", SETUP_STORE1, "4")?;
+    require_serial_sequence(
+        scenario,
+        &first,
+        &["TIER boot class=first reported=4 admitted=4 "],
+        "boot 1 (4 CPUs) must store this machine's facts",
+    )?;
+    let second = run("boot2", TIER_CHANGED2, "2")?;
+    require_serial_sequence(
+        scenario,
+        &second,
+        &[
+            "TIER boot class=changed reported=2 admitted=2 ",
+            "LOGIN machine row=\"This machine has changed. Details on Home.\"",
+            "LOGIN session started view=home",
+            "DESKTOP machine card shown via=typed ",
+            "DESKTOP machine answer word=ok write=one",
+            "DESKTOP machine closed via=answered",
+        ],
+        "boot 2 (2 CPUs) must see the change, point to Home from the sign-in screen, show the notice on the machine card and take `ok` as one write",
+    )?;
+    let serial2 = read_serial(&second)?;
+    let two = tier_fields(scenario, &serial2)?;
+    for (key, want) in [("notice", "1"), ("write", "one")] {
+        tier_expect(scenario, "boot 2", &two, key, want)?;
+    }
+    let card = serial2
+        .lines()
+        .find(|l| l.contains("DESKTOP machine card shown via=typed "))
+        .unwrap_or_default();
+    if !card.contains(" notice=1 ") {
+        return Err(format!(
+            "`{}`: boot 2's machine card must carry the pending notice: `{card}`",
+            scenario.name
+        ));
+    }
+    let third = run("boot3", SETUP_STORE2, "2")?;
+    require_serial_sequence(
+        scenario,
+        &third,
+        &["TIER boot class=complete reported=2 admitted=2 "],
+        "boot 3 (still 2 CPUs) is the same machine",
+    )?;
+    let serial3 = read_serial(&third)?;
+    let three = tier_fields(scenario, &serial3)?;
+    for (key, want) in [("notice", "0"), ("write", "none")] {
+        tier_expect(scenario, "boot 3", &three, key, want)?;
+    }
+    for (needle, why) in [
+        (
+            "LOGIN machine row=",
+            "the notice was acknowledged on boot 2",
+        ),
+        (
+            "DESKTOP machine card shown via=boot",
+            "nothing about this machine is pending",
+        ),
+    ] {
+        absent(scenario, &third, needle, why)?;
     }
     Ok(())
 }

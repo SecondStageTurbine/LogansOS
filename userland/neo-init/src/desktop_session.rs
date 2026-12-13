@@ -9367,7 +9367,7 @@ mod intro {
     /// shows. Anything else stays Arthur's.
     #[cfg(feature = "tier-picker")]
     pub fn machine_answer_due(card: Card, line: &[u8]) -> bool {
-        if card != Card::Machine {
+        if card != Card::Machine || cfg!(feature = "tier-ok-control") {
             return false;
         }
         let word = line.trim_ascii();

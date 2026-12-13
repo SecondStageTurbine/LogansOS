@@ -5288,6 +5288,19 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-128 T0c-3c: a changed machine. Boot 1 stores the facts at 4 CPUs;
+        // boot 2 runs the same disk at 2: class changed, a pending notice on
+        // the sign-in screen and Home's machine card, acknowledged with `ok`
+        // (one write); boot 3, still at 2, has nothing to say. Control:
+        // `tier-ok-control` as the user feature (must FAIL: `ok` goes to
+        // Arthur, the notice stays).
+        name: login_scenarios::LOGIN_TIER_CHANGED_SCENARIO,
+        feature: "neo-test-login-tier-facts",
+        user_feature: Some("tier-facts-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // Relay 882 item 5: the facts' write lands but reports failure (a
         // failed flush); the WM's cache must take the landed record, so the
         // setup menu's later writes keep the facts and boot 2 finds them.
@@ -10884,6 +10897,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("tier-facts-boot-test")
         | Some("tier-fsync-fail-test")
         | Some("tier-resync-control")
+        | Some("tier-ok-control")
         | Some("setup-tz-boot-test")
         | Some("setup-tz-refuse-test")
         | Some("setup-tz-write-fail-test")
@@ -11211,6 +11225,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("tier-facts-boot-test")
         | Some("tier-fsync-fail-test")
         | Some("tier-resync-control")
+        | Some("tier-ok-control")
         | Some("setup-tz-boot-test")
         | Some("setup-tz-refuse-test")
         | Some("setup-tz-write-fail-test")
@@ -23401,6 +23416,7 @@ fn serial_frame_name(scenario: TestScenario) -> &'static str {
         login_scenarios::LOGIN_SETUP_STORE_SCENARIO
         | login_scenarios::LOGIN_TIER_FACTS_SCENARIO
         | login_scenarios::LOGIN_TIER_FACTS_FSYNC_FAIL_SCENARIO
+        | login_scenarios::LOGIN_TIER_CHANGED_SCENARIO
         | login_scenarios::LOGIN_SETUP_TZ_SCENARIO
         | login_scenarios::LOGIN_SETUP_TZ_SKIP_SCENARIO
         | login_scenarios::LOGIN_SETUP_TZ_REFUSED_SCENARIO
@@ -31139,7 +31155,14 @@ fn prepare_desktop_disk(fresh: bool) -> Result<PathBuf, String> {
     }
 }
 
+/// One boot's CPU count, read before `NEO_SMP` (OT-128 T0c-3c: a login
+/// scenario boots the same disk with fewer CPUs, a changed machine).
+pub static SMP_OVERRIDE: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
 fn smp_count() -> String {
+    if let Some(n) = *SMP_OVERRIDE.lock().expect("smp override") {
+        return n.to_string();
+    }
     env::var(NEO_SMP_ENV).unwrap_or_else(|_| "1".to_string())
 }
 

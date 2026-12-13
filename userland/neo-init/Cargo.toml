@@ -364,6 +364,9 @@ tier-fsync-fail-test = ["tier-facts-boot-test"]
 # Its control (as the user feature, must FAIL): the old rule, no re-read after
 # a write that reports failure.
 tier-resync-control = ["tier-fsync-fail-test"]
+# `login_tier_changed`'s control (as the user feature, must FAIL): `ok` on the
+# machine card isn't the WM's, so it goes to Arthur and the notice stays.
+tier-ok-control = ["tier-facts-boot-test"]
 # L1.3a (THINK-2026-10-30-l1.3): Arthur's actions behind the WM's permission
 # prompt. The WM is the grant authority: the record is .system/arthur-grants.json
 # (WM-only), caps are lent on demand over the client's channel, "Allow once" is
