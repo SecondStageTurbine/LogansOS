@@ -265,31 +265,40 @@ mod lent_now {
     }
 }
 
-/// Caps owed a revoke for a standing grant the owner revoked by hand: the
-/// kernel refused the cap (or step 1 failed after touching the record), so
-/// the cap stays lent, and a retry of that grant's revoke must still revoke
-/// it though the record may no longer name the grant. A mark names its grant
-/// in full: the cap, the path and the rights (Depak 755: a reused handle
-/// number must never match another grant's mark), and whether the record's
-/// removal was already durable. A mark only governs the retry of the cap
-/// revoke: the record step always runs (`hand::revoke`). Every successful
-/// revoke of a lent cap clears its marks (`revoke_lent_cap`). The WM is one
-/// thread; atomics only so a static can hold them.
+/// Owed revokes (THINK-2026-12-04-arthur-acts-A0b2 §1c): at most one
+/// obligation per standing grant (path, rights), of one of two kinds:
+/// - [`Owed::Cap`]: the owner revoked the grant, and `cap`, lent from it and
+///   still lent, must still go; `durable` says the record's removal already
+///   held. Evidence about that exact handle only, while it is lent.
+/// - [`Owed::Record`]: the owner revoked the grant, its cap (if any) is gone,
+///   and its removal from the record isn't confirmed. Evidence about the
+///   record only, never about any cap.
+///
+/// An obligation is created or replaced in place by a hand revoke that didn't
+/// finish; a cap's going ends or converts each `Cap` on it
+/// (`revoke_lent_cap`); a hand revoke that finishes, or the owner recording
+/// the grant again, ends it. The WM is one thread; atomics only so a static
+/// can hold them.
 #[cfg(feature = "arthur-actions-standing")]
 mod pending {
     use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
     use libneo::atrium_protocol::PERMISSION_PATH_MAX;
 
     pub const SLOTS: usize = 8;
-    /// The cap of a mark whose cap is gone but whose grant's removal from the
-    /// record isn't confirmed (Atlas 893 F1): no lent cap has this handle.
-    pub const NO_CAP: libneo::Handle = libneo::Handle(u32::MAX);
     const NONE: u64 = u64::MAX;
     const DURABLE: u64 = 1 << 48;
+    const CAP_OWED: u64 = 1 << 49;
+
+    /// What one grant is owed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Owed {
+        Cap { cap: libneo::Handle, durable: bool },
+        Record,
+    }
 
     struct Slot {
-        /// The cap's handle in the low 32 bits, the rights above, and
-        /// `DURABLE`; `NONE` when free.
+        /// The grant's rights at bits 32..48; for `Cap`, `CAP_OWED`, the
+        /// handle in the low 32 bits and `DURABLE`; `NONE` when free.
         key: AtomicU64,
         path: [AtomicU8; PERMISSION_PATH_MAX],
         len: AtomicUsize,
@@ -303,8 +312,29 @@ mod pending {
         }
     }; SLOTS];
 
-    const fn key(cap: libneo::Handle, rights: u16) -> u64 {
-        cap.0 as u64 | (rights as u64) << 32
+    const fn rights_of(k: u64) -> u16 {
+        (k >> 32) as u16
+    }
+
+    const fn encode(rights: u16, owed: Owed) -> u64 {
+        let r = (rights as u64) << 32;
+        match owed {
+            Owed::Cap { cap, durable } => {
+                r | CAP_OWED | cap.0 as u64 | if durable { DURABLE } else { 0 }
+            }
+            Owed::Record => r,
+        }
+    }
+
+    const fn decode(k: u64) -> Owed {
+        if k & CAP_OWED != 0 {
+            Owed::Cap {
+                cap: libneo::Handle(k as u32),
+                durable: k & DURABLE != 0,
+            }
+        } else {
+            Owed::Record
+        }
     }
 
     fn path_is(slot: &Slot, path: &str) -> bool {
@@ -324,23 +354,26 @@ mod pending {
             .collect()
     }
 
-    fn slot_for(cap: libneo::Handle, path: &str, rights: u16) -> Option<&'static Slot> {
+    /// The grant's slot: keyed by the grant, never by a cap.
+    fn slot_for(path: &str, rights: u16) -> Option<&'static Slot> {
         SLOT.iter().find(|s| {
             let k = s.key.load(Ordering::Acquire);
-            k != NONE && k & !DURABLE == key(cap, rights) && path_is(s, path)
+            k != NONE && rights_of(k) == rights && path_is(s, path)
         })
     }
 
-    /// The mark for (`cap`, `path`, `rights`): `Some(durable)`.
-    pub fn find(cap: libneo::Handle, path: &str, rights: u16) -> Option<bool> {
-        slot_for(cap, path, rights).map(|s| s.key.load(Ordering::Acquire) & DURABLE != 0)
+    /// What the grant (`path`, `rights`) is owed, if anything.
+    pub fn get(path: &str, rights: u16) -> Option<Owed> {
+        slot_for(path, rights).map(|s| decode(s.key.load(Ordering::Acquire)))
     }
 
-    /// Mark (`cap`, `path`, `rights`), or update its `durable`; `false`
-    /// when every slot is taken (or the path is too long to hold).
-    pub fn set(cap: libneo::Handle, path: &str, rights: u16, durable: bool) -> bool {
-        let v = key(cap, rights) | if durable { DURABLE } else { 0 };
-        if let Some(s) = slot_for(cap, path, rights) {
+    /// Set the grant's obligation, replacing one it has in place; `false`
+    /// only when it had none and every slot is taken (or the path is too
+    /// long to hold). A hand revoke checks [`admits`] first, so its call
+    /// always has room.
+    pub fn set(path: &str, rights: u16, owed: Owed) -> bool {
+        let v = encode(rights, owed);
+        if let Some(s) = slot_for(path, rights) {
             s.key.store(v, Ordering::Release);
             return true;
         }
@@ -358,36 +391,56 @@ mod pending {
         true
     }
 
-    pub fn full() -> bool {
-        SLOT.iter().all(|s| s.key.load(Ordering::Acquire) != NONE)
-    }
-
-    /// Clear the mark for (`cap`, `path`, `rights`), if any.
-    pub fn clear(cap: libneo::Handle, path: &str, rights: u16) {
-        if let Some(s) = slot_for(cap, path, rights) {
-            s.key.store(NONE, Ordering::Release);
+    /// End the grant's obligation, if any; `true` if it had one.
+    pub fn end(path: &str, rights: u16) -> bool {
+        match slot_for(path, rights) {
+            Some(s) => {
+                s.key.store(NONE, Ordering::Release);
+                true
+            }
+            None => false,
         }
     }
 
-    /// Each mark's path and rights.
+    /// Whether a revoke of the grant can be tracked if it fails: it already
+    /// has an obligation (replaced in place), or a slot is free.
+    pub fn admits(path: &str, rights: u16) -> bool {
+        slot_for(path, rights).is_some()
+            || SLOT.iter().any(|s| s.key.load(Ordering::Acquire) == NONE)
+    }
+
+    /// Each owed grant's path and rights.
     pub fn each(mut f: impl FnMut(&str, u16)) {
         for s in &SLOT {
             let k = s.key.load(Ordering::Acquire);
             if k != NONE {
-                f(&path_of(s), (k >> 32) as u16);
+                f(&path_of(s), rights_of(k));
             }
         }
     }
 
-    /// Clear every mark on `cap`; `f` gets each one's path, rights and
-    /// `durable`.
-    pub fn clear_cap(cap: libneo::Handle, mut f: impl FnMut(&str, u16, bool)) {
+    /// `cap` went: each grant owed it is handed to `f` with its `durable`.
+    /// `f` returns whether the obligation ended (then its slot is freed)
+    /// or stays owed to the record (then it becomes [`Owed::Record`] in
+    /// place). The obligation stops being `Cap` before `f` runs, so a log
+    /// `f` writes is written once.
+    pub fn cap_gone(cap: libneo::Handle, mut f: impl FnMut(&str, u16, bool) -> bool) {
         for s in &SLOT {
             let k = s.key.load(Ordering::Acquire);
-            if k != NONE && k as u32 == cap.0 {
+            if k == NONE {
+                continue;
+            }
+            if let Owed::Cap { cap: c, durable } = decode(k)
+                && c == cap
+            {
                 let path = path_of(s);
-                s.key.store(NONE, Ordering::Release);
-                f(&path, (k >> 32) as u16, k & DURABLE != 0);
+                let rights = rights_of(k);
+                // The obligation changes first: a log `f` writes is then
+                // written once, whatever happens after.
+                s.key.store(encode(rights, Owed::Record), Ordering::Release);
+                if f(&path, rights, durable) {
+                    s.key.store(NONE, Ordering::Release);
+                }
             }
         }
     }
@@ -427,38 +480,32 @@ fn drain_record() -> bool {
 
 /// Revoke a lent `cap` through the cap graph: `true` once the kernel
 /// confirms it. Every revoke of a lent cap goes through here: the lock's,
-/// Arthur's DONE, the session's end, and the owner's hand revoke (Janus 754
-/// item 4). On success, its `pending` marks are cleared (no mark outlives
-/// its cap, so a later cap given the same handle number inherits none), and
-/// each marked grant other than `except` (the caller logs that one) is
-/// logged `GrantRevoked` with its own action. A mark whose record removal
-/// wasn't yet durable is drained first; if the drain fails, the grant is
-/// logged as incomplete, not revoked (its row, retried, drains again).
+/// Arthur's DONE, the session's end, the lock's second line and the owner's
+/// hand revoke (Janus 754 item 4). On success, each grant owed this cap
+/// (THINK §1c, "`H` goes"): if the record, read again (drained first unless
+/// its removal was durable), lacks the grant, its obligation ends and it is
+/// logged `GrantRevoked`, once; otherwise it stays owed to the record
+/// (`grant revoke incomplete`). `own` is the grant a hand revoke is
+/// finishing: it ends here unlogged, and the hand revoke logs it.
 #[cfg_attr(not(feature = "arthur-actions-standing"), allow(unused_variables))]
-fn revoke_lent_cap(cap: Handle, except: Option<(&str, u16)>) -> bool {
+fn revoke_lent_cap(cap: Handle, own: Option<(&str, u16)>) -> bool {
     let ok = sys_revoke(cap) == 0;
     #[cfg(feature = "arthur-actions-standing")]
     if ok {
-        pending::clear_cap(cap, |path, rights, durable| {
-            if except == Some((path, rights)) {
-                return;
+        pending::cap_gone(cap, |path, rights, durable| {
+            if own == Some((path, rights)) {
+                return true;
             }
-            let other = arthur_view_core::revoke::grant_action(rights);
-            // Atlas 893 F1: the cap going says nothing of the record. The
-            // grant is logged revoked only once the record, read again,
-            // durably lacks it; otherwise it stays owed, with no cap, so its
-            // row stays for the owner's retry.
+            let action = arthur_view_core::revoke::grant_action(rights);
             if !hand::record_lacks(path, rights, durable) {
-                log(b"grant revoke incomplete", other, path);
-                if !pending::set(pending::NO_CAP, path, rights, false) {
-                    log(b"grant revoke unmarked", other, path);
-                }
-                return;
+                log(b"grant revoke incomplete", action, path);
+                return false;
             }
-            log(b"grant revoked pending", other, path);
-            if !note(GRANT_REVOKED, other, 0, path, "") {
-                log(b"grant revoked unlogged", other, path);
+            log(b"grant revoked pending", action, path);
+            if !note(GRANT_REVOKED, action, 0, path, "") {
+                log(b"grant revoked unlogged", action, path);
             }
+            true
         });
     }
     ok
@@ -1017,7 +1064,16 @@ fn decide(
         }
     };
     // No action runs unrecorded: a lend the log can't hold isn't made.
-    if !note(kind, action, 0, path, intent) {
+    let noted = note(kind, action, 0, path, intent);
+    // §1c: the owner recorded the grant again, and the log holds it, so a
+    // revoke it was owed is superseded: it ends, with nothing logged (the
+    // grant was never logged revoked, and it is active again).
+    #[cfg(feature = "arthur-actions-standing")]
+    if noted && kind == ALLOWED_ALWAYS {
+        let (_, rights) = scope_rights(action);
+        let _ = pending::end(path, rights.bits() as u16);
+    }
+    if !noted {
         let _ = sys_revoke(cap);
         // Nor is a grant saved that the log doesn't hold (PM, #253 AAG).
         if kind == ALLOWED_ALWAYS
@@ -1684,23 +1740,25 @@ pub(super) mod hand {
             (Some((_, lent_action, _)), false) => *lent_action,
             _ => revoke::grant_action(id.rights),
         };
-        // A mark: an earlier try of this grant's revoke left its cap owed.
-        // Or a cap-less mark: its cap went, but its removal wasn't confirmed
-        // (Atlas 893 F1).
-        let mark = if id.standing {
-            lent.as_ref()
-                .filter(|(_, _, path)| *path == id.path)
-                .and_then(|(cap, _, _)| pending::find(*cap, &id.path, id.rights))
-                .or_else(|| pending::find(pending::NO_CAP, &id.path, id.rights))
+        // The grant's obligation, if an earlier try didn't finish (§1c).
+        let owed = if id.standing {
+            pending::get(&id.path, id.rights)
         } else {
             None
         };
+        // Only a `Cap` obligation on the cap lent now is evidence about that
+        // cap: it came from this grant. A `Record` one never is (Atlas 898
+        // F1a): a cap lent since came from another grant.
+        let owes_lent = matches!(
+            (owed, lent.as_ref()),
+            (Some(pending::Owed::Cap { cap, .. }), Some((lent_cap, _, _))) if cap == *lent_cap
+        );
         // A refused cap revoke must find a slot to remember it in; with none
         // free, nothing is changed (Janus 735 item 4).
         // Seat M: that is `Busy`, not `Failed`: nothing was tried, and the
         // marks clear as their caps go (Arthur's done, the lock, his
         // session's end), after which the same revoke goes through.
-        if id.standing && mark.is_none() && pending::full() {
+        if id.standing && !pending::admits(&id.path, id.rights) {
             log(b"grant revoke busy reason=pending-full", action, &id.path);
             return RevokeResult::Busy;
         }
@@ -1716,9 +1774,11 @@ pub(super) mod hand {
                 }
             }
         };
-        // A marked grant is planned as still in the record: its cap is owed.
-        let record = match (mark, actual) {
-            (Some(_), Record::Absent | Record::NoMatch) => Record::Match,
+        // A grant owed the cap lent now is planned as still in the record,
+        // so that cap is revoked; any other obligation plans on the record
+        // as read.
+        let record = match actual {
+            Record::Absent | Record::NoMatch if owes_lent => Record::Match,
             _ => actual,
         };
         let lent_view = lent.as_ref().map(|(_, action, path)| Lent {
@@ -1733,12 +1793,18 @@ pub(super) mod hand {
         if id.standing && actual != Record::Unreadable {
             let present = actual == Record::Match;
             if !durable_absent(bytes.as_deref(), present, scope, &id.path) {
-                // The cache may already lack the entry: the cap stays owed.
-                if plan.revoke_lent
-                    && let Some((cap, _, _)) = lent.as_ref()
-                {
-                    let _ = pending::set(*cap, &id.path, id.rights, false);
-                }
+                // The cache may already lack the entry: the revoke stays
+                // owed, to the cap lent from the grant if one is, else to
+                // the record (its row must survive either way).
+                let owed = match lent.as_ref() {
+                    Some((cap, _, _)) if plan.revoke_lent => pending::Owed::Cap {
+                        cap: *cap,
+                        durable: false,
+                    },
+                    _ => pending::Owed::Record,
+                };
+                // `admits` was checked above.
+                let _ = pending::set(&id.path, id.rights, owed);
                 return failed(b"record", action, &id.path);
             }
             if present {
@@ -1761,7 +1827,8 @@ pub(super) mod hand {
             // A standing grant logs its own `GrantRevoked` below; a
             // this-request revoke logs none, so every grant marked on the cap
             // is logged by `revoke_lent_cap`.
-            let own = id.standing.then_some((id.path.as_str(), id.rights));
+            let own = (id.standing && actual != Record::Unreadable)
+                .then_some((id.path.as_str(), id.rights));
             if !revoke_cap(cap, own) {
                 // Janus 720: the kernel refused, so Arthur can still use the
                 // cap. Nothing is reported gone: the cap goes back where the
@@ -1770,8 +1837,12 @@ pub(super) mod hand {
                 // cap is marked owed for the retry.
                 lent_now::set(cap, lent_action, &path);
                 if plan.rewrite {
-                    // A slot was checked free above.
-                    let _ = pending::set(cap, &id.path, id.rights, true);
+                    // `admits` was checked above.
+                    let _ = pending::set(
+                        &id.path,
+                        id.rights,
+                        pending::Owed::Cap { cap, durable: true },
+                    );
                 }
                 log(b"lent revoke failed reason=hand", lent_action, &path);
                 return failed(b"cap", action, &id.path);
@@ -1784,10 +1855,17 @@ pub(super) mod hand {
             crash_seam(b"revoked");
         }
         // 3. The log.
-        let result = plan.result.unwrap_or(RevokeResult::Revoked);
-        // The record durably lacks the grant now: a cap-less mark is settled.
-        if id.standing && matches!(result, RevokeResult::Revoked | RevokeResult::NotFound) {
-            pending::clear(pending::NO_CAP, &id.path, id.rights);
+        let mut result = plan.result.unwrap_or(RevokeResult::Revoked);
+        // The record durably lacks the grant now (step 1 held), and any cap
+        // from it went: its obligation ends here, before the log, so the
+        // revoke is logged once. A grant that was owed is reported
+        // `Revoked`: this try finished it.
+        if id.standing
+            && actual != Record::Unreadable
+            && matches!(result, RevokeResult::Revoked | RevokeResult::NotFound)
+            && pending::end(&id.path, id.rights)
+        {
+            result = RevokeResult::Revoked;
         }
         match result {
             RevokeResult::Revoked => {

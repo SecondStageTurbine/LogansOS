@@ -257,13 +257,21 @@ becomes the new `CapOwed`, and a `CapOwed` is updated. So creating one needs a f
 |---|---|---|
 | a hand revoke of `G` ends with `Revoked` or `NotFound` (step 1 held: the record, re-read, durably lacks `G`; and any cap from `G` went) | ended | `GrantRevoked(G)`, see the exactly-once rule |
 | `H` goes, by any path (the lock, DONE, the session's end, the lock's second line, a hand revoke of another grant or of `G`), for `CapOwed { H, G, … }` | the record is re-read (drained first unless `record_durable`): lacks `G` → ended; holds `G`, or can't be read or drained → becomes `RecordOwed { G }` in place | ended: `GrantRevoked(G)`; changed: `grant revoke incomplete` |
-| the owner records `G` again (a "whenever" pick writes its entry) | ended: the revoke is superseded by the owner's new grant | none: `G` was never logged revoked, so the history shows it active, which it is |
+| the owner records `G` again (a "whenever" pick writes its entry, and the log takes its `AllowedAlways`) | ended: the revoke is superseded by the owner's new grant | none: `G` was never logged revoked, so the history shows it active, which it is |
 | the WM restarts | every obligation is lost (they live in the WM) | none |
 
 After a WM restart the record on disk is the truth. A `RecordOwed` whose removal hadn't reached the disk shows up as
 the record's own entry again, so it still has a row. One whose removal had reached the disk has no row and needs none:
 the grant is gone. Its `GrantRevoked` was never written, so the history may show it active: the safe direction,
 stated as a gap.
+
+**Where the owner could notice that gap (PM, relay 898).** Nowhere that lends: the grant is gone from the record, so
+nothing is lent from it, and the grants view (built from the record and the obligations) has no row for it. The only
+place it shows is the history ("What Arthur did"), which is built from the log and would list the grant as still
+active, with the failed revoke hidden (a `Refused` with detail 14 is not drawn as an action). So the owner sees a
+grant in the history that the grants view doesn't have. Backlog **B-17** records the fix: on the WM's start, compare
+the record with the log, and log `GrantRevoked` for each grant the log has active and the record no longer holds,
+marked as found at start rather than done by hand.
 
 **What a retry may touch.** A retry is a hand revoke of the row for `G`:
 - **with `CapOwed { H, G, … }`, and `H` is the cap lent now:** the plan treats the record as holding `G` (`H` came
@@ -276,6 +284,17 @@ stated as a gap.
 
 **The view: exactly one row per grant.** The rows are the union, by grant identity, of the record's entries and the
 obligations. A grant in both is one row. A this-request row (the cap lent now from a pick) is separate, by scope.
+
+**The view and the history agree on a re-granted grant (PM, relay 898).** After a failed revoke and a "whenever"
+pick of the same grant, the record holds `G` once, so the grants view has one row, active. The history is built from
+the log, which has two `AllowedAlways` for `G` (the first grant and the re-grant), with the failed revoke's `Refused`
+(detail 14) between them, hidden. It lists two grant events, both active: the grant's state agrees with the view.
+When `G` is later revoked, the record loses its one entry, so the history must show every entry of `G` revoked, not
+only the last. `from_log` therefore applies a `GrantRevoked` to every active entry with that path and rights, not
+just the latest, since the record never holds two entries for one grant. Host test
+`a_regranted_grant_revoked_once_is_revoked` (it fails on the earlier `from_log`); scenario
+`login_grants_revoke_regrant` checks the log those entries are built from: the failed revoke, the re-grant, then
+exactly one `GrantRevoked`.
 
 **`GrantRevoked(G)` is logged exactly once per revoke of `G`.** It is appended only by the event that **ends `G`'s
 obligation, or ends a hand revoke with no obligation, with the record verified to lack `G`**. The obligation is

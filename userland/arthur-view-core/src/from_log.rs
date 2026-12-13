@@ -92,9 +92,13 @@ pub fn entries<'a>(
                 };
                 out.push(entry(Kind::Action, done, scope, rights));
             }
+            // The record holds one entry per grant (path, rights), and a
+            // revoke removes it, so every active entry of that grant in the
+            // history is revoked by it: a grant recorded again after a failed
+            // revoke has two (PM, relay 898).
             LogKind::GrantRevoked => {
                 let rights = rights_of(action);
-                if let Some(grant) = out.iter_mut().rev().find(|e| {
+                for grant in out.iter_mut().filter(|e| {
                     e.kind == Kind::Grant
                         && e.outcome == outcome::GRANT_ACTIVE
                         && e.path == r.path
