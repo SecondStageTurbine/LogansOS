@@ -1347,6 +1347,9 @@ neo-test-desktop-busy-boot = [
     "lapic-timer",
     "matmul-steal-grace-time",
 ]
+# OT-127 I3b-0: the busy session with Arthur's presence light on in the WM
+# (`desktop-presence`): the same kernel and the same Home end view.
+neo-test-desktop-presence-boot = ["neo-test-desktop-busy-boot"]
 # A9-C: DS-1's session with Arthur's scrollback: after the first answer the
 # script scrolls the transcript (PgUp, Up, PgDn, PgDn) before going on. Same
 # Home end view and oracle.

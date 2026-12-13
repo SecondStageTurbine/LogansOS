@@ -586,8 +586,14 @@ const SCENARIO: &str = "login_arthur_contained";
 const SCENARIO: &str = "login_arthur_contained_mailbox";
 /// A9-D: DS-1's session answered by a real generation, the WM turning the
 /// busy emblem meanwhile (the same Home end view).
-#[cfg(feature = "neo-test-desktop-busy-boot")]
+#[cfg(all(
+    feature = "neo-test-desktop-busy-boot",
+    not(feature = "neo-test-desktop-presence-boot")
+))]
 const SCENARIO: &str = "desktop_busy_boot";
+/// OT-127 I3b-0: the busy session with Arthur's presence light on.
+#[cfg(feature = "neo-test-desktop-presence-boot")]
+const SCENARIO: &str = "desktop_presence_boot";
 /// A9-C: DS-1's session with the transcript scrolled back and forth.
 #[cfg(feature = "neo-test-desktop-scroll-boot")]
 const SCENARIO: &str = "desktop_scroll_boot";
@@ -721,7 +727,12 @@ const SCENARIO: &str = "desktop_workfield_boot";
 #[cfg(feature = "neo-test-desktop-workfield-death-boot")]
 const SCENARIO: &str = "desktop_workfield_death_boot";
 /// The S3 / DS-1 desktop scenarios' pass lines (one per scenario feature).
-#[cfg(feature = "neo-test-desktop-busy-boot")]
+#[cfg(feature = "neo-test-desktop-presence-boot")]
+const DESKTOP_PASS: &str = "desktop_presence_boot=ok view=home scene=independent_oracle_digest labels=ink answer=real_generation presence=wm_measured";
+#[cfg(all(
+    feature = "neo-test-desktop-busy-boot",
+    not(feature = "neo-test-desktop-presence-boot")
+))]
 const DESKTOP_PASS: &str = "desktop_busy_boot=ok view=home scene=independent_oracle_digest labels=ink answer=real_generation busy_emblem=wm_clock";
 #[cfg(feature = "neo-test-desktop-wheel-boot")]
 const DESKTOP_PASS: &str = "desktop_wheel_boot=ok view=home scene=independent_oracle_digest labels=ink transcript=wheel_hover_forward_follow";
