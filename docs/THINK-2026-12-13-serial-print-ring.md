@@ -1,530 +1,564 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: a bounded ring for kernel serial output (fix 1 of the prints-under-locks note), r2
+# THINK: a bounded ring for kernel serial output (phase B of the serial work), r3
 
-**Seat:** J. **Date:** 2026-12-13. **Base:** `main` 938220d9a.
-**Status:** design only, revision 2. No build until it is reviewed again.
+**Seat:** J. **Date:** 2026-12-13. **Base:** `main` 48af30ffd.
+**Status:** design only, revision 3. No build until it is reviewed again.
 
-**r2** answers relay 902 (`Plans/RETURN-2026-12-13-serial-print-ring-think-chad.md`, FAIL), item by item. The
-map from each item to the section that answers it is in section 15.
+**r3** answers relay 912 (`Plans/RETURN-2026-12-13-serial-print-ring-think-reread-chad.md`, OPEN on items 1-5 and
+7-9), item by item. The map is in section 16.
 
-**Background:** `Plans/NOTE-2026-12-13-prints-under-locks.md`.
-**Prior-art survey:** section 13.
+**r3 is simpler than r2. Four changes remove most of the seams relay 912 found:**
+1. **One lock owns the UART.** `UART` replaces both `SERIAL` and r2's `DRAIN`. Every UART register access, legacy
+   or ring, happens under it, so "who may write the UART" is always "who holds `UART`". Activation and terminal
+   takeover both become questions about that one lock.
+2. **A full ring applies back-pressure instead of dropping.** A record that doesn't fit makes its producer take
+   `UART` and drain until it fits. While the UART makes progress, nothing is lost. Loss is left only for a UART
+   owner that is wedged, and it is visible.
+3. **A record is at most 512 bytes and is formatted before any lock.** A longer kernel call is cut, with an
+   explicit counted marker. No `Display` code ever runs under a lock.
+4. **The ring stores wire bytes.** BS/DEL expansion happens at commit, so every byte budget is a wire budget.
+
+**Background:**
+- `Plans/NOTE-2026-12-13-prints-under-locks.md`;
+- phase A, `docs/THINK-2026-12-13-serial-phase-a.md`: the presence probe and print timing. Phase B assumes phase A
+  is on `main`, and uses its probe and its timing counters.
+
+**Prior-art survey:** section 13, unchanged from r2 (relay 912 closed item 10).
 
 **Class:** core.
-- **Why core:** the print path is used by panic, by every interrupt handler that logs, and by every scenario's
-  serial evidence.
 - **Gating:** each build step is `full-alone`.
-- **Review:** the concurrency pitfall bank (section 12) applies, and the SMP seams need a cross-family review.
+- **Review:** the pitfall bank (section 12) applies, and the SMP seams need a cross-family review.
 
 ## 1. The problem, and what is known versus derived
 
-**Today.** `serial::_print` (`drivers/console/serial.rs:177`) does three things for each print call:
-- it writes the formatted call to COM1, with `SERIAL` held and interrupts off for the whole call (`:191`);
-- it offers the call to the block log sink, which only tries its lock (`log/block_sink.rs:547`);
-- it draws the call on the framebuffer mirror, when that is on (`fb/progress.rs:204`).
+**Today.** `serial::_print` (`drivers/console/serial.rs:177`) writes each print call to COM1 with `SERIAL` held and
+interrupts off for the whole call (`:191`). It then offers the call to the block log sink, which only tries its
+lock, and to the framebuffer mirror. `write_bytes` (`:264`) does the same for SYS_WRITE's user output, at IF=0.
 
-`write_bytes` (`:264`, SYS_WRITE's user output) does the same for the UART and the sink. It runs at IF=0 because
-it is reached from a syscall.
+**The cost.** `uart_16550` 0.3.2 programs 38400 baud with the FIFO on, and polls LSR bit 5 (FIFO empty) before
+every wire byte. BS and DEL each become three wire bytes.
+- One wire character is 10 bits: **260.4 µs**. 80 wire characters is **20.8 ms**.
+- This is **an approximate cost, derived from the code and the baud rate, not measured and not a bound.**
+  - an empty transmitter has headroom, so the first byte doesn't wait;
+  - other CPUs wait behind earlier printers on top of this.
+- QEMU doesn't pace its UART, so the cost there is near zero. "Zero" is shorthand: each `outb` is still a VM exit.
 
-**Why the UART part is slow.** In `uart_16550` 0.3.2:
-- `init` programs divisor 3: 38400 baud, 8N1, FIFO enabled (`src/port.rs:70-95`);
-- `send_raw` polls LSR bit 5 before every byte it puts on the wire (`:103-130`);
-- in FIFO mode, bit 5 means "transmit FIFO empty", so after the first byte each byte waits about one character
-  time;
-- `send` expands BS and DEL into three wire characters each (`:103-112`).
-
-**The figure is an approximate cost, not a bound and not a measurement.**
-- One wire character is 10 bits at 38400 bit/s: **260.4 µs**. 80 wire characters is **20.8 ms**.
-- The real duration of one call differs:
-  - an empty transmitter starts with headroom (the first byte doesn't wait);
-  - BS and DEL cost three characters each;
-  - another CPU may additionally wait behind earlier printers.
-- Nothing here has been measured on any machine.
-
-**What would confirm it.** On a machine with a real 16550 at 0x3F8:
-- read the TSC before and after the `SERIAL` section of one call with a known wire length;
-- log the cycles with the TSC rate;
-- expect about `(wire_len − 1) × 260 µs`.
-
-Step 0 of the build (section 14) adds these stamps, separately for the UART half and the mirror half. That would
-also split Seat O's ~20 ms per line into its two parts.
-
-**What the cost does.**
-- **On this CPU:** interrupts are off for the whole call.
-- **On other CPUs:** any of them printing spin on `SERIAL` with interrupts off.
-- **For the caller:** every lock it holds stays held for the whole call.
-
-**QEMU.** Its 16550 sets THRE immediately, so this wait is near zero there. "Zero" is shorthand: each `outb` is
-still a VM exit, and the host back end can apply back-pressure.
+**What will confirm it.** Phase A's `serial-timing` counters time the UART half and the mirror half of every print.
+- Image A prints them as the last boot-console line, so a run on a machine with a real UART gives the real figure.
+- The Lenovo and the Zenbook have no UART; there phase A's probe says `absent` and the UART half doesn't run.
+- So the measurement needs a machine with a real 16550. Until one is run, the 20.8 ms stays a derived figure.
 
 ## 2. The design in one paragraph
 
-1. **Formatting happens first, with no lock held.** A print call formats into a bounded stack buffer (a
-   *record*).
-2. **Commit is a short copy.** The record is copied into a 16 KiB ring under a short IRQ-safe lock (`RING`),
-   with a bounded wait. Admission is by class: kernel, user, or marker.
-3. **Push what fits.** The printer then tries (never waits for) the drain lock (`DRAIN`). If it gets it, it
-   pushes queued bytes to the UART while THRE is set, within a byte budget.
-4. **Draining.** The rest leaves through a tick drainer on the BSP. Step 2 adds the THRE interrupt.
-5. **Overflow.** A record that doesn't fit is dropped whole and counted. One marker per drop episode appears in
-   the transcript, emitted by the consumer even if no other print ever comes.
-6. **Oversized calls.** A call too big for one record is written synchronously, without loss.
-7. **The terminal fence.** Every terminal path (test exit, power, reset, halt, panic, NMI) goes through one
-   function, `serial::finish(kind)`:
-   - it claims the transcript and freezes admission;
-   - it drains what was committed, with bounds;
-   - it waits for the transmitter to be empty (TEMT);
-   - it never reopens.
-8. **Kill-switch.** The `serial-ring` feature is default off; off is today's code.
+1. A print call formats once into a 512-byte stack buffer, with no lock held. A longer call is cut and marked.
+2. The bytes are expanded for the wire (BS/DEL), then copied into a 16 KiB ring as one record, under a short
+   IRQ-safe `RING` lock.
+3. If the record doesn't fit, the producer takes `UART` (bounded) and drains until it fits.
+4. The producer then *tries* `UART` and pushes what the FIFO takes.
+5. The THRE interrupt and a tick drainer move the rest, each holding `UART` for at most one 16-byte FIFO load.
+6. Mode `Sync` (today's legacy writer) switches to `Ring` under `UART`, so no legacy write straddles the switch.
+7. A terminal path (exit, power, reset, halt, panic, NMI) runs a phased protocol: claim, freeze, take `UART`,
+   drain, emit, seal. Every UART writer checks the terminal state while holding `UART`, so a claim revokes UART
+   access for everyone else at their next acquisition. A wedged holder that never releases makes the takeover
+   forced, and the transcript says it is unreliable.
 
-## 3. Machines with a real UART and machines with none
+## 3. The presence probe
 
-**What we know.**
-- `serial::init` (`:71`) programs COM1 on every machine, with no presence check.
-- `send_raw`'s wait has no cap. A boot that reaches later output therefore proves that **those earlier polls
-  completed**, nothing more.
-- The Zenbook S14 and the Lenovo 80E3 boot to the framebuffer console. Their runbooks list no COM port
-  (`docs/runbook-baremetal-zenbook-s14.md:23`, `docs/runbook-baremetal-lenovo-80e3.md:24`), and neither does
-  the M710q's (`docs/runbook-baremetal-m710q-gen9-eu.md:31`).
+**Phase A's probe stays as built:** scratch register saved and restored, LSR all-ones means absent, and no COM1
+writes after the probe when absent.
 
-**What we don't know.**
-- None of this proves what COM1's LSR returns on those machines.
-- If nothing decodes the port, the read is all ones. Linux's 8250 driver treats `LSR == 0xFF` as "likely no UART
-  here" (section 13), and that value has bit 5 set, so the wait is free.
-- A hidden UART, emulated by an embedded controller or a Super I/O, could still impose the per-byte wait.
-- So **we don't know that the wait is skipped there.**
-- Seat O's ~20 ms per line could include UART time.
+**When the UART is absent,** phase B is inert:
+- mode stays `Sync`;
+- the ring is never used;
+- `UART` is never taken for a UART write (there is none);
+- the sink and the mirror are fed as today.
 
-**The presence probe** (at `init`, before the first print).
-1. Save the scratch register (base+7).
-2. Write `0x5A` and read it back, then `0xA5` and read it back.
-3. **Restore the saved value.**
-4. Read LSR.
-5. Classify:
-   - **absent:** either readback fails, or LSR reads `0xFF`;
-   - **present:** otherwise.
-
-**When the UART is absent:**
-- the kernel never writes COM1 again;
-- the ring isn't used for the UART;
-- the sink and the mirror keep getting every line.
-
-**The result is a normal print** (`uart: com1 present|absent scr_ok=.. lsr=..`), so it reaches the sink and the
-mirror even when the UART is absent. On the laptops the boot screen shows it.
-
-**Limits of the probe.**
-- A photo of "present" says a UART answers. It doesn't measure that UART's latency: the step 0 stamps do.
-- The probe doesn't decide the mirror. The mirror stays on or off as today, independent of UART presence.
-
-**Kill-switch on:** today's unconditional init and uncapped wait.
+The rest of this note assumes a present UART.
 
 ## 4. Records, the ring, and who owns which bytes
 
-**A record** is the bytes of one print call. That is the existing atomic unit: one `serial_print!`, one
-`serial_println!` or one `write_bytes` call. A call may hold zero, one or several newlines.
-- **What the ring promises:** a record reaches the UART contiguous, with no other record's bytes inside it.
-- **What it doesn't promise:** logical lines built from several `serial_print!` calls can interleave with other
-  CPUs between the calls, as they can today.
+**A record is one print call:** one `serial_print!`, one `serial_println!`, or one `write_bytes` call.
+- The UART receives each record contiguous, with no other record's bytes inside it.
+- Logical lines built from several calls can interleave between calls, as today.
 
-**Formatting.**
-- `_print` formats once, into a 512-byte stack buffer, **before any lock**.
-- If the format fails, nothing is published.
-- `Display` code runs exactly once, with no lock held.
-- A print that `Display` makes while formatting simply makes its own record, which commits first. No lock is
-  held, so there's no deadlock and no recursion flag is needed.
+**Kernel records (`_print`).**
+- **Formatting:** the call formats once into a 512-byte stack buffer, **with no lock held.** A counting writer
+  keeps the total formatted length past 512 in the same single pass.
+- **A format error:** nothing is published, and the error is counted (`format_errors`).
+- **A call longer than 512 bytes:**
+  - its first `512 − 24` bytes are kept, and the record ends with ` [serial cut N]\n`, N being the bytes
+    dropped;
+  - this is counted (`cut_records`, `cut_bytes`).
+  - **This changes the atomic unit for oversized kernel calls, explicitly.** r2's promise to send them whole is
+    withdrawn. r2's design ran arbitrary `Display` code under a lock with interrupts off.
+  - The cut keeps every lock hold bounded by a fixed copy.
+- **A nested print** from inside `Display` makes its own record while no lock is held, and commits first. There is
+  no recursion state.
+- **Stack:** 512 bytes on whatever stack the printer runs on, including interrupt stacks.
 
-**Oversized calls** (the formatted call overflows the 512-byte buffer).
-1. The writer switches to the synchronous path. It takes `DRAIN` with a bounded wait (section 6).
-2. It drains the backlog that was committed before.
-3. It writes the buffered prefix.
-4. It streams the rest of the same formatting pass straight to the UART. That is still one `Display` execution.
-5. It releases `DRAIN`.
-- **Cost:** this is today's cost, and only for oversized calls. They are counted (`oversized_records`).
-- **Lock rule:** producers never wait for `DRAIN`, so none waits behind this.
-- **User output:** `write_bytes` buffers over 512 bytes are cut into 512-byte records. A user write over 512
-  bytes can therefore interleave with another CPU at those boundaries. Today it can't.
-- **Bound:** if `DRAIN` can't be taken within its bound, the call is dropped and counted (`contended_records`).
+**User records (`write_bytes`).** The byte slice is borrowed and its length is known.
+- **Up to 4,096 bytes:** it is one record, copied whole from the slice during commit (no formatting, no second
+  pass).
+- **Over 4,096 bytes:** it is sent whole by a synchronous path:
+  1. take `UART` (bounded wait);
+  2. drain the backlog;
+  3. write the slice while it is still valid;
+  4. release.
 
-**Ring layout.**
-- 16 KiB of bytes.
-- Two monotonic `u64` cursors: `head` (end of committed bytes) and `tail` (end of consumed bytes). The index is
-  `cursor % SIZE`.
-- Each record is stored with a 4-byte header: length (u16), class (u8: kernel, user, marker), flags (u8).
+  That is today's cost, only for such writes, counted as `user_sync_records`.
+- So a user write is never split and never interleaved.
 
-**Ownership** (the shared-memory contract).
-- **Producers (one at a time, under `RING`)** own the free space: from `head` up to `tail + SIZE`.
-- A producer:
+**Wire bytes.** The ring holds what goes on the wire. BS (0x08) and DEL (0x7F) are expanded to `08 20 08` during the
+copy, as `uart_16550`'s `send` does, so the drainer writes ring bytes raw (`send_raw`).
+- A record's ring length is its wire length.
+- Every budget below counts wire bytes.
+- The expanded copy is bounded:
+  - a 512-byte kernel record expands to at most 1,536 wire bytes;
+  - a 4,096-byte user record to at most 12,288 wire bytes.
+  - Records that would expand past 4,096 wire bytes go by the synchronous path.
+
+**The ring.**
+- 16 KiB.
+- Monotonic `u64` cursors `head` (committed end) and `tail` (consumed end).
+- Each record has a 4-byte header: wire length `u16`, class `u8` (kernel, user, marker), flags `u8`.
+
+**Ownership** (unchanged from r2, which relay 912 checked):
+- **`head`** is written only by a producer under `RING`. The producer:
   1. reads `tail` (Acquire);
-  2. checks space, including reserves (section 9);
-  3. copies header and bytes;
+  2. checks space;
+  3. copies;
   4. then stores `head` (Release).
-- Nothing is visible to the consumer before that store.
-- **The consumer (one at a time, under `DRAIN`)** owns the committed bytes from `tail` to `head`.
-- The consumer:
+- **`tail`** is written only by a consumer under `UART`. The consumer:
   1. reads `head` (Acquire);
   2. sends whole records;
-  3. stores `tail` (Release) after each record it has fully handed to the UART.
-- A record is partly transmitted only inside one `DRAIN` hold. The consumer keeps a private "offset into current
-  record". If `DRAIN` is released mid-record (budget), that offset is kept with the lock state, and the next
-  consumer resumes the same record. Nothing else can be sent to the UART in between, because only the `DRAIN`
-  holder writes the UART.
-- **Cursor writers:** `head` is written only under `RING`, and `tail` only under `DRAIN`. Neither side ever
-  writes the other's bytes.
+  3. stores `tail` (Release) after each record is fully handed to the UART.
+- A record is never partly visible.
+- **A partly-sent record:**
+  - Its send offset is kept with `UART`'s state, and the next `UART` holder resumes that record first.
+  - Only a `UART` holder writes the UART, so nothing else can be sent between.
 
-**The two locks.**
-- Both are IRQ-safe: IF is off while either is held.
-- **One lock order:** `DRAIN` may be taken first and `RING` second (the marker claim, section 9). A producer
-  **releases `RING` before it tries `DRAIN`.** Nothing takes `DRAIN` while holding `RING`.
+**The locks.** Both are IRQ-safe.
+- **`RING`** is held for one copy of at most 4,096 wire bytes plus the header.
+- **`UART`** is held, per acquisition, for at most one FIFO load (16 wire bytes, never waiting) in the drainers.
+  In the bounded loops of section 5 it is held longer, under a per-byte cap.
+- **One order:** `UART` may be held while taking `RING` (the marker claim and the terminal fence), never the
+  reverse. A producer releases `RING` before it takes or tries `UART`.
 
 **Producer acquisition of `RING`.**
-- It spins with `try_lock` for at most `RING_SPIN` (16 µs by TSC; an iteration count before the TSC rate is
-  known).
-- A holder only copies at most 516 bytes, so that bound is generous.
-- On exhaustion the record is dropped and counted (`contended_records`).
-- This is a stated bounded wait, not "never waits".
+- It is a bounded spin of 16 µs by TSC, or an iteration count before the TSC rate is known. A holder only copies,
+  so the bound is generous.
+- **On exhaustion:** the record is dropped and counted (`contended`).
+- **Wedging:** this can only happen if a `RING` holder is wedged mid-copy (a fault inside the copy, which ends in
+  panic).
 
-## 5. Who drains, and when the ring turns on
+## 5. Activation, draining and back-pressure
 
-| Drainer | Runs | Work per run | Notes |
-|---|---|---|---|
-| **The printer** (push-what-fits) | after its commit, if `try_lock(DRAIN)` succeeds | while THRE is set: write up to 16 bytes, re-check THRE; stop at `PUSH_BUDGET` bytes | `PUSH_BUDGET` = max(512, this record's size). On QEMU, THRE is always set, so each print sends at least its own size plus backlog: the ring can't grow from prints alone. Relay 902's 256-records-in-an-IF-off-section case then stays empty. On a real UART the loop stops after one 16-byte FIFO load |
-| **Tick drainer** (BSP only, CPU 0) | each timer tick on CPU 0: `try_lock(DRAIN)`, skipped if busy | one FIFO load (16 bytes) if THRE is set | the backstop; about 1.6 KB/s at about 100 Hz, below the 3.84 KB/s line rate. Before step 2, sustained logging above 1.6 KB/s on a real UART **will** overflow; it is counted and tested (section 11) |
-| **THRE interrupt** (step 2 only) | IRQ 4, routed at boot on the BSP | section 6 | full line rate |
-| **`finish`** | terminal paths | section 8 | bounded |
+**Mode** is `Sync` or `Ring`, read and written **only while holding `UART`** (an atomic so it can be read early).
 
-**When ring mode turns on** (`MODE: Sync → Ring`), all of the following must hold:
-- the BSP's timer tick has been **seen to advance** (the CP-69 "tick trusted to exist" check: two increments of
-  `TICKS` observed);
-- the presence probe found a UART;
-- the build has `serial-ring`.
+**`Sync` is today's writer.** `_print` in `Sync` takes `UART` and writes the call through `send` with the per-byte
+poll. That is the legacy body, the same wire bytes, the same cost.
 
-Until then, and forever if a timer never arms, every print takes the **sync path** (section 10). A machine whose
-CPU 0 stops taking ticks later loses the backstop. Section 12 lists that, with the abandonment bound the
-terminal paths use.
+**Activation (relay 912 item 2).**
+- **The trigger:** the BSP's tick handler, on the second tick it observes (the CP-69 "tick trusted to exist"
+  check).
+- **The order:**
+  1. it tries `UART`;
+  2. if it gets it, it stores `Ring`;
+  3. it releases.
+- **If `UART` is busy,** it tries again on the next tick.
+- **There is no fixed point in the boot order:** the switch happens whenever the first two ticks have been seen,
+  before or after the APs start.
+- **The switch quiesces legacy writers by construction:**
+  - every `Sync` write completed while holding `UART`, so all of them precede the switch;
+  - a writer that read `Sync` before acquiring `UART` re-reads the mode after acquiring it, and if it is `Ring`
+    by then, it releases and takes the ring path.
+  - So no legacy write straddles the switch, and every record committed to the ring comes after every legacy
+    write.
+- **Never armed:** when the timer never arms, the mode stays `Sync` for good.
 
-**Lost-kick race.** Two failures could strand bytes:
-- a printer commits and fails `try_lock(DRAIN)` because a consumer holds it;
-- the consumer has already read `head` and is about to release.
+**Drainers in `Ring` mode.** Each holds `UART` for at most one load:
 
-The defence:
-- a failed printer sets `KICK` (an atomic flag);
-- a consumer, after releasing `DRAIN`, re-checks `KICK` and `head`, and retries `try_lock` once if bytes are
-  waiting.
+| Drainer | When | Work per hold |
+|---|---|---|
+| **The printer** (push-what-fits) | right after its commit: `try_lock(UART)` | while THRE is set and under `PUSH_BUDGET` = max(512, its record's wire length): one FIFO load (≤16 wire bytes), then check THRE again. Never waits for THRE. On QEMU, where THRE is always set, it sends at least its own record plus backlog, so an uncontended printer leaves nothing |
+| **Tick** (CPU 0 only) | each tick: `try_lock(UART)` | one FIFO load if THRE is set |
+| **THRE interrupt** (step 2) | the FIFO went empty | one FIFO load, then the empty-ring IER recheck **sharing the same 16-byte budget**: a recheck that finds new bytes after the budget is spent sets `IER.THRE` and leaves them for the next interrupt |
 
-At worst a record waits one tick.
+**Lost kick.** A printer that fails `try_lock(UART)` sets `KICK`. A `UART` holder, after releasing, re-checks `KICK`
+and `head` and tries once more. At worst a record waits one tick.
+
+**Back-pressure.** A record that doesn't fit within its class limit (section 9):
+1. The producer releases `RING`.
+2. It takes `UART` with a bounded wait (`BP_WAIT`, 5 ms).
+3. It sends whole records until the free space covers its record, waiting for THRE per FIFO load under the
+   per-byte cap (section 8).
+4. It releases `UART`.
+5. It retries the commit.
+
+**What this means.**
+- **Healthy UART:** a flood degrades to today's synchronous cost instead of losing records. Under back-pressure
+  the producer pays the wire time, as today.
+- **Real loss** only happens when `UART` can't be acquired within `BP_WAIT`. That needs a holder that doesn't
+  release:
+  - a stuck UART, which every holder writes under a per-byte cap, so it does release;
+  - or a CPU wedged while holding `UART`.
+- **Then:** the record is dropped and counted (`wedged`), and the drop marker says so (section 9).
+
+**Relay 912 item 8's contention case.** A holds `DRAIN` and is paused; B at IF=0 fills the ring with 31 records and
+drops the 32nd.
+- Under r3, A's holds are IF-off and bounded (one load, or capped loops), so "paused" means "slow UART".
+- B's 32nd record waits for `UART` (bounded) and drains; it isn't dropped.
+- The matcher's PASS/INFO line can't be lost this way.
 
 ## 6. The THRE interrupt (step 2), and the receive side
 
-**Init order.** On the BSP, before any AP starts:
-1. the crate's `init`;
-2. the probe;
-3. `route_isa_irq(madt, 4, VECTOR)`.
+r2's section 6 stands, with `UART` in place of `DRAIN`, and with the budget clarification relay 912 asked for:
 
-`route_isa_irq` is boot-time and BSP-only (`arch/x86_64/ioapic.rs:135-161`), with no lock for the
-`IOREGSEL`/`IOWIN` pair. IRQ 4 is routed under that same invariant and never later. If routing is refused (no
-MADT), the system stays tick-only.
+**Init order.**
+- IRQ 4 is routed at boot on the BSP before APs start, under `route_isa_irq`'s documented BSP-only invariant
+  (`arch/x86_64/ioapic.rs:135-161`), with `IER = 0` written at routing.
+- Routing is **separate from activation:** `IER.THRE` is never set while the mode is `Sync`.
 
 **IER.**
-- The crate's `init` writes `IER = 0x01` (receive data available) (`src/port.rs:94`). In ring mode the design
-  writes `IER = 0x00` at routing time: no receive interrupt.
-- `serial-stdin` reads by polling (`try_read_byte`, `serial.rs:284`), so it needs no RX interrupt either.
-- **Builds with `serial-stdin` never enable THRE interrupts.** They are tick-only, so no RX cause can ever be
-  pending in the ISR.
-- `IER.THRE` (bit 1) is set only by a `DRAIN` holder that leaves bytes queued after its push. It is cleared by
-  the consumer that empties the ring:
-  1. clear `IER.THRE`;
-  2. re-read `head` (Acquire);
-  3. if bytes arrived, set it again and push.
+- RX, line-status and modem-status interrupts are never enabled.
+- `serial-stdin` builds stay tick-only.
+- `IER.THRE` is set by a `UART` holder that leaves bytes queued. It is cleared by the holder that empties the ring:
+  1. clear;
+  2. re-read `head`;
+  3. if bytes arrived, set it again and push **within the remaining budget of the same hold**.
 
-  So the empty-ring and new-commit race always ends with either bytes pushed or `IER.THRE` set.
-- Line-status (bit 2) and modem-status (bit 3) are never enabled.
+**The ISR:**
+1. `try_lock(UART)`; if busy, EOI and leave.
+2. One IIR read; any cause other than THRE is counted, and `IER = 0` is written.
+3. One load of at most 16 wire bytes, including any recheck push.
+4. Release, then EOI.
 
-**The ISR** (bounded).
-1. `try_lock(DRAIN)`. If it is busy, EOI and leave; the holder will refill.
-2. Read IIR **once**. Only THRE can be the cause, because RX, line status and modem status are not enabled. If
-   IIR shows another cause, count it, mask by writing `IER = 0`, and leave the rest to the tick.
-3. Write at most one 16-byte FIFO load. Writing THR clears the THRE cause.
-4. If the ring is now empty, clear `IER.THRE` (with the re-check above).
-5. Release `DRAIN`, then EOI.
-
-**The bound.** At most 16 bytes and two register reads per interrupt, never a loop. That keeps CP-115's hold
-bound even with a fast UART and sustained producers.
-
-**Lost interrupts.** IRQ 4 is edge-triggered unless the MADT overrides it. A THRE edge lost to a masked window is
-recovered by the tick (CP-72 is accepted with that backstop, and counted as `thre_backstop_drains`).
+**Lost THRE edges** are recovered by the tick, and counted.
 
 ## 7. Ordering
 
-1. **Between CPUs.** `RING` linearises commits; the single serialised consumer sends records in commit order.
-   This is the same total order `SERIAL` gives today, at record granularity.
-2. **Within a record.** Contiguous (section 4).
-3. **Interrupt context on the same CPU.** Formatting holds no lock. `RING` and `DRAIN` are IRQ-safe, so a
-   maskable interrupt can't preempt their holder on that CPU. That does **not** cover NMI, faults, or a stopped
-   remote owner: those use the terminal paths (section 8), which never wait unboundedly for either lock.
-4. **Kernel and user output** share the ring, and so share one order, as today.
-5. **UART against the sink and the mirror.** **The orders can differ across CPUs, as they can on `main` today.**
-   - A CPU can commit A to the ring, then pause before feeding the sink and mirror.
-   - Meanwhile CPU B commits B and feeds the sink first.
-   - The UART then shows A, B while the sink and mirror show B, A.
+1. **Between CPUs:** `RING` orders commits, and a single serialized consumer sends records in commit order. All
+   legacy (`Sync`) writes precede all ring records (section 5).
+2. **Within a record:** contiguous, never split (section 4). Kernel calls are cut at 512 formatted bytes, marked.
+3. **The same CPU's interrupts:** formatting holds no lock, and `RING` and `UART` are IRQ-safe. NMI, faults and
+   stopped CPUs are the terminal protocol's subject (section 8).
+4. **Kernel and user output** share one order.
+5. **UART against the sink and the mirror:** they can differ across CPUs, as on `main` today. Phase 1 doesn't
+   change the sink and mirror feeds.
+6. **After a terminal claim:** only the terminal owner writes the UART (section 8).
 
-   Phase 1 keeps today's behaviour and states it; phase 2 (section 10) makes them consumers of the same ring.
-6. **Panic and NMI.** One terminal owner; nothing else writes (section 8).
+## 8. Ending a transcript: the terminal protocol
 
-## 8. Ending a transcript: `serial::finish(kind)`
+Every scenario's evidence is its serial transcript. So every terminal path closes the transcript by one protocol,
+and after a claim no other writer can reach the UART.
 
-Every scenario's evidence is its serial transcript, so every terminal path closes the transcript the same way.
+### 8.1 State
 
-**The kinds:**
-- `Exit`: every test exit-port write;
-- `Power`: power-off, at K3;
-- `Reset`: the reset chain;
-- `Halt`: an error `halt_forever`;
-- `Panic`;
-- `Nmi`/`Fatal`: fatal-trap diagnostics that don't go through panic;
-- `Emergency`: a trap inside a trap hook, or a known-held lock.
+`TERMINAL` is one atomic: `(owner_cpu, kind, phase)`.
+- **Kinds:** `Exit`, `Power`, `Reset`, `Halt`, `Panic`, `Nmi`, `Emergency`.
+- **Phases:**
+  1. `Claimed`;
+  2. `Draining`;
+  3. `Emitting`;
+  4. `Sealed`.
 
-**`finish(kind)`, in order:**
+**The owner CPU id** is read without GS: from the local APIC ID via `cpuid`, as `progress::panic_takeover` already
+does. That works on the panic and NMI paths.
 
-1. **Claim.** CAS `TERMINAL` from `None` to `(this_cpu, kind)`.
-   - **If this CPU already owns it:** continue (idempotent; a `Halt` after an `Exit`, for example).
-   - **If another CPU owns it:** this CPU doesn't write. Exit, power and reset callers halt here (the owner is
-     ending the run). A panic that loses the claim halts too; the first terminal owns the transcript.
-2. **Freeze.** From this store on, `_print` and `write_bytes` on **other** CPUs check `TERMINAL` and, if it is
-   set, drop and count (`after_close_records`). They never touch the UART, so they can't reopen the transcript
-   or corrupt the owner's lines.
-   - **Mid-copy producers:** the check is made under `RING`, after taking it. A producer that copies past the
-     freeze would otherwise slip a record in.
-   - **The fence.** `finish` then takes `RING` once, with a bounded wait (`FINISH_RING_WAIT`, 1 ms). That
-     guarantees no copy is in flight.
-   - **Then it captures `H = head`.** If `RING` doesn't come free in time (a wedged or stopped holder), `H` is
-     read anyway. A record possibly mid-copy beyond it is abandoned, and the marker says so (`inflight=1`).
-3. **The owner's own later prints.**
-   - These are prints on the owning CPU after the claim: the PASS/FAIL frame, power-path lines, panic lines.
-   - They go **synchronously** through the terminal writer: capped per-byte waits, no `RING`, no `DRAIN`, no
-     `SERIAL`. They come after the drained backlog.
-   - So the final evidence line, made after `finish`, can't be dropped by overflow.
-4. **Drain to `H`.** Take `DRAIN` with a bounded wait (`FINISH_DRAIN_WAIT`, 10 ms).
-   - **If held by this CPU** (a fault inside a drain): treat as not available.
-   - **If acquired:** send records from `tail` to `H`, **stopping at `H`**. Later commits can't exist after the
-     freeze, so the work is bounded by `H − tail` ≤ 16 KiB.
-   - **If not acquired:** abandon the backlog. Write a marker directly: `[serial] closed: backlog abandoned
-     bytes=N` (N = `H − tail`, read with Acquire). **Never read ring bytes without owning `DRAIN`:** a busy lock
-     doesn't prove its owner dead.
-5. **Per-byte cap.** Every wait in `finish` and the terminal writer is capped at `BYTE_CAP` = 2 character
-   times (0.52 ms; Linux's `wait_for_lsr` rule).
-   - Then the byte is written anyway, and `stuck_bytes` counts it. That is best effort, not proof the byte
-     arrived.
-   - **Total-time bound:**
-     - a healthy UART: about 4.27 s for a full 16 KiB backlog;
-     - a stuck UART: about 8.5 s;
-     - plus the final records and the marker.
-6. **The closing line.** One line: `[serial] closed kind=<k> dropped_kernel=r/b dropped_user=r/b
-   after_close=n stuck=n` (cumulative). Existing matchers ignore it; a scenario may read it.
-7. **TEMT.** Before returning, wait for LSR bit 6 (transmitter empty: FIFO and shift register), bounded by
-   `17 × BYTE_CAP`.
-   - THRE alone would let the exit or reset cut the last FIFO load.
-   - Lines the owner prints after `finish` returns get their own TEMT wait before the irreversible action:
-     `finish` is called again, which is idempotent and only waits for TEMT.
+### 8.2 Every UART writer checks it, while holding `UART`
 
-**Where it is called.** Each terminal call site and its timing:
+**Who checks:**
+- the push-what-fits printer;
+- the tick and THRE drainers;
+- back-pressure;
+- the user synchronous path;
+- `Sync`-mode legacy writes;
+- the critical path.
 
-| Call site | When `finish` runs |
+**The check:** each of these, **after acquiring `UART` and before touching the UART registers**, reads `TERMINAL`.
+If it is claimed and this CPU is not the owner, the writer releases `UART` without writing and counts
+`after_claim` (records or loads not sent).
+
+**The effect: a claim revokes UART access at the next acquisition.** A writer that already holds `UART` at the
+claim finishes its current bounded hold:
+- at most one FIFO load in the drainers;
+- or a capped loop in back-pressure, the user path or `Sync` mode.
+
+Then it releases.
+
+**Producers** also check `TERMINAL` under `RING`. After a claim they drop and count (`after_claim`) instead of
+committing.
+
+### 8.3 `finish(kind)`: claim, freeze, take over, drain
+
+**1. Claim.** CAS `TERMINAL` from empty to `(me, kind, Claimed)`.
+- **Already owned by another CPU:** this CPU writes nothing. Exit, power and reset halt here; a panic on a second
+  CPU halts too. The first claim owns the transcript.
+- **Already owned by this CPU:**
+  - **an earlier phase is `Draining`:** the earlier `finish` was interrupted by a fault or NMI on this CPU. This is
+    the nested emergency transition (section 8.5).
+  - **an earlier phase is `Emitting` or `Sealed`:** it's an idempotent re-entry, for instance a `Halt` after an
+    `Exit`. It goes straight to step 5. A `Panic` or `Nmi` replaces the recorded kind, and the closing line names
+    both.
+
+**2. Freeze the ring.** Take `RING` with a bounded wait (`FINISH_RING_WAIT`, 1 ms). That guarantees no copy is in
+flight, and new producers see the claim under `RING` and drop. Then capture `H = head`.
+- **If `RING` can't be had** (a holder wedged mid-copy): capture `H` anyway, and set `inflight=1` for the closing
+  line.
+- **Relay 912 case A** (paused mid-copy past the old `H`): that producer later publishes past `H`. Then:
+  - its inline push takes `UART`, sees the claim and doesn't write;
+  - its record is never sent and is counted in `after_claim` at the seal.
+
+**3. Take over `UART`.** Wait for `UART`, bounded by `TAKEOVER_WAIT`. That is the longest bounded hold any writer
+may have:
+- the user synchronous path's 12,288 wire bytes at the per-byte cap, about 6.4 s;
+- or `Sync` mode's longest call.
+
+So it is long, but bounded.
+- **Acquired:** this CPU now owns the UART exclusively. Every later writer sees the claim and backs off (8.2).
+- **Not acquired** (a holder that is wedged, or stopped without releasing): this is a **forced takeover**.
+  - The owner writes lock-free from here on, through the capped writer.
+  - It sets `forced=1`, which the closing line reports.
+  - **The transcript is classified unreliable:** a live, unacknowledged writer may still write. Nothing promises
+    there is no interleaving after a forced takeover. The host treats `forced=1` as incomplete evidence
+    (section 11).
+
+**4. Drain to `H`.** Phase `Draining`. Send records from `tail` to `H` only; later commits don't exist, or are
+`after_claim`.
+- The per-wire-byte cap is `BYTE_CAP` = 2 character times (0.52 ms); after that the byte is written anyway and
+  counted as `stuck`.
+- **Bound:** at most 16 KiB of wire bytes, because the ring stores wire bytes:
+  - about 4.27 s on a healthy UART;
+  - about 8.5 s on a stuck one.
+- **With a forced takeover:** reading ring bytes needs ownership of the consumer side, which `UART` is. When
+  forced, the owner doesn't read the ring. It abandons the backlog with a marker,
+  `[serial] backlog abandoned bytes=N (forced takeover)`.
+
+**5. Emit.** Phase `Emitting`. The owner's own lines from here are written directly through the capped writer,
+under its `UART` ownership:
+- the panic message;
+- the power path's K4 lines;
+- the PASS/FAIL frame when it comes after the claim.
+
+They never queue.
+
+### 8.4 `seal()`: immediately before each irreversible action
+
+**The irreversible actions:**
+- the exit-port write;
+- the S5 write;
+- each reset attempt;
+- the final `hlt`.
+
+**Before each one, the owner calls `seal()`:**
+1. Write the **closing line**, cumulative up to this moment: `[serial] closed kind=<k>[+<k2>] drops=<n>
+   wedged=<n> after_claim=<n> cut=<n> stuck=<n> forced=<0|1> inflight=<0|1> unreliable=<0|1>`.
+2. Wait for TEMT (LSR bit 6: FIFO and shift register empty), bounded by `17 × BYTE_CAP`.
+3. Set phase `Sealed`.
+
+**A second irreversible action** (a reset chain's next step, after a first attempt did nothing) gets its own seal
+and its own closing line. Each closing line is authoritative up to its own moment.
+
+### 8.5 A nested fault or NMI during `Draining`
+
+**The situation:** this CPU owns the claim and holds `UART`, and faults or takes an NMI mid-drain.
+- The nested handler runs `finish(Panic/Nmi)`, sees the same owner in phase `Draining`, and doesn't reacquire
+  `UART` (it already holds it). It abandons the rest of the backlog with
+  `[serial] drain interrupted (<kind>) abandoned bytes=N`.
+- It emits its own lines directly, then seals, then halts.
+- **The interrupted drain never resumes.** Panic and NMI don't return.
+- This is `panic_holding_drain`'s subject (section 11).
+
+### 8.6 Where it is called
+
+The call sites are r2's, which relay 912 checked:
+- `write_debug_exit_port`, the choke point under all four exit-port writes, calls `finish(Exit)` then `seal()`;
+- the trap-in-trap path calls `finish(Emergency)` before its raw lines, which become terminal-writer lines;
+- `finish(Power)` at K3, then `seal()` before S5;
+- `finish(Reset)`, then `seal()` before each reset step;
+- error-path callers of `halt_forever` call `finish(Halt)` and `seal()` **before** it, because it begins with `cli`;
+- panic, in every `serial-ring` build;
+- NMI and fatal `dump`.
+
+**Evidence printed before the claim** (the PASS frames printed before `debug_exit`, `test_harness.rs:45433-45437`)
+is an ordinary record. Back-pressure means it isn't dropped while the UART progresses. The drain to `H` sends it
+before the closing line.
+
+### 8.7 Limits, stated
+
+- **An uncooperative end runs no fence:** a host timeout kill, an unexpected triple fault, or an external reset.
+  The host can see a drained prefix, a partial record, no PASS/FAIL and no closing line.
+- **The host must report that as incomplete evidence.** Section 11 makes the closing line required, so silence or
+  a drop count is never upgraded to a pass.
+
+## 9. Admission classes and the drop marker
+
+**Classes, as occupancy limits:**
+
+| Class | Limit |
 |---|---|
-| `write_debug_exit_port` (`test_harness.rs:45440`), the choke point under all four exit-port writes: `debug_exit` (`:45466`), the two direct exits in `pass_q7c_*` (`:13758`, `:13773`), the trap-in-trap exit (`:11500`) | inside the function, before the `out`: `finish(Exit)` |
-| The trap-in-trap path (`:11487-11501`) | `finish(Emergency)` **before** its raw writes; `Emergency` takes the bounded-wait branch, since this CPU may hold `RING`. Its raw `SerialPort::new(0x3F8)` writes then become terminal-writer calls |
-| Power, K3 (`acpi/shutdown.rs`, where `log::flush` runs today) | `finish(Power)`. Main prints after K3 and before the stop (`:233-300`), and those owner lines go synchronously. Other CPUs' later prints are dropped and counted, never queued, so K4 stopping them loses nothing that was promised. After K4, `print_stopped` stays lock-free and never touches the ring. A wedged owner of `RING`/`DRAIN` before K3 is handled by step 2/4's bounded abandonment |
-| Reset chain (`acpi/power.rs`) | `finish(Reset)` before the first reset register write. The deliberate triple-fault step's `serial_println_isr!` (`:401-403`) becomes a terminal-writer line after it |
-| `halt_forever` on error paths (`arch/x86_64/mod.rs:123`) | its first instruction is `cli` whatever the caller's IF, so callers on error paths call `finish(Halt)` **before** it. `halt_forever` itself isn't changed (it is also the idle loop and the NMI tail) |
-| Panic (`panic.rs:30`) | `finish(Panic)` first, in **all** builds with `serial-ring`, not only `fb-progress-console` (today `enter_panic` is gated, `panic.rs:34-49`) |
-| NMI and fatal traps (`idt.rs:1421-1429` → `dump`, `:711`, which uses `serial_println!` and halts without panicking) | `dump` calls `finish(Nmi)`, then prints through the terminal writer. With an NMI arriving while this CPU holds `RING` or `DRAIN`, the bounded waits in steps 2 and 4 time out and abandon: no deadlock, and the NMI diagnostic itself is written |
+| user | 12 KiB |
+| kernel | 16 KiB − the marker reserve |
 
-**Limits, stated.**
-- **No fence can run:** an unexpected triple fault, an external hardware watchdog reset, or the host timeout
-  killing QEMU without the guest's help (`tools/xtask/src/main.rs:23209-23218`). The queued tail can be lost.
-  Timeout evidence and crash tails stay best effort.
-- **The software watchdog's own explanation** (`wake_trace` dumps) is written synchronously by the critical path
-  (section 9), so it doesn't depend on a later drain.
-- **A thread killed after its commit:** its record is in the ring, owned by the consumer, and survives.
-- **A thread killed before commit:** it has no delivery guarantee. No reservation is ever left open, because a
-  commit is one `RING` hold at IF=0 and kills are delivered only at syscall return or by an IPI to ring 3.
-- **No borrowed buffer outlives the call:** the record is copied.
-- **Nothing manufactures a PASS.** An exit code or a drop count is never evidence. Scenarios still match their
-  exact tokens, for example both the PASS and INFO proof lines at `tools/xtask/src/main.rs:23870-23881`.
+The **marker reserve** is one maximum marker record: a 4-byte header plus 124 bytes, the longest encoded marker
+(its counters printed at their maximum digit counts). Total 128 bytes.
 
-## 9. Overflow, admission classes and the drop marker
+**When a class limit is reached,** the producer applies back-pressure (section 5); it doesn't drop. A user producer
+over 12 KiB drains even when the ring has kernel room, so a chatty app pays its own wire time and kernel lines keep
+their room.
 
-| Class | Producers | May use |
-|---|---|---|
-| **user** | `write_bytes` | up to 12 KiB of occupancy |
-| **kernel** | `_print` | up to 16 KiB − 256 B |
-| **marker** | the consumer, or the first producer after a drop | the last 256 B |
+**Drops happen only on:**
+- `wedged`: `UART` not acquired within `BP_WAIT`;
+- `contended`: the `RING` spin exhausted;
+- `after_claim`.
 
-**Critical output never competes:** the terminal writer (section 8) and the critical path below bypass
-admission.
+These are counted per class, in records and bytes, in atomics. The counts **never live in the ring.**
 
-**Drop episodes.**
-- The first drop after a clean state starts an episode.
-- Per-class counters (records and bytes) count from then on, alongside cumulative totals:
-  - `kernel` and `user`;
-  - `contended` (`RING` spin exhausted);
-  - `after_close`;
-  - `oversized`, which counts calls written synchronously, not drops.
-- **One marker per episode:** `[serial] dropped kernel=r/b user=r/b contended=r (episode); total
-  kernel=r/b user=r/b`.
-- **Where the marker lands:** after every record accepted before the episode, and before the next accepted
-  record.
-- **How it lands there.** Whoever comes first takes `RING`, sees `EPISODE_OPEN`, commits the marker from the
-  marker reserve, and closes the episode:
-  - **a producer:** it then commits its own record;
-  - **the consumer** (flood-then-silence): when it finds the ring drained to `head` with `EPISODE_OPEN` set, it
-    takes `RING` (lock order `DRAIN` → `RING`).
-- **Never mid-record:** the consumer sends only whole records after any partial one.
-- **What a marker says:** it identifies loss and its size, not its cause or which records were lost.
-
-**The critical path** (`print_critical`). Two callers use it, both in `neo-test`:
-- the wake-trace watchdog dumps (`sched/wake_trace.rs`);
-- `serial_println_isr!` (`neo-test` and `power-control`).
-
-What it does:
-1. `try_lock(DRAIN)` for at most 1 ms.
-2. **If acquired:** drain the backlog to the current `head` (a snapshot), with a separate emergency budget of
-   4 KiB. Then write its own record. **Ownership is held across both,** so no consumer or direct writer
-   interleaves.
-3. **If the backlog is over the budget:** abandon the excess with a marker, then write.
-4. **If `DRAIN` isn't acquired:** write the record directly through the terminal writer and count
-   `critical_unordered` (its bytes may interleave with the holder's FIFO load). The diagnostic wins over order,
-   because it may be the last thing the machine says.
-
-**The cost is stated:** a watchdog dump at 38400 baud freezes that CPU's interrupt service for up to about 1 s
-(4 KiB). It is test-only.
-
-**Ordinary errors stay ordinary records.** Making every error synchronous would bring back the hot-path cost.
+**The marker** (relay 912 item 5's reserve exhaustion).
+- **At most one marker is ever in the ring.** `MARKER_QUEUED` is set when a marker is committed and cleared by the
+  consumer when it finishes sending it.
+- The pending drop deltas accumulate in atomics while a marker is queued, or while none can be committed.
+- **Who commits a marker,** under `RING`, and only when `MARKER_QUEUED` is clear and some delta is pending:
+  - **a producer:** it commits the marker first, from the reserve, then attempts its own record;
+  - **the consumer,** after draining to empty with a delta pending (flood then silence): it takes `RING`, in the
+    order `UART` then `RING`.
+- **The marker carries every delta since the previous marker** (`[serial] dropped wedged=r/b contended=r/b
+  after_claim=r/b since last`), and those deltas are subtracted.
+- **A drop while a marker is queued** goes into the next marker.
+- So the reserve never holds more than one marker, and the next marker always fits once the queued one is sent.
+- **Placement:** a marker sits after every record accepted before its first counted drop, and before the next
+  accepted record. The consumer never splits a record.
+- **The closing line at seal** carries the cumulative totals, so drops after the last marker are still reported.
 
 ## 10. The sink, the mirror, the kill-switch and sync mode
 
-**Phase 1 leaves the sink and the mirror as they are.** They are fed from `_print` exactly as today. Their order
-relative to the UART can differ across CPUs, as today (section 7, item 5).
+**The sink and the mirror:** phase 1 leaves their feeds as today.
 
-**Phase 2** is a later THINK:
-- the ring becomes the record store, with one cursor per consumer;
-- the mirror's drawer moves to a thread;
-- each consumer gets its own drop count (Linux's shape).
+**Phase 2**, a later THINK, makes the ring the record store with one cursor per consumer.
 
-**Kill-switch.**
-- **Off** (the default): `serial-ring` off compiles `serial.rs` exactly as today. A host test checks that the
-  cfg split leaves the legacy bodies byte-identical: `_print`, `write_bytes`, `_print_isr`,
-  `print_except_progress`, `print_stopped`, `print_panicking`, `try_read_byte`.
-- That checks the split, not behaviour. Behaviour is covered by the model and the scenarios below.
+**Kill-switch.** `serial-ring` off compiles `serial.rs` as today. The host test checks that the cfg split leaves
+the legacy bodies byte-identical.
 
 **Sync mode.**
-- **What it is:** the runtime mode before ring mode turns on (section 5), and selectable at boot for comparison.
-- **What it does:** it calls the **legacy writer**, the same function as the off build (`SERIAL` lock, per-byte
-  poll, `send`'s BS/DEL expansion), and never puts content in the ring. Only `finish` is added at terminal paths.
-- **The equality claim, now narrower and true:** for the same sequence of calls, sync mode emits the same wire
-  bytes as the off build, because it is the same writer.
-  - Oversized calls, concurrent enqueues and ring capacity don't arise: sync mode never enqueues.
-  - The one difference is `finish`'s closing line and TEMT wait at terminal paths. The comparison strips the
-    closing line.
-- **Switching from sync to ring:** the switch is one store, done before APs start (section 5), so no call
-  straddles it.
+- **It is** the legacy writer under `UART` (renamed from `SERIAL`, the same lock), with the same per-byte poll and
+  the same `send` expansion.
+- **The claim:** for the same sequence of calls it emits the same wire bytes as the off build.
+- **The differences at terminal paths:**
+  - the closing line, stripped for the comparison;
+  - the TEMT wait;
+  - the claim check, which is a no-op until a claim.
 
-**The host model test** (`serial_ring_model`). The ring, admission, the consumer, `finish` and a fake UART are
-modelled in host Rust. It compares against **the legacy wire stream**: the input with `send`'s BS/DEL expansion.
-Cases:
-- NUL bytes;
-- invalid UTF-8 in user bytes (the UART gets raw bytes; the sink, as today, only valid UTF-8);
-- wrap of the cursor and of a record across the ring end;
-- several calls per line;
-- simultaneous producers, as an interleaving model;
-- a synchronous insertion (critical, oversized) between queued records;
-- terminal finish with a backlog;
-- the four overflow cases in section 11.
+**The host model test (`serial_ring_model`).** It models, against the legacy wire stream:
+- the ring, both classes and back-pressure;
+- the marker rules;
+- the consumer;
+- the terminal phases;
+- a fake UART.
 
-**What the model doesn't prove:** that the kernel uses the same rules. The scenarios check the kernel.
+**Cases, r2's plus:**
+- a 513-byte and a 4,000-byte formatted call (cut, marked);
+- a formatter that errors after 600 bytes (nothing published);
+- a nested print from inside `Display`;
+- a 1,024-byte and a 5,000-byte user write (whole: one record, then the synchronous path);
+- BS/DEL-heavy records (wire-length accounting);
+- repeated failed admissions while a marker is queued (one marker in the ring; deltas carried);
+- a producer paused mid-copy across a claim (`after_claim`, never sent);
+- a writer holding `UART` at the claim (finishes its bounded hold, then backs off);
+- a forced takeover (`forced=1`, `unreliable=1`);
+- a nested panic during `Draining`.
 
-## 11. The pacing knob, the tick-gap scenario, and the suite
+## 11. Tests: the pacing knobs, the tick-gap scenario, completeness
 
-**The pacing knob** (`neo-test-uart-pace`, `neo-test` only).
-- It is a model of LSR, inside the UART back end.
-- A 16-byte FIFO occupancy is modelled with TSC deadlines: one wire character = `10/38400` s at the verified TSC
-  rate.
-- LSR bit 5 reads set only when the modelled FIFO is empty; bit 6 also needs the modelled shift register empty.
-- Real bytes are still written to QEMU at once, so the host transcript is unchanged.
-- **The clock rule:** the knob **refuses** to run without a verified nonzero TSC rate. Main allows
-  `lapic_timer::tsc_hz() == 0` (`lapic_timer.rs:61-66,101-105`). When the rate is zero, the scenario FAILs with
-  `reason=no_verified_tsc_rate`. It is never skipped or treated as a pass.
-- **Scope:** this knob paces **polling and the tick backstop** only. It doesn't raise interrupts.
+**`neo-test-uart-pace`** is as in r2.
+- A modelled 16-byte FIFO with TSC deadlines.
+- It refuses to run without a verified TSC rate: the scenario fails with `reason=no_verified_tsc_rate`.
+- It paces polling and the tick only.
 
-**The THRE interrupt test** (step 2, separate).
-- `neo-test-uart-pace-irq` extends the model with IIR and IER.
-- When the modelled FIFO empties with `IER.THRE` set, the tick handler sends a self-IPI to IRQ 4's vector.
-- The ISR then reads the modelled IIR.
-- A test with THRE interrupts and the tick backstop disabled then fails if THRE handling is broken, instead of
-  being hidden by the tick.
+**`neo-test-uart-pace-irq`** is as in r2: modelled IIR/IER, with a self-IPI to the IRQ 4 vector.
 
-**`serial_print_tick_gap`** (SMP = 2; no sink installed; no `fb-progress-console`; no ISR prints).
-- **Setup:** CPU 1 is the printer and CPU 0 the sampler, each pinned.
-- **Each of 20 rounds:**
-  1. CPU 1 takes the test lock and sets `HELD`.
-  2. CPU 0 waits for `HELD`, stamps the TSC, and spins for the lock.
-  3. CPU 1 stamps its tick count and TSC, prints one 80-byte call, and stamps again.
-  4. CPU 1 releases the lock.
-  5. CPU 0 records its wait.
-  6. CPU 1's timer ISR records each tick's TSC.
-- **Output:** a summary line only, after the timed rounds.
-- **Pass:**
-  - the largest gap between CPU 1's ticks inside the print intervals is at most 2 measured tick periods;
-  - the largest lock wait is under 1 ms.
-- **Control** (feature off, knob on): it must FAIL with `reason=tick_gap_periods` and the measured value. Any
-  other FAIL reason fails the control check.
-- **Environment:** GitHub-hosted QEMU/TCG. A descheduled VM can violate wall-time thresholds. Because the
-  thresholds use the guest's TSC and its own tick period, a host stall shows up as a large gap in both builds.
-  The report says so, and a control that passes is re-run once before anyone concludes anything.
+**`serial_print_tick_gap`** (relay 912 item 7). It runs at SMP = 2, with no sink, no mirror and no ISR prints in
+the timed interval. The printer is CPU 1 and the sampler is CPU 0, both pinned.
 
-**Extra legs** (each its own scenario or leg).
-- `masked_irq`: no IRQ 4 route; tick-only drain; everything arrives.
-- `flood_then_silence`: a user flood, then no more prints; the marker appears anyway.
-- `marker_fit`: a drop at exactly the boundary where the next record fits but not with a marker. The marker
-  reserve makes both fit.
-- `oversized`: a 17 KiB call, written synchronously and whole.
-- `critical_under_user_flood`: kernel lines and a final FAIL frame survive a chatty user process.
-- `full_ring`: the 256-records-in-one-IF-off-section case, both with the knob (counted drops, one marker) and
-  without (no drops).
-- `smp4_order`: four CPUs, numbered records; per-CPU order holds and no record is split.
-- `finish_backlog`: a knob that suppresses inline pushes, so the scenario exits with a full backlog. Every
-  record arrives before the exit port, then the closing line.
+**Each round, a handshake:**
+1. CPU 1 takes the test lock, sets `HELD`, and **waits (bounded, 100 ms) for `ATTEMPTING`**.
+2. CPU 0 sees `HELD`, stamps the TSC, sets `ATTEMPTING`, and spins for the lock.
+3. CPU 1 sees `ATTEMPTING`, and only then prints one 80-wire-byte call. It stamps the TSC before and after.
+4. CPU 1 releases. CPU 0 acquires and records its wait.
 
-**The suite.**
-- Run the whole scenario suite twice: with `serial-ring` on, and with the backlog-at-exit knob on. Diff the
-  matched tokens against main's run.
-- Audit, by name, every raw serial user:
-  - the four exit-port writes and the trap-in-trap COM1 writer (section 8);
-  - `print_stopped`, `print_panicking`, `_print_isr`, `print_except_progress`, `write_bytes`;
-  - `try_read_byte`: its RX register access moves under `DRAIN` with a bounded try; it returns `None` if busy;
-  - the reboot and power scenarios, the negative controls, and the multi-boot cut points
-    (`neo-test-login-cut`).
+A round where CPU 1 never saw `ATTEMPTING` is **unwitnessed**, and is discarded. **Fewer than 18 witnessed rounds
+out of 20 fails with `reason=witness_missing`.**
+
+**Tick bracketing.** CPU 1's timer ISR writes each tick's TSC into a per-CPU ring of the last 64. For each witnessed
+round:
+- `gap = first_tick_after_print_end − last_tick_before_print_start`;
+- and the tick-count delta across the print.
+- A round with no tick before or no tick after within 64 entries fails with `reason=tick_witness_missing`.
+  Missing data is never a pass.
+
+**Pass:**
+- every witnessed round's gap ≤ 2 measured tick periods;
+- the largest lock wait < 1 ms.
+
+**Control** (feature off, `neo-test-uart-pace` on): it must fail with `reason=tick_gap_periods` and the measured
+value. A control that fails for any other reason, `witness_missing` included, fails the control check.
+
+**Environment.** QEMU/TCG on hosted runners. A host stall inflates gaps in both builds, so a control that passes is
+re-run once before any conclusion. Stated as a limit.
+
+**Extra legs:**
+- `masked_irq`;
+- `flood_then_silence`;
+- `marker_reserve` (repeated failed admissions while a marker is queued, with `wedged` forced by a test hook that
+  holds `UART`);
+- `oversized` (cut and marked; and a 5,000-byte user write whole);
+- `critical_under_user_flood` (a user flood plus kernel PASS/INFO: nothing kernel is dropped);
+- `contention_evidence` (relay 912 item 8's case: one CPU holding `UART` in capped loads, another emitting 40
+  512-byte records then the PASS frame; all arrive);
+- `smp4_order`;
+- `finish_backlog`;
+- `claim_revokes` (a writer holding `UART` at the claim; nothing of its later loads reaches the wire after the
+  closing line);
+- `panic_holding_drain` (8.5);
+- `forced_takeover` (a test hook wedges a `UART` holder; the closing line has `forced=1 unreliable=1`).
+
+**Completeness** (relay 912 item 8). For every scenario run with `serial-ring` on, xtask requires all of:
+- exactly one final closing line;
+- `drops=0 wedged=0 after_claim=0 cut=0 forced=0 inflight=0 unreliable=0`, unless the scenario declares the
+  loss it tests;
+- the existing checks: debug-success exit, BEGIN, exactly one PASS, and every scenario-specific token.
+
+A missing or nonzero closing line **fails the scenario as incomplete evidence**, even when every token matched. A
+matcher pass is not completeness; the closing line is.
+
+**Fault injection,** each of which must fail, never pass:
+- a test hook that kills the transcript before the closing line;
+- one that truncates the final frame;
+- one that ends by triple fault.
+
+**The suite** runs twice: with `serial-ring` on, and with a backlog-at-exit knob. The raw-user audit,
+reboot/power, negative controls and multi-boot cut points are as in r2. The expected-reset and multi-boot
+matchers are audited one by one, rather than assumed to inherit the ordinary rule.
 
 ## 12. Concurrency pitfall consultation (`docs/concurrency-pitfalls.md`)
 
-| CP | Trap | This design | Discriminator |
+| CP | Trap | r3 | Discriminator |
 |---|---|---|---|
-| CP-2 / CP-3 | IF-off spin awaiting service; IRQ-safe lock across a wait | **Guards.** `RING` holds are a ≤516-byte copy with a bounded wait; `DRAIN` holds are bounded by the push budget, 16 bytes in the ISR or tick, and `finish`'s caps | `serial_print_tick_gap` |
-| CP-37 | One lock taken preemptibly and at IF=0 | **Guards.** `RING` and `DRAIN` are IRQ-safe; the sink keeps its never-wait rule | review: no plain `Mutex` on the path |
-| CP-69 | Trusting the tick to exist | **Guards.** Ring mode turns on only after CPU 0's tick is seen to advance; otherwise sync forever | `masked_irq` plus a boot with the timer forced off (stays sync) |
-| CP-71 | Log flush waiting on `SINK` at IF=0 | **N/A, unchanged** in phase 1 | existing `admission_park_kill_sink_held` |
-| CP-72 / CP-75 | ISR leaving an edge condition asserted; EOI while level asserted | **Guarded.** RX, line-status and modem-status interrupts are never enabled (`IER = 0` at routing; `serial-stdin` builds are tick-only). The ISR reads IIR once and writes at most 16 bytes. A leftover THRE edge is recovered by the tick and counted | `neo-test-uart-pace-irq` with the tick backstop off; and with RX bytes injected on the QEMU serial input (no hang, no RX cause seen) |
-| CP-76 | I/O APIC index/data pair from two contexts | **Guarded by init order.** IRQ 4 is routed boot-time on the BSP before APs start, the invariant `route_isa_irq` documents. The r1 claim that it "serializes" was wrong | review of the init order; a debug assert that `route_isa_irq` runs before AP start |
-| CP-105 | Stopping CPUs; locks a parked CPU holds | **Guarded.** `finish(Power)` at K3 freezes admission; other CPUs' later prints are dropped and counted, not queued; after K4 nothing takes `RING`/`DRAIN`; a wedged holder before K3 is abandoned within bounds | existing `ot90_stop_wedged` with the feature on; a new leg holding `RING` on a CPU through K3 |
-| CP-109 | Fatal trap printing before it panics | **Guarded.** Panic, NMI and fatal `dump` call `finish` first. Its waits for `RING`/`DRAIN` are bounded, and the diagnostic goes through the terminal writer. The r1 claim that NMI panics first was false; `dump` is now covered explicitly | `fb_gp_holding_serial` plus new `nmi_holding_ring` and `panic_holding_drain` legs |
-| CP-115 | ISR lock held for slow work | **Guarded.** The ISR and tick `try_lock` `DRAIN` and write at most 16 bytes; no IIR loop | review plus `serial_print_tick_gap` |
-| CP-9 / CP-11 | Cursor ordering | **Guarded by the section 4 contract:** `head` written only under `RING`, Release after the copy; `tail` written only under `DRAIN`, Release after the record is handed off; each read Acquire by the other side | host model with interleavings; `smp4_order` |
-| New: lock order | `DRAIN` → `RING` only; producers release `RING` before trying `DRAIN` | **Introduced, guarded** | review; a lockdep entry for the pair |
-| New: partial publication | A prefix of a record becomes visible, or a record is split | **Guarded.** `head` moves only after the whole record is copied; oversized calls never enter the ring; the consumer resumes a partial record before any other | `oversized`, `smp4_order`, model |
-| New: emergency ownership | Two terminal writers, or a remote direct writer during panic | **Guarded.** One `TERMINAL` CAS; later prints from other CPUs drop under `RING` | `panic_holding_drain`; a two-CPU panic leg |
-| New: empty-ring / IER race | A commit lands as the consumer clears `IER.THRE` | **Guarded.** Clear, re-read `head`, re-set; the `KICK` re-check after release | `neo-test-uart-pace-irq` stress leg |
-| New: real-UART-only path | The gate never runs the deferred path | **Guarded** by the knobs | the knob builds in the gate |
+| CP-2 / CP-3 | IF-off spin awaiting service | **Guarded.** `RING` holds are a bounded copy (≤4,100 bytes). `UART` holds are one FIFO load in the drainers, or capped loops in back-pressure, the user path, `Sync` and terminal. No `Display` runs under any lock (records are formatted before; oversized calls are cut) | `serial_print_tick_gap`; `oversized` |
+| CP-37 | One lock, preemptible and at IF=0 | **Guarded:** `RING` and `UART` are IRQ-safe | review |
+| CP-69 | Trusting the tick | **Guarded:** `Ring` turns on only after the BSP's tick handler has seen two ticks, and takes `UART` to switch | `masked_irq`; a boot with the timer forced off stays `Sync` |
+| CP-72 / CP-75 | ISR leaving a condition asserted | **Guarded:** no RX or status interrupts; one IIR read; ≤16 wire bytes, the recheck sharing that budget | `neo-test-uart-pace-irq` with the tick backstop off |
+| CP-76 | I/O APIC index/data pair from two contexts | **Guarded by init order** (BSP, before APs), separate from activation | review; debug assert |
+| CP-105 | Stopping CPUs; locks a parked CPU holds | **Guarded:** K3's claim revokes UART access at every writer's next acquisition. After K4, nothing takes `RING` or `UART`. A holder parked while holding `UART` makes the takeover forced and the transcript `unreliable=1`, not silently interleaved | `ot90_stop_wedged` with the feature on; `forced_takeover` |
+| CP-109 | Fatal trap printing before panic | **Guarded:** panic, NMI and fatal `dump` call `finish` first; a nested fault during `Draining` abandons and never resumes | `fb_gp_holding_serial`; `panic_holding_drain` |
+| CP-115 | ISR lock held for slow work | **Guarded:** the ISR and the tick hold `UART` for one load and never wait for THRE | review; `serial_print_tick_gap` |
+| CP-9 / CP-11 | Cursor ordering | **Guarded:** `head` only under `RING` (Release after the copy); `tail` only under `UART` (Release after a whole record); each read Acquire | model; `smp4_order` |
+| Lock order | `UART` → `RING` only | **Guarded:** producers release `RING` before touching `UART` | lockdep entry |
+| Partial publication | A prefix visible, or a record split | **Guarded:** `head` moves only after a whole record; cut records end in an explicit marker; a resumed partial record goes first | `oversized`; `smp4_order`; model |
+| Emergency ownership | Two writers after a claim | **Guarded for every writer that acquires `UART`** (8.2). Not guaranteed against a wedged holder that never releases: that case is the forced takeover, visibly `unreliable=1` | `claim_revokes`; `forced_takeover` |
+| Empty-ring / IER | A commit as `IER.THRE` clears | **Guarded:** clear, recheck, set within the same budget; `KICK` | `neo-test-uart-pace-irq` stress |
+| Real-UART-only path | The gate never runs the deferred path | **Guarded by the knobs, with a witnessed handshake and bracketed ticks** (section 11) | the knob builds |
 
-## 13. Prior art
+## 13. Prior art (unchanged from r2)
 
 **How these were read.** Each source was read on 2026-12-13, for the principle only; no code is copied.
 - **My r1 read** used unpinned raw default-branch files, so it can't identify the exact code.
@@ -554,23 +588,28 @@ Three things stay distinct: deferred logging, hardware FIFO use, and interrupt-d
 evidence. So drops must be whole-record and visible, and every terminal path must close the transcript
 (section 8).
 
+
 ## 14. Build plan (after review)
 
-0. **Instrumentation and the probe, no behaviour change.**
-   - TSC stamps around the UART half and the mirror half (`neo-test`).
-   - The presence probe, with scratch restore, and its line.
-   - The per-byte cap on the legacy writer, behind the feature.
-1. **Phase 1, polling and tick.**
-   - The ring, records, admission and markers.
-   - `finish` at every site in section 8; sync mode.
-   - The host model; `neo-test-uart-pace`; the tick-gap scenario and its control.
-   - The section 11 legs.
-   - The suite twice.
-2. **The THRE interrupt.** Boot-time routing, IER discipline, the bounded ISR, `neo-test-uart-pace-irq` and its
-   legs.
-3. **Phase 2:** the sink and mirror as ring consumers. A separate THINK.
+**0. Phase A** is the presence probe and the print timing, `docs/THINK-2026-12-13-serial-phase-a.md`, on its own
+branch. It lands first.
 
-Each step is `full-alone`, with a cross-family review of `RING`, `DRAIN` and `TERMINAL` under panic, NMI, stop and
+**1. Phase 1 (polling and tick):**
+- the `SERIAL` → `UART` rename; mode and activation;
+- records: format-before-lock, the cut, wire expansion;
+- the ring, back-pressure, classes and the marker;
+- the terminal protocol, at every section 8.6 site;
+- sync mode;
+- the host model;
+- `neo-test-uart-pace`, the tick-gap scenario with its handshake and its control;
+- the section 11 legs, the completeness check and fault injection;
+- the suite twice.
+
+**2. The THRE interrupt,** with `neo-test-uart-pace-irq`.
+
+**3. Phase 2:** the sink and the mirror as ring consumers. A separate THINK.
+
+Each step is `full-alone`, with a cross-family review of `RING`, `UART` and `TERMINAL` under panic, NMI, stop and
 the ISR.
 
 ## 15. Open questions (relay 902's answers in brackets; adopted unless noted)
@@ -585,18 +624,17 @@ the ISR.
 5. **Crate bump.** [Keep separate; prefer a small reviewed presence and bounded-poll back end now.] Adopted:
    step 0 does the probe and the cap ourselves, with the legacy byte transformation kept.
 
-## 16. Relay 902, item by item
+
+## 16. Relay 912, item by item
 
 | Item | Verdict | Answered in |
 |---|---|---|
-| 1 (pass, with corrections): approximate cost, not a bound; restore scratch; keep the probe result visible through mirror and sink; a presence photo is not latency; QEMU "zero" is shorthand | PASS | §1 (approximate cost, BS/DEL, headroom, other CPUs; QEMU shorthand), §3 (scratch restored, result as a normal print to sink and mirror, photo ≠ latency) |
-| 2: producer bounds and IRQ drain: formatting under `RING`; `DRAIN` wait behind an emergency flush; RX cause loops the ISR; IER transitions; unbounded IIR loop; tick CPU, readiness, fallback; lock order; byte ownership | FAIL | §4 (format before any lock, bounded `RING` spin then drop; lock order; ownership contract), §5 (printers only try `DRAIN`; tick on CPU 0; readiness = tick seen plus UART present; sync forever otherwise; `KICK`), §6 (`IER = 0` at routing, RX never enabled, `serial-stdin` tick-only, one IIR read, ≤16 bytes, IER clear-recheck) |
-| 3: whole records and ordering: call versus line; ring-size+1 cut glued; formatter error rollback; double `Display`; UART/sink order differs; panic says both drop and direct; recursion flag scope; ISR ordering across backlog | FAIL | §4 (a record is one call; oversized calls written synchronously, whole; one `Display` pass; format error publishes nothing; no recursion flag needed), §7.5 (orders can differ, as on main), §8 (one `TERMINAL` owner; others drop under `RING`), §9 (critical path holds `DRAIN` across backlog and its record) |
-| 4: terminal paths: NMI doesn't panic first; panic with `RING` held; unsynchronised ring read; non-fb builds; post-K3 enqueue; TEMT; unbounded drain under refill; `halt_forever`'s `cli`; reset-chain flush; triple fault and external reset; killed printer | FAIL | §8 throughout (claim, freeze under `RING`, capture `H`, drain to `H` only, abandon rather than read unowned; NMI `dump` covered; all builds; K3 = `finish(Power)`; TEMT; `BYTE_CAP` and total bound; callers flush before `halt_forever`; reset-chain line kept; limits stated; killed-thread rules) |
-| 5: overflow: flood-then-silence hides the marker; marker fit; one marker per episode; reserve for kernel; critical bypass; tests | FAIL | §9 (consumer emits the marker; 256 B marker reserve; episode deltas plus totals; class limits; critical path and terminal writer bypass admission), §11 (the four legs) |
-| 6: sync-mode equivalence false; legacy encoding; model cases; audit the other bodies | FAIL | §10 (sync mode = the legacy writer, never enqueues; narrower true claim; the model compares to the legacy wire stream, with the case list; cfg-split check covers all seven bodies; RX moves under `DRAIN`) |
-| 7: control needs TSC; knob hides a broken THRE; pin and handshake; measurement hygiene; specific FAIL; environment; extra legs | FAIL | §11 (refuse without TSC; knob labelled polling-only plus a separate IRQ knob; pinned printer and sampler with `HELD` handshake; no sink, mirror or ISR prints; `reason=tick_gap_periods`; host-stall limit; masked-IRQ, flood, full-ring, 4-CPU legs) |
-| 8: every exit is a fence; direct exits at `:13758`/`:13773`; trap-in-trap `:11487-11501`; "QEMU never drops" false; exact matcher tokens; audit; suite with backlog; host-kill limit | FAIL | §8 (fence inside `write_debug_exit_port`, the choke point of all four; `Emergency` before the raw writer; limits; no manufactured PASS), §5 (`PUSH_BUDGET` = max(512, record) so QEMU can't accumulate; tick-only overflow on a real UART stated), §11 (`full_ring` leg; suite twice; raw-user audit) |
-| 9: false guards (CP-72/75, CP-105, CP-109, CP-115); `route_isa_irq` is BSP-only; cursor contract; new rows | FAIL | §12 (each row corrected; CP-76 by init order; new rows for lock order, partial publication, emergency ownership, empty-ring/IER, plus CP-69) |
-| 10: no pins; 8250 licence; FreeBSD tty versus console; uart_16550 "available in"; overbroad sentence | FAIL | §13 (pinned commits and dates from relay 902's read; GPL-2.0+; FreeBSD row split; "available in 0.10, listed since 0.8.1"; the "none keep evidence exact" sentence replaced by our own requirement) |
-| 11: open questions | PASS | §15 (each answer adopted) |
+| 1: the absent-UART report can disappear | OPEN | §3. Phase A's probe and its exactly-once delivery to the UART, mirror and sink (phase A note §1.1, built and tested), so phase B doesn't report presence at all |
+| 2: activation contradicts boot order; recheck push shares the ISR budget | OPEN | §5 (mode switched under `UART` from the BSP tick handler after two ticks, whenever that is; every `Sync` write precedes it because both take `UART`; a writer re-reads the mode after acquiring; routing at boot kept separate). §6 (the recheck push uses the same 16-byte budget) |
+| 3: oversized `Display` runs under a lock; whole-call regression for `write_bytes`; the busy-drain fallback interleaves | OPEN | §4 (format before any lock into 512 bytes, single pass with a counting writer; longer kernel calls cut with ` [serial cut N]` and counted, an explicit change to the atomic unit; format error publishes nothing; nested prints commit first with no lock held; user slices whole: one record up to 4,096 bytes, else the synchronous path while the slice is valid). §9 and §8 (no interleaving fallback remains: critical output goes through the terminal protocol, and a wedged holder is a forced, visibly unreliable takeover) |
+| 4: the claim doesn't revoke in-flight UART ownership; phases; the closing line is premature; wire-byte budget | OPEN | §8 (every writer checks `TERMINAL` after acquiring `UART`, so a claim revokes access at the next acquisition; the takeover waits out the longest bounded hold or becomes forced with `unreliable=1`; phases Claimed/Draining/Emitting/Sealed; the nested panic during `Draining` abandons and never resumes; a supersedes rule; `seal()` with a cumulative closing line and TEMT before **each** irreversible action). §4 (the ring stores wire bytes, so 16 KiB is the wire budget) |
+| 5: the marker reserve is exhausted by repeated markers | OPEN | §9 (at most one marker in the ring; deltas kept in atomics until a marker can be committed, carried whole; the reserve is one maximum marker including its header; a consumer-side marker after flood-then-silence; the closing line has the totals) and §11 `marker_reserve` |
+| 7: the timing witness is not a handshake; an IF-off print can have no tick inside | OPEN | §11 (per-round `HELD`/`ATTEMPTING` handshake with unwitnessed rounds discarded and `witness_missing` failing; bracketing ticks from a per-CPU tick-TSC ring with `tick_witness_missing` failing; the control must fail on `tick_gap_periods` only) |
+| 8: SMP contention can drop the PASS record; PASS printed before the fence; no completeness check | OPEN | §5 (back-pressure: a full ring makes the producer drain, so nothing is dropped while the UART progresses), §8.6 (pre-claim PASS frames drained to `H`), §11 (`contention_evidence`; the closing line required with zero loss for completeness; fault injection of truncated and missing ends must fail; expected-reset and multi-boot matchers audited one by one) |
+| 9: CP-2/3, CP-105, emergency ownership and real-UART rows overclaim | OPEN | §12 (rows restated against the r3 protocols; emergency ownership is guaranteed for every writer that acquires `UART`, and a wedged holder is explicitly a forced, unreliable transcript, not claimed as prevented) |
+| 6, 10, 11 | CLOSED | unchanged: §10 (sync mode), §13 (prior art), §15 (open questions) |
