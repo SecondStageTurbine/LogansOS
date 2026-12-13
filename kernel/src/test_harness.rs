@@ -32209,7 +32209,11 @@ fn run_audio_hda_off() -> ! {
         fail("reason=audio_hda_off_no_function (no 04:03:00 on the bus)");
     };
     // The MSI capability's enable bit (capability id 0x05, control bit 0).
-    if let Some(cap) = pci::capability(dev, 0x05) {
+    if let Some(cap) = pci::capability(
+        dev,
+        0x05,
+        crate::drivers::pci_cap_logic::extent::HEADER_AND_CONTROL,
+    ) {
         let control = (pci::config_read32(dev, cap) >> 16) as u16;
         if control & 1 != 0 {
             fail("reason=audio_hda_off_msi_enabled");
