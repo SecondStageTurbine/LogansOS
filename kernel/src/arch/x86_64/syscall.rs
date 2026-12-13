@@ -540,8 +540,10 @@ pub const SYS_TEST_CAP_GRAPH_RACE: u64 = 0xF08;
 pub const SYS_TEST_PIPE_PARKED: u64 = 0xF0B;
 /// `tick_preempt_ring3` test-only: `SYS_TEST_TICK_PHASE(op)`. Op 0 (neo-init,
 /// once A, B and C exist) opens the measurement window over every live user
-/// process but the caller, which must be exactly three; op 1 (C, when its
-/// measurement ends) closes it (`scheduler::tick_preempt_phase`).
+/// process but the caller, which must be exactly three; op 2 (C, as it starts
+/// measuring) names the caller the window's only closer; op 1 (C, when its
+/// measurement ends) closes it, refused (EPERM) from anyone else
+/// (`scheduler::tick_preempt_phase`).
 /// `tick_preempt_ring3` kernels only; never ships.
 #[cfg(feature = "neo-test-tick-preempt-ring3")]
 pub const SYS_TEST_TICK_PHASE: u64 = 0xF10;
@@ -572,7 +574,8 @@ fn sys_test_tick_phase_impl(op: u64) -> i64 {
             }
             r
         }
-        1 => phase::end(),
+        1 => phase::end(u64::from(crate::sched::scheduler::current_pid().0)),
+        2 => phase::claim(u64::from(crate::sched::scheduler::current_pid().0)),
         _ => EINVAL,
     }
 }

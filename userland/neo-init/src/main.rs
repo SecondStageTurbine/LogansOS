@@ -2714,11 +2714,14 @@ mod tick_preempt {
     /// A host that stalls the guest for two ticks or more can still exceed
     /// the limit; that is the residual of an emulated clock.
     ///
-    /// **The contract, precisely** (relays 927 and 939): the scenario bounds
-    /// how long the compute process waits for the BSP, and the kernel requires
-    /// each of the three to hold the BSP for at least 1/5 of the ticks of the
-    /// window this scenario declares (`tick_preempt_ring3_thread_starved`;
-    /// fair is 1/3). It does not bound each slice: a
+    /// **The contract, precisely** (relays 927, 939 and 960): the scenario
+    /// bounds how long the compute process waits for the BSP, and the kernel
+    /// requires each of the three to hold the BSP for at least 1/5 of the
+    /// ticks of each fifth of the window this scenario declares
+    /// (`tick_preempt_ring3_thread_starved`; fair is 1/3). What that floor
+    /// still cannot see: starvation shorter than a segment (about 100 ticks of
+    /// a 500-tick window), and an uneven split inside a segment that still
+    /// leaves each member a fifth of it. It does not bound each slice: a
     /// spinner that overruns its slice by one tick (C, A, A, B: a 40 ms gap) is
     /// within the one tick of slack and passes. Pinning every slice to one tick
     /// would make the verdict follow the runner's tick timing again, which is

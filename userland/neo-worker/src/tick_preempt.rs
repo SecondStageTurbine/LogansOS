@@ -36,6 +36,12 @@ fn spin() -> ! {
 }
 
 fn compute() -> i32 {
+    // Relay 960: this process, the one that measures, is the window's only
+    // closer; it says so before it starts (the window may not be open yet).
+    // SAFETY: SYS_TEST_TICK_PHASE takes scalars only.
+    if unsafe { libneo::raw3(SYS_TEST_TICK_PHASE, 2, 0, 0) } != 0 {
+        return 5;
+    }
     // A kernel without the clock (ENOSYS) would never end the run: say so
     // at once (exit 4) instead.
     let now = || sys_clock_gettime(CLOCK_MONOTONIC).ok();
@@ -54,10 +60,13 @@ fn compute() -> i32 {
         reads += 1;
     }
     // Relay 939: the measurement window ends where this process's measurement
-    // does (neo-init opened it once A, B and C existed). A refusal leaves the
-    // window open, which the kernel reports as no phase.
+    // does (neo-init opened it once A, B and C existed). Relay 960: only this
+    // process may close it (it claimed the window above), and a refused close
+    // is a failure: no result is sent.
     // SAFETY: SYS_TEST_TICK_PHASE takes scalars only.
-    let _ = unsafe { libneo::raw3(SYS_TEST_TICK_PHASE, 1, 0, 0) };
+    if unsafe { libneo::raw3(SYS_TEST_TICK_PHASE, 1, 0, 0) } != 0 {
+        return 6;
+    }
     let mut out = [0u8; 16];
     out[..8].copy_from_slice(&worst.to_le_bytes());
     out[8..].copy_from_slice(&reads.to_le_bytes());

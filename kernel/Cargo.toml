@@ -1612,8 +1612,9 @@ neo-test-tick-preempt-ring3-slow-preempt = ["neo-test-tick-preempt-ring3"]
 # Control: the second spinner (pid 3) stays ready but is passed over whenever
 # another thread is ready: must FAIL tick_preempt_ring3_thread_starved.
 neo-test-tick-preempt-ring3-starve-spinner = ["neo-test-tick-preempt-ring3"]
-# Control (relay 939 schedule c): the same from the window's 200th tick on, as
-# if the spinner blocked partway: must FAIL tick_preempt_ring3_thread_starved.
+# Control (relay 960's schedule): the same from the window's 300th tick on, as
+# if the spinner were parked late; its whole share stays at 1/5, its last two
+# segments get none: must FAIL tick_preempt_ring3_thread_starved.
 neo-test-tick-preempt-ring3-starve-late = ["neo-test-tick-preempt-ring3"]
 # Control (relay 939 schedule b): after recording the start mark, the syscall
 # keeps neo-init runnable (a yield loop) for a tick before returning: the

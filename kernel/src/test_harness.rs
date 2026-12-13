@@ -4226,11 +4226,14 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         use crate::sched::scheduler::tick_preempt_phase as phase;
         let w = phase::summary();
         serial_println!(
-            "TICKPRE window starts={} ends={} ticks={} pids={:?} ran={:?} marker_ticks={} foreign_ticks={} foreign_pid={} over_ticks={}",
+            "TICKPRE window starts={} ends={} ticks={} delivered={} pids={:?} closer={} close_refused={} ran={:?} marker_ticks={} foreign_ticks={} foreign_pid={} over_ticks={}",
             w.starts,
             w.ends,
             w.ticks,
+            w.delivered,
             w.pids,
+            w.closer,
+            w.close_refused,
             w.ran,
             w.marker_ticks,
             w.foreign_ticks,
@@ -4245,8 +4248,20 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         if w.starts != 1 || w.ends != 1 || w.pids.contains(&0) {
             fail_named("tick_preempt_ring3_no_phase");
         }
+        // Relay 960 item 1: closed by the measuring process it named, and by
+        // no one else.
+        if w.close_refused != 0 || !w.pids.contains(&w.closer) {
+            fail_named("tick_preempt_ring3_window_closed_by_other");
+        }
         if w.ticks < phase::MIN_TICKS {
             fail_named("tick_preempt_ring3_phase_short");
+        }
+        if w.ticks > phase::LOG_TICKS as u64 {
+            fail_named("tick_preempt_ring3_phase_long");
+        }
+        // Relay 960 item 2: every tick delivered in the window was counted.
+        if w.ticks.abs_diff(w.delivered) > phase::EDGE_SLACK {
+            fail_named("tick_preempt_ring3_tick_count_mismatch");
         }
         // Nothing but the three (and, briefly, the marker on its way to
         // blocking) held the BSP or was runnable beside them.
@@ -4256,13 +4271,18 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         {
             fail_named("tick_preempt_ring3_runnable_set");
         }
-        // Each of the three got at least 1/5 of the window's ticks. Fair is
-        // 1/3; a one-tick overrun (C, A, A, B) still leaves 1/4. A spinner
-        // never chosen, or passed over from before 60% of the window on,
-        // falls below 1/5. A ratio of one clock's ticks: no tick duration or
-        // sampling enters it.
-        if w.ran.iter().any(|&n| n * phase::SHARE_DEN < w.ticks) {
-            fail_named("tick_preempt_ring3_thread_starved");
+        // Relay 960 item 3: each of the three got at least 1/5 of the ticks of
+        // each fifth of the window. Fair is 1/3; a one-tick overrun (C, A, A,
+        // B) still leaves 1/4. A ratio of one clock's ticks: no tick duration
+        // or sampling enters it. Starvation for a whole segment (about 100
+        // ticks) fails wherever in the window it falls.
+        let n = w.ticks as usize;
+        for seg in 0..phase::SEGMENTS {
+            let (ran, len) = phase::segment(n, seg);
+            serial_println!("TICKPRE segment {} len={} ran={:?}", seg, len, ran);
+            if ran.iter().any(|&r| r * phase::SHARE_DEN < len) {
+                fail_named("tick_preempt_ring3_thread_starved");
+            }
         }
         // The marker-linger control is vacuous unless the lingering marker
         // showed as a fourth runnable thread at more ticks than a plain run's
