@@ -552,7 +552,7 @@ pub const SYS_TEST_PIPE_PARKED: u64 = 0xF0B;
 ///   revoke lands inside the parked operation.
 /// - `SYS_TEST_LINEAGE_SEAM(1, h)` → the caller's TCP socket `h`:
 ///   `closed << 32 | unread bytes`. The peer's view of a RST, in both
-///   kernels.
+///   kernels. It pumps loopback egress first, so a RST already sent is seen.
 /// - `SYS_TEST_LINEAGE_SEAM(2, h)` → 1 if the other end of the caller's
 ///   channel `h` is parked in `SYS_RECV_GRANT`, else 0. The grant legs
 ///   (T2, T3, T11) wait for 1 before each offer (842 T2/T3).
@@ -1546,6 +1546,11 @@ extern "C" fn syscall_dispatch(
                 .load(core::sync::atomic::Ordering::SeqCst) as i64,
             1 => match tcp_socket_lookup(a1 as u32, 0) {
                 Ok(socket) => {
+                    // Deliver what loopback egress holds first: a K1 reset
+                    // only queues its RST, and the pump otherwise runs at the
+                    // next dial, send or one-second net tick, so the peer's
+                    // view would race that.
+                    crate::net::tcp::pump_loopback_egress();
                     let (closed, unread) = socket.probe_for_test();
                     (i64::from(closed) << 32) | unread as i64
                 }

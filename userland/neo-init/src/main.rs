@@ -9399,16 +9399,19 @@ mod socket_lineage_tests {
     /// T7 and T7b: a dial whose kernel seam revokes `cap` before the
     /// install. The connection was made either way, so the peer has it.
     fn seam_dial(peer: &mut Peer, cap: NetDialCap, port: u16) -> Result<String, i32> {
-        let local = match loop_dial(cap, port) {
-            Ok(s) => {
-                let _ = sys_tcp_close(s);
-                "installed"
-            }
-            Err(EACCES) => "parent_gone",
-            Err(e) => errno_word(e),
+        let (local, installed) = match loop_dial(cap, port) {
+            Ok(s) => ("installed", Some(s)),
+            Err(EACCES) => ("parent_gone", None),
+            Err(e) => (errno_word(e), None),
         };
         let nth = peer.dialled(port);
-        Ok(alloc::format!("{local}/{}", peer.ask(port, nth)?))
+        // Ask before closing an installed socket: the peer's answer is the
+        // seam's result, not this close's.
+        let seen = peer.ask(port, nth)?;
+        if let Some(s) = installed {
+            let _ = sys_tcp_close(s);
+        }
+        Ok(alloc::format!("{local}/{seen}"))
     }
 
     fn listen(cap: NetDialCap, port: u16) -> Result<TcpListenerHandle, i64> {
