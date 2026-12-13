@@ -1,0 +1,100 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# NOTE: a chip-independent Wi-Fi scan and BSS layer, lifted out of the MT7601U driver
+
+**Seat:** R. **Date:** 2026-12-13. **Status:** scoping note, no build. **Asked by:** the PM, after Seat K's
+`docs/THINK-2026-12-13-lenovo-80e3-network.md` §2.2 named this as the first missing piece for the AR9565.
+Line numbers are `origin/main` at the time of writing.
+
+## 1. What is in the MT7601U driver today
+
+The scan and BSS code is spread over three places. Only the frame parsing is already pure.
+
+| Piece | Where | Chip-specific? |
+|---|---|---|
+| Beacon/probe-response parsing: BSSID (addr3), SSID (EID 0), channel (DS Parameter Set EID 3, then the HT Operation primary channel EID 61) | `drivers/usb/mt7601u/rx_logic.rs:88-180` (`Bss`, `frame_bssid`, `frame_ssid`, `frame_channel`) | **No**: pure 802.11, already host-tested (`tools/net-rx-logic-tests`, `ai-ops-tests`) |
+| RXWI and DMA-segment walking (`next_seg_len`, `rxwi_*`, `segment_frame`) | `rx_logic.rs:18-84` | **Yes**: the MT7601U's RX descriptor |
+| The BSS table: a `Vec<Bss>` capped at `MAX_BSS = 64`, deduplicated by BSSID, first sighting wins | `mt7601u/mod.rs:252`, `record_bss` `:2513` | **No**, but written inline |
+| The scan loop: targeted (park on a configured channel and dwell) or a full survey over the EEPROM's regulatory range, dwelling `SCAN_DWELL_PASSES` x `SCAN_DWELL_STEP_US` per channel, tagging each heard BSS | `scan` `:3180-3330`, `drain_rx`/`parse_rx` `:2453-2511` | **Mixed**. The plan (which channels, how long, targeted versus survey) is generic. Tuning (`set_channel_accounted`, inline `CAL_BW`, the MCU wedge ledger, `terminalize_channel_failure`), the response-slot drain and `xhci::poll_events` are the chip's |
+| BSS selection and failover: filter by SSID, optionally by the parked channel, order by channel, try each until one connects | `maybe_associate` `:4061-4140` | **No**: policy, but it calls the driver's `associate` directly |
+| The target (`AssocTarget`: SSID, BSSID, channel, open, PMK) and its baked test config | `:560-630` | **No** |
+
+The MLME frames, RSN constants and the WPA2/WPA3 crypto are already chip-independent in `net/wifi` and `net/wpa`
+(`mlme_logic.rs`, `sae_connect.rs` with its `ConnectSeam`). Seat K's §2.2 lists them.
+
+## 2. What the shared layer would be
+
+One pure module, `kernel/src/net/wifi/scan_logic.rs`, plus one small trait. Everything in it is host-testable.
+
+1. **`parse_bss(frame, tuned_channel, rssi: Option<i8>) -> Option<BssInfo>`.** `frame_bssid`/`frame_ssid`/
+   `frame_channel` move here and become one walk over the information elements, with one bounds-checked IE
+   iterator. The `BssInfo` keeps what both drivers need to choose and to build an association request:
+   - BSSID, SSID (hidden SSIDs kept as "hidden", not as an empty match), channel (DS, then HT primary, then tuned);
+   - beacon interval and the capability field (ESS, Privacy, short preamble);
+   - supported and extended rates (EIDs 1 and 50);
+   - the RSN element's parsed AKM and cipher suites and MFP bits, reusing `mlme_logic`'s constants. This lets
+     selection skip a network whose security doesn't match the target (for example WPA3-only, when the target
+     is WPA2-PSK);
+   - HT Capabilities present, for the AR9565's later 802.11n rung (the association request doesn't send it yet);
+   - RSSI where the radio reports it, and probe-response versus beacon.
+
+   `rx_logic` keeps only the MT7601U's RXWI and segment code, and calls `parse_bss` (it can also pass the RXWI's
+   RSSI, which today it doesn't read).
+2. **`BssTable`, fixed capacity.** Update-in-place by BSSID: newest channel and RSSI, last-seen scan pass. An
+   explicit policy when it is full (today the 65th network is dropped silently; it should at least be counted and
+   printed). Fixed capacity also keeps it allocation-free, which matters if it is ever filled from an RX path that
+   holds a lock.
+3. **Selection: `candidates(&table, &target) -> impl Iterator<Item = (bssid, channel)>`.** SSID match, security
+   compatible with the target, the parked-channel filter, then an order. Today's order is lowest channel first,
+   and that is proven on silicon (the mesh case: the ch6 steering node ignores our auth and the ch11 node accepts
+   it). So the order is a parameter: the MT7601U keeps "by channel" unchanged, and a new radio may choose "by RSSI".
+   Failover stays a loop in the caller.
+4. **The scan plan, behind a small trait.** Something like `trait ScanRadio { fn tune(&mut self, ch: u8) ->
+   Result<(), TuneFailure>; fn dwell(&mut self, step: Dwell, sink: &mut dyn FnMut(&[u8], Option<i8>)); }`, plus
+   a pure `plan(target, regulatory_channels) -> ScanPlan` (targeted, or survey over the allowed channels, with
+   dwell counts). The generic loop runs the plan; each chip supplies tuning and RX. The MT7601U's
+   tune-failure terminalization, deferred calibration and wedge ledger stay inside its `tune`. A failed tune still
+   ends the scan with the chip's own terminal line. The AR9565 implements the same two calls on its own registers.
+
+## 3. What stays in each driver
+
+- RX descriptors and DMA buffers (MT7601U RXWI on USB bulk; AR9565 descriptors on PCI DMA, through the arena).
+- Tuning, calibration, the regulatory domain from its EEPROM (the MT7601U's `reg_start`/`reg_num`, the AR9565's
+  EEPROM code through ISC `ath/regd.c`), TX wrapping, key installation, and every recovery policy.
+- The chip's own breadcrumbs. The generic loop prints one line per channel, and the chip prints its own.
+
+## 4. How the lift would go (steps, cycles and gates)
+
+| Step | What | Kernel-touching? | Gate | Kill-switch |
+|---|---|---|---|---|
+| 1 | `scan_logic.rs` with `parse_bss`, `BssTable`, `candidates`, `plan`; host KATs on hand-laid beacon and probe-response bytes (the byte-oracle rule: fixtures written from the 802.11 element layout, not captured through a summarizing fetch). The existing `rx_logic` frame tests move over unchanged as oracles | No (host-only module, no caller yet) | push CI | not needed: no caller |
+| 2 | The MT7601U calls `parse_bss`/`BssTable`/`candidates` instead of its inline code, with the "by channel" order and the same breadcrumbs | Yes | quick tier, plus the `mt7601u_*` cells; the bare-metal scan is outside the gate (it needs real air) | `wifi` off is unchanged; with `wifi` on, the same BSS list and the same failover order for the same frames (a host test replays recorded frame sequences through the old and new code) |
+| 3 | The `ScanRadio` trait and the generic loop; the MT7601U's `scan` becomes its two trait calls | Yes | as step 2 | as step 2; the serial lines the bring-up runbooks read stay the same text |
+| 4 | The AR9565 driver uses steps 1-3 from its first scan rung | Yes (that driver's own lane) | its THINK | its own |
+
+Steps 1 and 2 are one dependency chain. Step 3 can wait until the AR9565 THINK settles how that chip reports
+RX completion (interrupt or polled), so the trait isn't designed around USB polling alone. None of these steps
+needs the Lenovo. Step 2's risk is a behaviour change in a driver proven on silicon (OT-27), so it wants an
+MT7601U bare-metal rerun as its acceptance milestone, not as a merge gate (the merge-bar rule).
+
+## 5. Traps to carry into step 1's bank (from the MT7601U lane)
+
+- **The tuned channel is not the AP's channel.** A strong AP on an overlapping channel is heard while tuned
+  elsewhere. DS Parameter Set wins, then HT primary, then tuned. This cost a bare-metal day (`rx_logic.rs:146-157`).
+- **One SSID, several BSSIDs (a mesh).** One node steers 2.4 GHz clients away by ignoring auth. Keep every
+  matching BSS and fail over; don't pick the first match or only the strongest.
+- **A hidden SSID** is an SSID element of length 0, or of the right length with zero bytes. Neither is a match for a
+  configured SSID.
+- **Truncated or overlong IEs.** The walk stops at the first element that runs past the frame. Today `frame_ssid`
+  returns `None` there while `frame_channel` breaks and keeps what it had: one rule for both.
+- **Duplicate sightings.** The same BSSID arrives on several channels and as both a beacon and a probe response.
+  Update in place; the DS channel decides.
+- **Channels 12-14** are allowed only by some regulatory domains. The plan takes the chip's list and never adds
+  to it.
+- **WPA3 transition mode** advertises PSK and SAE AKMs in one RSN element. Selection must accept it for either
+  target, and the association must pick the AKM the target asks for.
+
+## 6. Licences
+
+Nothing here is copied from anywhere. The layer is our own code on 802.11 element layouts (IEEE 802.11-2020 §9.4.2).
+mac80211's `scan.c`/`bss.c` are GPL-2.0 and would be read for principle only, as the THINK says. The AR9565 side
+can use ISC `ath9k` code under the vendoring rule; that belongs to its own THINK, not to this layer.
