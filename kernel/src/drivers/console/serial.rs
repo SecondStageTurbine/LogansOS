@@ -11,7 +11,11 @@
 //! Linux keeps `dmesg` going forever.
 
 use core::fmt::{self, Write};
-#[cfg(any(feature = "fb-progress-console", feature = "power-stop-cpus"))]
+#[cfg(any(
+    feature = "fb-progress-console",
+    feature = "power-stop-cpus",
+    serial_b0
+))]
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 use uart_16550::SerialPort;
@@ -44,8 +48,17 @@ pub fn enter_stopped_world() {
 /// transmit register (COM1 was initialized by `init` long before K4).
 #[cfg(feature = "power-stop-cpus")]
 fn print_stopped(args: fmt::Arguments) {
+    #[cfg(serial_b0)]
+    let mut owner = false;
     crate::arch::x86_64::without_interrupts(|| {
-        #[cfg(feature = "serial-probe")]
+        // B0: a panic claim overrides the stopped world (the gate is before
+        // the first byte).
+        #[cfg(serial_b0)]
+        if gate(Entry::Stopped) {
+            owner = true;
+            return;
+        }
+        #[cfg(serial_verdict)]
         if !presence::uart_present() {
             return;
         }
@@ -53,9 +66,13 @@ fn print_stopped(args: fmt::Arguments) {
         // writes bytes.
         let mut port = unsafe { SerialPort::new(COM1) };
         let _ = port.write_fmt(args);
-        #[cfg(feature = "neo-test-serial-probe-hooks")]
+        #[cfg(feature = "neo-test-com1-count")]
         note_com1_write();
     });
+    #[cfg(serial_b0)]
+    if owner {
+        uart_panicking(args);
+    }
 }
 
 /// Whether K4 has stopped the other CPUs (`log::flush` skips the sink then).
@@ -65,12 +82,209 @@ pub fn stopped_world() -> bool {
 }
 
 /// Set by the panic handler (`enter_panic`): from then on `_print` never
-/// waits for `SERIAL`.
+/// waits for `SERIAL`. (B0 routes on its claim word instead: `gate`.)
 #[cfg(feature = "fb-progress-console")]
 static PANICKING: AtomicBool = AtomicBool::new(false);
-/// The UART has been initialized (raw panic writes need that).
-#[cfg(feature = "fb-progress-console")]
+/// The UART has been initialized (raw panic writes need that). With the
+/// presence probe, only a UART that answered is initialized.
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
 static READY: AtomicBool = AtomicBool::new(false);
+
+/// Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`): the first
+/// panic's CPU (its APIC id, read with CPUID, never through GS), or
+/// `NO_PANIC`. Console builds have the same claim in `progress::panic_takeover`.
+#[cfg(serial_b0)]
+static PANIC_CPU: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(NO_PANIC);
+#[cfg(serial_b0)]
+const NO_PANIC: u32 = u32::MAX;
+/// B0: the forced (lock-free) write's marker line has been written.
+#[cfg(serial_b0)]
+static FORCED_MARKED: AtomicBool = AtomicBool::new(false);
+
+/// This CPU's APIC id, without GS (the derivation `panic_takeover` uses).
+#[cfg(serial_b0)]
+fn cpu_apic_id() -> u32 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let max_leaf = __cpuid(0).eax;
+    let leaf_b = if max_leaf >= 0xb {
+        __cpuid_count(0xb, 0)
+    } else {
+        __cpuid(0)
+    };
+    crate::drivers::fb::progress_logic::panic_cpu_id(
+        max_leaf,
+        leaf_b.ebx,
+        leaf_b.edx,
+        __cpuid(1).ebx,
+    )
+}
+
+/// B0: claim the panic for this CPU. False for every panic after the first,
+/// on this CPU (a recursion) or another: the caller halts before printing.
+#[cfg(serial_b0)]
+pub fn panic_claim() -> bool {
+    PANIC_CPU
+        .compare_exchange(NO_PANIC, cpu_apic_id(), Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+/// B0's UART entry points, for `gate` and its test witness.
+#[cfg(serial_b0)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // each entry point exists only with its feature
+enum Entry {
+    Print = 0,
+    PrintIsr = 1,
+    WriteBytes = 2,
+    UartOnly = 3,
+    Stopped = 4,
+    Read = 5,
+}
+
+/// B0 test witness: entries that halted at the gate, per entry point.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+static GATE_HALTS: [core::sync::atomic::AtomicU32; 6] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 6];
+/// B0 test witness: panics that lost the claim (and halted).
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+static CLAIM_LOSERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// `panic_serial_nmi_window`'s control: route on a second, later flag (r1's
+/// design), which leaves the window the scenario's NMI must not hit.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0-nmi-window-control"))]
+static ROUTED_LATE: AtomicBool = AtomicBool::new(false);
+
+/// B0 (`docs/THINK-2026-12-13-serial-phase-b0.md` section 2.1): the first
+/// thing every UART entry point does. The claim word is the routing: no
+/// panic claimed (false: the entry point runs as on main); claimed by this
+/// CPU (true: the owner's path); claimed by another CPU (halt, here, before
+/// any lock or byte).
+#[cfg(serial_b0)]
+#[inline]
+fn gate(entry: Entry) -> bool {
+    let owner = PANIC_CPU.load(Ordering::Acquire);
+    if owner == NO_PANIC {
+        return false;
+    }
+    #[cfg(feature = "neo-test-serial-b0-nmi-window-control")]
+    if !ROUTED_LATE.load(Ordering::Acquire) {
+        return false;
+    }
+    if owner != cpu_apic_id() {
+        #[cfg(feature = "neo-test-serial-b0")]
+        GATE_HALTS[entry as usize].fetch_add(1, Ordering::AcqRel);
+        let _ = entry;
+        crate::arch::halt_forever();
+    }
+    true
+}
+
+/// `panic_serial_nmi_window`'s control: the late routing flag's store.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0-nmi-window-control"))]
+pub fn route_late_for_test() {
+    ROUTED_LATE.store(true, Ordering::Release);
+}
+
+/// B0 test witness: a lost claim, recorded before the loser halts.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+pub fn note_claim_loser_for_test() {
+    CLAIM_LOSERS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// B0 test witness: UART sections a non-owner completed after the claim.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+static POST_CLAIM_SECTIONS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// B0 test witness: an ordinary (non-owner) UART section ended; counted if
+/// the panic was claimed by then.
+#[cfg(feature = "neo-test-serial-b0")]
+fn note_section_done() {
+    #[cfg(serial_b0)]
+    if PANIC_CPU.load(Ordering::Acquire) != NO_PANIC {
+        POST_CLAIM_SECTIONS.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// B0 test witness: post-claim ordinary UART sections.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+pub fn post_claim_sections_for_test() -> u32 {
+    POST_CLAIM_SECTIONS.load(Ordering::Acquire)
+}
+
+/// B0 test witness: whether a panic has been claimed.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+pub fn claimed_for_test() -> bool {
+    PANIC_CPU.load(Ordering::Acquire) != NO_PANIC
+}
+
+/// B0 test witness: lost claims so far.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+pub fn claim_losers_for_test() -> u32 {
+    CLAIM_LOSERS.load(Ordering::Acquire)
+}
+
+/// B0 test witness: gate halts per entry point (print, print_isr,
+/// write_bytes, uart_only, stopped, read).
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+pub fn gate_halts_for_test() -> [u32; 6] {
+    core::array::from_fn(|i| GATE_HALTS[i].load(Ordering::Acquire))
+}
+
+/// B0: the owner's UART write. One try of `SERIAL`; if it is held and the
+/// port was programmed (`READY`), a lock-free handle, after a one-time
+/// marker. Never waits for `SERIAL`; the UART's own per-byte polling stays.
+#[cfg(serial_b0)]
+fn uart_panicking(args: fmt::Arguments) {
+    #[cfg(feature = "neo-test-debugcon-transcript")]
+    debugcon_write(args);
+    crate::arch::x86_64::without_interrupts(|| match SERIAL.try_lock() {
+        Some(mut guard) => {
+            if let Some(port) = guard.as_mut() {
+                let _ = port.write_fmt(args);
+                #[cfg(feature = "neo-test-com1-count")]
+                note_com1_write();
+            }
+        }
+        None if READY.load(Ordering::Acquire) => {
+            // SAFETY: COM1 was programmed by `init` (READY is stored after);
+            // this second handle only polls LSR and writes the transmit
+            // register.
+            let mut port = unsafe { SerialPort::new(COM1) };
+            if !FORCED_MARKED.swap(true, Ordering::AcqRel) {
+                let _ = port.write_str("[serial] panic: SERIAL held, unlocked writes (forced=1)\n");
+                #[cfg(feature = "neo-test-com1-count")]
+                note_com1_write();
+            }
+            let _ = port.write_fmt(args);
+            #[cfg(feature = "neo-test-com1-count")]
+            note_com1_write();
+        }
+        None => {}
+    });
+}
+
+/// B0 scenarios: the CPU that won the claim.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+pub fn panic_cpu_for_test() -> Option<u32> {
+    match PANIC_CPU.load(Ordering::Acquire) {
+        NO_PANIC => None,
+        id => Some(id),
+    }
+}
+
+/// B0 scenarios: this CPU's APIC id.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+pub fn cpu_id_for_test() -> u32 {
+    cpu_apic_id()
+}
+
+#[cfg(all(feature = "neo-test-serial-b0", feature = "fb-progress-console"))]
+compile_error!("the serial B0 scenarios must be built without `fb-progress-console`");
+
+/// B0 scenarios: whether the forced write ran (its marker was written).
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+pub fn forced_for_test() -> bool {
+    FORCED_MARKED.load(Ordering::Acquire)
+}
 
 /// Initialize the serial port. Must be called exactly once, very early
 /// in `_start`, before any `serial_println!`.
@@ -79,12 +293,9 @@ pub fn init() {
     // written after the probe (see `presence`); its report waits for the
     // mirror and the sink. Feature off: today's unconditional init.
     // (`serial_probe_absent`'s control: today's init, no probe.)
-    #[cfg(all(
-        feature = "serial-probe",
-        not(feature = "neo-test-serial-probe-absent-control")
-    ))]
+    #[cfg(all(serial_verdict, not(feature = "neo-test-serial-probe-absent-control")))]
     if !presence::probe() {
-        #[cfg(feature = "neo-test-serial-probe-hooks")]
+        #[cfg(feature = "neo-test-com1-count")]
         COM1_WRITES.store(0, Ordering::Release);
         return;
     }
@@ -98,33 +309,33 @@ pub fn init() {
     ))]
     presence::deliver_to_uart(&mut port);
     *SERIAL.lock() = Some(port);
-    #[cfg(feature = "fb-progress-console")]
+    #[cfg(any(feature = "fb-progress-console", serial_b0))]
     READY.store(true, Ordering::Release);
     // The probe scenarios count COM1 writes from here (the epoch, in the
     // probe build and its control alike).
-    #[cfg(feature = "neo-test-serial-probe-hooks")]
+    #[cfg(feature = "neo-test-com1-count")]
     COM1_WRITES.store(0, Ordering::Release);
 }
 
 /// Serial phase A test hook: COM1 writes since the end of `init` (every
 /// writer counts, whatever its path).
-#[cfg(feature = "neo-test-serial-probe-hooks")]
+#[cfg(feature = "neo-test-com1-count")]
 static COM1_WRITES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-#[cfg(feature = "neo-test-serial-probe-hooks")]
+#[cfg(feature = "neo-test-com1-count")]
 #[inline]
 pub fn note_com1_write() {
     COM1_WRITES.fetch_add(1, Ordering::Relaxed);
 }
 
-#[cfg(feature = "neo-test-serial-probe-hooks")]
+#[cfg(feature = "neo-test-com1-count")]
 pub fn com1_writes_after_probe_for_test() -> u64 {
     COM1_WRITES.load(Ordering::Acquire)
 }
 
 /// `serial_probe_absent`: with no UART, the transcript goes to QEMU's debug
 /// console (port 0xE9, write-only, never waits).
-#[cfg(feature = "neo-test-serial-probe-absent")]
+#[cfg(feature = "neo-test-debugcon-transcript")]
 fn debugcon_write(args: fmt::Arguments) {
     struct Debugcon;
     impl Write for Debugcon {
@@ -147,8 +358,9 @@ fn debugcon_write(args: fmt::Arguments) {
 /// 16550 at COM1? Decided once, before the port is programmed, and kept so the
 /// verdict can be reported to each recipient (the boot mirror, a block log
 /// sink) when it becomes ready: an absent UART's report must not be lost.
-#[cfg(feature = "serial-probe")]
+#[cfg(serial_verdict)]
 pub mod presence {
+    #[cfg(feature = "serial-probe")]
     use core::fmt;
     use core::sync::atomic::{AtomicU8, Ordering};
     use x86_64::instructions::port::Port;
@@ -195,6 +407,8 @@ pub mod presence {
     }
 
     /// The report line's arguments, from the stored verdict (never the port).
+    /// (B0 builds without `serial-probe` use the verdict only, with no report.)
+    #[cfg(feature = "serial-probe")]
     fn with_line<R>(f: impl FnOnce(fmt::Arguments) -> R) -> R {
         let state = STATE.load(Ordering::Acquire);
         let word = match state {
@@ -213,14 +427,20 @@ pub mod presence {
     /// Deliveries per recipient: successful ones and failed attempts, each
     /// counted (an increment, so a second delivery shows as 2). Never
     /// attempted is (0, 0). No delivery is retried.
+    #[cfg(feature = "serial-probe")]
     static DELIVERED_UART: AtomicU8 = AtomicU8::new(0);
+    #[cfg(feature = "serial-probe")]
     static DELIVERED_MIRROR: AtomicU8 = AtomicU8::new(0);
+    #[cfg(feature = "serial-probe")]
     static DELIVERED_SINK: AtomicU8 = AtomicU8::new(0);
+    #[cfg(feature = "serial-probe")]
     static MIRROR_FAILED: AtomicU8 = AtomicU8::new(0);
+    #[cfg(feature = "serial-probe")]
     static SINK_FAILED: AtomicU8 = AtomicU8::new(0);
 
     /// The UART's delivery: on the port `init` just programmed, before it is
     /// published (only the BSP runs; no lock is needed).
+    #[cfg(feature = "serial-probe")]
     pub fn deliver_to_uart(port: &mut uart_16550::SerialPort) {
         use core::fmt::Write;
         with_line(|args| {
@@ -231,7 +451,7 @@ pub mod presence {
 
     /// The mirror's delivery, from `progress::start` (BSP, before any AP):
     /// exclusive and acknowledged (every glyph drawn).
-    #[cfg(feature = "fb-progress-console")]
+    #[cfg(all(feature = "serial-probe", feature = "fb-progress-console"))]
     pub fn deliver_to_mirror() {
         // `serial_probe_absent`'s control has no probe and so no report.
         if cfg!(feature = "neo-test-serial-probe-absent-control") {
@@ -246,6 +466,7 @@ pub mod presence {
 
     /// The sink's delivery, from a successful `install` (normal context,
     /// IF=1): staged in the sink, or failed if the sink is degraded.
+    #[cfg(feature = "serial-probe")]
     pub fn deliver_to_sink() {
         if cfg!(feature = "neo-test-serial-probe-absent-control") {
             return;
@@ -261,6 +482,7 @@ pub mod presence {
 
     /// The mirror delivery's outcome, for the boot summary: `ok`, `failed`,
     /// or `none` (the mirror never started).
+    #[cfg(feature = "serial-probe")]
     pub fn mirror_delivery() -> &'static str {
         if DELIVERED_MIRROR.load(Ordering::Acquire) != 0 {
             "ok"
@@ -273,6 +495,7 @@ pub mod presence {
 
     /// The sink delivery's outcome, for the summaries: `ok`, `failed`, or
     /// `none` (no sink installed).
+    #[cfg(feature = "serial-probe")]
     pub fn sink_delivery() -> &'static str {
         if DELIVERED_SINK.load(Ordering::Acquire) != 0 {
             "ok"
@@ -325,9 +548,18 @@ pub fn enter_panic() {
 /// `SERIAL` if it is free, else directly (an interleaved byte with another
 /// CPU is the price; waiting could be forever). The log sink only ever
 /// try-locks.
-#[cfg(feature = "fb-progress-console")]
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
 fn print_panicking(args: fmt::Arguments) {
+    #[cfg(feature = "fb-progress-console")]
     crate::drivers::fb::progress::write_fmt(args);
+    #[cfg(all(
+        feature = "fb-progress-console",
+        feature = "neo-test-debugcon-transcript"
+    ))]
+    debugcon_write(args);
+    #[cfg(serial_b0)]
+    uart_panicking(args);
+    #[cfg(feature = "fb-progress-console")]
     crate::arch::x86_64::without_interrupts(|| {
         let guard = if panic_serial_waits() {
             Some(SERIAL.lock())
@@ -338,7 +570,7 @@ fn print_panicking(args: fmt::Arguments) {
             Some(mut guard) => {
                 if let Some(port) = guard.as_mut() {
                     let _ = port.write_fmt(args);
-                    #[cfg(feature = "neo-test-serial-probe-hooks")]
+                    #[cfg(feature = "neo-test-com1-count")]
                     note_com1_write();
                 }
             }
@@ -347,7 +579,7 @@ fn print_panicking(args: fmt::Arguments) {
                 // second, lock-free handle only writes the transmit register.
                 let mut port = unsafe { SerialPort::new(COM1) };
                 let _ = port.write_fmt(args);
-                #[cfg(feature = "neo-test-serial-probe-hooks")]
+                #[cfg(feature = "neo-test-com1-count")]
                 note_com1_write();
             }
             None => {}
@@ -365,7 +597,10 @@ const fn panic_serial_waits() -> bool {
 
 /// `fb_panic_holding_serial`: panic while this CPU holds `SERIAL`, as a CPU
 /// that panicked mid-print does. The guard is never released.
-#[cfg(feature = "neo-test-fb-panic-holding-serial")]
+#[cfg(any(
+    feature = "neo-test-fb-panic-holding-serial",
+    feature = "neo-test-serial-b0"
+))]
 pub fn panic_holding_lock_for_test() -> ! {
     let guard = SERIAL.lock();
     core::mem::forget(guard);
@@ -374,7 +609,10 @@ pub fn panic_holding_lock_for_test() -> ! {
 
 /// `ot90_stop_wedged`: take `SERIAL` (waiting for a holder to finish) and
 /// never release it.
-#[cfg(feature = "neo-test-ot90-stop-wedged")]
+#[cfg(any(
+    feature = "neo-test-ot90-stop-wedged",
+    feature = "neo-test-serial-b0-wedged"
+))]
 pub fn hold_forever_for_test() {
     loop {
         if let Some(guard) = SERIAL.try_lock() {
@@ -416,6 +654,12 @@ pub fn locked_for_test() -> bool {
 /// initialized yet, the bytes are silently dropped — this is intentional
 /// so that very-early panics don't recurse.
 pub fn _print(args: fmt::Arguments) {
+    // `panic_serial_nested_admission`'s control: r2's gate, at entry.
+    #[cfg(all(serial_b0, feature = "neo-test-serial-b0-nested-control"))]
+    if gate(Entry::Print) {
+        print_panicking(args);
+        return;
+    }
     #[cfg(feature = "fb-progress-console")]
     if PANICKING.load(Ordering::Acquire) {
         print_panicking(args);
@@ -428,37 +672,66 @@ pub fn _print(args: fmt::Arguments) {
         crate::drivers::fb::progress::write_fmt(args);
         return;
     }
+    // `panic_serial_nested_admission`: an interrupt-context print at this
+    // point (IF=1, before the UART section), as a timer tick would.
+    #[cfg(feature = "neo-test-serial-b0-nested")]
+    crate::test_harness::serial_b0_nested_hook();
+    #[cfg(serial_b0)]
+    let mut owner = false;
     #[cfg(not(feature = "serial-timing"))]
     crate::arch::x86_64::without_interrupts(|| {
+        // B0 (r3): the gate is the section's first statement, after IF=0
+        // and before the lock: no interrupt can admit a second section here.
+        #[cfg(all(serial_b0, not(feature = "neo-test-serial-b0-nested-control")))]
+        if gate(Entry::Print) {
+            owner = true;
+            return;
+        }
         if let Some(port) = SERIAL.lock().as_mut() {
             // `write_fmt` on SerialPort is infallible in practice (writes go
             // to a hardware FIFO), so we ignore the Result.
             let _ = port.write_fmt(args);
-            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            #[cfg(feature = "neo-test-com1-count")]
             note_com1_write();
+            #[cfg(feature = "neo-test-serial-b0")]
+            note_section_done();
         }
     });
     // Serial phase A: the same write, timed (lock wait included: the caller
     // pays it). Counted only when a port exists.
     #[cfg(feature = "serial-timing")]
     crate::arch::x86_64::without_interrupts(|| {
+        // B0 (r3): the gate is the section's first statement, after IF=0
+        // and before the lock: no interrupt can admit a second section here.
+        #[cfg(all(serial_b0, not(feature = "neo-test-serial-b0-nested-control")))]
+        if gate(Entry::Print) {
+            owner = true;
+            return;
+        }
         // Both endpoints inside the IF-off section, on this CPU: the lock
         // wait and the write, never a preemption or a migration.
         let t0 = timing::now();
         if let Some(port) = SERIAL.lock().as_mut() {
             let _ = port.write_fmt(args);
-            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            #[cfg(feature = "neo-test-com1-count")]
             note_com1_write();
+            #[cfg(feature = "neo-test-serial-b0")]
+            note_section_done();
             timing::UART.record(t0);
         }
     });
+    #[cfg(serial_b0)]
+    if owner {
+        print_panicking(args);
+        return;
+    }
     // OT-61 C1.1: feed the silence watchdog. "No panic, total silence" is the
     // shape of the threads_futex hang, so the absence of output is the most
     // general trigger available for a self-describing state dump.
     #[cfg(feature = "neo-test")]
     crate::sched::wake_trace::note_output();
     crate::log::write_fmt(args);
-    #[cfg(feature = "neo-test-serial-probe-absent")]
+    #[cfg(feature = "neo-test-debugcon-transcript")]
     debugcon_write(args);
     // Zenbook lane: the screen is the log on a target with no serial port.
     #[cfg(all(feature = "fb-progress-console", not(feature = "serial-timing")))]
@@ -487,7 +760,7 @@ pub fn print_except_progress(args: fmt::Arguments) {
     crate::arch::x86_64::without_interrupts(|| {
         if let Some(port) = SERIAL.lock().as_mut() {
             let _ = port.write_fmt(args);
-            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            #[cfg(feature = "neo-test-com1-count")]
             note_com1_write();
         }
     });
@@ -513,21 +786,50 @@ pub fn print_except_progress(args: fmt::Arguments) {
 /// register writes.
 #[cfg(any(feature = "neo-test", feature = "power-control"))]
 pub fn _print_isr(args: fmt::Arguments) {
+    // `panic_serial_nested_admission`'s control: r2's gate, at entry.
+    #[cfg(all(serial_b0, feature = "neo-test-serial-b0-nested-control"))]
+    if gate(Entry::PrintIsr) {
+        uart_panicking(args);
+        return;
+    }
     #[cfg(feature = "power-stop-cpus")]
     if STOPPED_WORLD.load(Ordering::Acquire) {
         print_stopped(args);
         return;
     }
+    #[cfg(serial_b0)]
+    let mut owner = false;
     crate::arch::x86_64::without_interrupts(|| {
+        // B0 (r3): the gate is the section's first statement, after IF=0
+        // and before the lock: no interrupt can admit a second section here.
+        #[cfg(all(serial_b0, not(feature = "neo-test-serial-b0-nested-control")))]
+        if gate(Entry::PrintIsr) {
+            owner = true;
+            return;
+        }
+        // `panic_serial_nested_admission`: hold this admitted section until
+        // the panic is claimed on CPU 0.
+        #[cfg(feature = "neo-test-serial-b0-nested")]
+        crate::test_harness::serial_b0_nested_hold();
         if let Some(port) = SERIAL.lock().as_mut() {
             let _ = port.write_fmt(args);
-            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            #[cfg(feature = "neo-test-com1-count")]
             note_com1_write();
+            #[cfg(feature = "neo-test-serial-b0")]
+            note_section_done();
         }
     });
+    // B0: UART only, as this entry point always is.
+    #[cfg(serial_b0)]
+    if owner {
+        uart_panicking(args);
+    } else {
+        #[cfg(feature = "neo-test")]
+        crate::sched::wake_trace::note_output();
+    }
     // The dump's own output re-arms the silence window, which is what makes
     // successive dumps self-space instead of repeating every tick.
-    #[cfg(feature = "neo-test")]
+    #[cfg(all(not(serial_b0), feature = "neo-test"))]
     crate::sched::wake_trace::note_output();
 }
 
@@ -535,29 +837,55 @@ pub fn _print_isr(args: fmt::Arguments) {
 /// process output verbatim — no formatting, no UTF-8 validation, just bytes.
 /// Same silent-drop-before-init contract as `_print`.
 pub fn write_bytes(bytes: &[u8]) {
+    // B0: no user bytes after a panic (the owner drops them; another CPU
+    // halts at the gate).
+    #[cfg(serial_b0)]
+    let mut owner = false;
     #[cfg(not(feature = "serial-timing"))]
     crate::arch::x86_64::without_interrupts(|| {
+        // B0 (r3): the gate is the section's first statement, after IF=0
+        // and before the lock: no interrupt can admit a second section here.
+        #[cfg(serial_b0)]
+        if gate(Entry::WriteBytes) {
+            owner = true;
+            return;
+        }
         if let Some(port) = SERIAL.lock().as_mut() {
             for &b in bytes {
                 port.send(b);
             }
-            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            #[cfg(feature = "neo-test-com1-count")]
             note_com1_write();
+            #[cfg(feature = "neo-test-serial-b0")]
+            note_section_done();
         }
     });
     // Serial phase A: timed, as in `_print`.
     #[cfg(feature = "serial-timing")]
     crate::arch::x86_64::without_interrupts(|| {
+        // B0 (r3): the gate is the section's first statement, after IF=0
+        // and before the lock: no interrupt can admit a second section here.
+        #[cfg(serial_b0)]
+        if gate(Entry::WriteBytes) {
+            owner = true;
+            return;
+        }
         let t0 = timing::now();
         if let Some(port) = SERIAL.lock().as_mut() {
             for &b in bytes {
                 port.send(b);
             }
-            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            #[cfg(feature = "neo-test-com1-count")]
             note_com1_write();
+            #[cfg(feature = "neo-test-serial-b0")]
+            note_section_done();
             timing::UART.record(t0);
         }
     });
+    #[cfg(serial_b0)]
+    if owner {
+        return;
+    }
     // Userland output counts as liveness too — the battery's own progress lines
     // arrive through here, and they are what stops when it hangs.
     #[cfg(feature = "neo-test")]
@@ -572,6 +900,12 @@ pub fn write_bytes(bytes: &[u8]) {
 #[cfg(feature = "serial-stdin")]
 pub fn try_read_byte() -> Option<u8> {
     crate::arch::x86_64::without_interrupts(|| {
+        // B0: no receive after a panic; another CPU halts here (before the
+        // lock, inside the IF-off section).
+        #[cfg(serial_b0)]
+        if gate(Entry::Read) {
+            return None;
+        }
         let mut serial = SERIAL.lock();
         let port = serial.as_mut()?;
         // SAFETY: `uart_16550` performs the 16550 PIO/MMIO-equivalent RX read
@@ -585,13 +919,28 @@ pub fn try_read_byte() -> Option<u8> {
 /// timed); nothing when there is no port.
 #[cfg(feature = "serial-timing")]
 fn write_uart_only(args: fmt::Arguments) {
+    #[cfg(serial_b0)]
+    let mut owner = false;
     crate::arch::x86_64::without_interrupts(|| {
+        // B0 (r3): the gate is the section's first statement, after IF=0
+        // and before the lock: no interrupt can admit a second section here.
+        #[cfg(serial_b0)]
+        if gate(Entry::UartOnly) {
+            owner = true;
+            return;
+        }
         if let Some(port) = SERIAL.lock().as_mut() {
             let _ = port.write_fmt(args);
-            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            #[cfg(feature = "neo-test-com1-count")]
             note_com1_write();
+            #[cfg(feature = "neo-test-serial-b0")]
+            note_section_done();
         }
     });
+    #[cfg(serial_b0)]
+    if owner {
+        uart_panicking(args);
+    }
 }
 
 /// Serial phase A (`docs/THINK-2026-12-13-serial-phase-a.md` section 2): what

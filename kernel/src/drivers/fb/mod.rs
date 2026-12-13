@@ -30,7 +30,7 @@ pub(crate) mod font;
 pub mod identity_logic;
 #[cfg(feature = "fb-progress-console")]
 pub mod progress;
-#[cfg(feature = "fb-progress-console")]
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
 pub mod progress_logic;
 
 /// 32-bit packed pixel in the framebuffer's native byte order.
