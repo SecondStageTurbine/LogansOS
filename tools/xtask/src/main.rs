@@ -92,6 +92,8 @@ mod keymap_layout_tests;
 #[cfg(test)]
 mod keymap_tests;
 #[cfg(test)]
+mod landing_board_tests;
+#[cfg(test)]
 mod ot61_c05_tests;
 mod ot61_tls_gate;
 #[cfg(test)]
@@ -102,6 +104,8 @@ mod product_features_tests;
 mod s2_check7_tests;
 #[cfg(test)]
 mod s3_teardown_tests;
+#[cfg(test)]
+mod unbanked_returns_tests;
 #[cfg(test)]
 mod vendored_table_tests;
 
