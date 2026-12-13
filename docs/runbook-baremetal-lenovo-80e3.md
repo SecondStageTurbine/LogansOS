@@ -225,7 +225,7 @@ The counters after it are the evidence for the next build:
 - `tx_complete=`: frames the adapter confirmed it sent;
 - `fence_refusals=`: DMA addresses the fence refused, which must be 0.
 
-The lines carry only these fields: decimal counts, the 4-digit `vid`/`pid`, the 2-digit `class`, the bus position,
+The lines carry only these fields: decimal counts of at most ten digits (a larger count prints as `9999999999+`), the 4-digit `vid`/`pid`, the 2-digit `class`, the bus position,
 and words from fixed lists. A host test (`tools/boot-eth0-logic-tests`) holds every line to those shapes, and checks
 that no MAC address (in any common form), IPv4 or IPv6 address, or free text such as a serial string can appear. The `vid`/`pid`
 pair names the adapter model, so it can be checked against the network THINK

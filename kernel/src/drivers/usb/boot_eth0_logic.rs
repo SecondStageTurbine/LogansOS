@@ -75,7 +75,8 @@ pub const fn final_dhcp_status(bound: bool) -> BootEth0Status {
 // (the Lenovo 80E3 has no serial port). `boot_eth0::evidence_summary()` prints
 // this block again at the evidence point, just before the desktop takes the
 // screen. It says how far the boot flow got and which USB devices were seen.
-// It prints only the fields below, each in a fixed shape (decimal counts, the
+// It prints only the fields below, each in a fixed shape (decimal counts of at
+// most ten digits, saturating as `9999999999+`, the
 // 4-digit vid/pid, the 2-digit class, a route under 0x100000, and words from
 // fixed lists or a driver's static name). So nothing that identifies the
 // machine or the network fits in it: no MAC address in any common form, no
@@ -205,6 +206,24 @@ pub const fn status_word(status: BootEth0Status) -> &'static str {
     }
 }
 
+/// The largest count printed as is: ten digits. A larger one prints as
+/// `9999999999+`, so no field of the summary carries more than ten digits in
+/// a row (a MAC written as twelve digits can't fit; relay 899).
+pub const COUNT_MAX: u64 = 9_999_999_999;
+
+/// A count, saturated at [`COUNT_MAX`] with a `+` marker.
+pub struct Count(pub u64);
+
+impl fmt::Display for Count {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.0 > COUNT_MAX {
+            write!(f, "{COUNT_MAX}+")
+        } else {
+            write!(f, "{}", self.0)
+        }
+    }
+}
+
 /// `net-summary: eth0 status=… dhcp_attempts=…/… rx_frames=… offers=… acks=…
 /// tx_complete=… fence_refusals=…`
 pub struct StatusLine<'a>(pub &'a Evidence);
@@ -216,13 +235,13 @@ impl fmt::Display for StatusLine<'_> {
             f,
             "net-summary: eth0 status={} dhcp_attempts={}/{} rx_frames={} offers={} acks={} tx_complete={} fence_refusals={}",
             status_word(e.status),
-            e.attempts,
-            e.attempts_max,
-            e.rx_frames,
-            e.offers,
-            e.acks,
-            e.tx_complete,
-            e.fence_refusals
+            Count(u64::from(e.attempts)),
+            Count(u64::from(e.attempts_max)),
+            Count(e.rx_frames),
+            Count(e.offers),
+            Count(e.acks),
+            Count(e.tx_complete),
+            Count(e.fence_refusals)
         )
     }
 }
@@ -287,10 +306,10 @@ pub fn summary(evidence: &Evidence, seen: &SeenLog, mut emit: impl FnMut(&dyn fm
     struct Nth(usize, usize);
     impl fmt::Display for Nth {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "usb {}/{}", self.0, self.1)
+            write!(f, "usb {}/{}", Count(self.0 as u64), Count(self.1 as u64))
         }
     }
-    let mut label = [0u8; 16];
+    let mut label = [0u8; 32];
     let mut shown = 0;
     for (i, d) in seen.kept().enumerate() {
         shown += 1;
@@ -304,7 +323,11 @@ pub fn summary(evidence: &Evidence, seen: &SeenLog, mut emit: impl FnMut(&dyn fm
         struct More(usize);
         impl fmt::Display for More {
             fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "net-summary: ... {} more usb devices not shown", self.0)
+                write!(
+                    f,
+                    "net-summary: ... {} more usb devices not shown",
+                    Count(self.0 as u64)
+                )
             }
         }
         emit(&More(total_seen - shown));

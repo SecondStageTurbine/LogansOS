@@ -217,8 +217,13 @@ mod tests {
 
     // --- Privacy: every line held to its fields' shapes (relay 895 (3)) --
 
+    /// A count: at most ten digits, or the saturated `9999999999+`.
     fn is_dec(v: &str) -> bool {
-        !v.is_empty() && v.len() <= 20 && v.bytes().all(|b| b.is_ascii_digit())
+        let digits = v.strip_suffix('+').unwrap_or(v);
+        (v == digits || digits == "9999999999")
+            && !digits.is_empty()
+            && digits.len() <= 10
+            && digits.bytes().all(|b| b.is_ascii_digit())
     }
 
     fn is_hex(v: &str, len: usize) -> bool {
@@ -281,9 +286,8 @@ mod tests {
     }
 
     /// A MAC address in any common form: six hex pairs split by ':', '-' or
-    /// '.', three 4-digit groups split by '.', or 12 hex digits in a row (with
-    /// a letter among them; an all-digit run is a count, and the field check
-    /// already holds counts to decimal).
+    /// '.', three 4-digit groups split by '.', or 12 hex digits in a row
+    /// (all digits included: counts are capped at ten digits, relay 899).
     fn looks_like_mac(text: &str) -> bool {
         let hex = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
         let words: Vec<&str> = text
@@ -297,9 +301,7 @@ mod tests {
             })
         }) || text
             .split(|c: char| !c.is_ascii_hexdigit())
-            // A run of digits alone is a decimal count (the counters reach
-            // 20 digits); one with a hex letter is not.
-            .any(|run| run.len() >= 12 && run.bytes().any(|b| b.is_ascii_alphabetic()))
+            .any(|run| run.len() >= 12)
     }
 
     fn looks_like_ip(text: &str) -> bool {
@@ -347,9 +349,31 @@ mod tests {
             "net-summary: adapter claimed=SERIAL-SENTINEL-123",
             "net-summary: adapter vid=0b95aabbccdd",
             "net-summary: adapter route=0x1234567",
+            // Relay 899: a MAC written as twelve digits in a count field.
+            "net-summary: eth0 rx_frames=020000001234",
+            "net-summary: eth0 dhcp_attempts=020000001234/4",
+            "net-summary: usb 1/020000001234",
+            "net-summary: eth0 rx_frames=12345678901",
+            "net-summary: eth0 rx_frames=12345678901+",
         ] {
             assert!(line_is_private(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn counts_print_at_most_ten_digits() {
+        assert_eq!(Count(0).to_string(), "0");
+        assert_eq!(Count(COUNT_MAX).to_string(), "9999999999");
+        assert_eq!(Count(COUNT_MAX + 1).to_string(), "9999999999+");
+        assert_eq!(Count(20_000_001_234).to_string(), "9999999999+");
+        assert_eq!(Count(u64::MAX).to_string(), "9999999999+");
+        // u32::MAX (an attempt count) is ten digits and prints as is.
+        assert_eq!(Count(u64::from(u32::MAX)).to_string(), "4294967295");
+        let mut e = ev(BootEth0Status::NoLease);
+        e.rx_frames = 20_000_001_234;
+        let l = lines(&e, &[]);
+        assert!(l[0].contains(" rx_frames=9999999999+ "), "{}", l[0]);
+        line_is_private(&l[0]).unwrap();
     }
 
     #[test]
