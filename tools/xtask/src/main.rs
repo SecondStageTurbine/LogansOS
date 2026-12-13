@@ -9148,6 +9148,7 @@ fn main() -> ExitCode {
         "tzdata" => tzdata::cmd_tzdata(&args[1..], &workspace_root()),
         "product-elf-check" => cmd_product_elf_check(&args[1..]),
         "image-kernel-build" => cmd_image_kernel_build(&args[1..]),
+        "product-kernel-features" => cmd_product_kernel_features(&args[1..]),
         "size-budget" => cmd_size_budget(&args[1..]),
         "neo-test-build" => cmd_neo_test_build(&args[1..]),
         "ot61-closure-build" => cmd_ot61_closure_build(&args[1..]),
@@ -9316,6 +9317,9 @@ fn print_help() {
         "                  (--with-model <neom>: the product image; kernel at opt-level {PRODUCT_IMAGE_KERNEL_OPT_LEVEL})"
     );
     println!("    image-kernel-build  build exactly the product image's kernel (CI)");
+    println!(
+        "    product-kernel-features  print image A's kernel features, comma-joined (CI, close-gate)"
+    );
     println!(
         "    size-budget   measure image A's kernel .text and ISO (less kernel debug sections) against {SIZE_BUDGET_REL} (CI); --stability: check a behaviour-free change barely moves them"
     );
@@ -9635,6 +9639,23 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
         kernel_opt_level: Some(PRODUCT_IMAGE_KERNEL_OPT_LEVEL),
         kernel_target_rustflags: (!ub_checks_on).then_some(PRODUCT_IMAGE_UB_CHECKS_OFF),
     })
+}
+
+/// Image A's kernel features as one `--features` value.
+fn product_kernel_features_csv() -> String {
+    PRODUCT_IMAGE_KERNEL_FEATURES.join(",")
+}
+
+/// `cargo xtask product-kernel-features`: print image A's kernel features,
+/// comma-joined (relay 821 item 5). CI's `product-real-lm` clippy entry and
+/// the close-gate read this, so what they lint is the list the image builds,
+/// not a hand-kept copy.
+fn cmd_product_kernel_features(args: &[String]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err("product-kernel-features takes no arguments".to_string());
+    }
+    println!("{}", product_kernel_features_csv());
+    Ok(())
 }
 
 /// `cargo xtask image-kernel-build`: build exactly the kernel
@@ -32640,6 +32661,40 @@ mod tests {
     /// without a capability. Dropping it reopens the ambient syscalls to
     /// every process (on an RTL8125 machine the kernel takes a DHCP lease at
     /// boot, so they reach the real network).
+    /// Relay 821 item 5: CI's `product-real-lm` clippy entry and the
+    /// close-gate both lint exactly image A's kernel features, read from
+    /// `cargo xtask product-kernel-features` (this list), never a copy.
+    #[test]
+    fn product_clippy_reads_image_a_features() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |p: &str| fs::read_to_string(root.join(p)).expect(p);
+        let ci = read(".github/workflows/ci.yml");
+        assert!(
+            ci.contains("product_features=\"$(cargo xtask product-kernel-features)\""),
+            "ci.yml must read image A's features from xtask"
+        );
+        assert!(
+            ci.contains("\"product-real-lm|${product_features}\""),
+            "ci.yml's product-real-lm entry must be the xtask list, not a copy"
+        );
+        assert_eq!(
+            ci.matches("\"product-real-lm|").count(),
+            1,
+            "one product-real-lm entry"
+        );
+        let gate = read("scripts/worker-close-gate.sh");
+        assert!(
+            gate.contains("cargo xtask product-kernel-features"),
+            "the close-gate must lint image A's features too"
+        );
+        assert_eq!(
+            super::product_kernel_features_csv()
+                .split(',')
+                .collect::<Vec<_>>(),
+            PRODUCT_IMAGE_KERNEL_FEATURES.to_vec()
+        );
+    }
+
     #[test]
     fn product_image_closes_the_ambient_network_syscalls() {
         assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"net-dial-cap"));

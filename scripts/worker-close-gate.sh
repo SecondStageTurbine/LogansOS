@@ -92,6 +92,12 @@ if [[ "$FAILED" -eq 0 ]]; then
   if $DC bash -c "cd kernel && cargo clippy -Zjson-target-spec -- -D warnings" >/tmp/wcg.$$.log 2>&1; then
     ok "cargo clippy kernel"
   else bad "cargo clippy kernel — tail:"; tail -15 /tmp/wcg.$$.log | sed 's/^/         /'; FAILED=1; fi
+  # Image A's kernel, linted as CI's product-real-lm entry does, from the
+  # same list (relay 821 item 5): `cargo xtask product-kernel-features`.
+  printf '  ... cargo clippy kernel, image A features (-D, blocking)\n'
+  if $DC bash -c 'f="$(cargo xtask product-kernel-features)" && [ -n "$f" ] && cd kernel && cargo clippy -Zjson-target-spec --features "$f" -- -D warnings -A dead_code' >/tmp/wcg.$$.log 2>&1; then
+    ok "cargo clippy kernel, image A features"
+  else bad "cargo clippy kernel, image A features — tail:"; tail -15 /tmp/wcg.$$.log | sed 's/^/         /'; FAILED=1; fi
   # MT7601U kill-switch KAT: the shared xHCI host must remain independently
   # buildable when the WiFi feature (and its operation ledger) is absent.
   run_check "usb-host + !mt7601u compile KAT" bash -c \
