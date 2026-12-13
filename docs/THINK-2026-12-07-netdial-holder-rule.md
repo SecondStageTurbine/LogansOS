@@ -1,19 +1,26 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: K0, who may hold a dial capability (the holder rule)
 
-Status: design note, revision 3, nothing built. By Seat D.
+Status: design note, revision 4, nothing built. By Seat D.
 
 **Revisions:**
 - **r2** (`c8b8a30d`) folded in relay 787's two fails (Atlas, `Plans/RETURN-2026-12-07-netdial-by-kind-think-atlas.md`,
   items 3 and 6), as the PM asked.
-- **r3** (this one) answers relay 794 (Atlas, `Plans/RETURN-2026-12-07-netdial-holder-rule-think-atlas.md`, a read of
+- **r3** (`535240b4`) answered relay 794 (Atlas, `Plans/RETURN-2026-12-07-netdial-holder-rule-think-atlas.md`, a read of
   r1 at `8f24460f`). Items 5 and 6 passed. What r3 changes:
   - **794 item 1:** the identity of a process not started from a resolved module, and init's own source (§1);
   - **794 item 2:** the collision test runs over every staged image (§5);
   - **794 item 3:** a control per refusal, and legs for rows 2 and 4 (§5);
   - **794 item 4:** the split between the grant syscalls and `complete_grant` (§2);
   - the prior-art survey (§5a);
-  - the installer gate's name question (§1a). On 2026-12-07 the PM accepted K0 in principle, both as the by-kind rule
+  - the installer gate's name question (§1a).
+- **r4** (this one) answers relay 837 (Atlas, `Plans/RETURN-2026-12-13-netdial-holder-rule-reread-atlas.md`). Five
+  items closed. The two open points are now built on main's own fix, ahead of the table (branch
+  `claude/exact-module-lookup`), and this note points at it:
+  - **item 2:** the inventory covers every input `write_limine_conf` writes a module line from (§5);
+  - **item 3:** X6 stages the colliding path **first**, so the old and new lookups differ (§5).
+
+On 2026-12-07 the PM accepted K0 in principle, both as the by-kind rule
 for `NetDial` and as D2's answer for N2. The kernel installs a GRANT-less child in the broker at spawn, in place of
 A1's grant over a bootstrap channel. Because it is a new kind of kernel policy, a table keyed by module, it gets this
 THINK of its own, a cross-family design read before code, and a code review plus a separate-family security read
@@ -211,23 +218,37 @@ as source behaviour. `Process::module` is recorded either way, since it is only 
 - `donor_may_grant(donor)`, the syscalls' half, for every `Grant` row's donor and for every other module;
 - the pin of the four rows.
 
-**Every staged image, not the base list (794 item 2).**
-- **One function names an image's modules:** `staged_module_paths(scenario: Option<&TestScenario>) -> Vec<String>`.
-  It returns the module lines `write_limine_conf` writes for that build. `write_limine_conf` itself is changed to
-  take its lines from this function, so the two can't differ. Its sources are:
-  - the base list;
-  - the `inject_module_line` cases (`tools/xtask/src/main.rs` ~30163-30168);
-  - each scenario's `std_real_bins_for` set (10173-10203);
-  - the firmware and model modules.
-- **The test runs it for the product image (`None`) and for every entry of `TEST_SCENARIOS`,** and requires, in each
-  image:
-  - **no suffix collision:** no two module paths with the same `/neo-<name>` ending;
-  - **rows are staged:** every row whose feature that build enables names a path present in that image;
-  - **exact match:** the resolver's exact lookup finds each row's path, and finds nothing for a path the image
-    doesn't stage.
-- **A new conditional staging path can't hide from it.** It would have to go through `staged_module_paths`, or
-  `write_limine_conf` would no longer match it. A second test pins that `write_limine_conf` reads only from
-  `staged_module_paths`.
+**Every staged image, every input (794 item 2; 837 item 2).** This part is built on its own, as main's fix for the
+latent defect in §1a (`claude/exact-module-lookup`). K0 builds on it.
+- **One renderer.** `write_limine_conf` renders through `render_limine_conf(base, &LimineInputs)`. Every input that
+  a module line depends on is a field:
+  - the scenario;
+  - the firmware blob;
+  - the login-cut step module;
+  - the model modules;
+  - the installer bundle;
+  - the vocab;
+  - the resolution;
+  - persist, and its try-default.
+
+  Nothing else writes a module line.
+- **One source for spawnable modules.** `spawn_module_extras(scenario)` gives a scenario's extra `/modules/neo-*`
+  paths: the std-real ELFs, the fetch broker and content process, and the fault probes. `staged_module_paths` is the
+  base conf's spawnable modules plus those.
+- **The check runs on the final text, every boot entry.** A persist image's try entry repeats the first entry's
+  modules, so the check is per entry. `check_spawn_modules` refuses, and the build fails, if:
+  - a `/neo-` module isn't exactly `/modules/neo-<name>`;
+  - two paths share a `/neo-<name>` ending;
+  - a spawn name matches more than one module;
+  - the entry's spawnable modules differ from `staged_module_paths`.
+- **The host test renders every image through the writer itself:**
+  - the product image and every `TEST_SCENARIOS` entry;
+  - each across 32 combinations of the other inputs;
+  - each checked as above.
+
+  A new conditional staging path either adds a field to `LimineInputs`, which the test then enumerates, or its line
+  fails the final check.
+- **K0 adds the row check:** every row whose feature a build enables names a path present in that image.
 
 **Scenario `netdial_holders`, with its control `netdial_holders_off`** (the same legs, the same features, except
 `netdial-holders` off). Both kernels also have `neo-test` (row 4 is compiled) and `net-dial-cap`.
@@ -250,11 +271,11 @@ kernel**. So a refusal on the on kernel can only come from the table.
 | X3, the same with `SYS_TRY_GRANT` | As X2 | `EPERM` | ok |
 | X4, an allowed donor and a disallowed recipient (only `complete_grant` can see it) | The shell grants its `GRANT`-bearing copy to a parked `worker`, not Arthur | The shell's `SYS_GRANT` passes the donor check, and `complete_grant` refuses: donor `EBADF`, recipient `EPIPE`, nothing installed | ok |
 | X5, `Unknown` identity | The kernel harness starts a raw-bytes process (`spawn_user` with `Unknown`) and the seam gives it a `GRANT`-bearing copy. It grants to a parked `worker` | `EPERM` at the donor | ok |
-| X6, a suffix collision | The scenario stages `/modules/neo-shell` and `/modules/x/neo-shell`, and init spawns `shell` with its root | Spawn's exact lookup finds `/modules/neo-shell`; its `Process::module` is that exact path; the copy has `GRANT` (row 1) | The same load, today's first match |
+| X6, a suffix collision (837 item 3) | The image stages a decoy `/modules/x/neo-shell` **before** `/modules/neo-shell`, so a first-suffix-match resolver would take the decoy. Init spawns `shell` with its root | Spawn's exact lookup loads `/modules/neo-shell`; its `Process::module` is that path; the copy has `GRANT` (row 1). The kernel also prints the suffix lookup's answer, the decoy, so the line shows the two differ | — (the old resolver is gone from main by then; the lookup fix's own scenario `spawn_exact_lookup` is its control: it prints `suffix=/modules/x/neo-worker exact=/modules/neo-worker`) |
 
 **Notes on the legs:**
-- **X6 runs only in the scenario.** §5's host test would fail any shipped or scenario image with that collision, so
-  X6's image is the one exception, named in the test.
+- **X6 runs only in the scenario.** The check would refuse any other image with that collision. The decoy is the
+  check's one named exception, and only in that image, as in `spawn_exact_lookup`.
 - **Each line on both kernels is required exactly.** The off kernel's line is the control: it shows every X leg
   succeeding there, so the on kernel's refusals are the table's.
 - **787 item 6** (one `complete_grant` check per refused case) is now X4 for the recipient side, and X2, X3 and X5 for
