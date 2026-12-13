@@ -124,6 +124,9 @@ mod wpa;
 // crate-root siblings (same as the in-kernel `mt7601u` module layout).
 #[path = "../../../kernel/src/drivers/usb/mt7601u/eeprom_logic.rs"]
 mod eeprom_logic;
+// OT-131: the firmware module boot check and its pins.
+#[path = "../../../kernel/src/drivers/usb/mt7601u/fw_check_logic.rs"]
+mod fw_check_logic;
 #[path = "../../../kernel/src/drivers/usb/mt7601u/fw_logic.rs"]
 mod fw_logic;
 #[path = "../../../kernel/src/drivers/usb/mt7601u/initvals.rs"]
@@ -17178,6 +17181,9 @@ mod generate_bounds_tests {
 /// Every soft-f32 entry op checks MXCSR (relay #68, item 4).
 #[cfg(test)]
 mod mxcsr_entry_check_tests;
+
+#[cfg(test)]
+mod fw_check_tests;
 
 /// Lever 2: the `f32` SwiGLU the executor splits is byte-identical, whole and split.
 #[cfg(test)]

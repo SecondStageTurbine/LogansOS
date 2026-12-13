@@ -46,6 +46,9 @@ services:
       GIT_CONFIG_KEY_0: safe.directory
       GIT_CONFIG_VALUE_0: /workspace
       NEO_SMP: ${NEO_SMP:-1}
+      # OT-131: forward CI, so xtask's guard against staging a vendor firmware
+      # blob without --wifi-dongle sees a CI build as one (empty locally).
+      CI: ${CI:-}
     stdin_open: true
     tty: true
 

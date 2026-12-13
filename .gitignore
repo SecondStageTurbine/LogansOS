@@ -14,6 +14,9 @@
 # same out-of-band, not-in-git discipline as the AI model blob (binary +
 # licensing). It stays on disk locally; `*.bin` above keeps it untracked. See
 # ADR-054 (amended) + the firmware_blob() loader in the mt7601u driver.
+# OT-131: its licence is fetched beside it by scripts/fetch-mt7601u-firmware.sh
+# and shipped in the --wifi-dongle image, never committed either.
+kernel/assets/firmware/mediatek/LICENCE.*
 .DS_Store
 .idea/
 .vscode/

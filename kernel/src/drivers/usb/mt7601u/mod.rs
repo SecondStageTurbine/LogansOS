@@ -58,6 +58,7 @@ use super::xhci::{self, ClaimedDevice, EndpointPipe};
 use super::{UsbClassDriver, UsbDevice};
 
 pub mod eeprom_logic;
+pub mod fw_check_logic;
 pub mod fw_logic;
 pub mod initvals;
 pub mod initvals_phy;
@@ -89,10 +90,72 @@ const FIRMWARE_MODULE_SUFFIX: &str = "/mt7601u-fw";
 /// yields a clear error, which the caller turns into a clean bring-up failure —
 /// never a crash. Only the *cold* path needs it; a warm-resident MCU (COM_REG0=1)
 /// skips the upload before this is called, so a warm device needs no module.
+///
+/// OT-131 (the dongle note §1.3): only the slice the boot-time check passed is
+/// ever handed out. The driver is registered only when that check passed, so
+/// the `Err` here is a guard, not a path a bound device can take.
 fn firmware_blob() -> Result<&'static [u8], &'static str> {
-    crate::find_module_by_path_suffix(FIRMWARE_MODULE_SUFFIX).ok_or(
-        "mt7601u: firmware module /mt7601u-fw not found — stage the vendor blob (not in git)",
-    )
+    VALIDATED_FIRMWARE
+        .get()
+        .copied()
+        .ok_or("mt7601u: no validated firmware module (the boot check did not pass)")
+}
+
+/// The pin the boot check holds the module to. The QEMU cell's test feature
+/// swaps in the synthetic blob's pin, so no CI image needs the vendor blob.
+#[cfg(not(any(
+    feature = "neo-test-mt7601u-fw-check",
+    feature = "neo-test-mt7601u-fw-check-absent"
+)))]
+const FIRMWARE_PIN: fw_check_logic::FwPin = fw_check_logic::PRODUCT_PIN;
+#[cfg(any(
+    feature = "neo-test-mt7601u-fw-check",
+    feature = "neo-test-mt7601u-fw-check-absent"
+))]
+const FIRMWARE_PIN: fw_check_logic::FwPin = fw_check_logic::TEST_PIN;
+
+/// The firmware module that passed the boot check (set once, in [`init`]).
+static VALIDATED_FIRMWARE: spin::Once<&'static [u8]> = spin::Once::new();
+/// The boot check's result, for the QEMU cell (`FwCheck as u8 + 1`; 0 = not run).
+static FIRMWARE_CHECK: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// Check the module staged under `suffix` against [`FIRMWARE_PIN`]: presence,
+/// exact length, SHA-256. The boot path and the QEMU cell's other variants both
+/// run exactly this.
+pub fn check_firmware_module(suffix: &str) -> (fw_check_logic::FwCheck, Option<&'static [u8]>) {
+    check_firmware_bytes(crate::find_module_by_path_suffix(suffix))
+}
+
+/// The check itself, on bytes already found (or not): what
+/// [`check_firmware_module`] runs after the lookup.
+pub fn check_firmware_bytes(
+    module: Option<&'static [u8]>,
+) -> (fw_check_logic::FwCheck, Option<&'static [u8]>) {
+    let result = fw_check_logic::check(module, &FIRMWARE_PIN, sha256);
+    (result, module.filter(|_| result.driver_enabled()))
+}
+
+/// The boot check's result, if it ran.
+pub fn boot_firmware_check() -> Option<fw_check_logic::FwCheck> {
+    use fw_check_logic::FwCheck;
+    match FIRMWARE_CHECK.load(Ordering::Acquire) {
+        1 => Some(FwCheck::Absent),
+        2 => Some(FwCheck::Short),
+        3 => Some(FwCheck::Long),
+        4 => Some(FwCheck::HashMismatch),
+        5 => Some(FwCheck::Ok),
+        _ => None,
+    }
+}
+
+/// The validated firmware slice, if the boot check passed.
+pub fn validated_firmware() -> Option<&'static [u8]> {
+    VALIDATED_FIRMWARE.get().copied()
 }
 
 /// Linux's `mt7601u_vendor_request` (usb.c) retries every vendor control transfer
@@ -5396,7 +5459,33 @@ pub fn run_configured_association() -> AssociationOutcome {
 /// The bound device (held for its lifetime; the scan list lives here).
 static PRIMARY: SwitchMutex<Option<Arc<SwitchMutex<Mt7601uDev>>>> = SwitchMutex::new(None);
 
-/// Register the class driver (called from `usb::init` under the feature).
+/// Check the firmware module, then register the class driver (called from
+/// `usb::init` under the feature, before any host controller starts).
+///
+/// OT-131 (the dongle note §1.3): the check runs at boot, device or not. Any
+/// result but `ok` leaves the driver unregistered for this boot, so a bad blob
+/// is never uploaded and a warm dongle (whose firmware is still resident, which
+/// skips the upload) is not bound on an unchecked image either.
 pub fn init() {
+    use fw_check_logic::FwCheck;
+    let (result, validated) = check_firmware_module(FIRMWARE_MODULE_SUFFIX);
+    let code = match result {
+        FwCheck::Absent => 1,
+        FwCheck::Short => 2,
+        FwCheck::Long => 3,
+        FwCheck::HashMismatch => 4,
+        FwCheck::Ok => 5,
+    };
+    FIRMWARE_CHECK.store(code, Ordering::Release);
+    // One verdict line either way (relay 979 c).
+    let Some(firmware) = validated else {
+        crate::serial_println!(
+            "mt7601u: firmware module {}; driver disabled for this boot",
+            result.word()
+        );
+        return;
+    };
+    crate::serial_println!("mt7601u: firmware module ok");
+    VALIDATED_FIRMWARE.call_once(|| firmware);
     super::register_class_driver(Arc::new(Mt7601uDriver));
 }
