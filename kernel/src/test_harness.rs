@@ -142,6 +142,8 @@ const EXPECT_ATRIUM_RO_PF: u8 = 5;
 const EXPECT_ATRIUM_SLICE3_RO_PF: u8 = 6;
 #[cfg(feature = "neo-test-user-access-nesting")]
 const EXPECT_USER_ACCESS_NESTING_PF: u8 = 7;
+#[cfg(feature = "neo-test-irq-window-pf-unknown-gs")]
+const EXPECT_UNKNOWN_GS_PF: u8 = 8;
 
 static EXPECTED_PAGE_FAULT: AtomicU8 = AtomicU8::new(NO_EXPECTATION);
 static EXPECTED_CR2: AtomicU64 = AtomicU64::new(0);
@@ -1388,6 +1390,13 @@ const SCENARIO: &str = "irq_window_primitive";
     not(feature = "neo-test-irq-window-nmi-control")
 ))]
 const SCENARIO: &str = "irq_window_nmi_unknown_gs";
+#[cfg(all(
+    feature = "neo-test-irq-window-pf-unknown-gs",
+    not(feature = "neo-test-irq-window-pf-unknown-gs-control")
+))]
+const SCENARIO: &str = "irq_window_pf_unknown_gs";
+#[cfg(feature = "neo-test-irq-window-pf-unknown-gs-control")]
+const SCENARIO: &str = "irq_window_pf_unknown_gs_control";
 #[cfg(feature = "neo-test-irq-window-nmi-control")]
 const SCENARIO: &str = "irq_window_nmi_unknown_gs_control";
 #[cfg(feature = "neo-test-irq-window-count-off-control")]
@@ -2065,6 +2074,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-kernel-rng-selftest",
     feature = "neo-test-irq-window",
     feature = "neo-test-irq-window-nmi",
+    feature = "neo-test-irq-window-pf-unknown-gs",
     feature = "neo-test-ot90-s5-exits-qemu",
     feature = "neo-test-ot90-restart-second-boot",
     feature = "neo-test-ot90-restart-fallback-i8042",
@@ -6327,6 +6337,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-irq-window-nmi")]
     run_irq_window_nmi_unknown_gs();
 
+    #[cfg(feature = "neo-test-irq-window-pf-unknown-gs")]
+    run_irq_window_pf_unknown_gs();
+
     #[cfg(any(
         feature = "neo-test-dma-isolation-none",
         feature = "neo-test-dma-isolation-dmar",
@@ -7117,6 +7130,16 @@ pub fn handle_page_fault(_sf: &InterruptStackFrame, err: PageFaultErrorCode) {
         EXPECT_ATRIUM_SLICE3_RO_PF => atrium_slice3_ro_fault_asserts(err),
         // CP-49 control: the nested call's `clac` closed the outer window, so
         // the outer closure's next user read faulted under SMAP.
+        // Relay 999 F6: reached at all means the handler's trace didn't read the
+        // bad GS (it would fault again first).
+        #[cfg(feature = "neo-test-irq-window-pf-unknown-gs")]
+        EXPECT_UNKNOWN_GS_PF => {
+            let gs_unknown = !crate::sync::held::per_cpu_is_ready();
+            if gs_unknown {
+                pass("irq_window_pf_unknown_gs=ok trace=gated gs_marked_unknown=true");
+            }
+            fail("reason=pf_did_not_mark_gs_unknown");
+        }
         #[cfg(feature = "neo-test-user-access-nesting")]
         EXPECT_USER_ACCESS_NESTING_PF if smap_error_code_matches(err) => {
             fail("reason=outer_window_closed_by_nested_with_user_access")
@@ -7151,6 +7174,7 @@ pub fn panic_failed(_info: &PanicInfo) -> ! {
     {
         let timeouts = crate::mm::tlb_shootdown::test_counters(0).map_or(0, |c| c.timeouts);
         if INFERENCE_SHOOTDOWN_EXPECT_PANIC.swap(false, Ordering::AcqRel)
+            && crate::sync::held::per_cpu_is_ready()
             && crate::arch::x86_64::per_cpu::current_cpu_id() == 1
             && timeouts > 0
         {
@@ -46146,6 +46170,51 @@ fn run_irq_window_nmi_unknown_gs() -> ! {
         fail("reason=nmi_did_not_mark_gs_unknown");
     }
     pass("irq_window_nmi_unknown_gs=ok nmi_printed=true gs_marked_unknown=true windows=refused");
+}
+
+/// On CPU 1: an unmapped GS base and `swapgs` (a transition state), then a
+/// ring-0 load from an unmapped address. Never returns: the #PF handler ends
+/// the run through the expected-fault hook.
+#[cfg(feature = "neo-test-irq-window-pf-unknown-gs")]
+extern "C" fn pf_unknown_gs_target() -> ! {
+    const FAULT_VA: u64 = 0x0000_00be_ef00_0000;
+    crate::arch::x86_64::disable_interrupts();
+    EXPECTED_CR2.store(FAULT_VA, Ordering::Release);
+    EXPECTED_PAGE_FAULT.store(EXPECT_UNKNOWN_GS_PF, Ordering::Release);
+    // SAFETY: interrupts stay off and nothing returns from the fault.
+    unsafe {
+        core::arch::asm!(
+            "mov ecx, 0xC0000102", // IA32_KERNEL_GS_BASE
+            "mov eax, 0xdead0000",
+            "xor edx, edx",
+            "wrmsr",
+            "swapgs",
+            "mov rax, qword ptr [rsi]",
+            "2:",
+            "hlt",
+            "jmp 2b",
+            // Not eax/ecx/edx: the wrmsr above overwrites them.
+            in("rsi") FAULT_VA,
+            options(noreturn),
+        );
+    }
+}
+
+/// Relay 999 F6: a fatal ring-0 #PF on a CPU without the kernel's GS, with
+/// tracing on, marks GS unknown before its trace.
+#[cfg(feature = "neo-test-irq-window-pf-unknown-gs")]
+fn run_irq_window_pf_unknown_gs() -> ! {
+    if crate::arch::x86_64::smp::online_cpu_count() < 2 {
+        fail("reason=needs_two_cpus");
+    }
+    let t = crate::sched::thread::Thread::new("pf-unknown-gs", pf_unknown_gs_target);
+    if crate::sched::scheduler::place_thread_on_cpu(t, 1).is_err() {
+        fail("reason=place_target_failed");
+    }
+    // The target's fault ends the run; wait for it.
+    loop {
+        crate::sched::yield_now();
+    }
 }
 
 #[cfg(feature = "neo-test-irq-window")]

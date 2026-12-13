@@ -328,23 +328,44 @@ mod lint {
         c.is_ascii_alphanumeric() || c == b'_'
     }
 
-    /// The lines (1-based) where `code` names the `spin` crate: the word
-    /// `spin` not reached through a path (`sync::spin`, `self::spin`), a field
-    /// or a method (`.spin`). An absolute `::spin` counts. Whitespace and
-    /// line breaks between path parts are ignored.
-    fn spin_crate_lines(code: &str) -> Vec<usize> {
+    /// The byte offsets where `code` names the `spin` crate.
+    ///
+    /// - **Outside a `use`:** the word `spin` as a path root (`spin ::...`) or
+    ///   an absolute path (`::spin`), not reached through another path
+    ///   (`sync::spin`) or a field or method (`.spin`).
+    /// - **Inside a `use`** (relay 999 F3): the use tree is walked token by
+    ///   token, so `spin` counts when it starts a path in a group no prefix is
+    ///   on: `use spin;`, `use spin as raw;`, `use {spin as raw};`,
+    ///   `use {a, spin::Mutex};`, `use ::spin::X;`. It doesn't count under a
+    ///   prefix: `use crate::sync::{spin, ...};`.
+    /// - `extern crate spin`.
+    fn spin_crate_refs(code: &str) -> Vec<usize> {
         let b = code.as_bytes();
-        let mut lines = Vec::new();
+        let mut refs = Vec::new();
+        // `use` statements, by their byte ranges.
+        let mut uses: Vec<(usize, usize)> = Vec::new();
+        let mut at = 0;
+        while let Some(off) = code[at..].find("use") {
+            let i = at + off;
+            at = i + 3;
+            let word =
+                (i == 0 || !is_ident(b[i - 1])) && b.get(i + 3).is_none_or(|&c| !is_ident(c));
+            if !word {
+                continue;
+            }
+            let end = code[i..].find(';').map_or(code.len(), |e| i + e);
+            uses.push((i + 3, end));
+            refs.extend(use_tree_refs(code, i + 3, end));
+        }
         let mut at = 0;
         while let Some(off) = code[at..].find("spin") {
             let i = at + off;
             at = i + 4;
             let word =
                 (i == 0 || !is_ident(b[i - 1])) && b.get(i + 4).is_none_or(|&c| !is_ident(c));
-            if !word {
+            if !word || uses.iter().any(|&(s, e)| i >= s && i < e) {
                 continue;
             }
-            // What precedes it, skipping whitespace.
             let mut j = i;
             while j > 0 && b[j - 1].is_ascii_whitespace() {
                 j -= 1;
@@ -354,7 +375,6 @@ mod lint {
             }
             let absolute = j >= 2 && &b[j - 2..j] == b"::";
             if absolute {
-                // `x::spin`: a path tail unless it is absolute (`::spin`).
                 let mut k = j - 2;
                 while k > 0 && b[k - 1].is_ascii_whitespace() {
                     k -= 1;
@@ -363,8 +383,6 @@ mod lint {
                     continue;
                 }
             }
-            // A crate reference: a path root (`spin ::`), or the root of a
-            // `use` / `extern crate` (`use spin as raw;`, `use spin;`).
             let mut n = i + 4;
             while n < b.len() && b[n].is_ascii_whitespace() {
                 n += 1;
@@ -375,15 +393,79 @@ mod lint {
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
-            let use_root = stmt == "use"
-                || stmt.ends_with(" use")
-                || stmt == "extern crate"
-                || stmt.ends_with(" extern crate");
-            if absolute || path_root || use_root {
-                lines.push(code[..i].matches('\n').count() + 1);
+            let extern_crate = stmt == "extern crate" || stmt.ends_with(" extern crate");
+            if absolute || path_root || extern_crate {
+                refs.push(i);
             }
         }
-        lines
+        refs.sort_unstable();
+        refs.dedup();
+        refs
+    }
+
+    /// The `spin` crate references in one use tree, `code[start..end]`.
+    fn use_tree_refs(code: &str, start: usize, end: usize) -> Vec<usize> {
+        let b = code.as_bytes();
+        let mut refs = Vec::new();
+        // Per brace group: whether no path prefix is on it.
+        let mut rooted = vec![true];
+        // Whether the current path has a segment before this point.
+        let mut prefixed = false;
+        let mut absolute = false;
+        let mut after_as = false;
+        let mut i = start;
+        while i < end {
+            let c = b[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+            } else if c == b'{' {
+                let r = *rooted.last().unwrap_or(&false) && !prefixed;
+                rooted.push(r);
+                prefixed = false;
+                absolute = false;
+                i += 1;
+            } else if c == b'}' {
+                rooted.pop();
+                i += 1;
+            } else if c == b',' {
+                prefixed = false;
+                absolute = false;
+                after_as = false;
+                i += 1;
+            } else if c == b':' && b.get(i + 1) == Some(&b':') {
+                if !prefixed {
+                    absolute = true;
+                }
+                i += 2;
+            } else if is_ident(c) {
+                let s = i;
+                while i < end && is_ident(b[i]) {
+                    i += 1;
+                }
+                let tok = &code[s..i];
+                if after_as {
+                    after_as = false;
+                } else if tok == "as" {
+                    after_as = true;
+                } else {
+                    let root = !prefixed && (absolute || *rooted.last().unwrap_or(&false));
+                    if tok == "spin" && root {
+                        refs.push(s);
+                    }
+                    prefixed = true;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        refs
+    }
+
+    fn spin_crate_lines(code: &str) -> Vec<usize> {
+        spin_crate_refs(code)
+            .into_iter()
+            .map(|i| code[..i].matches('\n').count() + 1)
+            .collect()
     }
 
     fn names_spin_crate(src: &str) -> bool {
@@ -419,6 +501,17 @@ mod lint {
         ));
         assert!(!names_spin_crate("pub mod spin;"));
         assert!(names_spin_crate("pub use spin;"));
+        // Relay 999 F3: a grouped alias, and other use-tree forms.
+        assert!(names_spin_crate(
+            "use {spin as raw};\nstatic L: raw::Mutex<u8> = raw::Mutex::new(0);"
+        ));
+        assert!(names_spin_crate("use {core::cell::Cell, spin::Mutex};"));
+        assert!(names_spin_crate("use {spin};"));
+        assert!(names_spin_crate("pub(crate) use ::spin::Mutex as M;"));
+        assert!(names_spin_crate("use {{spin::{Mutex}}};"));
+        assert!(!names_spin_crate("use crate::sync::{spin, held};"));
+        assert!(!names_spin_crate("use crate::sync::{spin::Mutex as M};"));
+        assert!(!names_spin_crate("use super::spin;"));
     }
 
     fn kernel_files() -> (PathBuf, Vec<(String, String)>) {
@@ -465,6 +558,54 @@ mod lint {
             "kernel code names the spin crate directly; use crate::sync::spin (counted):\n{}",
             found.join("\n")
         );
+    }
+
+    /// Relay 999 F3: `sync/spin.rs`, the one file that may name the crate,
+    /// names it only as the path `::spin::Once` (the counted wrapper's private
+    /// field). No `use` of it, so no alias a `pub type` could re-export, and no
+    /// other item.
+    #[test]
+    fn sync_spin_names_only_once() {
+        let (_, files) = kernel_files();
+        let (_, text) = files
+            .iter()
+            .find(|(r, _)| r == "sync/spin.rs")
+            .expect("sync/spin.rs");
+        let code = code_only(text);
+        let refs = spin_crate_refs(&code);
+        assert!(!refs.is_empty(), "sync/spin.rs should wrap ::spin::Once");
+        for i in refs {
+            let rest: String = code[i + 4..]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .take(6)
+                .collect();
+            let before: String = code[..i]
+                .chars()
+                .rev()
+                .filter(|c| !c.is_whitespace())
+                .take(2)
+                .collect();
+            assert!(
+                before == "::" && rest == "::Once",
+                "sync/spin.rs names the spin crate other than as ::spin::Once at byte {i}"
+            );
+        }
+    }
+
+    /// The rule above, checked on its own counterexample.
+    #[test]
+    fn a_private_alias_in_sync_spin_would_fail() {
+        let bad = code_only("use ::spin::Mutex as Raw;\npub type Hidden<T> = Raw<T>;");
+        let refs = spin_crate_refs(&bad);
+        assert!(refs.iter().any(|&i| {
+            let rest: String = bad[i + 4..]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .take(6)
+                .collect();
+            rest != "::Once"
+        }));
     }
 
     /// `sync/` re-exports no `spin` item, so nothing outside can import a raw

@@ -9034,6 +9034,23 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // Relay 999 F6: a ring-0 #PF on an AP without the kernel's GS, traced.
+        name: "irq_window_pf_unknown_gs",
+        feature: "neo-test-irq-window-pf-unknown-gs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Its control: the #PF doesn't mark GS unknown, so its trace reads the
+        // bad GS and faults again. IGNORED in the gate: it must not pass.
+        name: "irq_window_pf_unknown_gs_control",
+        feature: "neo-test-irq-window-pf-unknown-gs-control",
+        user_feature: None,
+        ignored: true,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "irq_window_count_off_control",
         feature: "neo-test-irq-window-count-off-control",
         user_feature: None,
@@ -26411,6 +26428,14 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "an NMI on a CPU without the kernel's GS must print and mark GS unknown, never read it",
             )?;
         }
+    }
+    if scenario.name == "irq_window_pf_unknown_gs" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "irq_window_pf_unknown_gs=ok trace=gated gs_marked_unknown=true",
+            "a ring-0 #PF without the kernel's GS must mark GS unknown before its trace",
+        )?;
     }
     if scenario.name == "irq_window_count_off_control" {
         require_serial_contains(
