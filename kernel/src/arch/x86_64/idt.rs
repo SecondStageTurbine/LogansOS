@@ -806,6 +806,10 @@ fn fatal_kernel_trap(
     trap: FatalTrap<'_>,
     test_trap: Option<&'static str>,
 ) -> ! {
+    // Relay 973 F6: a kernel-mode trap may have hit a swapgs transition (a
+    // fault on SYSRET runs at CPL 0 on the user's GS), so before the print
+    // takes the serial lock: no lock reads GS from here on. This halts.
+    crate::sync::held::enter_unknown_gs();
     #[cfg(feature = "neo-test-ring0-fault-halts")]
     if let Some(vector) = vector {
         crate::test_harness::ring0_fault_reached_halt(vector);
@@ -1110,6 +1114,8 @@ extern "x86-interrupt" fn simd_floating_point(sf: InterruptStackFrame) {
 }
 
 extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
+    // Relay 973 F6: GS may be the user's; no lock reads it from here on.
+    crate::sync::held::enter_unknown_gs();
     #[cfg(any(
         feature = "neo-test-syscall-nt-masked",
         feature = "neo-test-compat-mode-unreachable"
@@ -1165,6 +1171,8 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
 }
 
 extern "x86-interrupt" fn machine_check(sf: InterruptStackFrame) -> ! {
+    // Relay 973 F6: GS may be the user's; no lock reads it from here on.
+    crate::sync::held::enter_unknown_gs();
     // Hardware reported an uncorrected error.
     fatal_kernel_trap(
         None,
@@ -1419,6 +1427,10 @@ extern "C" fn spurious_interrupt_body(from_ring3: u64) {
 /// NMI runs on IST 1 so a corrupted thread stack can't wedge it. Phase 1.3
 /// has no real NMI source we expect — this handler exists as defense-in-depth.
 extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
+    // Relay 973 F6: an NMI may arrive with the user's GS base live (from ring
+    // 3, or in a swapgs transition), so before any lock: no lock reads GS from
+    // here on. This handler halts.
+    crate::sync::held::enter_unknown_gs();
     // OT-90 P3b: during a shutdown, a CPU that never took the STOP IPI is
     // parked here, quietly (no dump: it would take the serial lock).
     #[cfg(feature = "power-stop-cpus")]

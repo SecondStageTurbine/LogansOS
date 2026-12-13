@@ -19,12 +19,19 @@
 //! **The check (B1).** A window opens only when the current thread holds no
 //! spin lock (`sync::held`). Otherwise it is **skipped**: nothing opens,
 //! `with_irqs_on` still runs its closure once at the caller's IF, and the skip
-//! is counted and logged. A skip is containment, not success: that call keeps
-//! today's unbounded `IF=0`. Debug builds also assert, unless a test has
-//! declared the skip it is forcing (the negative control).
+//! is counted. A skip is containment, not success: that call keeps today's
+//! unbounded `IF=0`. Debug builds also assert, unless a test has declared the
+//! skip it is forcing (the negative control). The skip path takes no lock and
+//! prints nothing: the lock that caused the skip may be the serial lock
+//! (relay 973 F4). The totals are printed later, at syscall return
+//! (`sync::held::report_if_due`).
+//!
+//! **IF after `with_irqs_on`** (feature on): the caller's IF is restored on
+//! every path, whatever `f` does to it (relay 973 F5).
 //!
 //! **Off** (`syscall-irq-windows` not set): `irq_window` does nothing and
-//! `with_irqs_on(f)` is `f()`; a body that uses them runs as it did before.
+//! `with_irqs_on(f)` is `f()`; a body that uses them runs as it did before,
+//! and IF is whatever `f` leaves.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -69,20 +76,14 @@ fn allowed() -> bool {
 #[cfg(feature = "syscall-irq-windows")]
 #[cold]
 fn note_skip() {
-    let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    // Count only: no lock, no print (relay 973 F4).
+    crate::sync::held::note_total(SKIPPED.fetch_add(1, Ordering::Relaxed) + 1);
     #[cfg(feature = "neo-test")]
     let expected = EXPECTED_SKIPS
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |e| e.checked_sub(1))
         .is_ok();
     #[cfg(not(feature = "neo-test"))]
     let expected = false;
-    if n == 1 || n.is_power_of_two() {
-        crate::serial_println!(
-            "[ kernel ] irq-window: skipped count={} held={:?} (a window under a spin lock)",
-            n,
-            crate::sync::held::thread_count()
-        );
-    }
     debug_assert!(
         expected,
         "irq_window: a window under a spin lock (held={:?})",
@@ -119,8 +120,9 @@ pub fn irq_window() -> bool {
 }
 
 /// Run `f` as a new IF-on stretch (§5): interrupts on for its length, the
-/// caller's IF restored after. Skipped (counted) under a spin lock, and
-/// inert with the feature off: `f` then runs once at the caller's IF.
+/// caller's IF restored after, on every path. Skipped (counted) under a spin
+/// lock: `f` then runs once at the caller's IF, which is restored after. Off,
+/// it is `f()`.
 #[inline]
 #[allow(dead_code)]
 pub fn with_irqs_on<R>(f: impl FnOnce() -> R) -> R {
@@ -130,12 +132,14 @@ pub fn with_irqs_on<R>(f: impl FnOnce() -> R) -> R {
     }
     #[cfg(feature = "syscall-irq-windows")]
     {
+        // Relay 973 F5: IF already on, so it is restored to on.
         if super::interrupts_enabled() {
-            return f();
+            return super::with_interrupts_enabled(f);
         }
         if !allowed() {
             note_skip();
-            return f();
+            // Run at IF=0, restored to off whatever `f` does.
+            return super::without_interrupts(f);
         }
         TAKEN.fetch_add(1, Ordering::Relaxed);
         super::with_interrupts_enabled(f)
