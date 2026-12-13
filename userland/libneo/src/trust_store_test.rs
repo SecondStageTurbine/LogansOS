@@ -179,7 +179,7 @@ pub fn run(tag: u8) -> i32 {
         return 59;
     };
     const D: &[u8] = b"disguised";
-    let object: [(i32, i64); 13] = [
+    let object: [(i32, i64); 17] = [
         (
             60,
             open("/neofs/disguised", OPEN_ROOT_TEMPORARY, FileRights::READ),
@@ -209,6 +209,12 @@ pub fn run(tag: u8) -> i32 {
         (70, sys_stat_at(deep, D, &mut st)),
         (71, sys_unlink_at(deep, D)),
         (72, sys_rename_at(deep, D, root, &plain2)),
+        // As a destination too, and with the same answer the reserved
+        // names give: "it exists" would tell a caller what is there.
+        (80, sys_mkdir_at(root, D)),
+        (81, sys_mkdir_at(deep, D)),
+        (82, sys_rename_at(root, &plain, root, D)),
+        (83, sys_rename_at(root, &plain, deep, D)),
     ];
     for (leg, code) in object {
         if code != EPERM {

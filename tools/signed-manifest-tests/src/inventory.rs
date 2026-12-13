@@ -165,11 +165,25 @@ fn nothing_else_depends_on_the_contract() {
             })
             .collect()
     };
-    // The host signer and this test crate. Neither is in an image.
+    // The host signer, this test crate, and the kernel, where the
+    // dependency is optional and one test-only feature turns it on (the
+    // power-cut scenario of rung 2b.1a). None of these is in an image.
     assert_eq!(
         dependents("signed-manifest-core"),
-        ["neo-sign", "signed-manifest-tests"]
+        ["neo-sign", "neoplutarch-kernel", "signed-manifest-tests"]
     );
+    let kernel = std::fs::read_to_string(repo_root().join("kernel/Cargo.toml")).unwrap();
+    assert!(
+        kernel
+            .lines()
+            .any(|l| { l.starts_with("signed-manifest-core = ") && l.contains("optional = true") })
+    );
+    let enabling: Vec<&str> = kernel
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#') && l.contains("dep:signed-manifest-core\""))
+        .filter_map(|l| l.split(" = ").next())
+        .collect();
+    assert_eq!(enabling, ["neo-test-trust-store-cut"]);
 
     let manifest =
         std::fs::read_to_string(repo_root().join("userland/signed-manifest-core/Cargo.toml"))

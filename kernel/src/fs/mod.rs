@@ -1904,6 +1904,13 @@ pub fn debug_trust_read(copy: usize) -> Result<Option<Vec<u8>>, neofs::NeoFsErro
         .trust_read(copy)
 }
 
+/// `trust_store_power_cut`: the device NeoFS would mount, unmounted.
+#[cfg(feature = "neo-test-trust-store-cut")]
+pub fn debug_neofs_block_device()
+-> Result<Arc<dyn crate::drivers::block::BlockDevice>, neofs::NeoFsError> {
+    find_neofs_block_device().map(|(_index, device)| device)
+}
+
 /// `trust_store_private`: the kernel's replace of one copy.
 #[cfg(feature = "neo-test-trust-store")]
 pub fn debug_trust_replace(copy: usize, bytes: &[u8]) -> Result<(), neofs::NeoFsError> {

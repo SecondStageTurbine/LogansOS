@@ -69,6 +69,10 @@ ccm = { version = "0.5", default-features = false, optional = true, features = [
 cmac = { version = "0.7", default-features = false, optional = true }
 sha1 = { version = "0.10", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
+# OT-129 rung 2b.1a: only `neo-test-trust-store-cut` turns this on, so the
+# power-cut scenario reads the store with the record's real decoder. No
+# image has it; signed admission in the kernel is rung 2b.2.
+signed-manifest-core = { path = "../userland/signed-manifest-core", optional = true }
 hmac = { version = "0.12", default-features = false, optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
 # p256: WPA3 SAE (BUILD-W0b) needs the field element exposed (`expose-field`) and
@@ -926,6 +930,12 @@ neo-test-trust-store = ["neo-test", "trust-store", "system-store"]
 # Revert-check: NeoFS refuses nothing as kernel-private. The scenario fails
 # at neo-init's first leg.
 neo-test-trust-store-control = ["neo-test-trust-store"]
+# trust_store_power_cut: real trust records written through NeoFS onto a
+# device that loses power at every write and flush in turn.
+neo-test-trust-store-cut = ["neo-test", "trust-store", "dep:signed-manifest-core"]
+# Run by hand (about half an hour): cut every one of the ten writes. The
+# gate's run cuts five of them and writes the other five whole.
+neo-test-trust-store-cut-all = ["neo-test-trust-store-cut"]
 # The `.arthur` gate's revert-check (THINK §4): a caller holding no
 # `ArthurStore` passes the path rule and the ancestor walk. A bound cap is
 # still checked against its tree, so the cross-account leg reads the same.

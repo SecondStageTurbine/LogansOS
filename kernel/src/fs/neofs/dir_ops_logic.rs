@@ -118,6 +118,16 @@ pub fn refused_to_userland(dir: &[&str], name: &str, object_is_private: bool) ->
     object_is_private || is_kernel_private(dir, name)
 }
 
+/// Is an entry left out of a directory listing? The same answer as
+/// [`refused_to_userland`]: a kernel-private object is left out wherever it
+/// is, and so is **anything** that has one of the reserved names at the
+/// root, whatever its kind. So a listing shows userland nothing it would
+/// then be refused, and what a listing shows does not depend on whether a
+/// record has been written.
+pub fn unlisted(in_root: bool, name: &str, object_is_private: bool) -> bool {
+    object_is_private || (in_root && is_kernel_private(&[], name))
+}
+
 /// The same for a whole mount-relative path (an open): refused when its
 /// first component is a kernel-private name. That covers the name itself
 /// and anything written as if beneath it.

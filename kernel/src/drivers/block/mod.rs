@@ -13,6 +13,8 @@ pub mod ahci;
 // OT-87 R4.1: device identity and the install claim (THINK §2a).
 #[cfg(feature = "installer")]
 pub mod claim_logic;
+#[cfg(feature = "neo-test-trust-store-cut")]
+pub mod cut_device;
 pub mod dma;
 // OT-87 R3: the shared GPT reader and writer (pure).
 pub mod gpt_logic;

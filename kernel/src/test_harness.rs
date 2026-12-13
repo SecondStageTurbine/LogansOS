@@ -1139,8 +1139,302 @@ const SCENARIO: &str = "tensor_create_query_drop";
 const SCENARIO: &str = "mount_authority";
 #[cfg(feature = "neo-test-trust-store")]
 const SCENARIO: &str = "trust_store_private";
+#[cfg(feature = "neo-test-trust-store-cut")]
+const SCENARIO: &str = "trust_store_power_cut";
 #[cfg(feature = "neo-test-arthur-store-gate")]
 const SCENARIO: &str = "arthur_store_gate";
+
+/// OT-129 rung 2b.1a, `trust_store_power_cut`: the trust record's real
+/// writer, cut at every write and flush.
+///
+/// Ten records are made by the record's own state changes
+/// (`signed_manifest_core::trust`), from a fixture chain of signed roots: a
+/// first install, an update that brings eight rotations (the largest
+/// record, 171,011 bytes), a second update, and a third that lets the base
+/// rise (back to the smallest, 10,323 bytes). They make eleven writes: the
+/// install writes the first record to both copies, and each later record
+/// goes where the worker will write it, to the copy `select` names. Every
+/// write is a `NeoFs::trust_replace` on a mount of its own.
+///
+/// The device is `drivers::block::cut_device`: NeoFS's real write path, over
+/// a medium kept in memory. For each record the write is first run whole,
+/// to count its device events (writes and flushes, the mount's included).
+/// Then it is run again once per event, with the power going at that event,
+/// and for every state the medium may then be in (nothing since the last
+/// flush; the cut write half on; the cut write whole, which is also "every
+/// write before the next"; two arbitrary subsets of the unflushed writes)
+/// the volume is
+/// mounted cold, read-only, both copies are read, and the record's own
+/// `select` chooses. **It must choose the record before this write or the
+/// record this write was making**, and where there was none before, none or
+/// the new one. A volume that does not mount, a copy that does not read, or
+/// any other record, fails the scenario and names the write, the event and
+/// the view.
+#[cfg(feature = "neo-test-trust-store-cut")]
+fn trust_store_power_cut() -> ! {
+    use crate::drivers::block::cut_device::{CutBase, CutDevice, Sectors};
+    use crate::fs::neofs::NeoFs;
+    use alloc::vec::Vec;
+    use signed_manifest_core::trust::{
+        Admitted, CopyId, MAX_LEN, MIN_LEN, ROOT_OBJECT_LEN, ROTATION_LEN, Record, Refusal, SlotId,
+        select,
+    };
+
+    // Root version 1, then the rotations to versions 2 to 9. A host test
+    // (`the_kernel_scenarios_chain_is_this_chain`) holds the file to the
+    // chain the record's own tests sign.
+    static CHAIN: &[u8] =
+        include_bytes!("../../tools/signed-manifest-tests/fixtures/trust-chain-9.bin");
+
+    let stop = |reason: &str| -> ! {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=trust_store_cut_{}",
+            SCENARIO,
+            reason
+        );
+        debug_exit(EXIT_FAILURE)
+    };
+    if CHAIN.len() != ROOT_OBJECT_LEN + 8 * ROTATION_LEN {
+        stop("fixture_length");
+    }
+    let (root_1, rest) = CHAIN.split_at(ROOT_OBJECT_LEN);
+    let rotations: Vec<&[u8]> = rest.chunks(ROTATION_LEN).collect();
+    let release = |anchor_version: u32, root_version: u32, sequence: u64| Admitted {
+        anchor_version,
+        root_version,
+        sequence,
+        manifest_sha512: [sequence as u8; 64],
+    };
+
+    // The history.
+    let mut records: Vec<Record> = Vec::new();
+    let mut push = |change: &dyn Fn(Option<&Record>) -> Result<Record, Refusal>| match change(
+        records.last(),
+    ) {
+        Ok(record) => records.push(record),
+        Err(refusal) => {
+            serial_println!("[ trust-cut ] record {}: {:?}", records.len() + 1, refusal);
+            stop("history");
+        }
+    };
+    let (a, b) = (SlotId::A, SlotId::B);
+    push(&|_| Record::first(root_1, a, 1, [1; 64], 1));
+    push(&|last| last.unwrap().placing(b, 1));
+    push(&|last| last.unwrap().placed(b, release(1, 9, 2), &rotations));
+    push(&|last| last.unwrap().trial(b));
+    push(&|last| last.unwrap().good(b, 1));
+    push(&|last| last.unwrap().placing(a, 9));
+    push(&|last| last.unwrap().placed(a, release(9, 9, 3), &[]));
+    push(&|last| last.unwrap().trial(a));
+    push(&|last| last.unwrap().good(a, 1));
+    // B's old anchor (1) is cleared, so the base rises to root 9 and the
+    // eight rotations go: the largest record becomes the smallest.
+    push(&|last| last.unwrap().placing(b, 9));
+    let sizes: Vec<usize> = records.iter().map(|record| record.encode().len()).collect();
+    if sizes.first() != Some(&MIN_LEN)
+        || sizes.last() != Some(&MIN_LEN)
+        || !sizes.contains(&MAX_LEN)
+    {
+        stop("history_sizes");
+    }
+
+    let Ok(inner) = crate::fs::debug_neofs_block_device() else {
+        stop("no_device");
+    };
+    let base = CutBase::new(inner);
+
+    // What a cold boot finds on `medium`: the record `select` takes, and
+    // the copy the next write goes to.
+    let read = |medium: Sectors| -> Result<(Option<Record>, CopyId), &'static str> {
+        let device = CutDevice::new(base.clone(), medium, 0);
+        let fs = NeoFs::mount_readonly(device).map_err(|_| "mount")?;
+        let copy_a = fs.trust_read(0).map_err(|_| "read_a")?.unwrap_or_default();
+        let copy_b = fs.trust_read(1).map_err(|_| "read_b")?.unwrap_or_default();
+        let selected = select(&copy_a, &copy_b);
+        Ok((
+            selected.current.map(|(_, record)| record),
+            selected.write_to,
+        ))
+    };
+    // Write `image` to `copy` on `medium`, with the power going at event
+    // `cut_at` (0: never). The device is handed back for its count and its
+    // views.
+    let write = |medium: Sectors, cut_at: u64, copy: CopyId, image: &[u8]| {
+        let device = CutDevice::new(base.clone(), medium, cut_at);
+        let done = match NeoFs::mount_readwrite(device.clone()) {
+            Ok(fs) => {
+                let done = fs.trust_replace(copy as usize, image).is_ok();
+                let _ = fs.debug_stop_writeback_worker();
+                done
+            }
+            Err(_) => false,
+        };
+        (device, done)
+    };
+
+    // The writes. The install writes the first record to copy A and then
+    // the same bytes to copy B, so both names exist before the volume is
+    // bootable; every later record goes to the copy `select` names.
+    let mut writes: Vec<(&Record, Option<CopyId>)> = alloc::vec![
+        (&records[0], Some(CopyId::A)),
+        (&records[0], Some(CopyId::B))
+    ];
+    writes.extend(records[1..].iter().map(|record| (record, None)));
+
+    let mut medium = Sectors::new();
+    let mut old: Option<Record> = None;
+    let (mut cuts, mut views_checked, mut kept_old, mut took_new) = (0u64, 0u64, 0u64, 0u64);
+    for (index, (new, install_copy)) in writes.iter().copied().enumerate() {
+        let number = index + 1;
+        let image = new.encode();
+        let copy = match read(medium.clone()) {
+            Ok((current, write_to)) if current == old => install_copy.unwrap_or(write_to),
+            Ok(_) => stop("the_medium_does_not_hold_the_record_before"),
+            Err(_) => stop("the_medium_before_does_not_read"),
+        };
+        // Whole, to count the events and to get the medium for the next
+        // record.
+        let (device, done) = write(medium.clone(), 0, copy, &image);
+        if !done {
+            stop("uncut_write_failed");
+        }
+        let events = device.events();
+        let after = device.settled();
+        if !matches!(read(after.clone()), Ok((Some(record), _)) if &record == new) {
+            stop("uncut_write_not_read_back");
+        }
+        // Cut at each event. The gate's run cuts the two first creations
+        // (writes 1 and 2), the first replace (3), the growth to the
+        // largest record (4), the largest replacing the largest (6) and
+        // the shrink to the smallest (11), and writes the other five whole;
+        // `neo-test-trust-store-cut-all`, run by hand, cuts all eleven.
+        let swept = cfg!(feature = "neo-test-trust-store-cut-all")
+            || matches!(number, 1 | 2 | 3 | 4 | 6 | 11);
+        let mut none_checked_at = None;
+        for cut_at in (1..=events).filter(|_| swept) {
+            let (device, done) = write(medium.clone(), cut_at, copy, &image);
+            if !device.was_cut() {
+                // This run made fewer device events than the counted one.
+                if !done {
+                    stop("uncut_rerun_failed");
+                }
+                continue;
+            }
+            cuts += 1;
+            for (view, state) in device.views(((number as u64) << 32) | cut_at) {
+                // `none` is one medium for every cut between two flushes.
+                if view == "none"
+                    && none_checked_at.replace(device.flushes()) == Some(device.flushes())
+                {
+                    continue;
+                }
+                views_checked += 1;
+                let found = match read(state) {
+                    Ok((found, _)) => found,
+                    Err(what) => {
+                        serial_println!(
+                            "[ trust-cut ] write {} cut at event {} of {} view {}: {} failed",
+                            number,
+                            cut_at,
+                            events,
+                            view,
+                            what
+                        );
+                        stop("volume_unreadable_after_cut");
+                    }
+                };
+                if found.as_ref() == Some(new) {
+                    took_new += 1;
+                } else if found == old && !done {
+                    kept_old += 1;
+                } else {
+                    serial_println!(
+                        "[ trust-cut ] write {} cut at event {} of {} view {}: generation {:?}, write reported done={}",
+                        number,
+                        cut_at,
+                        events,
+                        view,
+                        found.as_ref().map(Record::generation),
+                        done
+                    );
+                    stop("neither_the_old_record_nor_the_new");
+                }
+            }
+        }
+        serial_println!(
+            "[ trust-cut ] write {}: generation {} ({} bytes) to copy {:?}: {} device events, {}; so far {} cuts, {} views: {} kept the old record, {} took the new",
+            number,
+            new.generation(),
+            image.len(),
+            copy,
+            events,
+            if swept { "each cut" } else { "written whole" },
+            cuts,
+            views_checked,
+            kept_old,
+            took_new
+        );
+        medium = after;
+        old = Some(new.clone());
+    }
+    if cuts < 100 || kept_old == 0 || took_new == 0 {
+        stop("too_few_cuts");
+    }
+
+    // What two copies do not protect against: damage to a copy's bytes on
+    // the medium. NeoFS checks every block of every file when it mounts, so
+    // one changed byte in either copy's data stops the volume mounting at
+    // all; the other copy is then out of reach too. Two copies protect the
+    // record against a write that did not finish, and nothing else.
+    let last = records.len() - 1;
+    for (label, record) in [
+        ("current", &records[last]),
+        ("previous", &records[last - 1]),
+    ] {
+        let image = record.encode();
+        let sector = medium
+            .iter()
+            .find(|(_, bytes)| bytes[..] == image[..bytes.len()])
+            .map(|(lba, _)| *lba);
+        let Some(lba) = sector else {
+            stop("copy_not_found_on_the_medium");
+        };
+        let mut damaged = medium.clone();
+        if let Some(bytes) = damaged.get_mut(&lba) {
+            bytes[100] ^= 0x01;
+        }
+        match read(damaged) {
+            Err("mount") => {
+                serial_println!(
+                    "[ trust-cut ] one byte changed in the {} copy's first block: the volume does not mount",
+                    label
+                );
+            }
+            Err(what) => {
+                serial_println!("[ trust-cut ] damaged {} copy: {} failed", label, what);
+                stop("damaged_copy_unexpected_failure");
+            }
+            Ok((found, _)) => {
+                serial_println!(
+                    "[ trust-cut ] damaged {} copy: mounted, generation {:?}",
+                    label,
+                    found.as_ref().map(Record::generation)
+                );
+                stop("damaged_copy_mounted");
+            }
+        }
+    }
+    serial_println!(
+        "NEO_TEST/1 event=TRUST_STORE_POWER_CUT name={} writes={} cuts={} views={} kept_old={} took_new={}",
+        SCENARIO,
+        writes.len(),
+        cuts,
+        views_checked,
+        kept_old,
+        took_new
+    );
+    pass("trust_store_power_cut=ok every_cut=old_or_new damaged_copy=volume_does_not_mount");
+}
 
 /// OT-129 rung 2b.1a, `trust_store_private`: no userland operation reaches
 /// the trust record's store, and the kernel's own read and replace work.
@@ -1260,7 +1554,7 @@ fn trust_store_private(userland: fn() -> i32) -> ! {
         "[ trust-store ] a kernel that does not know kind 4 finds no valid superblock on this volume"
     );
     pass(
-        "trust_store_private=ok absent_at_start=yes holder=eperm:22+13 capless=eperm:22+13 listing=hidden object_under_other_names=eperm parent_rename=still_eperm copy_a=untouched copy_b=absent replace=ok:10323,171011 disk=ok older_kernel=no_valid_superblock",
+        "trust_store_private=ok absent_at_start=yes holder=eperm:22+17 capless=eperm:22+17 listing=hidden object_under_other_names=eperm parent_rename=still_eperm copy_a=untouched copy_b=absent replace=ok:10323,171011 disk=ok older_kernel=no_valid_superblock",
     );
 }
 
@@ -1847,6 +2141,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-exit-codes-bounded",
     feature = "neo-test-mount-authority",
     feature = "neo-test-trust-store",
+    feature = "neo-test-trust-store-cut",
     feature = "neo-test-arthur-store-gate",
     feature = "neo-test-user-copy-fault",
     feature = "neo-test-vault-phase-b",
@@ -6104,6 +6399,13 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-trust-store")]
     {
         trust_store_private(_ipc_smoke);
+    }
+
+    // OT-129 rung 2b.1a: real records, real NeoFS writes, power cut at
+    // every write and flush.
+    #[cfg(feature = "neo-test-trust-store-cut")]
+    {
+        trust_store_power_cut();
     }
 
     // The `.arthur` gate (THINK §6): neo-init's legs and four workers.

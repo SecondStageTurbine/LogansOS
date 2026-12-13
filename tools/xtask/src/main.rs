@@ -3655,6 +3655,7 @@ fn scenario_timeout(name: &str) -> Duration {
         // (run 41244601019) with the same kernel code, each stopped after
         // step 3. Headroom only; the oracle is unchanged.
         "neofs_large_write" => Duration::from_secs(300),
+        "trust_store_power_cut" => Duration::from_secs(1500),
         // DM-1: every view/Lens/focus change is a paced transition, each
         // frame a full TCG recompose of its rects (~0.1 s); desktop_motion_boot
         // ran 147 s of the old 180 s locally. Headroom, not a hang budget.
@@ -7196,6 +7197,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "trust_store_private",
         feature: "neo-test-trust-store",
         user_feature: Some("trust-store-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-129 rung 2b.1a: ten real trust records (10,323 to 171,011
+        // bytes) written through NeoFS's own write path onto a device that
+        // loses power at each write and flush in turn. After every cut, and
+        // for each state the medium may be in, a cold mount must read the
+        // record before the write or the record it was making.
+        name: "trust_store_power_cut",
+        feature: "neo-test-trust-store-cut",
+        user_feature: None,
         ignored: false,
         limine_kaslr: None,
     },
@@ -20893,6 +20906,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "model_load_cascade"
         || scenario.name == "mount_authority"
         || scenario.name == "trust_store_private"
+        || scenario.name == "trust_store_power_cut"
         || scenario.name == "arthur_store_gate"
         || scenario.name == "desktop_arthur_scope"
         || scenario.name == "desktop_arthur_store"
@@ -21881,6 +21895,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "neo_shell_builtins" => Some("normal"),
         "mount_authority" => Some("normal"),
         "trust_store_private" => Some("normal"),
+        "trust_store_power_cut" => Some("normal"),
         "arthur_store_gate" => Some("normal"),
         "phase3_neofs_writeback_reboot_after_drain" => Some("normal"),
         "phase3_neofs_writeback_crash_before_drain" => Some("normal"),

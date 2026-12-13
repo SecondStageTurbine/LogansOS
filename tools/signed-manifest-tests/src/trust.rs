@@ -1210,6 +1210,37 @@ fn check_step_lets_the_floor_fall_only_at_good_under_a_new_key_version() {
     refused("the key version fell", &good, &back);
 }
 
+// ------------------------------------------------- the kernel's fixture
+
+/// `trust_store_power_cut` (the kernel scenario of rung 2b.1a) builds real
+/// records from `fixtures/trust-chain-9.bin`: root version 1, then the
+/// rotations to versions 2 to 9. This holds the file to the chain these
+/// tests sign. Signing is deterministic, so the file never changes unless
+/// the format or the fixture keys do; `NEO_WRITE_FIXTURES=1` rewrites it.
+#[test]
+fn the_kernel_scenarios_chain_is_this_chain() {
+    let mut chain = root_object(1).to_vec();
+    for version in 2..=9 {
+        chain.extend_from_slice(rot(version));
+    }
+    assert_eq!(chain.len(), ROOT_OBJECT_LEN + 8 * ROTATION_LEN);
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/trust-chain-9.bin");
+    if std::env::var_os("NEO_WRITE_FIXTURES").is_some() {
+        std::fs::create_dir_all(concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures")).unwrap();
+        std::fs::write(path, &chain).unwrap();
+    }
+    let file = std::fs::read(path).expect("fixtures/trust-chain-9.bin");
+    assert!(
+        file == chain,
+        "the fixture is not the chain these tests sign"
+    );
+    // And the largest record the kernel scenario makes from it is a record.
+    let first = Record::first(root_object(1), A, 1, hash(1), 1).expect("first");
+    let placing = step(&first, first.placing(B, 1));
+    let largest = step(&placing, placing.placed(B, release(1, 9, 2), &rots(1, 9)));
+    assert_eq!(largest.encode().len(), MAX_LEN);
+}
+
 // ------------------------------------------------------------- step rules
 
 #[test]

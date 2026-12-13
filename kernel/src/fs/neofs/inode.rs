@@ -2176,10 +2176,11 @@ pub(super) fn userland_refused(rule: bool) -> bool {
 /// shown either.
 #[cfg(feature = "trust-store")]
 fn unlisted(entry: &DirEntry, in_root: bool) -> bool {
-    userland_refused(
-        entry.kind == super::format::NeoFsKind::KernelPrivate
-            || (in_root && super::dir_ops_logic::is_kernel_private(&[], entry.name.as_str())),
-    )
+    userland_refused(super::dir_ops_logic::unlisted(
+        in_root,
+        entry.name.as_str(),
+        entry.kind == super::format::NeoFsKind::KernelPrivate,
+    ))
 }
 
 fn split_relative_path(path: &str) -> Result<Vec<&str>, NeoFsError> {

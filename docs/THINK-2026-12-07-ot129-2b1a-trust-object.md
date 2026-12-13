@@ -1,8 +1,13 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # OT-129 rung 2b.1a: a kernel-private object in NeoFS for the trust record
 
-**Status: for a design read. Not approved.** The plan is section 4.2 of
+**Status: revision 2, for a second design read. The format is not frozen.** The plan is section 4.2 of
 `docs/THINK-2026-12-06-ot129-2b-signed-admission.md` (on `claude/ot129-pq-2b-think`).
+
+**Revision 2 (2026-12-13).** Relay 827 (Janus) failed revision 1's design on four points, and J.c. accepted the
+one-way format change with two conditions from the PM. **Section 12 answers all of them** and is the place to
+start. Sections 1 to 11 are revision 1 with its wrong statements corrected in place; each correction points to
+section 12.
 
 **The code on this branch was written before this note and before any design read.** The PM asked for the note
 and a read first; I had not read that message when I built it. So this note describes a design and, at each point,
@@ -43,9 +48,13 @@ build, so it shows what the format's reader does and not everything an older bui
 | The fallback slot holds a kernel from before the kind | It could not mount the volume. **This must never be set up**: the first record may be written only on a volume no older kernel is counted on to boot. With the first record written by a fresh install (2b.3), every kernel in either slot is at least that release |
 | A volume made **before** this change, used by a kernel **with** the feature | Mounts and works as before. It has no record. Section 6 |
 
-**The misleading message cannot be fixed in kernels already built.** It can be fixed from here on: section 10
-asks whether this kernel should tell "a tree I cannot read because it is newer" from "no superblock", so that the
-next format change does not repeat this.
+**The misleading message cannot be fixed in kernels already built.** It can be fixed from here on, and section
+12.4 proposes how: the superblock's type version, so that a kernel can tell "installed by a newer release" from
+damage.
+
+**Decided (2026-12-13).** J.c. accepted this one-way change: nothing is installed or released yet, so there is no
+older install to break. The PM's two conditions (fresh installs only; say "newer release" where that can be told
+from damage) are section 12.4.
 
 **Why not make older kernels able to read it.** Section 8. In short: an older kernel that could mount the volume
 read-write would let its userland remove or replace the record, because that kernel does not enforce the refusal.
@@ -166,9 +175,9 @@ outside this repository, and J.c.'s own scripts on the Linux box, if any read Ne
 | Who looks | What they see, and why that is right |
 |---|---|
 | **A directory listing** | The entry is passed over. The cursor still advances past it, so a listing ends where it should. Nothing else is hidden: the test lists the root and finds its other entries |
-| **Creating a name that is hidden** | Refused with `EPERM` for the two names, always. Under any other name a hidden object can exist only by the test hook; `mkdir_at` and a rename onto that name answer "exists", which reveals a name and reaches nothing |
+| **Creating a name that is hidden** | Refused with `EPERM` for the two names, always. Under any other name a hidden object can exist only by the test hook; `mkdir_at` and a rename onto that name also answer `EPERM` (revision 1 answered "exists", which told the caller something was there: section 12.1) |
 | **A folder that holds one** | Is not empty, so it cannot be removed. In a product build only the root holds them, and the root is not removable |
-| **The root's 64-entry capacity** | The two copies use two of the root's 64 entries, permanently, once written. A root with 63 or 64 visible entries could not get its second copy; `trust_replace` then fails with "no space" and the device keeps its one copy. **Not handled beyond that.** It could be closed by having the installer create both copies at once (the first record), so the two entries exist from the start |
+| **The root's 64-entry capacity** | The two copies use two of the root's 64 entries, permanently, once written. A root with 63 or 64 visible entries could not get its second copy; `trust_replace` then fails with "no space" and the device keeps its one copy. Section 12.3 closes it: the installer writes the first record to both copies before the volume is bootable, so the two entries exist from the start |
 | **Free space** | The objects' blocks are allocated in the free map like any file's. Userland has no free-space call today that I found; when it gets one, up to 342,022 bytes (84 blocks, plus two inodes and at most two pointer blocks) will be in use that no listing accounts for. That should be said where free space is shown |
 | **The filesystem's own checks** | Mount validates the tree with the objects in it: each one's content hash and blocks, and the free map against the live set. The scenario's second mount does this on the disk. Garbage collection marks them live because they are in the tree |
 | **A block-level copy** (`dd`, a disk image) | Carries the record, byte for byte |
@@ -193,23 +202,19 @@ outside this repository, and J.c.'s own scripts on the Linux box, if any read Ne
 
 **Fault containment (I-14).** This rung adds no driver, no interrupt path and no DMA. It adds no lock and does
 not change the lock order: the checks run inside the read phases the operations already have, under the locks they
-already take, and the kernel's replace is three existing calls in turn (create on first use, the copy-on-write
-replace, the mount's fsync). The record's bytes reach the disk through the block layer's write guard like every
+already take, and the kernel's replace is one commit under the locks a file create takes, then the mount's fsync
+(section 12.3). The record's bytes reach the disk through the block layer's write guard like every
 other NeoFS write. A fault in the store's code is a NeoFS fault; it has no path to the governance locks.
 
 **Kill-switch.** The feature is `trust-store`. Off:
 - the kind is not in the enum, and value 4 on a disk is an unknown type, as before;
 - no name is reserved; no check is compiled;
 - the kernel's read and replace are absent;
-- **NeoFS writes the same bytes as before** for every operation that exists with the feature off. Two functions
-  were reshaped without a change of behaviour: `create_regular` now calls a function that takes the kind and the
-  rights, and the copy-on-write replace passes the record's own kind to the directory entry instead of the literal
-  "regular" (its one caller checks the file is regular first).
+- **The feature-off kernel's code and constants are byte for byte the kernel's from before this rung.** Revision 1
+  reshaped two functions for both configurations and could not show this. Revision 2 adds only gated lines, and
+  section 12.7 has the comparison: `.text` and `.rodata` identical, and 532 line numbers in panic locations moved.
 
-*Evidence:* `neofs_dir_ops`, `arthur_store_gate` and `mount_authority` pass on this branch with the feature off,
-and kernel clippy is clean both ways. *Not shown:* that a feature-off kernel image is bit for bit the previous
-one; source lines moved, so embedded panic locations differ, and I did not attempt it. No image turns the feature
-on; 2b.3 does.
+No image turns the feature on; 2b.3 does.
 
 **The scenario's revert-check** (`neo-test-trust-store-control`): NeoFS refuses nothing as kernel-private, and the
 first refusal leg fails.
@@ -247,17 +252,22 @@ The record's layout note (`docs/THINK-2026-12-07-ot129-2b1-trust-record.md`, sec
 
 | Obligation | Here |
 |---|---|
-| **The real writer's block order goes through the cut model** | **Not done.** Each copy is one NeoFS file replaced by one copy-on-write commit: new data blocks, a new inode, then the directory and the three superblock copies, with flushes between (`commit_logic`). The old file's blocks are not overwritten. NeoFS's own commit order has a host cut model (`tools/neofs-commit-logic-tests`) and QEMU cut scenarios, and they cover a file replace in general. **What is missing is the two together**: the record's two-copy selection run over NeoFS's actual block writes for a replace. It needs a writer that can be driven on the host, or a QEMU scenario that cuts a `trust_replace` at each device write |
+| **The real writer's block order goes through the cut model** | **Done in revision 2: section 12.5** (`trust_store_power_cut`). Revision 1 said: each copy is one NeoFS file replaced by one copy-on-write commit: new data blocks, a new inode, then the directory and the three superblock copies, with flushes between (`commit_logic`). The old file's blocks are not overwritten. NeoFS's own commit order has a host cut model (`tools/neofs-commit-logic-tests`) and QEMU cut scenarios, and they cover a file replace in general. **What is missing is the two together**: the record's two-copy selection run over NeoFS's actual block writes for a replace. It needs a writer that can be driven on the host, or a QEMU scenario that cuts a `trust_replace` at each device write |
 | **A block half written** | On the copy being written: the file replace never exposes a partly written file, and a torn inode or data block fails NeoFS's own hashes before the record's checksum is reached. On the copy holding the current record: the store never writes it. The record's writer replaces only the other copy |
 | **A sync that lies** | NeoFS refuses a writable mount on a device that cannot flush (`NoDurableFlush`). Beyond that it trusts the device, as everything on the volume does |
 | **An earlier write landing after a later one** | NeoFS orders every write against the superblock publish with flushes (`commit_logic`'s barrier). Within one copy that is the file replace. Across the two copies, the record's writer finishes one replace, synced, before it starts the next |
 | **Someone who can write the store's bytes** | The plan's stated limit for whoever has the disk. Unchanged |
 
 Two copies on a filesystem whose file replace is already atomic are more than one copy needs. They are kept
-because the record's reader was designed and tested for two, and a second copy also survives the loss of one
-file.
+because the record's reader was designed and tested for two, and because the writer then never replaces the file
+that holds the current record. **Revision 1 added "a second copy also survives the loss of one file". That was
+false**: damage to either copy stops the volume mounting (section 12.2).
 
 ## 11. Decisions needed
+
+*Revision 2: where each stands.* 1 is **accepted by J.c.** (2026-12-13). 2 is now a concrete proposal, section
+12.4, still to be decided. 3 stands as recommended (leave a squatter alone); with fresh installs only it cannot
+arise on an installed machine. 4 is the install rule of section 12.3. 5 is **done**, section 12.5. 6 is unchanged.
 
 1. **Accept the one-way format change** (section 1): after a machine is installed by a release with signed
    admission, older LogansOS kernels cannot read its volume, and they say "no valid NeoFS superblock". I recommend
@@ -276,3 +286,293 @@ file.
    and then runs the record's selection, because the freeze is the last cheap moment to learn the store and the
    record disagree.
 6. **File-level backup** (section 5): nothing to build now. It should be written into whatever designs backup.
+
+## 12. Round 2 (2026-12-13): relay 827's four points, the power-cut run, and the conditions on the format change
+
+Relay 827 (Janus) read revision 1 and failed the design on four points. J.c. then accepted the one-way format
+change (section 1), because nothing is installed or released yet, so there is no older install to break. The PM
+attached two conditions. This section answers all six. Where an earlier section said something this section
+corrects, that section now says so and points here.
+
+**The format is still not frozen.** Section 12.9 lists what a reviewer and the PM have to agree to first.
+
+### 12.1 What the store guarantees, and what it does not (point 1)
+
+**The guarantee is ownership, on the running system.** With `trust-store` on, no userland process, whatever it
+holds, can read, write, replace, remove, rename or stand in for either copy of the record. The kernel is the only
+writer and the only reader.
+
+**It is not secrecy.** The record holds nothing secret: a generation, two floors, two slot entries with the
+SHA-512 of a signed manifest each, and root metadata that is public and signed. Nothing in the design depends on
+the record not being read.
+
+**It is not protection from someone who has the disk.** A tool that reads the raw device reads the record, and one
+that writes it can replace it. The plan says so (4.2, decision 3(e)); a TPM counter is the later home (plan
+section 8).
+
+**"Every older reader fails closed" was wrong, and section 1 no longer says it.** What each reader does:
+
+| Reader, from before this change | On a volume that holds a record |
+|---|---|
+| A LogansOS kernel | Does not mount the volume. This is the property the store needs: an older kernel is never a way to write the record |
+| `neofs-mkfs verify` | Refuses: "unsupported inode type id 4" |
+| `tools/neofs-inspect.py` | **Lists the entry as `reserved(4)` and can extract its bytes.** It is a read-only tool for a person with the disk. That is inside "not secrecy" above, and it is not a hole in the guarantee |
+
+**What userland can still learn, and why none of it matters.** None of this gives a byte of the record, and that a
+record exists is not a secret: every installed machine has one.
+
+| What | How |
+|---|---|
+| That two root entries are taken | The root holds 64 entries. With both copies written, the 63rd visible entry cannot be created. Section 12.4 makes this the same on every installed volume from the first boot |
+| That a listing skipped something | `readdir`'s cursor counts entries, hidden ones included, so the cursor values a listing returns have gaps |
+| That blocks are in use | Up to 88 blocks (360,448 bytes: two copies of the largest record, 42 data blocks each, with an inode and a pointer block each). Userland has no free-space call today |
+| When the kernel wrote | A record write ends in a sync of the mount, which other writers can see as latency |
+
+**Two changes to the code since revision 1 that belong to this point:**
+
+- **A listing leaves out anything with a reserved name at the root, whatever its kind**, and not only objects of
+  the kernel-private kind. So what a listing shows does not depend on whether a record has been written, and it
+  never shows a name whose use would then be refused. The rule is pure (`dir_ops_logic::unlisted`) and
+  host-tested.
+- **A kernel-private object as a destination answers `EPERM`,** the same answer the reserved names give.
+  Revision 1 answered "exists" for `mkdir_at` and for a rename onto one, which told the caller that something was
+  there. The scenario has four new legs (`mkdir_at` and a rename onto the disguised object, at the root and in a
+  folder), for the session root's holder and for a process holding nothing: 22 + 17 refusals each.
+
+### 12.2 Two copies do not survive damage to one (point 2)
+
+Revision 1's section 10 ended "a second copy also survives the loss of one file". **That was false.**
+
+NeoFS checks every block of every file against its hash when it mounts. A copy of the record is a file. So damage
+to either copy's bytes on the medium stops **the volume** from mounting, and the other copy is then out of reach
+with everything else. Measured in `trust_store_power_cut`: with one byte changed in the first data block of the
+current copy, and separately of the other copy, the mount fails both times
+(`damaged_copy=volume_does_not_mount`).
+
+**What two copies do protect:** a record write that did not finish. The writer replaces the copy that does not
+hold the current record, so the current one is never the file being written. Section 12.5 is the test of exactly
+that.
+
+**What follows.** A volume with a damaged copy is the plan's "no readable record" row (4.6) by way of "no
+volume": the way back is the installer. This is how NeoFS treats damage to any file today, and the record adds two
+files that are always there. Whether NeoFS should mount around a damaged file is a question about NeoFS, not
+about this store, and I have not changed it.
+
+### 12.3 The first creation (point 3)
+
+Revision 1 created a copy in two commits: an empty object, then its content. A cut between them left an empty
+object under the name. **It is now one commit** (`private_put`, `kernel/src/fs/neofs/inode.rs`):
+
+1. the data blocks, the pointer block and the inode (kind kernel-private, no rights) are written. Nothing refers
+   to them yet;
+2. one directory commit points the name at the new inode. If the name was free the entry is added; if it held an
+   older version the entry is re-pointed, and that same publish frees the older version's blocks.
+
+So after a cut the name is absent or holds whole content: the old bytes, or the new. Never an empty or partial
+object.
+
+| Case | Result |
+|---|---|
+| Cut while the first copy is being created, nothing before it | No record, or the new one. `trust_read` answers "absent" for a name with no entry, and `select` over two absent copies has no current record: the plan's "no readable record" row |
+| Cut while the second copy is being created | The record in the first copy, whichever way the cut falls |
+| The create fails (no space, or the root is full) | An error to the caller. The blocks it had reserved are given back and the directory is untouched |
+| The name is held by something that is not kernel-private | Refused. The kernel does not take over, or delete, an object it did not make (section 6's squatter) |
+
+**The rule for the install (rung 2b.3):** the installer writes the first record to copy A and then the same bytes
+to copy B, each synced, **before the target is made bootable**. Then both names exist on every installed volume
+from the first boot, the root's capacity is 62 from the start (so it says nothing later), and the "second copy
+could not be created" case of section 5 cannot arise on an installed machine. Two copies with the same generation
+are fine: `select` takes copy A and names copy B for the next write. The power-cut scenario's first two writes
+are exactly this.
+
+**One writer.** The copies are written only by the verification worker, one request at a time (plan 5). The store
+does not serialise two writers of its own accord beyond NeoFS's directory lock; if the name's entry changes
+between the lookup and the commit, the commit is refused and its blocks are given back.
+
+### 12.4 Fresh installs only, and telling "newer" from "damaged" (the PM's two conditions)
+
+**Fresh installs only.** A record is written for the first time only by the installer, onto a volume the
+installer has just made (above). A kernel never adds a record to a volume that was made without one. Section 6's
+"a volume made before this change" then has one answer: it mounts and works as before, it has no record, and
+admission of updates is off on it until it is installed afresh.
+
+**Can a kernel tell "this disk was installed by a newer release" from damage? Today, no. With one byte, yes.**
+
+*Today:* a kernel that does not know kind 4 fails to parse the root directory, rejects all three superblock
+copies, and reports `NoValidSuperblock`. Damage reports the same.
+
+*The field already exists.* The superblock has `type_version: u8` at offset 12, value 1, inside the bytes its
+BLAKE3 checksum covers (`docs/specs/neofs-format.md`). Every kernel so far refuses a superblock whose type
+version is not 1. It has never been used to mean anything else. **Proposal, to be decided before the freeze:**
+
+| | |
+|---|---|
+| **Type version 2** | "This volume may hold inodes of kind 4." The only byte that changes is superblock offset 12: `01` becomes `02`, in all three copies. Inodes keep their own `type_version` 1 |
+| **Who writes it** | The installer's volume builder, when it makes a volume for a release with signed admission. A kernel never changes a mounted volume's type version, so a type-1 volume stays type 1 (fresh installs only, mechanically) |
+| **A kernel with `trust-store`** | Mounts type 1 and type 2. Writes a kernel-private object only on a type-2 volume; on a type-1 volume `trust_replace` is refused |
+| **A kernel without it, built from now on** | A superblock with the right magic, a **valid checksum**, and a type version above the one it knows is not damage: the superblock is whole and says so itself. When every readable copy is like that, the mount fails with a new error, and boot prints `boot-neofs: this disk was installed by a newer release of LogansOS; it is not mounted and nothing on it is changed` |
+| **A damaged superblock** | Fails its checksum, as now, and is reported as now. A valid checksum with a higher type version cannot be produced by damage short of a BLAKE3 collision |
+| **Kernels already built** | Cannot be changed. They see type version 2, reject the superblock, and say "no valid NeoFS superblock". Nothing is installed, so none of them is on a machine |
+
+*What this also removes.* Section 1's "one window where an older kernel could still mount" (a cut during the
+commit that first creates a record leaves a superblock copy naming the tree from before it). With the type
+version written when the volume is made, every superblock copy on such a volume says 2 from the start, and no
+tree on it is readable by an older kernel.
+
+*What it costs the kill-switch.* The kernel **without** `trust-store` is the one that has to print the new
+message, so that part cannot be behind the feature: a feature-off kernel would differ from today's by one error
+value, one branch in the superblock parser and one boot message, on a path that today returns
+`InvalidSuperblock`. For every volume that exists (type version 1) it would behave as it does now. The same
+field's "format version" (offset 8) gets the same treatment for free.
+
+**Not built.** This is a format rule and the PM asked for it as a proposal. It is small: the parser's branch and
+error, the superblock's field carried through a mount, `neofs-mkfs`'s option, and the scenario's image made as
+type 2.
+
+*Prior art for the field:* section 12.6.
+
+### 12.5 The real writer under power cuts (revision 1's first obligation; relay 827 asked for it before the freeze)
+
+**`trust_store_power_cut`.** Real records, NeoFS's real write path, and the record's real reader.
+
+- **Records.** Ten, made by `signed_manifest_core::trust`'s own state changes from a fixture chain of nine signed
+  roots (`tools/signed-manifest-tests/fixtures/trust-chain-9.bin`; a host test holds the file to the chain the
+  record's tests sign). The kernel links `signed-manifest-core` as an optional dependency that only this
+  scenario's feature turns on. Sizes run from the smallest record (10,323 bytes) to the largest (171,011 bytes,
+  eight rotations) and back.
+- **Writes.** Eleven: the install's two (above), then each record to the copy `select` names. Each is
+  `NeoFs::trust_replace` on a mount of its own.
+- **The device** (`kernel/src/drivers/block/cut_device.rs`) keeps the medium in memory over the scenario's disk,
+  which it only reads. It separates sectors that were flushed from writes still pending, and counts every write
+  and every flush as one event.
+- **The cut.** Each write is first run whole, to count its events (the mount's included). Then it is run again
+  once per event with the power going at that event: the event is answered with an error, and so is everything
+  after it.
+- **The states checked after each cut:** nothing since the last flush; the cut write half on; the cut write whole
+  (which is also "everything before the next event"); and two arbitrary subsets of the unflushed writes, for a
+  device with a volatile cache that kept some and not others.
+- **The check.** For each state the volume is mounted cold, read-only, both copies are read, and the record's own
+  `select` chooses. It must choose the record from before the write or the one being written; where there was
+  none before, none or the new one; and if the write had reported success, the new one. A volume that does not
+  mount, a copy that does not read, or any other record, fails the scenario.
+
+**Result.** @@RESULT@@
+
+**What it does not show.**
+- The device is a model. A sector is whole or absent; nothing outside the written sectors is damaged; a flush the
+  device answered did happen. A real disk can break each of these.
+- Recovery is a read-only mount. The scenario does not mount the cut volume read-write and write the next record
+  on top of it.
+- One history. Other orders of the same changes (an abandoned update, a slot written twice) are in the record's
+  host model and not here.
+- virtio-blk is read, never written, in this scenario; no real device's write path is exercised.
+
+### 12.6 Prior art for a filesystem object only the kernel uses, and for the version field
+
+Read at the raw file host on 2026-12-13. Nothing is copied from any of them; the GPL and CDDL sources are read for
+the principle only. Commit dates are not obtainable from that host in this session, so each row gives the file's
+SHA-256 prefix as read.
+
+| Project, file | Licence | What it does | What we take |
+|---|---|---|---|
+| Linux ext4, `Documentation/filesystems/ext4/special_inodes.rst` (`21f412349dbf67e0`) | GPL-2.0 (principle only) | Reserves inode numbers 1 to 10 for the filesystem's own use (journal, quota, resize) and keeps other internal inodes "not referenced from standard directory hierarchy", "generally reference[d] from the superblock" | **The other way to do this.** ext4 keeps its private objects out of the namespace altogether. We keep ours in the root directory and refuse it there. Section 8, second row, is why: a superblock pointer needs a superblock change and a second owner for blocks in the free-map check. A reviewer may weigh that differently |
+| Linux ext4, `Documentation/filesystems/ext4/super.rst` (`85442d4267c1d66d`) | GPL-2.0 (principle only) | Three feature sets in the superblock. For the incompatible set: "if the kernel or fsck doesn't understand one of these bits, it should stop" | The rule of 12.4: a reader that meets a feature it does not know stops, and can say why, because the field is in a superblock it could otherwise read. One version byte is enough for one feature; a bit set is the shape to move to if there is ever a second |
+| littlefs, `SPEC.md` (`6dd74dfc58ac9358`) | BSD-3-Clause | Superblock version: major in the upper 16 bits, minor in the lower | The same idea with two levels: a minor a reader may ignore, a major it must not. Not needed for one change |
+| RedoxFS, `src/header.rs` (`8425a860375dd865`) | MIT | The header's version must equal the reader's, else the header is invalid | Where NeoFS is today: newer and damaged look the same |
+| OpenZFS, `include/sys/dmu.h` (`34abc538c9111a69`) | CDDL-1.0 (principle only; not on our vendoring list) | Pool-wide objects live in a meta object set, outside every dataset's namespace, found from a fixed object number | The same "outside the namespace" answer as ext4 |
+| Trusted Firmware-M, `docs/design_docs/services/tfm_its_service.rst` (`e9ae4e8ca154f6c0`) | BSD-3-Clause | Internal Trusted Storage: a small store the secure side owns, separate from the filesystem applications use, named as the place for "rollback counters" | The separation of owner, which decision 3(e) gets by kind inside NeoFS and TF-M gets with a separate store. Section 8's third row is that alternative |
+
+None of them is a Rust `no_std` component we could take, and the mechanism here is forty lines inside NeoFS's own
+functions, so writing it ourselves is justified.
+
+### 12.7 The kill-switch bar (point 4)
+
+**The feature-off kernel's code and constants are byte for byte the kernel's from before this rung.** What
+differs is line numbers in panic messages.
+
+How it was made so: revision 1 reshaped two functions for both configurations. Round 2 rebuilt
+`kernel/src/fs/neofs/inode.rs` from the version before the rung and added only lines under
+`#[cfg(feature = "trust-store")]`, so with the feature off the compiler sees the same tokens.
+
+How it was checked: two dev kernels built with the feature off and the same build identifier, one at the commit
+before the rung's first kernel change and one at this round's head, compared section by section.
+
+| Section | Before | After |
+|---|---|---|
+| `.text` (3,076,100 bytes) | | identical |
+| `.rodata` (191,705 bytes) | | identical |
+| `.rela.dyn`, `.got`, `.dynamic` and every other loaded section but one | | identical |
+| `.data` (160,400 bytes) | | 569 four-byte words differ, and nothing else |
+| The debug sections (not loaded) | | differ |
+
+Every one of the 569 words is the line number of a panic location (`core::panic::Location`: a pointer to the
+file name, its length, the line, the column). Each was resolved through its relocation to the file it names:
+
+| File | Words | Lines moved down by |
+|---|---|---|
+| `kernel/src/fs/neofs/inode.rs` | 357 | 5 to 284 |
+| `kernel/src/fs/neofs/format.rs` | 81 | 28 |
+| `kernel/src/fs/mod.rs` | 72 | 4 to 78 |
+| `kernel/src/mm/heap.rs` | 19 | 2 |
+| `kernel/src/drivers/block/mod.rs` | 18 | 2 |
+| `kernel/src/fs/neofs/mount.rs` | 17 | 31 |
+| `kernel/src/arch/x86_64/syscall.rs` | 5 | 2 |
+
+Those are the seven files that gained lines above existing code: gated code in five, a gated module line in
+`block/mod.rs`, and in `heap.rs` a comment and one more test-only feature in a compile-time condition whose value
+does not change. No column, file name or length differs.
+
+**What this evidence does not cover:**
+- It is the dev profile. The release profile was not compared.
+- If 12.4's proposal is accepted, the feature-off kernel changes by that one diagnosis, on purpose.
+
+### 12.8 The policy epoch is the root's (the PM's ruling on relay 847, item 9)
+
+This is a rule of the record and the verifier, not of the store. It is written here because the PM ruled it into
+this round, and because it must be in before the record's format is frozen with the store.
+
+**The problem (relays 824 and 847).** A manifest's policy epoch had only to be at least its root's and at least
+the device's floor, and marking a release good stored the manifest's epoch as the new floor. So whoever holds the
+release key could sign one release at the largest epoch, and after it was marked good no release at a lower epoch
+was ever admitted again, a new release key or not. The sequence floor now recovers from that kind of attack
+(plan section 19). The epoch did not.
+
+**The ruling.** The policy epoch becomes **root-authoritative**: a release manifest's `policy_epoch` must
+**equal** the `policy_epoch` of the authenticated root it is verified under. That is carried through admission and
+through mark-good.
+
+| Where | Today | With the ruling |
+|---|---|---|
+| `verify_release` | manifest epoch at least the root's and at least the device's | manifest epoch **equal** to the root's; the root's at least the device's |
+| `Record::good` | takes the manifest's epoch; stores it if not below the floor and not below the new chain tip's own epoch | stores the new chain tip's own epoch. The argument can only be that value, so it goes, or stays as a check that must equal it |
+| The record's rule 8 | the floor is not below the chain tip's epoch | the floor **is** the chain tip's epoch |
+| `check_step` | the floor never falls | unchanged. Roots' epochs never fall along a chain (`advance`), so it follows |
+
+So only the root can raise the epoch, by a rotation that both root pairs sign. A release signer cannot move it.
+
+**No recovery path for a stored epoch that was already poisoned,** by the PM's ruling: nothing is installed
+anywhere yet, so there is no such device. If one is ever wanted it is its own design, with its own authority and
+its own power-cut tests.
+
+**The byte layout does not change.** The header's `policy_epoch` field stays; its value is now determined by the
+chain. The field in the manifest stays too: a signed manifest still states the epoch it was built for, and a
+mismatch is a refusal with a name.
+
+**Tests that change with it.** `a_key_change_does_not_lower_the_policy_epoch` shows today's limit and is replaced
+by: a release whose epoch is above its root's is refused at admission; one below is refused; `good` leaves the
+floor at the tip's epoch whatever a manifest said. The rung 2a tests that use a manifest epoch above the root's
+as "accepted" change to "refused".
+
+**Not built in this round.** It goes into the next round of rung 2b.1 (`signed-manifest-core`, `verify.rs` and
+`trust.rs`), with the plan's 4.3 table and section 19's last paragraph updated to say it is decided.
+
+### 12.9 What is still open before the format is frozen
+
+1. **A read of this round** against relay 827's four points.
+2. **12.8's epoch rule** built and re-checked on rung 2b.1.
+3. **12.4's type version**: accept it, and it is built and the scenarios' images become type 2; or decide the
+   misleading message stays.
+4. **The install rule of 12.3** (both copies, then bootable) is rung 2b.3's to implement; it is stated here so the
+   format's reviewer knows the root always has both entries.
+5. **Rebase.** The branch is stacked on #115's head and on rungs 2a, 2b.0 and 2b.1. The close-gate and the full
+   tier wait for those to land.

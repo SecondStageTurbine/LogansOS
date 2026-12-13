@@ -74,6 +74,18 @@ fn the_trust_records_names_and_objects_are_the_kernels() {
     assert!(!logic::refused_to_userland(&[], "hello.txt", false));
 
     // A whole path: the name itself, and anything written beneath it.
+    // A listing leaves out a kernel-private object wherever it is, and
+    // anything with a reserved name at the root, whatever its kind.
+    for name in logic::KERNEL_PRIVATE_AT_ROOT {
+        assert!(logic::unlisted(true, name, true));
+        assert!(logic::unlisted(true, name, false), "an ordinary file there");
+        assert!(!logic::unlisted(false, name, false), "the name elsewhere");
+    }
+    assert!(logic::unlisted(true, "renamed", true));
+    assert!(logic::unlisted(false, "renamed", true));
+    assert!(!logic::unlisted(true, "hello.txt", false));
+    assert!(!logic::unlisted(false, "hello.txt", false));
+
     assert!(logic::path_refused_to_userland(&[".neotrust.a"]));
     assert!(logic::path_refused_to_userland(&[".neotrust.b", "x"]));
     assert!(!logic::path_refused_to_userland(&["a", ".neotrust.a"]));

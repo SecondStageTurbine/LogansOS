@@ -48,17 +48,19 @@ pub const HEAP_SIZE: usize = if POLICY_HEAP_SIZE > HEAP_FLOOR {
 /// one byte per 4 KiB block) at once. OT-67 E2: the editor's refusals
 /// scenario mounts a volume holding a file at the editor's 4 MiB cap, which
 /// the mount reads whole (the product kernel's model-tier heap is far larger
-/// than this). None of these features: no floor, the policy's size bit for
-/// bit.
-const HEAP_FLOOR: usize = if cfg!(feature = "installer") {
-    64 * 1024 * 1024
-} else if cfg!(feature = "neo-test-neofs-large-write")
-    || cfg!(feature = "neo-test-desktop-editor-refusals-boot")
-{
-    32 * 1024 * 1024
-} else {
-    0
-};
+/// than this). OT-129 2b.1a: the power-cut scenario keeps its model disk,
+/// several copies of it and ten trust records in RAM. None of these
+/// features: no floor, the policy's size bit for bit.
+const HEAP_FLOOR: usize =
+    if cfg!(feature = "installer") || cfg!(feature = "neo-test-trust-store-cut") {
+        64 * 1024 * 1024
+    } else if cfg!(feature = "neo-test-neofs-large-write")
+        || cfg!(feature = "neo-test-desktop-editor-refusals-boot")
+    {
+        32 * 1024 * 1024
+    } else {
+        0
+    };
 const POLICY_HEAP_SIZE: usize = crate::mm::heap_policy::heap_size_bytes_for_source(
     cfg!(feature = "model-boot-module"),
     cfg!(feature = "real-lm"),
