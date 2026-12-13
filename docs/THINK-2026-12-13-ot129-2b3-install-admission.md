@@ -64,7 +64,48 @@ shrinks what the stack and its lock are for until those problems cannot arise.
 | Size | 192 KiB usable (the verifier's own requirement: it refuses below 176 KiB remaining), one guard page below and one above. Against the dev figure of 159,464 B that leaves 37,144 B, with no interrupt frames to budget for |
 | NMI, machine check, double fault | The build must show these run on their own stacks (IST). If any does not, its frames land here, and the 37 KiB is what is left for them: that is then measured and stated |
 | Overflow | Runs into the guard page: a kernel page fault and a stop, never a silent overwrite. **It is not reported as `StackTooSmall`** (revision 1 was wrong): that error is only the entry check |
-| How long interrupts are off | The length of one anchor check and one manifest check. **Not measured.** The build measures it in the kernel, dev and release. If it is longer than the tree tolerates with interrupts off, the fallback is the form revision 1 described (interrupts on, a numeric reserve for nested frames, a kill-protection marker like the inference syscall's), and that form's rules must then be written out in full; this note does not pre-approve it |
+| How long interrupts are off | **Measured for the code, not in a kernel** (below): about 0.8 ms in a release build, about 1.2 ms in a dev build with the crypto crates optimised, **about 70 ms in a plain dev build**. So the rule needs the crypto crates built optimised in dev, as the tree already does for other crypto; then one timer period (10 ms at 100 Hz) is not reached on hardware of this class |
+
+**The measurement, and what it is worth.** The two checks on the fresh path (`TrustedRoot::anchor`, then
+`verify_release`: two Ed25519 and two ML-DSA-87 verifications over the fixture objects) were compiled for the
+kernel's target (`kernel/x86_64-neoplutarch.json`, the serial curve backend, `build-std`) as rung 2b.0's stack
+probe is, linked into a host program and timed there, 20 calls each, on this seat's machine (a 2.1 GHz Xeon
+virtual CPU, 4 cores, otherwise idle):
+
+| Build | Best | Mean | Stack used |
+|---|---|---|---|
+| release (LTO, one codegen unit) | 0.76 ms | 0.81 ms | 94,776 B |
+| dev, every dependency at `opt-level = 3` | 1.15 ms | 1.21 ms | 66,152 B |
+| dev, as the workspace builds it today | 67.0 ms | 76.9 ms | 159,128 B |
+
+What this is not: it is not a kernel run. No kernel on any branch links these checks yet, so there is no QEMU
+number. It is the same machine code the kernel would run, on a host CPU, with caches warm after the first call
+and no interrupts to hold off. Uncertainty, stated as assumptions:
+
+- **Another CPU:** slower or faster by its integer speed; a low-power laptop core at half this speed gives about
+  1.6 ms release.
+- **Under QEMU without hardware virtualisation** (how the gate runs scenarios): emulation of integer-heavy code
+  is commonly ten to thirty times slower. That is an assumption, not a measurement: it would put the optimised
+  builds at roughly 10 to 40 ms of guest time, and the plain dev build at one to two seconds. Guest time with
+  interrupts off there is not wall-clock harm to a user, but any check in the kernel that reads elapsed time
+  against missed ticks would see it.
+- **Cold caches, first call:** the best and the mean above differ by 5 to 15 percent.
+
+**Against the pitfall bank** (`docs/concurrency-pitfalls.md`):
+
+| Entry | What it warns of | Here |
+|---|---|---|
+| CP-74 | A long computation inside a syscall with interrupts off: CPU 0 took no tick for 29 seconds on the Zenbook; fixed by moving the work to the inference stack with interrupts on | The same class at a different scale: about a millisecond when optimised, under one timer period. **In a plain dev build it is about seven timer periods**, which is CP-74 in small. So: the crypto crates are built at `opt-level = 3` in dev (the workspace already does this for `argon2`, `blake3` and others, for the same kind of reason), and a scenario asserts the tick count across one verification, as `boot_model_load_ticks` does for the model load |
+| CP-63 | One shared deep stack entered by two threads; a spin lock held across a seconds-long call so that waiters spin with interrupts off | One stack, entered under the lock, held for about a millisecond; a waiter on another CPU spins for that long, not for seconds |
+| CP-2, CP-37 | An interrupts-off spin waiting for something this CPU must service; a spin lock taken both with interrupts on and off | The lock is always taken with interrupts off, and nothing under it waits for an interrupt, I/O or another CPU |
+| CP-91 | Work under a global interrupts-off lock that triggers a TLB shootdown, which waits on a CPU spinning with interrupts off | Nothing under the lock frees memory mappings; the stack is mapped once at boot. A shootdown started elsewhere waits at most one verification for this CPU to answer |
+| CP-73 | Interrupts-off sections back to back with no instruction at IF=1 between | One section per install; not in a loop |
+
+**The rule this gives decision 1:** interrupts off is acceptable for an optimised build (about a millisecond).
+It is not acceptable for the plain dev build (about 70 ms), so the dev profile's `opt-level` for the verifier's
+crates is part of the rung, and the stack figure to size against changes with it (66 KiB to 95 KiB instead of
+159 KiB). The in-kernel time and tick count are still measured in the build; if they are not near these, the
+interrupts-on form is designed first.
 
 **The record is not written under this lock.** In this rung the only writer of the record is the installer,
 under its install claim, on a volume nothing else has mounted; the claim is what makes it one writer. The parent
