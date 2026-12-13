@@ -2390,6 +2390,14 @@ dma-isolation = []
 # Needs the machine-wide isolation state: EHCI runs only where it says
 # no-iommu or iommu-not-driven (review 508 on #168; CLAUDE.md I-14).
 usb-ehci = ["usb-host", "dma-isolation"]
+# B-23 (docs/THINK-2026-12-13-usb-halt-recovery.md): recover a halted bulk or
+# interrupt pipe (CDC-ECM, HID) instead of leaving it stopped for good. A
+# halting completion is recorded in the drain; a `usb-service` kernel thread
+# runs the controller's hard path (Reset Endpoint or schedule pause, an empty
+# ring, CLEAR_FEATURE(ENDPOINT_HALT), the TT rule) under a per-attempt deadline
+# and a per-pipe and per-device budget. Off: no thread, no recording, and the
+# drains repost and recycle exactly as before (the kill-switch).
+usb-halt-recovery = ["usb-host"]
 # Zenbook USB input lane (Plans/NOTE-2026-10-22-zenbook-usb-input.md): xHCI
 # bring-up for real Intel client silicon. Census every xHCI and choose the one
 # a keyboard/mouse can appear on (the USB-C ports' USB 2 pins are on the south
