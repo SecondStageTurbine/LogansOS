@@ -10504,7 +10504,12 @@ fn sys_install_run_impl(slot: u64, generation: u64, start: u64) -> i64 {
     if let Err(e) = caller_holds_installer() {
         return e;
     }
-    crate::installer_ui::run(slot, generation, start)
+    // OT-101 F2: SYSCALL masks IF, and the install writes a filesystem: it
+    // waits for the device and takes NeoFS's parking locks. That work runs
+    // with interrupts on, as the file syscalls' bodies do.
+    crate::arch::x86_64::with_interrupts_enabled(|| {
+        crate::installer_ui::run(slot, generation, start)
+    })
 }
 
 #[cfg(feature = "atrium-compositor-g1")]
