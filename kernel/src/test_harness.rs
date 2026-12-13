@@ -1137,6 +1137,8 @@ const SCENARIO: &str = "net_dial_cap_kill_switch";
 const SCENARIO: &str = "tensor_create_query_drop";
 #[cfg(feature = "neo-test-mount-authority")]
 const SCENARIO: &str = "mount_authority";
+#[cfg(feature = "neo-test-by-kind-refusals")]
+const SCENARIO: &str = "by_kind_refusals";
 #[cfg(feature = "neo-test-arthur-store-gate")]
 const SCENARIO: &str = "arthur_store_gate";
 
@@ -1145,6 +1147,100 @@ const SCENARIO: &str = "arthur_store_gate";
 /// kind arm is the last refusal. The bound cap carries `GRANT` (this
 /// scenario's rights) and the offer is within its rights, so only the kind
 /// arm can refuse it: delete the arm and the grant installs.
+/// The by-kind refusals, one leg per kind and per path (relay 757; the PM,
+/// 2026-12-07). Each capability is minted with GRANT added, so only its kind
+/// can refuse it:
+/// - the decision every path asks (`process::refused_by_kind`, called by
+///   `SYS_GRANT`, `SYS_TRY_GRANT` and spawn inheritance; xtask's
+///   `by_kind_refusal_paths_share_one_list` pins that they call it and keep no
+///   list of their own);
+/// - the install every grant ends in (`complete_grant`), end to end, between
+///   two registered processes.
+///
+/// A GRANT-bearing `NetDial`, not a by-kind kind, must install through the
+/// same leg: the leg's own control, showing it can see an install.
+#[cfg(feature = "neo-test-by-kind-refusals")]
+fn by_kind_refusal_legs() -> Result<(), &'static str> {
+    use crate::sched::process::{self, CapRights, Handle, meta_rights};
+    let with_grant = |h: Handle| {
+        let r = h.rights();
+        h.with_cap(
+            process::alloc_cap_id(),
+            CapRights::new(r.meta | meta_rights::GRANT | meta_rights::USE, r.semantic),
+        )
+    };
+    let kinds: [(&'static str, Handle); 5] = [
+        ("installer", with_grant(process::root_installer_cap())),
+        ("system_store", with_grant(process::root_system_store_cap())),
+        ("arthur_store", with_grant(process::root_arthur_store_cap())),
+        (
+            "mount_authority",
+            with_grant(process::root_mount_authority_cap()),
+        ),
+        (
+            "power_control",
+            with_grant(process::root_power_control_cap()),
+        ),
+    ];
+    for (name, cap) in kinds {
+        if !process::refused_by_kind(&cap) {
+            serial_println!("[ by-kind ] decision {} not refused", name);
+            return Err("decision");
+        }
+        match complete_grant_installs(cap)? {
+            false => {
+                serial_println!("[ by-kind ] {} complete_grant=refused", name);
+            }
+            true => {
+                serial_println!("[ by-kind ] {} complete_grant=INSTALLED", name);
+                return Err("complete_grant");
+            }
+        }
+    }
+    let control = with_grant(process::root_net_dial_cap());
+    if process::refused_by_kind(&control) {
+        return Err("control_decision");
+    }
+    if !complete_grant_installs(control)? {
+        return Err("control_not_installed");
+    }
+    serial_println!("[ by-kind ] control net_dial complete_grant=installed");
+    Ok(())
+}
+
+/// Install `cap` in a fresh grantor and complete a grant of it to a fresh
+/// recipient. Whether it installed.
+#[cfg(feature = "neo-test-by-kind-refusals")]
+fn complete_grant_installs(cap: crate::sched::process::Handle) -> Result<bool, &'static str> {
+    use crate::sched::process;
+    let grantor = process::register(process::Process::new_user(
+        "bk-grantor",
+        crate::mm::pmap::Pmap::new().map_err(|_| "pmap")?,
+    ));
+    let recipient = process::register(process::Process::new_user(
+        "bk-recipient",
+        crate::mm::pmap::Pmap::new().map_err(|_| "pmap")?,
+    ));
+    let (cap_id, rights) = (cap.cap_id(), cap.rights());
+    process::install_cap(&grantor, cap, None).map_err(|_| "install")?;
+    let count = |p: &process::Process| {
+        crate::arch::x86_64::without_interrupts(|| p.handles.lock().live_count())
+    };
+    let before = count(&recipient);
+    let r = process::complete_grant(grantor.pid, cap_id, rights, recipient.pid, rights);
+    let after = count(&recipient);
+    process::unregister_for_test(grantor.pid);
+    process::unregister_for_test(recipient.pid);
+    drop(grantor);
+    drop(recipient);
+    process::drop_deferred_processes();
+    match r {
+        Ok(_) if after == before + 1 => Ok(true),
+        Err(process::GrantInstallError::GrantorMissingGrant) if after == before => Ok(false),
+        _ => Err("unexpected"),
+    }
+}
+
 #[cfg(feature = "neo-test-arthur-store-gate")]
 fn arthur_store_complete_grant_refuses_the_kind() -> Result<(), &'static str> {
     use crate::sched::process::{self, Handle};
@@ -1716,6 +1812,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-exit-codes-bounded",
     feature = "neo-test-mount-authority",
     feature = "neo-test-arthur-store-gate",
+    feature = "neo-test-by-kind-refusals",
     feature = "neo-test-user-copy-fault",
     feature = "neo-test-vault-phase-b",
     feature = "neo-test-arthur-grant-revoke",
@@ -5965,6 +6062,24 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             exit_code
         );
         debug_exit(EXIT_FAILURE);
+    }
+
+    // The by-kind refusals: kernel-only legs, one per kind and path.
+    #[cfg(feature = "neo-test-by-kind-refusals")]
+    {
+        match by_kind_refusal_legs() {
+            Ok(()) => pass(
+                "by_kind_refusals=ok decision=refused:installer,system_store,arthur_store,mount_authority,power_control complete_grant=refused:all-five control=installed",
+            ),
+            Err(why) => {
+                serial_println!(
+                    "NEO_TEST/1 event=FAIL name={} reason=by_kind_refusals detail={}",
+                    SCENARIO,
+                    why
+                );
+                debug_exit(EXIT_FAILURE);
+            }
+        }
     }
 
     // The `.arthur` gate (THINK §6): neo-init's legs and four workers.

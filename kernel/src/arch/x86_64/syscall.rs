@@ -2141,28 +2141,18 @@ fn sys_spawn_impl(
             let table = caller.handles.lock();
             for idx in user_indices {
                 match table.get(idx) {
-                    // OT-87 R4.4: the installer authority is inherited only
-                    // by the shell (the console installer); any other child
-                    // is refused, so it can't spread past neo-init's choice.
-                    #[cfg(feature = "installer")]
-                    Some(Handle::Installer { .. }) if !installer_inheritable_by(name) => {
+                    // The kinds no transfer moves (`process::refused_by_kind`,
+                    // one list for every path): the system store, ArthurStore,
+                    // the mount authority, the power cap, and the installer,
+                    // which spawn alone may give, and only to the shell
+                    // (OT-87 R4.4). This arm comes before the generic GRANT
+                    // branch below, so a cap that carried GRANT would still
+                    // be refused by its kind.
+                    Some(ref h)
+                        if process::refused_by_kind(h) && !spawn_kind_exception(h, name) =>
+                    {
                         return Err(EPERM);
                     }
-                    // OT-66 L1: the system store never leaves the session root.
-                    #[cfg(feature = "system-store")]
-                    Some(Handle::SystemStore { .. }) => return Err(EPERM),
-                    // The `.arthur` gate (THINK §1.2): an ArthurStore is never
-                    // inherited, whatever its rights. This arm comes before
-                    // the generic GRANT branch below, so a cap that carried
-                    // GRANT would still be refused by its kind.
-                    #[cfg(feature = "arthur-store")]
-                    Some(Handle::ArthurStore { .. }) => return Err(EPERM),
-                    // Dexter #187 item 3a: nor does the mount authority.
-                    #[cfg(feature = "mount-authority")]
-                    Some(Handle::MountAuthority { .. }) => return Err(EPERM),
-                    // OT-90 P4: nor does the power cap.
-                    #[cfg(feature = "power-cap")]
-                    Some(Handle::PowerControl { .. }) => return Err(EPERM),
                     #[cfg(not(feature = "cap-rooted-open"))]
                     Some(h @ Handle::File { rights, .. }) if is_spawn_inheritable_dir(rights) => {
                         // File capabilities intentionally still report no generic
@@ -7011,29 +7001,12 @@ fn sys_try_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         }
         Err(e) => return e,
     };
-    if !source.rights().has_meta(meta_rights::GRANT) {
+    // The donor-side checks both grant syscalls share (relay 796):
+    // `grant_source_check`'s result is what refuses, and a refusal fails the
+    // parked receiver.
+    if let Err(e) = grant_source_check(&source) {
         channel.fail_recv_grant(side);
-        return EPERM;
-    }
-    #[cfg(feature = "installer")]
-    if matches!(source, Handle::Installer { .. }) {
-        channel.fail_recv_grant(side);
-        return EPERM;
-    }
-    // OT-66 L1 (relay 478): nor the system store, as `sys_grant` refuses it.
-    // Only the missing GRANT right stopped it here before.
-    #[cfg(feature = "system-store")]
-    if matches!(source, Handle::SystemStore { .. }) {
-        channel.fail_recv_grant(side);
-        return EPERM;
-    }
-    // The `.arthur` gate (THINK §1.2, relay 478): `SYS_TRY_GRANT` refuses an
-    // ArthurStore by its kind, as `sys_grant` does. Only the missing GRANT
-    // right stopped one here before.
-    #[cfg(feature = "arthur-store")]
-    if matches!(source, Handle::ArthurStore { .. }) {
-        channel.fail_recv_grant(side);
-        return EPERM;
+        return e;
     }
     let payload = crate::ipc::GrantPayload {
         grantor_pid: donor_pid,
@@ -9428,40 +9401,12 @@ fn sys_grant_impl(channel_h: u32, src_h: u32, rights_subset: u16) -> i64 {
         }
         Err(e) => return e,
     };
-    if !source.rights().has_meta(meta_rights::GRANT) {
+    // The donor-side checks both grant syscalls share (relay 796):
+    // `grant_source_check`'s result is what refuses, and a refusal fails the
+    // parked receiver.
+    if let Err(e) = grant_source_check(&source) {
         channel.fail_recv_grant(side);
-        return EPERM;
-    }
-    // OT-87 R4.4: the installer authority moves only at spawn, to the shell;
-    // never over a channel.
-    #[cfg(feature = "installer")]
-    if matches!(source, Handle::Installer { .. }) {
-        channel.fail_recv_grant(side);
-        return EPERM;
-    }
-    // OT-66 L1: nor does the system store, ever.
-    #[cfg(feature = "system-store")]
-    if matches!(source, Handle::SystemStore { .. }) {
-        channel.fail_recv_grant(side);
-        return EPERM;
-    }
-    // The `.arthur` gate (THINK §1.2): nor an ArthurStore, by its kind.
-    #[cfg(feature = "arthur-store")]
-    if matches!(source, Handle::ArthurStore { .. }) {
-        channel.fail_recv_grant(side);
-        return EPERM;
-    }
-    // Dexter #187 item 3a: nor the mount authority.
-    #[cfg(feature = "mount-authority")]
-    if matches!(source, Handle::MountAuthority { .. }) {
-        channel.fail_recv_grant(side);
-        return EPERM;
-    }
-    // OT-90 P4: nor the power cap.
-    #[cfg(feature = "power-cap")]
-    if matches!(source, Handle::PowerControl { .. }) {
-        channel.fail_recv_grant(side);
-        return EPERM;
+        return e;
     }
 
     let payload = crate::ipc::GrantPayload {
@@ -10370,6 +10315,32 @@ fn sys_input_focus_recv_impl(h: u32, out: *mut u8, out_len: usize) -> i64 {
 #[cfg(feature = "installer")]
 fn installer_inheritable_by(name: &str) -> bool {
     name == "shell"
+}
+
+/// The donor-side source checks of `SYS_GRANT` and `SYS_TRY_GRANT`, in one
+/// place so the two can't drift (relays 757, 796): the source must carry
+/// `GRANT`, and a kind no transfer moves (`process::refused_by_kind`) is
+/// refused whatever its rights. `Err` is the errno the syscall returns after
+/// failing the parked receiver.
+fn grant_source_check(source: &Handle) -> Result<(), i64> {
+    if !source.rights().has_meta(meta_rights::GRANT) {
+        return Err(EPERM);
+    }
+    if process::refused_by_kind(source) {
+        return Err(EPERM);
+    }
+    Ok(())
+}
+
+/// Spawn's one exception to [`process::refused_by_kind`]: the installer
+/// authority, inherited by the shell (OT-87 R4.4).
+fn spawn_kind_exception(h: &Handle, name: &str) -> bool {
+    #[cfg(feature = "installer")]
+    if matches!(h, Handle::Installer { .. }) {
+        return installer_inheritable_by(name);
+    }
+    let _ = (h, name);
+    false
 }
 
 /// The `.arthur` gate (THINK §1.3): a path in a private tree (a `.arthur`

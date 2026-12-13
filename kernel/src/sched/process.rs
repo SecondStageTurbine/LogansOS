@@ -3048,7 +3048,8 @@ pub fn deferred_named_for_test(name: &str) -> usize {
 #[cfg(any(
     feature = "neo-test-cap-graph-revoke",
     feature = "neo-test-mem-quota",
-    feature = "neo-test-arthur-store-gate"
+    feature = "neo-test-arthur-store-gate",
+    feature = "neo-test-by-kind-refusals"
 ))]
 pub fn unregister_for_test(pid: ProcessId) {
     unregister_unstarted(pid);
@@ -4198,6 +4199,28 @@ pub mod cap_graph_race {
     }
 }
 
+/// The kinds no transfer moves, whatever their rights: the one list that
+/// `SYS_GRANT`, `SYS_TRY_GRANT`, spawn inheritance and [`complete_grant`] all
+/// ask (relay 757 found the paths' own lists had drifted apart: `SYS_TRY_GRANT`
+/// and `complete_grant` let the mount authority and the power cap through, on
+/// their kind). Spawn's one exception, the installer to the shell, is
+/// `spawn_kind_exception` in `syscall.rs`.
+pub fn refused_by_kind(h: &Handle) -> bool {
+    match h {
+        #[cfg(feature = "installer")]
+        Handle::Installer { .. } => true,
+        #[cfg(feature = "system-store")]
+        Handle::SystemStore { .. } => true,
+        #[cfg(feature = "arthur-store")]
+        Handle::ArthurStore { .. } => true,
+        #[cfg(feature = "mount-authority")]
+        Handle::MountAuthority { .. } => true,
+        #[cfg(feature = "power-cap")]
+        Handle::PowerControl { .. } => true,
+        _ => false,
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum GrantInstallError {
     GrantorBadCap,
@@ -4237,11 +4260,20 @@ pub fn complete_grant(
             .ok_or(GrantInstallError::GrantorBadCap)?;
         #[cfg(feature = "neo-test-cap-graph-revoke")]
         cap_graph_race::grant_barrier();
-        // The `.arthur` gate (THINK §1.2): defence in depth. Every grant
-        // path installs here, so an ArthurStore is refused by its kind even
-        // if a donor-side syscall ever let one into a channel.
-        #[cfg(feature = "arthur-store")]
-        if matches!(source, Handle::ArthurStore { .. }) {
+        // Defence in depth: every grant path installs here, so a kind no
+        // transfer moves is refused by its kind even if a donor-side syscall
+        // ever let one into a channel. The same list as the donor side
+        // (`refused_by_kind`), so the two can't drift apart (relay 757).
+        //
+        // Relay 796 item 3, the one behaviour change: the root Installer
+        // carries GRANT, so a direct kernel call here with it used to install
+        // and is now refused. No kernel caller makes that call: the channel
+        // completions (`ipc/mod.rs`) run only after the donor-side syscall
+        // has refused these kinds, and the other callers (the
+        // `cap_graph_revoke` hook, test harness legs) pass channels and
+        // tensors. The `by_kind_refusals` scenario pins the refusal for each
+        // kind with a GRANT-bearing copy, the Installer included.
+        if refused_by_kind(&source) {
             return Err(GrantInstallError::GrantorMissingGrant);
         }
         let source_rights = source.rights();
