@@ -282,3 +282,34 @@ Nothing is copied.
 | 5: throttle hides a new code; virtio success/failure; device recovery test | FAIL | §6: moved out of phase A, likewise |
 | 6: off modes and the text gate | PASS | §3 (procedure: same tree, every other feature kept, fixed `NEO_BUILD_ID`, saved ELFs, pinned main; test hooks absent from the product) |
 | 7: CP-111 and CP-115 misapplied; CP-44 and CP-2/3 missing; the "no writes" claim; exclusions qualified | FAIL | §4 (CP-44 and CP-2/3 rows; CP-111 and CP-115 leave with the moved-out changes; the probe's writes acknowledged), §5 (what remains, stated) |
+
+## 9. As built (added with the r2 build; sections 1-8 are the design)
+
+**Commits on `claude/serial-phase-a`:** fd3622f46 (this note, r2), then cb255695a (the build against it).
+
+**Differences from the text above:**
+- The mirror delivery's debug assert uses `smp::no_ap_ready()`: no AP has passed its readiness barrier.
+  `online_cpu_count()` counts the CPUs Limine reports, not the ones online.
+- The control (`neo-test-serial-probe-absent-control`) skips the mirror and sink deliveries as well as the probe.
+  So it has no report anywhere and fails with `com1_writes_after_probe=124 sink_lines=0`.
+- The scenarios also call the boot summary (`timing::boot_summary_for_test`) and require its mirror write to be
+  acknowledged.
+
+**Results (local QEMU):**
+
+| Run | Verdict | Deliveries (uart/mirror/sink) | Sink lines | Post-probe COM1 writes | Summary mirror | Notes |
+|---|---|---|---|---|---|---|
+| `serial_probe_present` | PASS | 1/1/1 | 1 | — | drawn | transcript has exactly one `uart: com1 present scr_ok=1 lsr=0x60` |
+| `serial_probe_absent` | PASS | 0/1/1 | 1 | 0 | drawn | exit line `uart n=0` |
+| `serial_probe_absent` control | FAIL `com1_written_after_probe` | 0/0/0 | 0 | 124 | — | — |
+
+**Image A kernel `.text`.** All three were built with one fixed `NEO_BUILD_ID`; main is 899c75114, whose code is
+unchanged up to 6d5b0c522.
+
+| Kernel | `.text` bytes | SHA-256 (first 16 hex) |
+|---|---|---|
+| main | 1,612,293 | `3fdd75ae60e53e79` |
+| branch, both features off | 1,612,293 | `3fdd75ae60e53e79` (identical) |
+| branch, both on (as shipped) | 1,618,117 | `c3f8705d6331dd00` |
+
+The delta is **+5,824 B**, under the 1,633,221 B ceiling.
