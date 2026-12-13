@@ -301,6 +301,17 @@ pub(super) fn replace_whole(dir: &str, name: &str, bytes: &[u8]) -> bool {
         false
     };
     let tmp = alloc::format!("{dir}/{name}.new");
+    // Boot test (`login_grants_revoke_early`, Atlas 893 F1): the first
+    // replacement fails writing `.new`, before anything else is touched:
+    // the old record still holds every grant.
+    #[cfg(feature = "grants-revoke-early-test")]
+    {
+        static FAILED_ONCE: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if !FAILED_ONCE.swap(true, core::sync::atomic::Ordering::AcqRel) {
+            return fail(b"write", -5);
+        }
+    }
     if !write_whole(&tmp, bytes) {
         return fail(b"write", 0);
     }
@@ -345,7 +356,8 @@ pub(super) fn replace_whole(dir: &str, name: &str, bytes: &[u8]) -> bool {
     // fsync is reported failed (the rename stays in the cache, undrained).
     #[cfg(all(
         feature = "grants-revoke-test",
-        not(feature = "grants-revoke-crash-test")
+        not(feature = "grants-revoke-crash-test"),
+        not(feature = "grants-revoke-early-test")
     ))]
     {
         static FAILED_ONCE: core::sync::atomic::AtomicBool =

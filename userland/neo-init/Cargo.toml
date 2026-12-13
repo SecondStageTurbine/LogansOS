@@ -265,6 +265,10 @@ grants-revoke-test = ["grants-view-test", "arthur-actions-standing", "arthur-act
 # Control (test only, `login_grants_revoke` must FAIL): a hand revoke takes
 # the lent cap but leaves the record, so the next request is lent from it.
 arthur-actions-revoke-record-control = ["grants-revoke-test"]
+# Boot test (`login_grants_revoke_early`, Atlas 893 F1): the first record
+# replacement fails before the unlink (the record keeps the grant); Arthur's
+# DONE then takes the cap, which must not log the grant revoked.
+grants-revoke-early-test = ["grants-revoke-test"]
 # Boot test (`login_grants_revoke_crash`, Depak 721 F1): the WM stops, as a
 # crash would, between the record's unlink and its replacement's rename; the
 # next boot must complete the replace and not lend from the record.

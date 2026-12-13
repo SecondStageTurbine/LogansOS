@@ -1341,6 +1341,8 @@ neo-test-grants-revoke = ["neo-test-grants-view", "neofs-dir-ops"]
 neo-test-grants-revoke-crash = ["neo-test-grants-revoke"]
 # Janus 754 item 4 (`login_grants_revoke_done`): the same kernel.
 neo-test-grants-revoke-done = ["neo-test-grants-revoke"]
+# Atlas 893 F1 (`login_grants_revoke_early`): the same kernel.
+neo-test-grants-revoke-early = ["neo-test-grants-revoke"]
 neo-test-grants-revoke-crash-new = ["neo-test-grants-revoke-crash"]
 neo-test-grants-revoke-crash-unlinked = ["neo-test-grants-revoke-crash"]
 neo-test-grants-revoke-crash-renamed = ["neo-test-grants-revoke-crash"]

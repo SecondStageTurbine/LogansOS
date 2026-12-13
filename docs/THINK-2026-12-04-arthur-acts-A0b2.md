@@ -97,15 +97,17 @@ The first build revoked the lent cap first and rewrote the record in place after
 
 | Stops at | On disk | The cap | What the person sees, then |
 |---|---|---|---|
-| step 1 fails | the old record | still lent | `Failed` ("couldn't be taken back; try again"); nothing changed |
+| `Busy`: the mark table is full | the old record | still lent | `Busy` ("Not yet: try again once Arthur is done."); nothing was tried |
+| step 1 fails before the unlink (writing or fsyncing `.new`) | the old record: the grant stands | still lent, marked owed, not durable | `Failed`; the record is untouched |
+| step 1 fails after the unlink (the post-rename fsync) | uncertain: the old record or the new one, whichever the write-back reaches first; the cache already lacks the entry | still lent, marked owed, not durable | `Failed`; the grant may already be gone from disk, and the retry drains and re-reads before it says so |
 | crash before step 1's unlink | the old record (and maybe a stale `.new`) | dies with the WM | the revoke never happened, and was never reported |
 | crash between the unlink and the rename | `.new` only | dies with the WM | the next reader completes the rename: the grant is gone |
 | crash after step 1 | the new record | dies with the WM | the grant is gone; no `GrantRevoked` in the log (a stated gap) |
 | step 2 refused | the new record | kept lent, marked pending (per cap and grant) | `Failed`; the retry revokes the pending cap though the record no longer names the grant |
 | done | the new record | revoked | `Revoked`, logged with the grant's action |
 
-No state re-arms a revoked grant. The pending marks hold only while their cap is still the one lent now: if
-Arthur's DONE revokes it first, nothing is left to do, and the record already has no entry.
+No state re-arms a revoked grant. A mark marked not durable says only that this grant's cap is owed: it is no
+claim about the record, which may still hold the grant (before the unlink) or may not (after it).
 
 **Pending is per cap and grant (Janus 735 item 4).** One cap can be lent from two grants' entries (a read cap within
 both a read and a write entry). A single pending slot let a second refused revoke overwrite the first, so the first's
@@ -172,9 +174,22 @@ after the two refused revokes and requires both rows back.
   skip the record step, and the record is always rewritten (or drained) and verified. The alternative, where a mark
   stands in for the record step, is exactly what let a stale mark on a reused handle number report a revoke whose
   entry was still in the record. A mark is never trusted for durability, only for which cap to revoke.
-- Every successful revoke of a lent cap goes through `revoke_lent_cap`, which clears that cap's marks. A mark whose
-  step 1 wasn't durable is drained first and logged revoked only if the drain holds (otherwise `grant revoke
-  incomplete`, and the row's retry drains again).
+- Every successful revoke of a lent cap goes through `revoke_lent_cap`, which clears that cap's marks.
+
+**The cap going is no proof of the record (Atlas 893 F1).** That clearing first logged each owed grant revoked once
+a drain returned 0. A drain only makes whatever the record holds durable: after a step 1 that failed before the
+unlink, the record still holds the grant, and the drain then made a still-granting record durable while NAL1 said
+`GrantRevoked`, so the history showed revoked a grant that still lends. Now each owed grant is logged revoked only
+when the record, drained (unless its step 1 was durable) and **read again**, lacks it (`hand::record_lacks`).
+Otherwise it is `grant revoke incomplete`, and it stays owed as a **cap-less mark** (cap `pending::NO_CAP`): its cap
+is gone, but its removal isn't confirmed. The grants view lists it like any mark (once, beside a record entry for the
+same grant), and its retry is the ordinary hand revoke: step 1 runs, and on `Revoked` or `NotFound` the cap-less mark
+is cleared. So a failed drain after a post-rename failure no longer loses the row either (Atlas's third point): the
+cache lacks the entry, but the cap-less mark keeps it listed until a retry confirms the absence.
+`login_grants_revoke_early` is Atlas's sequence: the write grant's revoke fails writing `.new`, Arthur's DONE takes
+the cap, the WM logs `grant revoke incomplete` and no `GrantRevoked`, the view lists both grants (the write grant
+once), and the retry removes it and logs it revoked once. On the commit before this one it fails: the DONE logs
+`grant revoked pending` and a `GrantRevoked` for a grant still in the record.
 
 **Where a revoke can say a grant is gone, and what is durably true at that point:**
 1. `hand::revoke`, standing grant, `Revoked`: step 1 held (the replace returned true with its rename drained, or
@@ -183,7 +198,8 @@ after the two refused revokes and requires both rows back.
 2. `hand::revoke`, this-request grant, `Revoked`: the kernel confirmed the cap's revoke. Nothing was in the record.
 3. `hand::revoke`, `NotFound`: the record durably lacks the entry (drained), and no cap is lent from it or owed to it.
 4. `revoke_lent_cap`, `grant revoked pending` (a `GrantRevoked` in NAL1, with no view answer): the kernel confirmed
-   the cap's revoke, and the mark's step 1 was durable, or a drain just returned 0.
+   the cap's revoke, and the record, drained unless the mark's step 1 was durable, was read again and lacks the
+   grant. A drain alone is never enough (Atlas 893 F1).
 5. The record control (`arthur-actions-revoke-record-control`): test only, and it fails its scenario by design.
 
 In each case the grant can't lend again: the record durably lacks it, and the cap is gone. The NAL1 append is
@@ -350,5 +366,13 @@ Our probe checks the same property end to end: the pick is the owner's keys, wha
 3. **Two new refusal reasons** (`REFUSED_BUSY` 10, `REFUSED_OUT_OF_TURN` 11) and one done detail (`DONE_REVOKED`),
    all in `action-log-core`, which is Seat L's.
 4. The design has no SMP or concurrency-core change: the WM is single-threaded, and the drain is in its own loop. The
-   pitfall bank doesn't apply. The cross-family review is the security read (Muse's stand-in: DeepSeek, or Codex on
-   Daybreak Blue).
+   cross-family review is the security read (Muse's stand-in: DeepSeek, or Codex on Daybreak Blue). The pitfall
+   bank's classes this change touches (Atlas 893 item 7), mapped explicitly:
+
+   | CP | What it is | This change | Discriminator |
+   |---|---|---|---|
+   | CP-12 | slot reuse: a freed-then-reallocated object read through a stale key | **guards** it: a mark names its grant in full (cap, path, rights), every successful revoke of its cap clears it before the handle can be reused, and a mark never skips the record step | `login_grants_revoke_done` (DONE clears both marks; the reopened view is empty); the handle-reuse sequence in relay 893's 755-item-4 section, by source |
+   | CP-11 | the wrong `Ordering` on an atomic | **N/A**: the marks are atomics only so a static can hold them; one thread (the WM's loop) reads and writes them | code reading: `pending` is reached only from the WM's loop |
+   | CP-17 | publication before ready | **N/A**, for the same reason: no second reader exists | as above |
+   | CP-53 | one-shot authority with no recovery owner | **guards** it: an owed grant whose cap is gone keeps a cap-less mark, so its row stays and the owner can retry | `login_grants_revoke_early` (the reopened view lists the owed grant; its retry removes it) |
+   | CP-87 | revoke walk vs a concurrent install | **N/A, unchanged**: the cap revoke is the kernel's walk; nothing here installs | the `revoke hold read=-9` checks |

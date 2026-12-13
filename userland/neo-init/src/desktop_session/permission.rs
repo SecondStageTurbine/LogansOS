@@ -281,6 +281,9 @@ mod pending {
     use libneo::atrium_protocol::PERMISSION_PATH_MAX;
 
     pub const SLOTS: usize = 8;
+    /// The cap of a mark whose cap is gone but whose grant's removal from the
+    /// record isn't confirmed (Atlas 893 F1): no lent cap has this handle.
+    pub const NO_CAP: libneo::Handle = libneo::Handle(u32::MAX);
     const NONE: u64 = u64::MAX;
     const DURABLE: u64 = 1 << 48;
 
@@ -359,6 +362,13 @@ mod pending {
         SLOT.iter().all(|s| s.key.load(Ordering::Acquire) != NONE)
     }
 
+    /// Clear the mark for (`cap`, `path`, `rights`), if any.
+    pub fn clear(cap: libneo::Handle, path: &str, rights: u16) {
+        if let Some(s) = slot_for(cap, path, rights) {
+            s.key.store(NONE, Ordering::Release);
+        }
+    }
+
     /// Each mark's path and rights.
     pub fn each(mut f: impl FnMut(&str, u16)) {
         for s in &SLOT {
@@ -423,8 +433,15 @@ fn revoke_lent_cap(cap: Handle, except: Option<(&str, u16)>) -> bool {
                 return;
             }
             let other = arthur_view_core::revoke::grant_action(rights);
-            if !durable && !drain_record() {
+            // Atlas 893 F1: the cap going says nothing of the record. The
+            // grant is logged revoked only once the record, read again,
+            // durably lacks it; otherwise it stays owed, with no cap, so its
+            // row stays for the owner's retry.
+            if !hand::record_lacks(path, rights, durable) {
                 log(b"grant revoke incomplete", other, path);
+                if !pending::set(pending::NO_CAP, path, rights, false) {
+                    log(b"grant revoke unmarked", other, path);
+                }
                 return;
             }
             log(b"grant revoked pending", other, path);
@@ -1481,6 +1498,21 @@ pub(super) mod hand {
         rows
     }
 
+    /// Whether the record, read again, durably lacks the grant (`path`,
+    /// `rights`): drained first unless `durable` says an earlier step 1
+    /// already made the removal durable (Atlas 893 F1). A drain alone proves
+    /// only that whatever the record holds is on disk, so it is always
+    /// followed by the read.
+    pub(in super::super) fn record_lacks(path: &str, rights: u16, durable: bool) -> bool {
+        if !durable && !drain_record() {
+            return false;
+        }
+        matches!(
+            read_record_checked().map(|after| find(&after, scope_of(rights), path)),
+            Ok(Record::Absent | Record::NoMatch)
+        )
+    }
+
     /// The record's scope for a grant with `rights`: a grant that can write
     /// is a `file_write` entry, any other a `file_read` one.
     fn scope_of(rights: u16) -> ScopeKind {
@@ -1641,10 +1673,13 @@ pub(super) mod hand {
             _ => revoke::grant_action(id.rights),
         };
         // A mark: an earlier try of this grant's revoke left its cap owed.
+        // Or a cap-less mark: its cap went, but its removal wasn't confirmed
+        // (Atlas 893 F1).
         let mark = if id.standing {
             lent.as_ref()
                 .filter(|(_, _, path)| *path == id.path)
                 .and_then(|(cap, _, _)| pending::find(*cap, &id.path, id.rights))
+                .or_else(|| pending::find(pending::NO_CAP, &id.path, id.rights))
         } else {
             None
         };
@@ -1738,6 +1773,10 @@ pub(super) mod hand {
         }
         // 3. The log.
         let result = plan.result.unwrap_or(RevokeResult::Revoked);
+        // The record durably lacks the grant now: a cap-less mark is settled.
+        if id.standing && matches!(result, RevokeResult::Revoked | RevokeResult::NotFound) {
+            pending::clear(pending::NO_CAP, &id.path, id.rights);
+        }
         match result {
             RevokeResult::Revoked => {
                 log(b"grant revoked", action, &id.path);

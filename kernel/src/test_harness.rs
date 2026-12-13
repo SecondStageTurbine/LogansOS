@@ -599,12 +599,16 @@ const SCENARIO: &str = "login_grants_view";
 #[cfg(all(
     feature = "neo-test-grants-revoke",
     not(feature = "neo-test-grants-revoke-crash"),
-    not(feature = "neo-test-grants-revoke-done")
+    not(feature = "neo-test-grants-revoke-done"),
+    not(feature = "neo-test-grants-revoke-early")
 ))]
 const SCENARIO: &str = "login_grants_revoke";
 /// Janus 754 item 4: pending marks cleared by a DONE, not the hand revoke.
 #[cfg(feature = "neo-test-grants-revoke-done")]
 const SCENARIO: &str = "login_grants_revoke_done";
+/// Atlas 893 F1: a hand revoke failed before the unlink, then Arthur's DONE.
+#[cfg(feature = "neo-test-grants-revoke-early")]
+const SCENARIO: &str = "login_grants_revoke_early";
 /// Depak 721 F1, Janus 735: a revoke cut short by a crash at each step, and
 /// the boot after it.
 #[cfg(feature = "neo-test-grants-revoke-crash-new")]
