@@ -601,7 +601,7 @@ fn damage(scene: &Scene) -> Rect {
 fn show(scene: &mut Scene, wizard: &Wizard) -> Result<(), i32> {
     // OT-127 I4b: before any session, so no Lens and no spring.
     #[cfg(feature = "desktop-lens-spring")]
-    debug_assert!(scene.lens_spring.is_none(), "a spring before the session");
+    debug_assert!(scene.lens_spring.is_none());
     scene.chrome.set_card(wizard.rows());
     let r = damage(scene);
     scene.repaint_chrome(r);
