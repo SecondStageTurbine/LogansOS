@@ -138,7 +138,7 @@ committed within the last day.
 | FreeBSD `re(4)` | RTL8106E support (`if_re.c:236`, `RL_HWREV_8106E`) | BSD (with the original 4-clause advertising notice: read for principle) | `fc71b89d21ee`, 2026-12-13 | Cross-check |
 | OpenBSD `re(4)` | RTL8106E (`sys/dev/ic/re.c:233`) | BSD | `0e4e76f4286b`, 2026-12-13 | Cross-check |
 | `linux-firmware` | Firmware licences (`WHENCE`) | per file | `7d1d3d659ed5`, 2026-12-12 | The RTL8106E patch and the MT7601U blob are redistributable; AR9565 PCI has no firmware |
-| Our `rtl8125` | The sibling driver to extend (XID, rings, polling, containment) | MPL-2.0 | `main` | Prior art OpenBSD `rge(4)` (ISC) and `r8169`, already surveyed in its own header |
+| Our `rtl8125` | The sibling driver to extend (XID, rings, polling, containment) | MPL-2.0 | Its last change on `main`: `c3fcd11e093d`, 2026-11-18T16:08:21Z (`git log -1 -- kernel/src/drivers/net/rtl8125*.rs`); read on `main` at `5397dd384`, 2026-12-13 | Prior art OpenBSD `rge(4)` (ISC) and `r8169`, already surveyed in its own header |
 
 ## 3. The cheap paths for Monday
 
@@ -188,6 +188,83 @@ driver (§2), not something for Monday.
 - **Never proven on silicon:** the cold `wlan0` DHCP lease (OT-39).
 - **What the Lenovo image would need:** the `mt7601u` feature, the firmware module staged into the image, credentials
   at boot, and the `wlan0` bring-up. That is a new image variant and a never-proven lease, so not Monday.
+
+### 3.3 Seeing why it failed, and the fallback ladder (relay 877 item 4)
+
+**The honest answer first: Monday may end with photos and no lease.**
+- The adapter path has never run behind a hub on silicon, on this AMD xHCI, or on EHCI.
+- The internal NICs have no driver.
+- The MT7601U is not in the image.
+- **Without a change, the photos would not say why it failed** (below).
+
+#### a. What reaches the screen today
+
+The progress console draws every kernel line (`serial_println!`) until the desktop takes the framebuffer
+(`kernel/src/drivers/fb/progress.rs:1-5`; stopped at `kernel/src/main.rs:1111-1113`). `usb::init`, and with it
+`boot-eth0`, runs at `main.rs:830`, after the console starts (`:746`). **Every stage prints a line, and every line is
+drawn.** These are the lines from today's QEMU run of the Lenovo image with the adapter behind a hub:
+
+| Stage | Line(s) | Source |
+|---|---|---|
+| Controller and ports | `xhci: census …`, `xhci: running — scanning N ports`, `xhci: portsc[N] … ccs=…` | `xhci.rs` |
+| The hub | `xhci: hub slot=… vid=… pid=… downstream_ports=…`, `xhci: hub slot=… port=… connected …; resetting` | `xhci.rs` |
+| The adapter enumerated | `usb: enumerated port=… slot=… speed=… vid=0b95 pid=1790 class=…` (an AX88179: `0b95:1790`, read raw from Linux `drivers/net/usb/ax88179_178a.c:1881` at `09a36f3815fa`) | `usb/mod.rs:248` |
+| The CDC-ECM bind | `cdc-ecm: binding vid=… config=… data_alt=1 …`, `cdc-ecm: up mac=…`, `usb: device vid=… pid=… claimed by 'cdc-ecm'` | `cdc_ecm.rs`, `usb/mod.rs:279` |
+| eth0 found, or not | `eth0: CDC-ECM device found mac=…`, or `eth0: no device (no CDC-ECM/AX88179 bound); boot continues` | `boot_eth0.rs` |
+| Link | `cdc-ecm: link notification connected=…`, or `eth0: no link after bounded settle; boot continues` | `cdc_ecm.rs`, `boot_eth0.rs` |
+| The lease | `eth0: dhcp discover attempt=N/4 …`, `eth0: dhcp attempt=N ended state=… offer=… ack=…`, then `eth0: link up ip=… router=… dns=… fence_refusals=…` or `eth0: no lease after 4 bounded attempts; … offer=… ack=… fence_refusals=…` | `boot_eth0.rs` |
+
+**But none of them stays on screen long enough for a photo:**
+- After the lease attempt, the boot goes on to SMP bring-up and the model preload, and dozens of lines scroll the
+  `eth0:` block away. In today's QEMU log, more than 40 lines followed the lease line.
+- The product image has no evidence hold. `boot-evidence-holds` is not in `PRODUCT_IMAGE_KERNEL_FEATURES`
+  (`tools/xtask/src/main.rs:9548-9551`), and `iso --with-model` takes only `--boot-time` and `--usb-ehci`
+  (`:10054-10075`). So the `usb-summary` block prints and the desktop replaces it at once (`main.rs:1076-1081`).
+- After the desktop starts nothing shows the result either:
+  - the eth0 status line in `init::boot_frame` is drawn only after `neo-init` exits (`main.rs:1147`);
+  - the setup menu's Network page needs `net-info`, which is not in the product image.
+
+**Proposed code, its own small commit and review, not on #234:**
+- **C1. `boot_eth0::evidence_summary()`** at the evidence point, beside `rtl8125::evidence_summary()`
+  (`main.rs:1084`), which already re-prints the RTL8125's lines for this same reason. It prints:
+  - the status line (`eth0: link up ip=…` / `no lease` / `no link` / `no device`);
+  - the stage reached;
+  - the adapter's `vid:pid` and route (xHCI root port, hub port, or EHCI);
+  - the DHCP counts (attempts, offers, acks) and the I/O counters (`urb_completed`, `tx_complete`,
+    `fence_refusals`);
+  - for `no device`, every USB device enumerated with what claimed it. That separates "adapter not seen" from "seen
+    but not bound".
+- **C2. A hold in the Lenovo run image.** A new `iso` flag (for example `--evidence-holds`) that adds
+  `boot-evidence-holds`.
+  - The existing input hold then keeps the summary up to 30 s (`usb/mod.rs:471-483`), because this laptop's keyboard
+    and touchpad aren't USB.
+  - It's an xtask change (`GATE_PATHS`), so the PR is full-alone.
+  - The workflow and the runbook would name the flag.
+- **If C1 and C2 don't land before Monday**, the fallback is a **phone video of the screen from power-on to the
+  desktop**. The lines are drawn; they only scroll. Frames of a video are photos of the screen.
+
+#### b. The fallback ladder
+
+Each rung is something J.c. can do at the machine with what he has: the stick, the AX88179, a hub, a cable, the
+router. For each, the line (from C1's summary, or the video) that says to move to the next rung.
+
+| Rung | Setup | Proven? | Move on when the screen says |
+|---|---|---|---|
+| 1 | The hub in the **USB 3.0 socket**, holding the stick and the adapter. Adapter in before power-on. Cable to the router; its link light on | The stick and adapter behind a hub on xHCI: QEMU only (today). The adapter's lease: silicon, on a root port | `eth0: no device` with no `usb: enumerated … vid=0b95` → the hub or adapter wasn't enumerated: rung 2. `… claimed by` missing for the adapter → the bind failed: stop and photograph (trap N12, OT-77(a)). `no link` → check the cable and the link light, then rung 3. `no lease … offer=0` → rung 3. `offer>0 ack=0` → rung 3, then a different router port |
+| 2 | **The adapter directly in the USB 3.0 socket, the stick in a USB 2.0 socket** | **This is the layout proven on silicon:** the adapter on an xHCI root port (BUILD-7.5-B). Booting from a USB 2.0 socket is the firmware's job: it loads Limine, the kernel and its modules into memory, and the kernel needs nothing more from the stick. **Not proven on this laptop:** whether its firmware boot menu lists the stick in a USB 2.0 socket. If the F12 menu doesn't show it, this rung is out | The F12 menu doesn't list the stick → stay on rung 1 or 3. `eth0: no device` → the adapter on this machine's xHCI isn't enumerating: photograph `usb-summary` and the `xhci:` lines; that's the next image's work. `no link` / `no lease` → rung 3 |
+| 3 | **A second boot** of the same rung, then a different router port or cable | — | The same line twice → it isn't transient: stop. The photos or video are the evidence for the next image |
+| — | The adapter in a USB 2.0 socket (EHCI) | **Never run, not even in QEMU** (§3.2 (c)) | Only if rungs 1 and 2 both fail to enumerate the adapter. `ehci: … port N … high-speed` then no `cdc-ecm: binding` → expected; not a fix for Monday |
+
+#### c. What the photos must contain to make the next image conclusive
+
+If Monday ends without a lease, these make the next build a fix rather than a guess:
+1. The identity lines: `build: id=…`, `cpu:`, `fb:`, and every `pci: network …` line (the Wi-Fi card's `subsys=`
+   and the wired chip).
+2. C1's summary (or the video frames) for each rung tried: the stage reached, the adapter's `vid:pid` and route, and
+   the DHCP and I/O counts.
+3. The `usb-summary` block: the controllers, which one was chosen, and the EHCI controllers' state.
+4. Written down by J.c. for each rung: which socket held the stick, which held the adapter, whether a hub was used,
+   whether the adapter's link light was on, and which router port it was in.
 
 ## 4. The first photo names every network function
 
@@ -245,13 +322,15 @@ The same posture as `rtl8125` rung 1, for both the wired sibling and the AR9565 
 
 ## 7. The plan
 
-1. **Monday:** the AX88179 on a hub in the USB 3.0 socket with the stick, plugged in before power-on, cable to the
-   router. Expected on screen: `eth0: link up ip=…`. The same photos name the Wi-Fi card's subsystem and the wired
+1. **Before Monday, if they can land:** C1 (the eth0 summary at the evidence point) and C2 (the evidence hold in the
+   Lenovo image), §3.3 a. Otherwise J.c. films the screen.
+2. **Monday:** the ladder in §3.3 b, starting with the AX88179 on a hub in the USB 3.0 socket with the stick,
+   plugged in before power-on, cable to the router. Expected on screen: `eth0: link up ip=…`. The same photos name the Wi-Fi card's subsystem and the wired
    chip (§4). If the lease doesn't come, traps N11-N13 say where.
-2. **Next build: the wired port**, a sibling of `rtl8125` for the chip the photo names. It is small, reuses
+3. **Next build: the wired port**, a sibling of `rtl8125` for the chip the photo names. It is small, reuses
    `rtl8125_logic`, runs polled with arena DMA (no IOMMU), and the XID decode gets host oracles. It gives the machine
    a native wired link without the adapter.
-3. **Then: the AR9565 Wi-Fi driver**, behind its own THINK:
+4. **Then: the AR9565 Wi-Fi driver**, behind its own THINK:
    - port versus rewrite of `ath9k`'s ISC code;
    - the init-value tables and calibration as host-tested data;
    - our existing MLME and WPA on top, starting with software CCMP;
