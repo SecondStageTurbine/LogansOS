@@ -47,7 +47,7 @@ pub enum SecretError {
 /// `SYS_MAP_SECRET`'s size rule: a non-zero multiple of 4096, at most 16
 /// pages. Returns the page count.
 pub fn pages_for_request(size: u64) -> Result<u64, SecretError> {
-    if size == 0 || size % PAGE != 0 {
+    if size == 0 || !size.is_multiple_of(PAGE) {
         return Err(SecretError::BadSize);
     }
     let pages = size / PAGE;
