@@ -2,6 +2,9 @@
 use crate::frames::*;
 use crate::scan_logic::*;
 
+/// A build whose handshake can complete WPA3-SAE.
+const SAE_ON: Handshake = Handshake { sae: true };
+
 fn with(prefix: &[u8], elems: &[u8]) -> Vec<u8> {
     let mut v = prefix.to_vec();
     v.extend_from_slice(elems);
@@ -41,9 +44,9 @@ fn beacon_wpa2_parses_field_by_field() {
     assert!(!b.ht_capable);
     assert_eq!(b.rssi, Some(-40));
     assert!(!b.is_probe_resp);
-    assert!(compatible(&b, Security::Wpa2Psk));
-    assert!(!compatible(&b, Security::Wpa3Sae));
-    assert!(!compatible(&b, Security::Open));
+    assert!(compatible(&b, Security::Wpa2Psk, Handshake::DEFAULT));
+    assert!(!compatible(&b, Security::Wpa3Sae, SAE_ON));
+    assert!(!compatible(&b, Security::Open, Handshake::DEFAULT));
 }
 
 #[test]
@@ -63,9 +66,9 @@ fn probe_response_transition_mode_ht_primary() {
     assert_eq!(r.group_mgmt, None);
     assert!(r.effective_group_mgmt().is(CIPHER_BIP_CMAC_128));
     // WPA3 transition mode: either target may join it.
-    assert!(compatible(&b, Security::Wpa2Psk));
-    assert!(compatible(&b, Security::Wpa3Sae));
-    assert!(!compatible(&b, Security::Open));
+    assert!(compatible(&b, Security::Wpa2Psk, Handshake::DEFAULT));
+    assert!(compatible(&b, Security::Wpa3Sae, SAE_ON));
+    assert!(!compatible(&b, Security::Open, Handshake::DEFAULT));
 }
 
 #[test]
@@ -74,7 +77,7 @@ fn hidden_open_beacon() {
     assert!(b.hidden);
     assert_eq!(b.ssid_len, 0);
     assert_eq!(b.rsn, None);
-    assert!(compatible(&b, Security::Open));
+    assert!(compatible(&b, Security::Open, Handshake::DEFAULT));
     // An SSID of the right length made of zero bytes is hidden too.
     let z = with(BEACON_PREFIX_PRIVACY, &[0x00, 0x04, 0, 0, 0, 0]);
     let b = parse_bss(&z, 1, None).unwrap();
@@ -87,7 +90,7 @@ fn privacy_without_rsn_matches_nothing() {
     let f = with(BEACON_PREFIX_PRIVACY, &[0x00, 0x01, b'x']);
     let b = parse_bss(&f, 4, None).unwrap();
     for s in [Security::Open, Security::Wpa2Psk, Security::Wpa3Sae] {
-        assert!(!compatible(&b, s), "{s:?}");
+        assert!(!compatible(&b, s, SAE_ON), "{s:?}");
     }
 }
 
@@ -185,63 +188,114 @@ fn compatible_applies_the_defaults_and_the_cipher_policy() {
     };
     // Version only: the AKM defaults to 802.1X, which neither target is.
     let b = frame(&[1, 0]);
-    assert!(!compatible(&b, Security::Wpa2Psk) && !compatible(&b, Security::Wpa3Sae));
+    assert!(
+        !compatible(&b, Security::Wpa2Psk, Handshake::DEFAULT)
+            && !compatible(&b, Security::Wpa3Sae, SAE_ON)
+    );
     // Group, pairwise and AKM PSK, nothing after: WPA2-PSK with the default
     // capabilities (no MFP).
     let b = frame(&[
         1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2,
     ]);
-    assert!(compatible(&b, Security::Wpa2Psk));
+    assert!(compatible(&b, Security::Wpa2Psk, Handshake::DEFAULT));
     // The reviewer's example: group TKIP, pairwise CCMP, AKM PSK. Mixed mode
     // is refused (the PM's ruling).
     let tkip_group = [
         1, 0, 0, 0x0f, 0xac, 2, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
     ];
-    assert!(!compatible(&frame(&tkip_group), Security::Wpa2Psk));
+    assert!(!compatible(
+        &frame(&tkip_group),
+        Security::Wpa2Psk,
+        Handshake::DEFAULT
+    ));
     // Pairwise TKIP offered beside CCMP is fine.
     let both = [
         1, 0, 0, 0x0f, 0xac, 4, 2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2,
         0, 0,
     ];
-    assert!(compatible(&frame(&both), Security::Wpa2Psk));
+    assert!(compatible(
+        &frame(&both),
+        Security::Wpa2Psk,
+        Handshake::DEFAULT
+    ));
     // Pairwise TKIP only: refused.
     let tkip_only = [
         1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
     ];
-    assert!(!compatible(&frame(&tkip_only), Security::Wpa2Psk));
+    assert!(!compatible(
+        &frame(&tkip_only),
+        Security::Wpa2Psk,
+        Handshake::DEFAULT
+    ));
     // PSK-SHA256 alone: refused (no SHA-256 key derivation yet).
     let sha256 = [
         1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 6, 0, 0,
     ];
-    assert!(!compatible(&frame(&sha256), Security::Wpa2Psk));
+    assert!(!compatible(
+        &frame(&sha256),
+        Security::Wpa2Psk,
+        Handshake::DEFAULT
+    ));
     // SAE without MFP Capable is not WPA3.
     let sae_nomfp = [
         1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0, 0,
     ];
-    assert!(!compatible(&frame(&sae_nomfp), Security::Wpa3Sae));
+    assert!(!compatible(&frame(&sae_nomfp), Security::Wpa3Sae, SAE_ON));
     // SAE with MFPC and the group management cipher left out (BIP by
     // default): WPA3.
     let sae = [
         1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0x80, 0,
     ];
-    assert!(compatible(&frame(&sae), Security::Wpa3Sae));
+    assert!(compatible(&frame(&sae), Security::Wpa3Sae, SAE_ON));
     // SAE with MFPC but BIP-GMAC-256 (type 12) named: refused.
     let gmac = [
         1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0x80, 0, 0, 0, 0,
         0x0f, 0xac, 12,
     ];
-    assert!(!compatible(&frame(&gmac), Security::Wpa3Sae));
-    // WPA2-PSK with MFP Required needs BIP-CMAC-128 too.
+    assert!(!compatible(&frame(&gmac), Security::Wpa3Sae, SAE_ON));
+    // WPA2-PSK with MFP Required is refused whatever its group management
+    // cipher (relay 897): our association request advertises capabilities 0,
+    // so such an access point would reject us.
     let psk_mfpr = [
         1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0xc0, 0, 0, 0, 0,
         0x0f, 0xac, 12,
     ];
-    assert!(!compatible(&frame(&psk_mfpr), Security::Wpa2Psk));
+    assert!(!compatible(
+        &frame(&psk_mfpr),
+        Security::Wpa2Psk,
+        Handshake::DEFAULT
+    ));
     let psk_mfpr_bip = [
         1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0xc0, 0, 0, 0, 0,
         0x0f, 0xac, 6,
     ];
-    assert!(compatible(&frame(&psk_mfpr_bip), Security::Wpa2Psk));
+    assert!(!compatible(
+        &frame(&psk_mfpr_bip),
+        Security::Wpa2Psk,
+        Handshake::DEFAULT
+    ));
+    // MFP Capable without Required: accepted (such an access point admits a
+    // station without management frame protection).
+    let psk_mfpc = [
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0x80, 0,
+    ];
+    assert!(compatible(
+        &frame(&psk_mfpc),
+        Security::Wpa2Psk,
+        Handshake::DEFAULT
+    ));
+    // WPA3 needs a handshake that can do SAE (relay 897): a default build
+    // never calls a WPA3 network compatible, even a good one.
+    assert!(!compatible(
+        &frame(&sae),
+        Security::Wpa3Sae,
+        Handshake::DEFAULT
+    ));
+    // A transition-mode network: WPA2 in a default build, both with SAE.
+    let b = parse_bss(PROBE_RESP_TRANSITION_HT_CH11, 1, None).unwrap();
+    assert!(compatible(&b, Security::Wpa2Psk, Handshake::DEFAULT));
+    assert!(!compatible(&b, Security::Wpa3Sae, Handshake::DEFAULT));
+    assert!(compatible(&b, Security::Wpa3Sae, SAE_ON));
 }
 
 // --- Malformed shapes: one test each, each rejected without a panic -----------
@@ -586,6 +640,7 @@ fn a_flood_does_not_hide_the_wanted_network() {
     let target = Target {
         ssid: b"home",
         security: Security::Wpa2Psk,
+        handshake: Handshake::DEFAULT,
         channel: 0,
     };
     let mut out = [([0u8; 6], 0u8); 4];
@@ -598,16 +653,19 @@ fn a_flood_does_not_hide_the_wanted_network() {
         t.insert(bss(2, 11, ChannelSource::Ds, None), 31),
         Insert::Evicted
     );
-    // A table of wanted networks only keeps them: a further wanted one drops.
+    // A table full of wanted networks: a further wanted one replaces the
+    // weakest, oldest wanted entry (relay 897), so it can't be frozen.
     let mut w: BssTable<2> = BssTable::new();
     w.set_wanted(b"home");
-    w.insert(bss(1, 1, ChannelSource::Ds, None), 0);
-    w.insert(bss(2, 6, ChannelSource::Ds, None), 0);
+    w.insert(bss(1, 1, ChannelSource::Ds, Some(-40)), 0);
+    w.insert(bss(2, 6, ChannelSource::Ds, Some(-80)), 0);
     assert_eq!(
         w.insert(bss(3, 11, ChannelSource::Ds, None), 1),
-        Insert::Full
+        Insert::Replaced
     );
-    assert_eq!((w.dropped(), w.evicted()), (1, 0));
+    let kept: Vec<u8> = w.iter().map(|e| e.info.bssid[5]).collect();
+    assert_eq!(kept, [1, 3]);
+    assert_eq!((w.dropped(), w.evicted(), w.replaced()), (0, 0, 1));
     // A hidden network is never wanted, so it never evicts.
     let mut h = bss(4, 1, ChannelSource::Ds, None);
     h.hidden = true;
@@ -622,6 +680,86 @@ fn a_flood_does_not_hide_the_wanted_network() {
     // An SSID longer than 32 bytes clears the wanted SSID.
     t.set_wanted(&[b'a'; 33]);
     assert!(!t.is_wanted(&bss(1, 6, ChannelSource::Ds, None)));
+}
+
+/// Relay 897: forged beacons carrying the wanted name fill the table first;
+/// the real access point still gets in.
+#[test]
+fn forged_wanted_beacons_cannot_freeze_the_table() {
+    let mut t: BssTable<4> = BssTable::new();
+    t.set_wanted(b"home");
+    // Four forgeries, all named "home", heard first. Two have no RSSI.
+    t.insert(bss(0xf1, 6, ChannelSource::Ds, None), 0);
+    t.insert(bss(0xf2, 6, ChannelSource::Ds, Some(-60)), 0);
+    t.insert(bss(0xf3, 6, ChannelSource::Ds, None), 1);
+    t.insert(bss(0xf4, 6, ChannelSource::Ds, Some(-70)), 1);
+    assert_eq!(t.len(), 4);
+    // The real access point replaces the weakest (no RSSI) forgery heard
+    // longest ago, 0xf1.
+    assert_eq!(
+        t.insert(bss(0x01, 11, ChannelSource::Ds, Some(-45)), 2),
+        Insert::Replaced
+    );
+    let kept: Vec<u8> = t.iter().map(|e| e.info.bssid[5]).collect();
+    assert_eq!(kept, [0xf2, 0xf3, 0xf4, 0x01]);
+    // Then the next weakest: 0xf3 (no RSSI), before any with a signal.
+    t.insert(bss(0xf5, 6, ChannelSource::Ds, Some(-30)), 3);
+    let kept: Vec<u8> = t.iter().map(|e| e.info.bssid[5]).collect();
+    assert_eq!(kept, [0xf2, 0xf4, 0x01, 0xf5]);
+    // Then the weakest with a signal: 0xf4 at -70.
+    t.insert(bss(0xf6, 6, ChannelSource::Ds, Some(-50)), 4);
+    let kept: Vec<u8> = t.iter().map(|e| e.info.bssid[5]).collect();
+    assert_eq!(kept, [0xf2, 0x01, 0xf5, 0xf6]);
+    assert_eq!((t.replaced(), t.evicted(), t.dropped()), (3, 0, 0));
+    // The real access point is still a candidate. This only keeps it in the
+    // table: it authenticates nobody, and the forgeries stay candidates too.
+    let target = Target {
+        ssid: b"home",
+        security: Security::Wpa2Psk,
+        handshake: Handshake::DEFAULT,
+        channel: 0,
+    };
+    let mut out = [([0u8; 6], 0u8); 4];
+    let n = candidates(&t, &target, Order::ByChannel, &mut out);
+    assert_eq!(n, 4);
+    assert!(out[..n].iter().any(|(b, _)| b[5] == 0x01));
+    // A known BSSID still updates in place in a full table.
+    assert_eq!(
+        t.insert(bss(0x01, 11, ChannelSource::Ds, Some(-44)), 5),
+        Insert::Updated
+    );
+    assert_eq!(t.replaced(), 3);
+}
+
+/// Relay 897: a target's WPA3 acceptance follows the handshake it states.
+#[test]
+fn a_default_build_never_selects_a_wpa3_only_network() {
+    let mut t: BssTable<4> = BssTable::new();
+    let mut b = parse_bss(PROBE_RESP_TRANSITION_HT_CH11, 1, None).unwrap();
+    // Make it WPA3-only: AKM SAE alone.
+    let mut r = b.rsn.unwrap();
+    r.akm = Some(SuiteSet::only(AKM_SAE));
+    b.rsn = Some(r);
+    t.insert(b, 0);
+    let mut out = [([0u8; 6], 0u8); 4];
+    let sae = Target {
+        ssid: b"home",
+        security: Security::Wpa3Sae,
+        handshake: Handshake::DEFAULT,
+        channel: 0,
+    };
+    assert_eq!(candidates(&t, &sae, Order::ByChannel, &mut out), 0);
+    let sae_on = Target {
+        handshake: SAE_ON,
+        ..sae
+    };
+    assert_eq!(candidates(&t, &sae_on, Order::ByChannel, &mut out), 1);
+    // And a WPA2 target never picks it.
+    let wpa2 = Target {
+        security: Security::Wpa2Psk,
+        ..sae_on
+    };
+    assert_eq!(candidates(&t, &wpa2, Order::ByChannel, &mut out), 0);
 }
 
 // --- Candidates ------------------------------------------------------------------
@@ -642,6 +780,7 @@ fn candidates_by_channel_and_by_rssi() {
     let target = Target {
         ssid: b"home",
         security: Security::Wpa2Psk,
+        handshake: Handshake::DEFAULT,
         channel: 0,
     };
     let mut out = [([0u8; 6], 0u8); 8];

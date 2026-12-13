@@ -458,6 +458,10 @@ pub enum Insert {
     /// The table was full and this network is wanted: the oldest unwanted
     /// entry was evicted for it, and counted.
     Evicted,
+    /// The table was full of wanted networks and this one is wanted too: the
+    /// wanted entry with the weakest signal, heard longest ago, was replaced,
+    /// and counted.
+    Replaced,
 }
 
 /// One table entry: the latest information and the scan pass it was last
@@ -483,15 +487,26 @@ pub struct Entry {
 ///   unwanted entry heard longest ago (lowest pass, then earliest in the
 ///   table) is removed, the new one appended, and the eviction counted in
 ///   [`BssTable::evicted`]. One pass over at most `N` entries;
-/// - otherwise it is dropped and counted in [`BssTable::dropped`].
+/// - if it is wanted and every entry is wanted too, the wanted entry with
+///   the weakest signal (no RSSI counts as weakest), heard longest ago, is
+///   replaced, and the replacement counted in [`BssTable::replaced`] (relay
+///   897). One pass over at most `N` entries;
+/// - otherwise (an unwanted network) it is dropped and counted in
+///   [`BssTable::dropped`].
 ///
-/// So a flood of other networks can't keep the wanted one out, and a table
-/// full of wanted networks keeps them.
+/// So a flood of other networks can't keep the wanted one out, and forged
+/// beacons carrying the wanted name can't freeze the table by arriving first.
+/// **What this does not defend against:** it authenticates nobody. A forger
+/// who keeps sending more, or louder, beacons with the wanted name can still
+/// push the real access point out, and a forged entry may be tried first.
+/// Only the handshake (the PSK or SAE exchange) proves an access point knows
+/// the key; a forged one fails it, and the caller moves to the next candidate.
 pub struct BssTable<const N: usize> {
     entries: [Option<Entry>; N],
     len: usize,
     dropped: u32,
     evicted: u32,
+    replaced: u32,
     wanted: [u8; MAX_SSID],
     wanted_len: Option<u8>,
 }
@@ -509,6 +524,7 @@ impl<const N: usize> BssTable<N> {
             len: 0,
             dropped: 0,
             evicted: 0,
+            replaced: 0,
             wanted: [0; MAX_SSID],
             wanted_len: None,
         }
@@ -534,6 +550,11 @@ impl<const N: usize> BssTable<N> {
     /// Unwanted entries evicted for wanted ones.
     pub fn evicted(&self) -> u32 {
         self.evicted
+    }
+
+    /// Wanted entries replaced by newer wanted ones in a table full of them.
+    pub fn replaced(&self) -> u32 {
+        self.replaced
     }
 
     pub fn len(&self) -> usize {
@@ -595,17 +616,42 @@ impl<const N: usize> BssTable<N> {
             } else {
                 None
             };
-            let Some(v) = victim else {
-                self.dropped = self.dropped.saturating_add(1);
-                return Insert::Full;
+            // Relay 897: a table full of wanted entries (forged beacons can
+            // carry the wanted name) replaces the weakest, oldest of them, so
+            // the first N forgeries can't freeze it.
+            let (v, outcome) = match victim {
+                Some(v) => (v, Insert::Evicted),
+                None if self.is_wanted(&info) => {
+                    let Some(v) = self.entries[..self.len]
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, e)| e.as_ref().map(|e| (i, e)))
+                        .min_by_key(|&(i, e)| {
+                            (e.info.rssi.map_or(i16::MIN, i16::from), e.last_pass, i)
+                        })
+                        .map(|(i, _)| i)
+                    else {
+                        self.dropped = self.dropped.saturating_add(1);
+                        return Insert::Full;
+                    };
+                    (v, Insert::Replaced)
+                }
+                None => {
+                    self.dropped = self.dropped.saturating_add(1);
+                    return Insert::Full;
+                }
             };
             self.entries.copy_within(v + 1..self.len, v);
             self.entries[self.len - 1] = Some(Entry {
                 info,
                 last_pass: pass,
             });
-            self.evicted = self.evicted.saturating_add(1);
-            return Insert::Evicted;
+            if outcome == Insert::Evicted {
+                self.evicted = self.evicted.saturating_add(1);
+            } else {
+                self.replaced = self.replaced.saturating_add(1);
+            }
+            return outcome;
         }
         self.entries[self.len] = Some(Entry {
             info,
@@ -627,8 +673,26 @@ pub enum Security {
     Wpa3Sae,
 }
 
-/// Whether a network can be joined with `want`, from the RSN element with the
-/// standard's defaults applied ([`Rsn`]). What each target accepts, and why:
+/// What the handshake code in this build can complete. A network the
+/// handshake can't finish is never called compatible (the PM's ruling, relay
+/// 897): widening the scan policy comes with the handshake support, not before.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Handshake {
+    /// WPA3-SAE can be completed: the caller sets this only when the
+    /// `wpa3-sae` feature is built **and** its runtime switch
+    /// (`net::wifi::sae_connect::sae_enabled`) is on. Both are off by default
+    /// on `main`.
+    pub sae: bool,
+}
+
+impl Handshake {
+    /// What a default build completes: open and WPA2-PSK only.
+    pub const DEFAULT: Handshake = Handshake { sae: false };
+}
+
+/// Whether a network can be joined with `want` by a handshake that can do
+/// `hs`, from the RSN element with the standard's defaults applied ([`Rsn`]).
+/// What each target accepts, and why:
 /// - **Open:** no RSN element and the Privacy bit clear. Privacy without RSN
 ///   (WEP, WPA1) matches no target.
 /// - **Both secured targets:** the group data cipher must be CCMP-128, and
@@ -639,16 +703,20 @@ pub enum Security {
 ///   TKIP offered *beside* CCMP is fine; we use CCMP.
 /// - **WPA2-PSK:** the AKM list includes PSK (type 2). PSK-SHA256 (type 6)
 ///   alone is refused: its key derivation uses HMAC-SHA256, and `net/wpa/kdf.rs`
-///   has the SHA-1 derivation only.
-/// - **WPA3-SAE:** the AKM list includes SAE (type 8), the capabilities have
-///   MFP Capable (WPA3 requires management frame protection).
-/// - **Management frame protection:** wherever it is in use (MFP Required,
-///   or SAE), the group management cipher must be BIP-CMAC-128, the one
+///   has the SHA-1 derivation only. **MFP Required is refused** (relay 897):
+///   the association request on `main` (`mlme_logic.rs`) advertises RSN
+///   capabilities 0, so an access point that requires management frame
+///   protection would reject us. MFP Capable without Required is accepted:
+///   such an access point admits a station without it.
+/// - **WPA3-SAE:** only when `hs.sae`; then the AKM list includes SAE (type
+///   8), the capabilities have MFP Capable (WPA3 requires management frame
+///   protection), and the group management cipher is BIP-CMAC-128, the one
 ///   `net/wpa/bip.rs` implements.
 ///
 /// A WPA3 transition-mode network (PSK and SAE in one element) is compatible
-/// with either target; the association must then use the AKM asked for.
-pub fn compatible(info: &BssInfo, want: Security) -> bool {
+/// with WPA2-PSK, and with WPA3-SAE where `hs.sae`; the association must use
+/// the AKM asked for.
+pub fn compatible(info: &BssInfo, want: Security, hs: Handshake) -> bool {
     let r = match (want, info.rsn) {
         (Security::Open, None) => return info.capability & CAP_PRIVACY == 0,
         (Security::Open, Some(_)) | (_, None) => return false,
@@ -660,8 +728,10 @@ pub fn compatible(info: &BssInfo, want: Security) -> bool {
     let akm = r.effective_akm();
     match want {
         Security::Open => false,
-        Security::Wpa2Psk => ciphers && akm.has(AKM_PSK) && (caps & RSN_CAP_MFPR == 0 || bip),
-        Security::Wpa3Sae => ciphers && akm.has(AKM_SAE) && caps & RSN_CAP_MFPC != 0 && bip,
+        Security::Wpa2Psk => ciphers && akm.has(AKM_PSK) && caps & RSN_CAP_MFPR == 0,
+        Security::Wpa3Sae => {
+            hs.sae && ciphers && akm.has(AKM_SAE) && caps & RSN_CAP_MFPC != 0 && bip
+        }
     }
 }
 
@@ -670,6 +740,8 @@ pub fn compatible(info: &BssInfo, want: Security) -> bool {
 pub struct Target<'a> {
     pub ssid: &'a [u8],
     pub security: Security,
+    /// What this build's handshake can complete ([`Handshake`]).
+    pub handshake: Handshake,
     /// Only consider networks on this channel (0: any).
     pub channel: u8,
 }
@@ -702,7 +774,7 @@ pub fn candidates<const N: usize>(
     for (i, e) in table.entries[..table.len].iter().enumerate() {
         let Some(e) = e else { continue };
         let b = &e.info;
-        if b.hidden || b.ssid() != t.ssid || !compatible(b, t.security) {
+        if b.hidden || b.ssid() != t.ssid || !compatible(b, t.security, t.handshake) {
             continue;
         }
         if t.channel != 0 && b.channel != t.channel {

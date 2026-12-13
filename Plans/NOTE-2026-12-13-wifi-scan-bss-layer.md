@@ -109,20 +109,39 @@ kernel's module tree, so no kernel build compiles it yet):
   - **Both secured targets:** the group data cipher must be CCMP-128 and the pairwise list must include it.
     **A TKIP group cipher is refused** (the PM's ruling): a mixed-mode network sends broadcast and multicast
     under TKIP, which we don't implement or accept. Pairwise TKIP offered beside CCMP is fine.
-  - **WPA2-PSK:** AKM PSK (type 2). PSK-SHA256 (type 6) alone is refused: `net/wpa/kdf.rs` has only the
-    SHA-1 derivation.
-  - **WPA3-SAE:** AKM SAE (type 8) and MFP Capable.
-  - **Management frame protection** (SAE, or MFP Required on any network): the group management cipher must
-    be BIP-CMAC-128, the one `net/wpa/bip.rs` implements.
+  - **The rule behind the rest (the PM's ruling, relay 897):** the scan policy never calls compatible what
+    this build's handshake can't complete. It widens when the handshake support lands, not before.
+  - **WPA2-PSK:** AKM PSK (type 2).
+    - PSK-SHA256 (type 6) alone is refused: `net/wpa/kdf.rs` has only the SHA-1 derivation.
+    - **MFP Required is refused.** The association request on `main` (`mlme_logic.rs`, the WPA2 builder)
+      advertises RSN capabilities 0, so an access point that requires management frame protection would
+      reject us. MFP Capable without Required is accepted, because such an access point admits a station
+      without it.
+  - **WPA3-SAE: only when the caller says the handshake can do SAE.** `compatible` and `Target` take a
+    `Handshake { sae }`.
+    - On `main`, SAE is compile-time gated (`wpa3-sae`, off by default) **and** behind a runtime switch
+      (`sae_connect::sae_enabled`, default off).
+    - So a caller sets `sae` only when both are on. A default build never selects a network it can't join,
+      even a good WPA3 one; a transition-mode network is then chosen as WPA2.
+    - With SAE on, WPA3 needs AKM SAE (type 8), MFP Capable, and the group management cipher BIP-CMAC-128,
+      the one `net/wpa/bip.rs` implements.
 - **The table when full (relay 886 item 5).** `BssTable::set_wanted(ssid)` names the network we're looking for.
   - A new **wanted** network (that SSID, not hidden) arriving at a full table evicts the unwanted entry heard
     longest ago: lowest last pass, then earliest in the table. The eviction is counted (`evicted()`), and it
     costs one pass over at most N entries.
-  - A new unwanted network is dropped and counted (`dropped()`), as is a wanted one when every entry is
-    already wanted.
-  - So a flood of other networks can't hide the wanted one. The test floods a 4-entry table with 10 others
-    and then finds the wanted network among the candidates.
+  - A new unwanted network is dropped and counted (`dropped()`).
+  - **A table full of wanted networks** (relay 897): a new wanted one replaces the wanted entry with the
+    weakest signal (no RSSI counts as weakest), heard longest ago, and the replacement is counted
+    (`replaced()`). One pass over at most N entries.
+  - So a flood of other networks can't hide the wanted one (the test floods a 4-entry table with 10 others),
+    and **the first N forged beacons carrying the wanted name can't freeze the table**: the real access point
+    still gets in (the test fills the table with four forgeries first).
   - A known network still updates in place when the table is full.
+  - **The limit, plainly:** a name in a beacon proves nothing. Anyone can send beacons with the wanted SSID,
+    and this table authenticates nobody. A forger who keeps sending more beacons, or louder ones, can still
+    push the real access point out of the table. Forged entries stay candidates and may be tried first.
+    **Only the handshake proves an access point knows the key:** a forged one fails the PSK or SAE exchange,
+    and the caller moves to the next candidate. The table bounds the damage to delay; it does not remove it.
 
 Steps 1 and 2 are one dependency chain. Step 3 can wait until the AR9565 THINK settles how that chip reports
 RX completion (interrupt or polled), so the trait isn't designed around USB polling alone. None of these steps
