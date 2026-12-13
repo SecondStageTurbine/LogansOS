@@ -210,6 +210,19 @@ static QUARANTINED_PAGES: AtomicU64 = AtomicU64::new(0);
 static RECOVERIES: AtomicU64 = AtomicU64::new(0);
 static SERVICE_PASSES: AtomicU64 = AtomicU64::new(0);
 static REARMS: AtomicU64 = AtomicU64::new(0);
+/// Test kernels only: the service thread has decided to exit (set just
+/// before `sched::exit`, after its last pass and its last use of the
+/// driver lock).
+#[cfg(feature = "neo-test")]
+static SERVICE_EXITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Test kernels only: the service thread has exited.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // gate-consumed
+pub fn service_exited() -> bool {
+    SERVICE_EXITED.load(Ordering::SeqCst)
+}
+
 /// Why the controller was quarantined (`abi::quarantine_reason`; 0 = not).
 static QUARANTINE_REASON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
@@ -1376,7 +1389,7 @@ pub fn start_service() {
 extern "C" fn log_thread() -> ! {
     loop {
         nap(SERVICE_TICKS);
-        super::deferred_log::flush();
+        super::deferred_log::flush_logger();
     }
 }
 
@@ -1455,6 +1468,10 @@ extern "C" fn service_thread() -> ! {
             }
         }
         if matches!(state(), State::Quarantined | State::Stopped) {
+            // Test kernels: acknowledge the exit (`audio_hda_storm` makes the
+            // log thread print the quarantine's line only after this).
+            #[cfg(feature = "neo-test")]
+            SERVICE_EXITED.store(true, Ordering::SeqCst);
             crate::sched::exit();
         }
     }
@@ -1568,7 +1585,11 @@ impl codec::CodecIo for Io<'_> {
 /// The last setting that did not read back (`abi::readback_word`).
 static LAST_READBACK: AtomicU64 = AtomicU64::new(0);
 
+/// Every setting that did not read back, counted here (one per mismatch,
+/// whatever the rest of its batch does: relay 925 item 9) and kept as the
+/// last one.
 fn report_mismatch(e: &codec::Expect, got: u32) {
+    READBACK_MISMATCHES.fetch_add(1, Ordering::Relaxed);
     LAST_READBACK.store(
         abi::readback_word(
             abi::readback_kind(e.what),
@@ -1795,8 +1816,9 @@ impl Controller {
     /// that got no answer is `Err`: the transport failed and the controller
     /// is quarantined (Janus, relay 557 F1).
     fn readbacks(&mut self, checks: &[codec::Expect]) -> Result<u64, codec::RouteFail> {
+        // Counted in `report_mismatch`, one per mismatch, even when a later
+        // read in the batch fails (relay 925 item 9).
         let bad = codec::run_checks(&mut Io(self), checks, &mut report_mismatch)?;
-        READBACK_MISMATCHES.fetch_add(bad as u64, Ordering::Relaxed);
         Ok(bad as u64)
     }
 
@@ -1901,8 +1923,7 @@ impl Controller {
             result
         );
         match result {
-            Ok(bad) if state() == State::Running => {
-                READBACK_MISMATCHES.fetch_add(bad as u64, Ordering::Relaxed);
+            Ok(_) if state() == State::Running => {
                 self.untrack_eapd(cad, &play.route);
                 if !running {
                     self.untrack_eapd(cad, &next);
@@ -2004,9 +2025,7 @@ impl Controller {
             opened = Err(codec::RouteFail::Transport);
         }
         match opened {
-            Ok(bad) => {
-                READBACK_MISMATCHES.fetch_add(bad as u64, Ordering::Relaxed);
-            }
+            Ok(_) => {}
             Err(_) => {
                 self.intctl &= !(1 << play.sd_index);
                 return false;

@@ -33046,6 +33046,9 @@ fn run_audio_hda_storm() -> ! {
         Err(_) => fail("reason=audio_hda_storm_reference"),
     };
 
+    // The log thread will hold the quarantine's line until the service
+    // thread has acknowledged its exit, then print it (relay 925 item 3).
+    crate::drivers::audio::deferred_log::debug_arm_quarantine_gate();
     hda::debug_set_stuck_stop(true);
     crate::sched::spawn("hda-storm", storm);
     if !audio_hda_wait(|| STORM_PASSES.load(Ordering::Relaxed) > 0) {
@@ -33086,10 +33089,15 @@ fn run_audio_hda_storm() -> ! {
     }
     // The line that says why was logged under the driver lock as the
     // controller quarantined, after which the service thread exits. The log
-    // thread must still print it (relay 911 item 3: it used to stop on the
-    // same state, so a line queued after its last pass was never printed).
+    // thread must still print it, and does so only after the service has
+    // acknowledged its exit (relays 911 and 925 item 3: it used to stop on
+    // the same state, so a line queued after its last pass was never
+    // printed). The witness is set by the log thread after the line is out.
+    if !audio_hda_wait(hda::service_exited) {
+        fail("reason=audio_hda_storm_service_never_exited");
+    }
     if !audio_hda_wait(crate::drivers::audio::deferred_log::quarantine_line_printed) {
-        fail("reason=audio_hda_storm_quarantine_line_not_printed");
+        fail("reason=audio_hda_storm_quarantine_line_not_printed_after_exit");
     }
     // The storm goes on against the quarantined controller; inference still
     // matches.

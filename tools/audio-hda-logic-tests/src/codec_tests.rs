@@ -824,6 +824,61 @@ fn a_readback_without_an_answer_fails_the_start_and_a_wrong_value_only_counts() 
     assert_eq!(seen, [("pin-control", 0x17, 0)]);
 }
 
+/// Relay 925 item 9: a batch that answers pin control wrong, then loses
+/// the transport on its next read. The mismatch is reported through the
+/// callback before the batch returns `Err`, so a count kept in the callback
+/// (the driver's `report_mismatch`) still has it.
+#[test]
+fn a_mismatch_before_a_failed_read_is_still_reported() {
+    let (g, spk, amps, _, _) = cx_routes();
+    let opened_words =
+        eapd_verbs(0, &spk, true).unwrap().len() + amp_verbs(0, &amps, false).unwrap().len();
+    let base = {
+        let mut probe = Mock::default();
+        setup(&mut probe, &g, &spk, &amps);
+        probe.log.len() + opened_words
+    };
+    // Fail each read of the batch in turn. Some failure falls after pin
+    // control's read-back (it isn't the last read): there, the mismatch has
+    // been reported and the batch still returns `Err`.
+    let mut found = false;
+    for k in 1..64 {
+        let mut io = Mock {
+            ignore_pin_ctl: Some(0x17),
+            ..Default::default()
+        };
+        setup(&mut io, &g, &spk, &amps);
+        io.fail_at = Some(base + k);
+        let mut counted = 0u64;
+        let mut last = None;
+        let r = start_route(
+            &mut io,
+            0,
+            1,
+            &g,
+            &spk,
+            &amps,
+            RUNNING,
+            &mut |e: &Expect, got| {
+                counted += 1;
+                last = Some((e.what, e.nid, got, e.value));
+            },
+        );
+        if r == Err(RouteFail::Transport) && counted == 1 {
+            assert_eq!(last, Some(("pin-control", 0x17, 0, 0x40)));
+            found = true;
+            break;
+        }
+    }
+    assert!(found, "no failure after pin control's read-back");
+    // The driver counts in the callback, never from the batch's `Ok`.
+    let hda = include_str!("../../../kernel/src/drivers/audio/hda.rs");
+    assert_eq!(hda.matches("READBACK_MISMATCHES.fetch_add").count(), 1);
+    let report = &hda[hda.find("fn report_mismatch(").unwrap()..];
+    let report = &report[..report.find("\n}\n").unwrap()];
+    assert!(report.contains("READBACK_MISMATCHES.fetch_add(1, Ordering::Relaxed);"));
+}
+
 #[test]
 fn a_switch_commits_only_when_every_phase_completed() {
     let (g, spk, spk_amps, hp, hp_amps) = cx_routes();

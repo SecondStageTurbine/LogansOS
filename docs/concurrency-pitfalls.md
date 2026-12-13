@@ -5064,7 +5064,9 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     - Lines print directly only from the boot probe, which holds no driver lock.
   - A stream's STOP flushes too, after the driver lock is released.
   - The panic handler flushes without ever waiting for the queue lock or printing with it held, before the bounded
-    log-sink flush.
+    log-sink flush. This holds where the kernel has its panic serial mode (`fb-progress-console`, in every audio
+    bring-up image). Without it, a panic on a CPU that holds the serial lock spins in the handler's first print, for
+    any print, not only audio's.
   - When the queue is full, lines are dropped and counted. The count is in the driver's report (`QUERY_LOG_DROPPED`)
     and on neo-init's per-leg verdict line, beside the counters a verdict needs: laps lost, restarts, overruns, the
     quarantine reason, and read-back mismatches with the last one.
@@ -5075,8 +5077,8 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     harness over four timer ticks). With the print under the lock, 2 of 3 runs failed; after the fix, 5 of 5 passed.
   - `audio_hda_log_order`: taking the driver lock with the queue's lock held must panic in lockdep.
   - `audio_hda_log_panic`: a line queued with every other flush held must be printed by the panic handler's flush.
-  - `audio_hda_storm`: after the controller quarantines and its service thread exits, the log thread must still
-    print the quarantine's line.
+  - `audio_hda_storm`: the log thread holds the quarantine's line (a test gate) until the service thread has
+    acknowledged its exit, then prints it; the witness is set by the log thread's own flush, after the print.
 - **Finding other drivers that do it (not fixed here).**
   - By reading: for each driver lock (`rg -n "IrqSafeMutex|SwitchMutex" kernel/src/drivers`), list the prints between
     the guard's `lock()` and its drop (`rg -n "serial_println!|println!|log::" <file>`), including prints in functions

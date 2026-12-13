@@ -176,10 +176,31 @@ static HOLD: AtomicBool = AtomicBool::new(false);
 /// neo-test only: the panic flush printed the cell's marker line.
 #[cfg(feature = "neo-test")]
 static PANIC_MARKER: AtomicBool = AtomicBool::new(false);
-/// neo-test only: an ordinary flush printed a quarantine's line
-/// (`audio_hda_storm` waits for it: relay 911 item 3).
+/// neo-test only: the log thread printed a quarantine's line: 1 if printed,
+/// 2 if printed after the service thread acknowledged its exit (the storm
+/// cell's gate). Set after the print (relay 925 item 3).
 #[cfg(feature = "neo-test")]
-static QUARANTINE_LINE: AtomicBool = AtomicBool::new(false);
+static QUARANTINE_LINE: AtomicU64 = AtomicU64::new(0);
+/// neo-test only: the storm cell armed the gate (the logger waits for the
+/// service's exit before printing a quarantine's line).
+#[cfg(feature = "neo-test")]
+static QUARANTINE_GATE: AtomicBool = AtomicBool::new(false);
+
+/// neo-test only: wait (as the logger, with naps, bounded) for the service
+/// thread's exit when the gate is armed. True if the exit was seen.
+#[cfg(feature = "neo-test")]
+fn quarantine_gate() -> bool {
+    if !QUARANTINE_GATE.load(Ordering::SeqCst) {
+        return false;
+    }
+    for _ in 0..1000 {
+        if crate::drivers::audio::hda::service_exited() {
+            return true;
+        }
+        crate::sched::tick_sleep::sleep_ticks(1);
+    }
+    false
+}
 /// neo-test only: the panic flush found the queue lock held and printed
 /// nothing from the queue (`audio_hda_log_order` requires it).
 #[cfg(feature = "neo-test")]
@@ -241,12 +262,29 @@ pub fn flush() {
             return;
         }
     }
-    flush_unheld();
+    flush_unheld(false);
     #[cfg(feature = "neo-test")]
     FLUSHERS.fetch_sub(1, Ordering::SeqCst);
 }
 
-fn flush_unheld() {
+/// The `hda-log` thread's flush: [`flush`], marked as the logger's (the
+/// storm cell's witness counts only the logger's prints).
+pub fn flush_logger() {
+    #[cfg(feature = "neo-test")]
+    {
+        FLUSHERS.fetch_add(1, Ordering::SeqCst);
+        if HOLD.load(Ordering::SeqCst) {
+            FLUSHERS.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+    }
+    flush_unheld(true);
+    #[cfg(feature = "neo-test")]
+    FLUSHERS.fetch_sub(1, Ordering::SeqCst);
+}
+
+#[cfg_attr(not(feature = "neo-test"), allow(unused_variables))]
+fn flush_unheld(logger: bool) {
     let mut line = LineBuf::new();
     loop {
         let got = QUEUE.lock().pop(&mut line);
@@ -254,10 +292,18 @@ fn flush_unheld() {
             break;
         }
         #[cfg(feature = "neo-test")]
-        if line.as_str().starts_with("audio-hda: quarantined ") {
-            QUARANTINE_LINE.store(true, Ordering::Release);
-        }
+        let quarantine = logger && line.as_str().starts_with("audio-hda: quarantined ");
+        // The storm cell's gate: the logger holds the quarantine's line until
+        // the service thread has acknowledged its exit (bounded).
+        #[cfg(feature = "neo-test")]
+        let after_exit = quarantine && quarantine_gate();
         out(format_args!("{}\n", line.as_str()));
+        // Published after the print (relay 925 item 3): the witness can't
+        // be seen before the line is out.
+        #[cfg(feature = "neo-test")]
+        if quarantine {
+            QUARANTINE_LINE.store(if after_exit { 2 } else { 1 }, Ordering::SeqCst);
+        }
     }
     let dropped = DROPPED.swap(0, Ordering::Relaxed);
     if dropped != 0 {
@@ -355,12 +401,19 @@ pub fn debug_hold() {
     }
 }
 
-/// neo-test only: an ordinary flush (the log thread's, or a STOP's) has
-/// printed a quarantine's line.
+/// neo-test only: the log thread has printed a quarantine's line, after the
+/// service thread acknowledged its exit (the storm cell's gate armed).
 #[cfg(feature = "neo-test")]
 #[allow(dead_code)] // one cell's check
 pub fn quarantine_line_printed() -> bool {
-    QUARANTINE_LINE.load(Ordering::Acquire)
+    QUARANTINE_LINE.load(Ordering::SeqCst) == 2
+}
+
+/// neo-test only: arm the storm cell's gate.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's seam
+pub fn debug_arm_quarantine_gate() {
+    QUARANTINE_GATE.store(true, Ordering::SeqCst);
 }
 
 /// neo-test only: the panic flush found the queue lock held.

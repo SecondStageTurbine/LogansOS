@@ -3,6 +3,31 @@
 
 On #231's head. Follow-up 2 from #231's "Found on the way": capture START held the controller lock long enough to starve the playback service. Default off: everything is behind `audio-hda`.
 
+### Relay 925 (Chad: items 2, 3, 9, 10 open): what changed
+- **Item 2: a panic inside the logger, narrowed.** The queue side is a leaf. But with `audio-hda` built **without**
+  `fb-progress-console`, the logger's print holds the kernel's serial lock. A panic on that CPU then spins in the
+  panic handler's first print, before audio's flush runs. That is the kernel's panic serial path, the same for
+  every print in such a build, not new here. So the guarantee is narrowed: the panic-path claims hold where the
+  kernel has its panic serial mode (`fb-progress-console`), which every audio bring-up image has (`audio-bringup`
+  pulls it in). A nonblocking panic serial path for builds without it is a kernel-wide change, reported to the PM
+  separately.
+- **Item 3: the storm witness proves its order.**
+  - The service thread acknowledges its exit (test only) just before `sched::exit`.
+  - The cell arms a gate under which the log thread holds the quarantine's line until that acknowledgement
+    (bounded), then prints it.
+  - Only the log thread's flush (`flush_logger`) can set the witness, and it sets it after the print. A STOP's
+    flush can't.
+  - The cell requires the exit acknowledgement, then the witness, and a print that preceded the exit doesn't count.
+- **Item 9: every mismatch is counted.** `report_mismatch` counts each one itself, so a mismatch reported before a
+  later read in the batch fails is counted (Chad's pin-control case). This also counts capture's read-back
+  mismatches, which were never counted before.
+  - Host test `a_mismatch_before_a_failed_read_is_still_reported`: pin control answers 0, a later read fails, the
+    batch returns `Err`, and the callback has counted one mismatch, pin-control@0x17 got 0 want 0x40.
+  - A source check: exactly one `READBACK_MISMATCHES.fetch_add` in the driver, and it is in `report_mismatch`.
+- **Item 10: docs.** These notes now say 320 bytes, the CP-71 row describes the never-exiting logger, and the example
+  line carries `readback_mismatches`. The witness claims here and in CP-123 match item 3. The runbook's "silent with
+  `readback_mismatches=0`" inference now holds, since every mismatch is counted.
+
 ### Relay 911 (Chad: FAIL on items 1, 2, 3, 6, 9, 10): what changed
 - **Item 1: nothing prints under the driver lock after the probe.** Queueing turns on in `start_service`, before
   any thread that logs under the driver lock is spawned, and is never turned off. The `hda-log` thread never exits.
@@ -14,8 +39,9 @@ On #231's head. Follow-up 2 from #231's "Found on the way": capture START held t
 - **Item 3: no line is lost at shutdown.** With the logger never stopping, a line queued after a quarantine (even
   one formatted while the controller was being stopped) is printed within a tick, so the reviewer's sequence can't
   occur.
-  - `audio_hda_storm` now waits for the log thread itself to print the quarantine's line, after the service thread
-    has exited.
+  - `audio_hda_storm` arms a gate: the log thread holds the quarantine's line until the service thread
+    acknowledges its exit, then prints it. Only after the print is the witness set, and only the log thread's
+    flush sets it (relay 925 item 3).
   - The panic handler flushes audio's lines **before** the bounded log-sink flush, so they reach the sink.
   - The panic cell's hold waits out a flush already in progress (a store-then-load handshake), so an ordinary flush
     can't take its marker.
@@ -47,7 +73,7 @@ On #231's head. Follow-up 2 from #231's "Found on the way": capture START held t
 
 ### The change
 - `drivers/audio/deferred_log.rs` and `hda_log!`. All driver prints use it.
-  - **Nothing allocates under the driver lock (PM condition).** A line is formatted into a 160-byte stack buffer
+  - **Nothing allocates under the driver lock (PM condition).** A line is formatted into a 320-byte stack buffer
     (longer text is cut and ends in `~`) and copied into one of 64 fixed slots in a static ring.
   - **The queue lock is a lockdep leaf:** `lock_order::AUDIO_LOG` = 30, above `AUDIO_DRIVER` = 29. A line may be
     queued under the driver lock; the driver lock is never taken under the queue lock, and nothing else is either.
@@ -76,7 +102,7 @@ On #231's head. Follow-up 2 from #231's "Found on the way": capture START held t
     `0x0705`.
   - neo-init prints one line per leg (`play1..3`, `capture-tone`, `capture-quiet`), on screen and serial, after the
     leg's STOP and before its close:
-    `audio-bringup: leg play1 verdict=ok driver: playback[laps_lost=0 restarts=0 overruns=0 underruns=0] controller=running quarantine=none(0) log_dropped=0`.
+    `audio-bringup: leg play1 verdict=ok driver: playback[laps_lost=0 restarts=0 overruns=0 underruns=0] controller=running quarantine=none(0) log_dropped=0 readback_mismatches=0`.
     A capture leg with a tone carries both streams, then the controller once.
   - A play leg's open and close moved out of the repeat (`play_inner`), so the evidence is read on every path. The
     error paths used to close the stream without STOP; they now STOP, read, then close.
@@ -112,7 +138,7 @@ On #231's head. Follow-up 2 from #231's "Found on the way": capture START held t
 |---|---|---|
 | CP-3 (an IRQ-safe lock held across a wait) | **Guards it.** The driver lock (`IrqSafeMutex`) no longer encloses a print, which waited on the serial lock and the framebuffer. The new queue lock encloses only a push or a take. | The churn control's hold bound; the START-parts and service-loop timings. |
 | CP-37 (a plain spin lock from both IF=0 and preemptible contexts) | **Avoided.** The queue lock is an `IrqSafeMutex`: it is taken under the driver lock (IF=0) and by the log thread (IF=1). | By construction (the type). |
-| CP-71 (a log flush at IF=0 or under another lock) | **Guarded.** Every flush runs with no driver lock held: on the log thread (IF=1), after a stream's STOP has released the driver lock, in the harness's `debug_exit`, and in the panic handler (which never waits for the queue lock). Lines logged before the thread starts or after it exits print directly, as every driver print did before: that exposure isn't new, and isn't removed either. | `audio_hda_log_panic`; the churn control. |
+| CP-71 (a log flush at IF=0 or under another lock) | **Guarded.** Every flush runs with no driver lock held: on the log thread (IF=1), after a stream's STOP has released the driver lock, in the harness's `debug_exit`, and in the panic handler (which never waits for the queue lock). The only direct prints are the boot probe's, before queueing starts, and it holds no driver lock; the log thread never exits. | `audio_hda_log_panic`; `audio_hda_log_order`; the churn control. |
 | CP-116 (a service thread spawned from the boot probe) | **Guarded.** `hda-log` is spawned from `start_service`, after the scheduler, with the service thread. | The existing cells (the probe path is unchanged). |
 | CP-123 (new: a serial print under a driver lock) | **Guarded.** This change is the case it records. | The churn control's hold bound; `audio_hda_log_order` (lockdep refuses the driver lock under the queue lock). |
 | Lock order | The queue lock (`AUDIO_LOG`, 30) is a leaf above the driver lock (`AUDIO_DRIVER`, 29). Nothing is taken or printed under it, and nothing allocates under it or under the driver lock in this path: the line is formatted on the stack before the queue lock is taken. | `audio_hda_log_order`. |

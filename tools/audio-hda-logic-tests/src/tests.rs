@@ -1506,7 +1506,7 @@ fn the_driver_fails_closed_around_the_route_transitions() {
     let switch =
         fn_body_method("    fn switch_route(&mut self, play: &mut Playback, to: codec::Output) {");
     let ok_arm = switch
-        .find("Ok(bad) if state() == State::Running => {")
+        .find("Ok(_) if state() == State::Running => {")
         .unwrap();
     let commit = switch.find("play.route = next;").unwrap();
     let fail_arm = switch
