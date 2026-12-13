@@ -1056,6 +1056,13 @@ neo-test-rtl8125-vtd = ["neo-test", "rtl8125", "vtd"]
 #   read through CORB/RIRB DMA, a real MSI counted and masked by the handler,
 #   then a clean stop that releases the spans.
 neo-test-audio-hda-codec-identity = ["neo-test", "audio-hda", "vtd"]
+# The driver's deferred log (`deferred_log`): `audio_hda_log_order` takes
+# the log queue's lock and then the driver lock, which the lockdep must
+# refuse (the queue lock is a leaf above the driver lock); and
+# `audio_hda_log_panic` queues a line with every other flush held, then
+# panics: the panic handler's flush must print it.
+neo-test-audio-hda-log-order = ["neo-test", "audio-hda", "vtd"]
+neo-test-audio-hda-log-panic = ["neo-test", "audio-hda", "vtd"]
 # - no IOMMU on the machine (no DMAR, no IVRS): `audio_hda_no_iommu`. The
 #   controller runs under the fenced arena alone, the notice is raised once,
 #   and the same transport works. `vtd` is built in: the outcome follows the
@@ -1124,6 +1131,8 @@ neo-test-audio-hda-bringup-capture-phantom = ["neo-test", "audio-bringup-capture
 # cell fails it); capture restarts over the bound; a canary left in a staged
 # period; an indicator/DMA ordering violation.
 neo-test-audio-hda-bringup-capture-lap = ["neo-test", "audio-bringup-capture", "vtd"]
+# Rapid capture restarts while playback plays: playback must lose nothing.
+neo-test-audio-hda-bringup-capture-churn = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-overbound = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-canary = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-order = ["neo-test", "audio-bringup-capture", "vtd"]

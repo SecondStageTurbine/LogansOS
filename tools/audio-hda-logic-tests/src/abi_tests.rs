@@ -332,7 +332,9 @@ fn a_failed_stream_takes_nothing_and_cannot_start() {
 #[test]
 fn queries_and_actions_reject_unknown_values() {
     let q = Queue::new(supported());
-    assert_eq!(q.query(5), Err(AbiError::Invalid));
+    assert_eq!(q.query(9), Err(AbiError::Invalid));
+    // 5 and 6 are the stream's; 7 and 8 the driver's, never a queue's.
+    assert_eq!(q.query(QUERY_CONTROLLER), Err(AbiError::Invalid));
     assert_eq!(q.query(u64::MAX), Err(AbiError::Invalid));
     assert_eq!(control_action(0), Err(AbiError::Invalid));
     assert_eq!(control_action(3), Err(AbiError::Invalid));
@@ -406,4 +408,91 @@ fn a_scrubbing_read_leaves_no_sample_in_the_ring() {
     assert!(!plain.storage_is_zero());
     plain.scrub();
     assert!(plain.storage_is_zero() && plain.is_empty());
+}
+
+/// `audio_query(CONTROLLER)`'s word, laid out by hand: state in bits 0-7,
+/// the quarantine reason in bits 8-15.
+#[test]
+fn controller_word_layout_and_reason_codes() {
+    // Quarantined (5) for stream-stop-timeout (code 7).
+    assert_eq!(controller_word(5, 7), 0x0000_0000_0000_0705);
+    // Running (4), no reason.
+    assert_eq!(controller_word(4, 0), 0x0000_0000_0000_0004);
+    assert_eq!(controller_word(0xff, 0xff), 0x0000_0000_0000_ffff);
+    assert_eq!(quarantine_reason("irq-storm"), 1);
+    assert_eq!(quarantine_reason("stream-stop-timeout"), 7);
+    assert_eq!(quarantine_reason("capture-descriptor-error"), 9);
+    assert_eq!(quarantine_reason("no-such-reason"), 255);
+    assert_eq!(
+        (
+            QUERY_RESTARTS,
+            QUERY_LAPS_LOST,
+            QUERY_CONTROLLER,
+            QUERY_LOG_DROPPED
+        ),
+        (5, 6, 7, 8)
+    );
+}
+
+/// Every reason the driver quarantines with has a code: a new
+/// `quarantine("...")` call site without a table entry fails here.
+#[test]
+fn every_quarantine_call_site_has_a_reason_code() {
+    let sources = [
+        include_str!("../../../kernel/src/drivers/audio/hda.rs"),
+        include_str!("../../../kernel/src/drivers/audio/hda/capture.rs"),
+    ];
+    let mut seen = 0;
+    for src in sources {
+        for (i, _) in src.match_indices("quarantine(\"") {
+            let rest = &src[i + "quarantine(\"".len()..];
+            let why = &rest[..rest.find('"').unwrap()];
+            assert_ne!(quarantine_reason(why), 255, "no code for {why}");
+            seen += 1;
+        }
+    }
+    assert!(
+        seen >= QUARANTINE_REASONS.len(),
+        "only {seen} call sites found"
+    );
+}
+
+#[test]
+fn restarts_and_laps_lost_count_per_stream() {
+    let mut q = Queue::new(supported());
+    assert_eq!(q.query(QUERY_RESTARTS), Ok(0));
+    q.commit_write(1920);
+    q.start().unwrap();
+    assert_eq!(q.query(QUERY_RESTARTS), Ok(0));
+    // A START on a running stream is a no-op, not a restart.
+    assert_eq!(q.start(), Ok(None));
+    assert_eq!(q.query(QUERY_RESTARTS), Ok(0));
+    q.lap_lost();
+    assert_eq!(q.query(QUERY_LAPS_LOST), Ok(1));
+    assert_eq!(q.state(), State::Xrun);
+    // A lap lost on a stream that isn't running isn't counted.
+    q.lap_lost();
+    assert_eq!(q.query(QUERY_LAPS_LOST), Ok(1));
+    q.commit_write(1920);
+    q.start().unwrap();
+    assert_eq!(q.query(QUERY_RESTARTS), Ok(1));
+    // The controller's selectors are the driver's, not the queue's.
+    assert_eq!(q.query(QUERY_CONTROLLER), Err(AbiError::Invalid));
+    assert_eq!(q.query(QUERY_LOG_DROPPED), Err(AbiError::Invalid));
+
+    let mut c = CaptureQueue::new(Config {
+        rate_hz: 48_000,
+        channels: 2,
+        period_frames: 480,
+        period_count: 4,
+    });
+    c.start().unwrap();
+    c.lap_lost();
+    assert_eq!(c.query(QUERY_LAPS_LOST), Ok(1));
+    assert_eq!(c.query(QUERY_OVERRUNS), Ok(1));
+    c.lap_lost();
+    c.start().unwrap();
+    c.start().unwrap();
+    assert_eq!(c.query(QUERY_RESTARTS), Ok(1));
+    assert_eq!(c.query(QUERY_CONTROLLER), Err(AbiError::Invalid));
 }

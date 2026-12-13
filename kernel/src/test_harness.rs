@@ -952,6 +952,10 @@ const SCENARIO: &str = "rtl8125_absent";
 const SCENARIO: &str = "rtl8125_vtd";
 #[cfg(feature = "neo-test-audio-hda-codec-identity")]
 const SCENARIO: &str = "audio_hda_codec_identity";
+#[cfg(feature = "neo-test-audio-hda-log-order")]
+const SCENARIO: &str = "audio_hda_log_order";
+#[cfg(feature = "neo-test-audio-hda-log-panic")]
+const SCENARIO: &str = "audio_hda_log_panic";
 #[cfg(all(
     feature = "neo-test-audio-hda-playback",
     not(feature = "neo-test-audio-hda-playback-arena")
@@ -971,6 +975,8 @@ const SCENARIO: &str = "audio_hda_bringup_capture_lose";
 const SCENARIO: &str = "audio_hda_bringup_capture_phantom";
 #[cfg(feature = "neo-test-audio-hda-bringup-capture-lap")]
 const SCENARIO: &str = "audio_hda_bringup_capture_lap";
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-churn")]
+const SCENARIO: &str = "audio_hda_bringup_capture_churn";
 #[cfg(feature = "neo-test-audio-hda-bringup-capture-overbound")]
 const SCENARIO: &str = "audio_hda_bringup_capture_overbound";
 #[cfg(feature = "neo-test-audio-hda-bringup-capture-canary")]
@@ -1835,6 +1841,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-rtl8125-absent",
     feature = "neo-test-rtl8125-vtd",
     feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-log-order",
+    feature = "neo-test-audio-hda-log-panic",
     feature = "neo-test-audio-hda-no-iommu",
     feature = "neo-test-audio-hda-no-vtd",
     feature = "neo-test-audio-hda-amd-iommu",
@@ -1855,6 +1863,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-bringup-capture-lose",
     feature = "neo-test-audio-hda-bringup-capture-phantom",
     feature = "neo-test-audio-hda-bringup-capture-lap",
+    feature = "neo-test-audio-hda-bringup-capture-churn",
     feature = "neo-test-audio-hda-bringup-capture-overbound",
     feature = "neo-test-audio-hda-bringup-capture-canary",
     feature = "neo-test-audio-hda-bringup-capture-order",
@@ -2268,6 +2277,8 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-rtl8125-absent",
         feature = "neo-test-rtl8125-vtd",
         feature = "neo-test-audio-hda-codec-identity",
+        feature = "neo-test-audio-hda-log-order",
+        feature = "neo-test-audio-hda-log-panic",
         feature = "neo-test-audio-hda-no-iommu",
         feature = "neo-test-audio-hda-no-vtd",
         feature = "neo-test-audio-hda-amd-iommu",
@@ -5158,6 +5169,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-audio-hda-bringup-capture-lose",
         feature = "neo-test-audio-hda-bringup-capture-phantom",
         feature = "neo-test-audio-hda-bringup-capture-lap",
+        feature = "neo-test-audio-hda-bringup-capture-churn",
         feature = "neo-test-audio-hda-bringup-capture-overbound",
         feature = "neo-test-audio-hda-bringup-capture-canary",
         feature = "neo-test-audio-hda-bringup-capture-order"
@@ -5167,6 +5179,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         hda::debug_canary(true);
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-lap")]
         hda::debug_capture_lose_laps(1);
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-churn")]
+        hda::debug_capture_churn(4);
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-overbound")]
         hda::debug_capture_lose_laps(6);
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-canary")]
@@ -5222,6 +5236,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             && hda::quarantined_pages() == 0;
         // Playback is untouched by every capture fault: no restart, no lost
         // lap, all four streams torn down.
+        // (The churn cell checks playback's lap and restart counts itself.)
+        #[allow(unused_variables)]
         let playback_clean = play_restarts == 0 && play.laps_lost == 0 && play.teardowns == 4;
         let ordering_ok = ordering.is_ok();
         #[cfg(feature = "neo-test-audio-hda-bringup-capture")]
@@ -5237,6 +5253,35 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         // One injected capture lap: the driver stops the stream as an
         // overrun, neo-init restarts it once, every counter agrees and the
         // ledger balances; the strict cell above would fail this run.
+        // Rapid capture restarts under a playing stream: capture recovers
+        // four times with every counter agreeing, and playback loses no lap
+        // and never restarts (the START path must not starve its service).
+        #[cfg(feature = "neo-test-audio-hda-bringup-capture-churn")]
+        let ok = {
+            serial_println!(
+                "[ kernel ] audio-bringup-capture: start_hold_max_tsc={} tick_tsc={} parts(program,status,verbs,run,show_outside_lock)={:?} play_laps_lost={}",
+                hda::debug_start_hold_max(),
+                audio_tsc_per_tick(),
+                hda::debug_start_parts_max(),
+                play.laps_lost
+            );
+            // A START holds the driver lock for under half a tick (one tick
+            // measured as the service thread's last one-tick nap), so the
+            // playback service it shares the lock with is never held off
+            // anywhere near a lap.
+            let tick = audio_tsc_per_tick();
+            exit_code == 0
+                && ledger_ok
+                && left_clean
+                && canary_ok
+                && ordering_ok
+                && cap_restarts == 4
+                && cap.overruns == 4
+                && play.laps_lost == 0
+                && play_restarts == 0
+                && tick > 0
+                && hda::debug_start_hold_max() < tick / 2
+        };
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-lap")]
         let ok = exit_code == 0
             && ledger_ok
@@ -6555,6 +6600,10 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_rtl8125_vtd();
     #[cfg(feature = "neo-test-audio-hda-codec-identity")]
     run_audio_hda_codec_identity();
+    #[cfg(feature = "neo-test-audio-hda-log-order")]
+    run_audio_hda_log_order();
+    #[cfg(feature = "neo-test-audio-hda-log-panic")]
+    run_audio_hda_log_panic();
     #[cfg(feature = "neo-test-audio-hda-no-iommu")]
     run_audio_hda_no_iommu();
     #[cfg(feature = "neo-test-audio-hda-no-vtd")]
@@ -7836,6 +7885,11 @@ pub fn unexpected_trap(kind: &str) -> ! {
 }
 
 pub fn panic_failed(_info: &PanicInfo) -> ! {
+    #[cfg(any(
+        feature = "neo-test-audio-hda-log-order",
+        feature = "neo-test-audio-hda-log-panic"
+    ))]
+    audio_log_panic_verdict(_info);
     #[cfg(feature = "neo-test-fb-panic-holding-serial")]
     fb_panic_holding_serial_verdict();
     // B1c AAG J1 control: the pre-fix owner (IF kept at 0) cannot ACK, so
@@ -32301,8 +32355,30 @@ fn run_rtl8125_vtd() -> ! {
 
 /// The duplex codec's vendor word (QEMU `hda-codec.c`: vendor 0x1af4, id
 /// 0x22 with the mixer).
+/// TSC cycles per timer tick, measured here across four ticks (the
+/// capture START-lock control's yardstick).
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-churn")]
+fn audio_tsc_per_tick() -> u64 {
+    use crate::arch::x86_64::timer::TICKS;
+    use core::sync::atomic::Ordering;
+    // SAFETY: RDTSC has no side effects.
+    let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+    let start = TICKS.load(Ordering::Relaxed);
+    while TICKS.load(Ordering::Relaxed) == start {
+        core::hint::spin_loop();
+    }
+    let t0 = TICKS.load(Ordering::Relaxed);
+    let a = tsc();
+    while TICKS.load(Ordering::Relaxed) < t0 + 4 {
+        core::hint::spin_loop();
+    }
+    (tsc() - a) / 4
+}
+
 #[cfg(any(
     feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-log-order",
+    feature = "neo-test-audio-hda-log-panic",
     feature = "neo-test-audio-hda-no-iommu",
     feature = "neo-test-audio-hda-no-vtd",
     feature = "neo-test-audio-hda-amd-iommu",
@@ -32315,6 +32391,8 @@ const AUDIO_HDA_QEMU_CODEC: u32 = 0x1af4_0022;
 /// The running controller's report, or a named failure.
 #[cfg(any(
     feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-log-order",
+    feature = "neo-test-audio-hda-log-panic",
     feature = "neo-test-audio-hda-no-iommu",
     feature = "neo-test-audio-hda-no-vtd",
     feature = "neo-test-audio-hda-amd-iommu",
@@ -32359,6 +32437,8 @@ fn audio_hda_running() -> crate::drivers::audio::hda::Report {
 /// Wait (bounded) until `check` holds, yielding.
 #[cfg(any(
     feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-log-order",
+    feature = "neo-test-audio-hda-log-panic",
     feature = "neo-test-audio-hda-no-iommu",
     feature = "neo-test-audio-hda-no-vtd",
     feature = "neo-test-audio-hda-amd-iommu",
@@ -32381,6 +32461,8 @@ fn audio_hda_wait(mut check: impl FnMut() -> bool) -> bool {
 /// through the rings, and a clean stop releases the three spans.
 #[cfg(any(
     feature = "neo-test-audio-hda-codec-identity",
+    feature = "neo-test-audio-hda-log-order",
+    feature = "neo-test-audio-hda-log-panic",
     feature = "neo-test-audio-hda-no-iommu",
     feature = "neo-test-audio-hda-no-vtd",
     feature = "neo-test-audio-hda-amd-iommu"
@@ -32492,6 +32574,83 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
 /// Outcome 1, remapped: under the emulated IOMMU the requester is admitted
 /// by proof (its context entry read back as the fence domain's), and no
 /// notice is raised.
+/// The audio log cells expect this panic (1 = armed).
+#[cfg(any(
+    feature = "neo-test-audio-hda-log-order",
+    feature = "neo-test-audio-hda-log-panic"
+))]
+static AUDIO_LOG_EXPECT_PANIC: AtomicU8 = AtomicU8::new(0);
+
+/// The driver's log thread is running, so `hda_log!` queues.
+#[cfg(any(
+    feature = "neo-test-audio-hda-log-order",
+    feature = "neo-test-audio-hda-log-panic"
+))]
+fn audio_log_queueing() {
+    use crate::drivers::audio::deferred_log;
+    let _ = audio_hda_running();
+    if !audio_hda_wait(deferred_log::logger_running) {
+        fail("reason=audio_hda_log_thread_not_running");
+    }
+}
+
+/// The log queue's lock is a leaf above the driver lock: a line queued
+/// under the driver lock is fine, and the driver lock taken under the
+/// queue's lock is a lockdep panic (the expected end of this cell).
+#[cfg(feature = "neo-test-audio-hda-log-order")]
+fn run_audio_hda_log_order() -> ! {
+    use crate::drivers::audio::{deferred_log, hda};
+    audio_log_queueing();
+    hda::debug_log_under_driver_lock();
+    AUDIO_LOG_EXPECT_PANIC.store(1, Ordering::Release);
+    deferred_log::with_queue_locked(hda::debug_lock_driver);
+    fail("reason=audio_hda_log_order_inversion_not_caught");
+}
+
+/// A line queued while every flush but the panic handler's is held, then a
+/// panic: the panic handler's flush must print it.
+#[cfg(feature = "neo-test-audio-hda-log-panic")]
+fn run_audio_hda_log_panic() -> ! {
+    use crate::drivers::audio::deferred_log;
+    audio_log_queueing();
+    deferred_log::debug_hold();
+    crate::hda_log!("{}", deferred_log::PANIC_MARKER_LINE);
+    AUDIO_LOG_EXPECT_PANIC.store(1, Ordering::Release);
+    panic!("audio-hda log panic cell");
+}
+
+/// The audio log cells' verdict, from the panic path (after the panic
+/// handler's log flush).
+#[cfg(any(
+    feature = "neo-test-audio-hda-log-order",
+    feature = "neo-test-audio-hda-log-panic"
+))]
+fn audio_log_panic_verdict(info: &PanicInfo) {
+    use core::fmt::Write;
+    if AUDIO_LOG_EXPECT_PANIC.swap(0, Ordering::AcqRel) != 1 {
+        return;
+    }
+    let mut text = crate::drivers::audio::deferred_log::LineBuf::new();
+    let _ = write!(text, "{}", info.message());
+    let message = text.as_str();
+    #[cfg(feature = "neo-test-audio-hda-log-order")]
+    if message.contains("lock-order inversion: acquiring level 29 while holding level 30") {
+        pass(
+            "expected_panic=lock_order_inversion acquiring=AUDIO_DRIVER(29) holding=AUDIO_LOG(30)",
+        );
+    }
+    #[cfg(feature = "neo-test-audio-hda-log-panic")]
+    if message == "audio-hda log panic cell"
+        && crate::drivers::audio::deferred_log::panic_marker_printed()
+    {
+        pass("expected_panic=audio_hda_log_panic marker_printed_by_panic_flush=1");
+    }
+    serial_println!(
+        "[ kernel ] audio-hda log cell: unexpected panic: {}",
+        message
+    );
+}
+
 #[cfg(feature = "neo-test-audio-hda-codec-identity")]
 fn run_audio_hda_codec_identity() -> ! {
     use crate::drivers::audio::hda::DmaMode;
@@ -46226,6 +46385,10 @@ fn debug_exit(code: u32) -> ! {
     } else if code == EXIT_FAILURE {
         crate::scenario::phase(crate::scenario::ScenarioPhase::Fail("FAIL"));
     }
+    // The audio driver's queued log lines (`deferred_log`), so a cell's
+    // serial log is complete when it ends.
+    #[cfg(feature = "audio-hda")]
+    crate::drivers::audio::deferred_log::flush_if_free();
     crate::log::flush();
     write_debug_exit_port(code);
     crate::arch::halt_forever();

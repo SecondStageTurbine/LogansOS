@@ -6869,6 +6869,20 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        name: "audio_hda_log_order",
+        feature: "neo-test-audio-hda-log-order",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_log_panic",
+        feature: "neo-test-audio-hda-log-panic",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "audio_hda_no_iommu",
         feature: "neo-test-audio-hda-no-iommu",
         user_feature: None,
@@ -7026,6 +7040,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     // Relay 856 and the tightened cell: the capture cell's further controls.
+    TestScenario {
+        // Four capture lap losses while the tone leg's playback runs: four
+        // rapid capture restarts, and playback must lose nothing.
+        name: "audio_hda_bringup_capture_churn",
+        feature: "neo-test-audio-hda-bringup-capture-churn",
+        user_feature: Some("audio-bringup-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "audio_hda_bringup_capture_lap",
         feature: "neo-test-audio-hda-bringup-capture-lap",
@@ -21381,6 +21404,8 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
     matches!(
         scenario_name,
         "audio_hda_codec_identity"
+            | "audio_hda_log_order"
+            | "audio_hda_log_panic"
             | "audio_hda_playback"
             | "audio_hda_recovery"
             | "audio_hda_revoke"
@@ -21392,6 +21417,7 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_bringup_laps1"
             | "audio_hda_bringup_capture_lose"
             | "audio_hda_bringup_capture_lap"
+            | "audio_hda_bringup_capture_churn"
             | "audio_hda_bringup_capture_overbound"
             | "audio_hda_bringup_capture_canary"
             | "audio_hda_bringup_capture_order"

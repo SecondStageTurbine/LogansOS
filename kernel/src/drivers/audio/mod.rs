@@ -6,6 +6,7 @@
 pub mod abi_logic;
 pub mod admit_logic;
 pub mod codec_logic;
+pub mod deferred_log;
 pub mod hda;
 pub mod hda_logic;
 #[cfg(feature = "audio-capture")]

@@ -230,10 +230,29 @@ no-IOMMU notice says so on screen. The full I-14 guarantee isn't claimed here.
    point, so the laptop's volume keys do nothing here.
 2. The program plays three times: 0.5 s of 1 kHz on the left, 0.5 s of 1.5 kHz on the right, 0.5 s of both, 0.5 s of
    silence, then STOP.
-3. Listen: left then right then both, no pop at start or stop, silence after. Photograph the `audio-hda:` lines.
-4. Plug headphones in during a repeat: a `jack ... hp=in` line and a `route switch to=hp` line appear, and the
-   sound moves to the headphones. Unplug: `hp=out`, back to the speaker. Photograph those lines.
+3. Listen: left then right then both, no pop at start or stop, silence after. Photograph the `audio-hda:` lines
+   (the probe's, see below) and the three `audio-bringup: leg play1..3 verdict=` lines.
+4. Plug headphones in during a repeat: the sound moves to the headphones; unplug, and it's back on the speaker. The
+   `jack ... hp=in` and `route switch to=hp` lines no longer reach the screen (below): the evidence here is your
+   ears, plus each leg's verdict line.
 5. Warm reboot (from the OS, no power-off) and repeat step 3 once.
+
+**Driver lines on screen stop when the audio service starts (2026-12-13, CP-118).** Printing a line costs
+about 20 ms on screen, and the driver must not wait that long while holding its lock, so once the audio service runs,
+the driver's lines go to serial and the NVMe log sink only. This machine has neither, so those lines are not
+visible here. What still reaches the screen:
+- every `audio-hda:` line the probe prints, up to and including
+  `audio-hda: further driver lines go to serial and the log sink only (not the screen); ...`;
+- neo-init's lines, including one verdict line per audio leg, which carries the driver's counters read from its
+  report:
+  `audio-bringup: leg play1 verdict=ok driver: playback[laps_lost=0 restarts=0 overruns=0 underruns=1] controller=running quarantine=none(0) log_dropped=0`.
+  `laps_lost` and `restarts` above 0 mean the service fell behind. `controller=quarantined quarantine=<reason>(<code>)`
+  names why the driver stopped for good. `log_dropped` above 0 means driver lines were lost (the queue holds 64
+  between flushes), not that the leg failed. On QEMU every count reads 0 on a passing run. On this machine a play
+  leg whose stream drained before its STOP reads `underruns=1`, which is expected. A capture leg with the tone
+  carries both streams: `capture[...] playback[...] controller=...`.
+
+The table below marks the lines that no longer reach the screen with *(serial/sink only)*.
 
 **What the audio lines mean (boot order):**
 
@@ -247,8 +266,8 @@ no-IOMMU notice says so on screen. The full I-14 guarantee isn't claimed here.
 | `audio-hda: graph differs from CX20751/2 profile: <what>` | Absent | Present: the BIOS pin configs differ from the expected shape; the route still uses the generic choice | A4 |
 | `audio-hda: jack pin=0x16 sense=0x........ hp=out` | `hp=out` with nothing plugged in | `hp=in` with nothing plugged in: sense stuck or inverted | A8 |
 | `audio-hda: route spk pin=0x17 ...`, `route hp pin=0x16 ...`, `active=spk ... attenuation_qdb=80` | Both routes found | `route none (...)` names the reason | A4 |
-| `audio-hda: readback <what> nid=.. got=.. want=..` | Absent | A setting that didn't take: the node and the values point at power, select, pin control, EAPD, format, stream or an amp | A5, A6 |
-| `audio-hda: stream ... closed stopped=true completed=...` | After each program | `stopped=false`, then `quarantined`: the stream wouldn't stop | |
+| `audio-hda: readback <what> nid=.. got=.. want=..` | Absent | A setting that didn't take: the node and the values point at power, select, pin control, EAPD, format, stream or an amp. Those at a stream's START are *(serial/sink only)*: on screen, the leg's verdict reads `FAIL` and `controller=quarantined` | A5, A6 |
+| `audio-hda: stream ... closed stopped=true completed=...` *(serial/sink only)* | After each program | `stopped=false`, then `quarantined`: the stream wouldn't stop. On screen: the leg's verdict line, `controller=quarantined quarantine=stream-stop-timeout(7)` | |
 
 **Silent with no readback line:** the stream ran and every setting took, so suspect EAPD polarity (A6) or the
 physical amplifier, not the driver's route. Say so in the run's notes.
@@ -267,14 +286,17 @@ over the last 1.75 s of each leg. QEMU's microphone input is silence, so the emu
 privacy rules but not the content (PM decision D1); **the content is proven here**.
 
 **Procedure:** nothing in the headphone jack; the room quiet; the lid open. Boot, wait for the `audio-bringup: done`
-line. Photograph the indicator while the capture legs run (it is on for about 4 s), and the lines below.
+line. Photograph the indicator while the capture legs run (it is on for about 4 s), and the lines below. The
+`audio-hda:` lines in this table after the capture route are *(serial/sink only)* now (above): on screen, the
+`audio-bringup: leg capture-tone` and `leg capture-quiet` verdict lines carry the capture and playback counters, and
+the red strip is the indicator's own evidence.
 
 | Line | Normal | If it goes wrong |
 |---|---|---|
 | `audio-hda: capture route adc=0x13 path=[13] pin=0x1a device=10 pin_control=0x20 amps=2 sd=0` | ADC 0x13 from the internal mic 0x1a (the exact codec facts note) | `capture none (...)` names why; another pin or ADC: photograph the `w` lines |
-| `audio-hda: mic indicator on gen=N shown=true` | Before each `capture gen=.. running` line | `shown=false` then `capture refused: indicator not shown`: no capture ran |
-| `audio-hda: capture gen=.. running` | Twice (tone, quiet) | Absent: the START failed; the line before it names why |
-| `audio-hda: mic indicator off` | After each leg's STOP | Missing, or the strip stays on: photograph it. `mic indicator stays on (capture stop not proven)` means the stream wouldn't stop and the controller quarantined |
+| `audio-hda: mic indicator on gen=N shown=true` *(serial/sink only)* | Before each `capture gen=.. running` line | `shown=false` then `capture refused: indicator not shown`: no capture ran |
+| `audio-hda: capture gen=.. running` *(serial/sink only)* | Twice (tone, quiet) | Absent: the START failed; the line before it names why |
+| `audio-hda: mic indicator off` *(serial/sink only)* | After each leg's STOP | Missing, or the strip stays on: photograph it. `mic indicator stays on (capture stop not proven)` means the stream wouldn't stop and the controller quarantined |
 | `audio-bringup: capture tone rms=.. a1000=.. a1500=..` | `a1000` well above the quiet leg's | All zero: the ADC delivered silence; check the readback lines and the route |
 | `audio-bringup: capture quiet rms=.. a1000=..` | Near the noise floor | High: a noisy room or a feedback path |
 | `audio-bringup: capture content=PASS` | 1 kHz heard (at least 8x quiet, 4x the 1.5 kHz figure) | `FAIL`: record both legs' figures in the notes |

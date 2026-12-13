@@ -67,7 +67,6 @@ use super::stream::AudioStream;
 use crate::drivers::block::DmaBuffer;
 use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::drivers::pci::{self, Device, PciBar};
-use crate::serial_println;
 use crate::sync::SwitchMutex;
 use crate::sync::irqsafe_mutex::IrqSafeMutex;
 
@@ -146,10 +145,11 @@ mod capture;
 #[cfg(all(feature = "audio-capture", feature = "neo-test"))]
 #[allow(unused_imports)]
 pub use capture::{
-    CANARY, debug_canary, debug_canary_left, debug_canary_period, debug_capture_lose_laps,
-    debug_double_run, debug_empty_overrun, debug_engines_stuck, debug_fill, debug_filled_periods,
-    debug_hide_indicator, debug_lose_period, debug_phantom_overrun, debug_scrub_counts,
-    debug_staging_is_zero, debug_stop_fails, mic_quiet,
+    CANARY, debug_canary, debug_canary_left, debug_canary_period, debug_capture_churn,
+    debug_capture_lose_laps, debug_double_run, debug_empty_overrun, debug_engines_stuck,
+    debug_fill, debug_filled_periods, debug_hide_indicator, debug_lose_period,
+    debug_phantom_overrun, debug_scrub_counts, debug_staging_is_zero, debug_start_hold_max,
+    debug_start_parts_max, debug_stop_fails, mic_quiet,
 };
 #[cfg(feature = "audio-capture")]
 #[allow(unused_imports)] // gate-consumed
@@ -197,6 +197,8 @@ static QUARANTINED_PAGES: AtomicU64 = AtomicU64::new(0);
 static RECOVERIES: AtomicU64 = AtomicU64::new(0);
 static SERVICE_PASSES: AtomicU64 = AtomicU64::new(0);
 static REARMS: AtomicU64 = AtomicU64::new(0);
+/// Why the controller was quarantined (`abi::quarantine_reason`; 0 = not).
+static QUARANTINE_REASON: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// Why DMA was last refused.
 static LAST_REFUSAL: SwitchMutex<Option<Refusal>> = SwitchMutex::new(None);
@@ -625,7 +627,7 @@ impl Controller {
                 }
                 self.recovered = true;
                 RECOVERIES.fetch_add(1, Ordering::Relaxed);
-                serial_println!(
+                crate::hda_log!(
                     "audio-hda: verb {:#010x} failed ({}), restarting the rings once",
                     word,
                     Stage::Verb(first).label()
@@ -717,7 +719,7 @@ impl Controller {
         // entry for `HDA_MSI_VECTOR` stays installed; see `handle_interrupt`.
         let msi_off = self.irq_mode != IrqMode::Msi || pci::disable_msi(self.dev);
         if !msi_off {
-            serial_println!("audio-hda: MSI Enable did not read back clear");
+            crate::hda_log!("audio-hda: MSI Enable did not read back clear");
         }
         let mut hw = RegsOnly(regs);
         let mut stopped = msi_off;
@@ -759,9 +761,10 @@ impl Controller {
         capture::controller_stopped(self, stopped);
         let held = self.held_pages();
         QUARANTINED_PAGES.store(held, Ordering::Release);
+        QUARANTINE_REASON.store(abi::quarantine_reason(why), Ordering::Release);
         set_state(State::Quarantined);
         self.snapshot("quarantined");
-        serial_println!(
+        crate::hda_log!(
             "audio-hda: quarantined reason={} engines_stopped={} bus_master={} pages_held={}",
             why,
             stopped,
@@ -791,7 +794,7 @@ impl Controller {
     /// One bounded line of state, printed from thread context only.
     fn snapshot(&self, stage: &str) {
         let r = self.regs;
-        serial_println!(
+        crate::hda_log!(
             "audio-hda: stage={} sid={:#06x} did={} arena=[{:#x},{:#x}) gctl={:#x} intctl={:#x} intsts={:#x} corbwp={:#x} corbrp={:#x} corbctl={:#x} rirbwp={:#x} rirbctl={:#x} rirbsts={:#x} sw_wp={} sw_rp={} answered={} unsol={} stray={} irqs={} masks={} pending={} bm={} pages={}",
             stage,
             self.admitted.source_id,
@@ -842,7 +845,7 @@ const fn output_label(out: codec::Output) -> &'static str {
 /// One capped line per widget: the actual board's graph, for the photo.
 fn print_inventory(widgets: &[codec::Widget]) {
     for w in widgets.iter().take(INVENTORY_MAX) {
-        serial_println!(
+        crate::hda_log!(
             "audio-hda: w {:02x} caps={:08x} pin={:08x} cfg={:08x} conn={:02x?}",
             w.nid,
             w.caps,
@@ -852,7 +855,7 @@ fn print_inventory(widgets: &[codec::Widget]) {
         );
     }
     if widgets.len() > INVENTORY_MAX {
-        serial_println!("audio-hda: inventory truncated at {}", INVENTORY_MAX);
+        crate::hda_log!("audio-hda: inventory truncated at {}", INVENTORY_MAX);
     }
 }
 
@@ -862,7 +865,7 @@ fn print_route(label: &str, r: &codec::Route) {
     for (slot, hop) in path.iter_mut().zip(&r.hops) {
         *slot = hop.nid;
     }
-    serial_println!(
+    crate::hda_log!(
         "audio-hda: route {} pin={:#04x} path={:02x?} dac={:#04x} eapd={}",
         label,
         r.pin,
@@ -879,7 +882,7 @@ fn print_routes(routes: &codec::Routes, out: codec::Output, amps: &[(u8, bool, u
     if let Some(r) = routes.headphone.as_ref() {
         print_route("hp", r);
     }
-    serial_println!(
+    crate::hda_log!(
         "audio-hda: active={} amps={} attenuation_qdb={} detect={}",
         output_label(out),
         amps.len(),
@@ -925,7 +928,7 @@ pub fn init() {
         match functions.first() {
             Some(d) => {
                 set_state(State::Unsupported);
-                serial_println!(
+                crate::hda_log!(
                     "audio-hda: {:04x}:{:04x} at {:02x}:{:02x}.{} is not a supported controller, not bound",
                     d.vendor_id,
                     d.device_id,
@@ -935,12 +938,12 @@ pub fn init() {
                 );
             }
             None => {
-                serial_println!("audio-hda: no controller (class 0x040300)");
+                crate::hda_log!("audio-hda: no controller (class 0x040300)");
             }
         }
         return;
     };
-    serial_println!(
+    crate::hda_log!(
         "audio-hda: controller {:04x}:{:04x} rev {:#04x} at {:02x}:{:02x}.{}",
         dev.vendor_id,
         dev.device_id,
@@ -954,7 +957,7 @@ pub fn init() {
         Err(Refused::Dma(why)) => {
             *LAST_REFUSAL.lock() = Some(why);
             set_state(State::Refused);
-            serial_println!(
+            crate::hda_log!(
                 "audio-hda: dma=refused ({}) bus_master={} rings=never-started",
                 why.label(),
                 bus_master_set(dev)
@@ -964,7 +967,7 @@ pub fn init() {
             // Bus mastering may have been granted before the failing stage.
             clear_bus_master(dev);
             set_state(State::Failed);
-            serial_println!(
+            crate::hda_log!(
                 "audio-hda: bring-up failed stage={} bus_master={}",
                 stage.label(),
                 bus_master_set(dev)
@@ -1019,7 +1022,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
     //     it back, and refuse DMA if it didn't take (rung 2A).
     if logic::SNOOP_VENDORS.contains(&dev.vendor_id) {
         let (before, after) = set_snoop(dev);
-        serial_println!(
+        crate::hda_log!(
             "audio-hda: snoop {:#04x}={:#04x} (was {:#04x}) {}",
             logic::SNOOP_REG,
             after,
@@ -1134,7 +1137,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
         identifying: None,
         eapd_on: [None; 2],
     };
-    serial_println!(
+    crate::hda_log!(
         "audio-hda: dma={} sid={:#06x} domain={} bus_master={} irq={} corb={} rirb={} streams={}in/{}out/{}bidi addr64={}",
         admitted.mode.label(),
         admitted.source_id,
@@ -1164,7 +1167,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
         }
         match ctrl.identify(cad) {
             Ok(id) => {
-                serial_println!(
+                crate::hda_log!(
                     "audio-hda: codec cad={} vendor={:#010x} revision={:#010x} function_groups={}@{} audio_fg={:?}",
                     id.cad,
                     id.vendor,
@@ -1186,7 +1189,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
     //    the controller runs, and opening a stream says ENODEV.
     match ctrl.discover_route() {
         Ok(play) => {
-            serial_println!(
+            crate::hda_log!(
                 "audio-hda: route cad={} pin={:#04x} device={} dac={:#04x} hops={} amps={} sd={} eapd={}",
                 play.cad,
                 play.route.pin,
@@ -1204,7 +1207,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
                 *CTRL.lock() = Some(ctrl);
                 return Ok(());
             }
-            serial_println!("audio-hda: route none ({})", why);
+            crate::hda_log!("audio-hda: route none ({})", why);
         }
     }
     // Rung 3: the capture route, configured muted (from the graph discovery
@@ -1334,12 +1337,29 @@ pub fn start_service() {
         return;
     }
     crate::sched::spawn("hda-service", service_thread);
+    // The driver's deferred log lines are printed off the service thread.
+    crate::sched::spawn("hda-log", log_thread);
     // The microphone strip follows the state on its own thread: drawing it
     // waits for the framebuffer lock, which another writer can hold for
     // 80-130 ms on QEMU, and the service thread must never wait on that
     // (it starved capture into a lost lap; OT-126 capture cell).
     #[cfg(feature = "audio-capture")]
     crate::sched::spawn("hda-mic-strip", mic_strip_thread);
+}
+
+/// Print the driver's queued log lines every tick, outside the driver lock
+/// (`super::deferred_log`). Exits with the service thread's rule, after a
+/// last flush.
+extern "C" fn log_thread() -> ! {
+    super::deferred_log::start();
+    loop {
+        nap(SERVICE_TICKS);
+        super::deferred_log::flush();
+        if matches!(state(), State::Quarantined | State::Stopped) {
+            super::deferred_log::stop();
+            crate::sched::exit();
+        }
+    }
 }
 
 /// Mirror the indicator's state onto the screen, every tick, outside the
@@ -1452,7 +1472,7 @@ pub fn stop() -> State {
         ctrl.bdl = None;
         ctrl.pcm = None;
         set_state(State::Stopped);
-        serial_println!(
+        crate::hda_log!(
             "audio-hda: stopped bus_master={} pages_held=0",
             bus_master_set(ctrl.dev)
         );
@@ -1528,7 +1548,7 @@ impl codec::CodecIo for Io<'_> {
 }
 
 fn report_mismatch(e: &codec::Expect, got: u32) {
-    serial_println!(
+    crate::hda_log!(
         "audio-hda: readback {} nid={:#04x} got={:#x} want={:#x} mask={:#x}",
         e.what,
         e.nid,
@@ -1648,7 +1668,7 @@ impl Controller {
         let ssid_word =
             logic::verb12(cad, afg, codec::verb::GET_SUBSYSTEM_ID, 0).ok_or("bad-field")?;
         let ssid = self.verb(ssid_word).map_err(|_| "verb-failed")?;
-        serial_println!(
+        crate::hda_log!(
             "audio-hda: codec cad={} {:08x} ssid={:04x}:{:04x} afg={:#04x} widgets={}",
             cad,
             vendor,
@@ -1665,7 +1685,7 @@ impl Controller {
         if codec::CX20751_2.contains(&vendor)
             && let Err(what) = codec::cx20751_2_shape(&widgets, &routes)
         {
-            serial_println!("audio-hda: graph differs from CX20751/2 profile: {}", what);
+            crate::hda_log!("audio-hda: graph differs from CX20751/2 profile: {}", what);
         }
         let mut jack = None;
         if routes.hp_detect
@@ -1673,7 +1693,7 @@ impl Controller {
         {
             let sense = self.pin_sense(cad, hp.pin)?;
             jack = Some(codec::Jack::new(sense & codec::PIN_SENSE_PRESENT != 0));
-            serial_println!(
+            crate::hda_log!(
                 "audio-hda: jack pin={:#04x} sense={:#010x} hp={}",
                 hp.pin,
                 sense,
@@ -1684,7 +1704,7 @@ impl Controller {
                 }
             );
         } else {
-            serial_println!("audio-hda: jack no-detect");
+            crate::hda_log!("audio-hda: jack no-detect");
         }
         let (out, route) = routes.active(jack.is_some_and(|j| j.present()));
         let route = route.clone();
@@ -1794,7 +1814,7 @@ impl Controller {
                 self.eapd_on[i] = None;
             } else {
                 EAPD_UNCONFIRMED.fetch_add(1, Ordering::Relaxed);
-                serial_println!(
+                crate::hda_log!(
                     "audio-hda: eapd-off not confirmed cad={} pin={:#04x} (the command transport is gone)",
                     cad,
                     pin
@@ -1842,7 +1862,7 @@ impl Controller {
             &mut report_mismatch,
         );
         ROUTE_SWITCHES.fetch_add(1, Ordering::Relaxed);
-        serial_println!(
+        crate::hda_log!(
             "audio-hda: route switch to={} pin={:#04x} dac={:#04x} running={} result={:?}",
             output_label(to),
             next.pin,
@@ -2023,7 +2043,7 @@ impl Controller {
             unsafe { core::ptr::write_bytes(pcm.as_mut_ptr(), 0, PCM_BYTES) };
         }
         TEARDOWNS.fetch_add(1, Ordering::Relaxed);
-        serial_println!(
+        crate::hda_log!(
             "audio-hda: stream gen={} closed stopped={} completed={}",
             slot.obj.generation(),
             stopped,
@@ -2110,7 +2130,7 @@ fn jack_step(ctrl: &mut Controller, play: &mut Playback) {
     else {
         return;
     };
-    serial_println!(
+    crate::hda_log!(
         "audio-hda: jack pin={:#04x} sense={:#010x} hp={}",
         pin,
         sense,
@@ -2165,11 +2185,22 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
     let forced = false;
     if elapsed >= LAP_TICKS || forced {
         // PM ruling on the capture cell: the case names itself.
-        serial_println!(
+        crate::hda_log!(
             "audio-hda: playback lap lost (service {} ticks late{}); the ring's frames are dropped",
             elapsed,
             if forced { ", injected" } else { "" }
         );
+        #[cfg(feature = "neo-test")]
+        {
+            let [nap, wait, pass, rest] = loop_timing();
+            crate::hda_log!(
+                "audio-hda: last service loop (TSC cycles; nap is one tick): nap={} lock_wait={} pass={} rest={}",
+                nap,
+                wait,
+                pass,
+                rest
+            );
+        }
         slot.queue.lap_lost();
         slot.lap_lost = true;
         LAPS_LOST.fetch_add(1, Ordering::Relaxed);
@@ -2276,7 +2307,7 @@ pub fn open(cfg: abi::Config) -> Result<Arc<AudioStream>, CallError> {
             last_tick: 0,
             lap_lost: false,
         });
-        serial_println!("audio-hda: stream gen={} opened", obj.generation());
+        crate::hda_log!("audio-hda: stream gen={} opened", obj.generation());
         Ok(obj)
     })();
     restore(ctrl, play);
@@ -2340,9 +2371,22 @@ pub fn write(obj: &AudioStream, pcm: &[u8]) -> Result<u32, CallError> {
 /// START or STOP.
 pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
     #[cfg(feature = "audio-capture")]
-    if obj.is_capture() {
-        return capture::control(obj, action);
+    let r = if obj.is_capture() {
+        capture::control(obj, action)
+    } else {
+        playback_control(obj, action)
+    };
+    #[cfg(not(feature = "audio-capture"))]
+    let r = playback_control(obj, action);
+    // A stream's STOP is one of the log's terminal flushes: the driver lock
+    // is released by now, so the queued lines print outside it.
+    if action == abi::ACTION_STOP {
+        super::deferred_log::flush();
     }
+    r
+}
+
+fn playback_control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
     abi::control_action(action).map_err(CallError::Abi)?;
     with_slot(obj, |ctrl, play| {
         let slot = play.slot.as_mut().ok_or(CallError::Gone)?;
@@ -2399,7 +2443,40 @@ pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
 }
 
 /// `audio_query`.
+/// neo-test only: take and drop the driver lock (`audio_hda_log_order`
+/// calls it with the log queue's lock held, which the lockdep must refuse).
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's seam
+pub fn debug_lock_driver() {
+    drop(CTRL.lock());
+}
+
+/// neo-test only: the right order, a line queued under the driver lock.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's seam
+pub fn debug_log_under_driver_lock() {
+    let _guard = CTRL.lock();
+    crate::hda_log!("audio-hda: log-order cell: a line queued under the driver lock");
+}
+
 pub fn query(obj: &AudioStream, selector: u64) -> Result<u64, CallError> {
+    // The controller's own counters, answered for any live stream handle:
+    // the stream's STATE query checks the handle first.
+    if selector == abi::QUERY_CONTROLLER || selector == abi::QUERY_LOG_DROPPED {
+        stream_query(obj, abi::QUERY_STATE)?;
+        return Ok(if selector == abi::QUERY_CONTROLLER {
+            abi::controller_word(
+                STATE.load(Ordering::Acquire),
+                QUARANTINE_REASON.load(Ordering::Acquire),
+            )
+        } else {
+            super::deferred_log::dropped_total()
+        });
+    }
+    stream_query(obj, selector)
+}
+
+fn stream_query(obj: &AudioStream, selector: u64) -> Result<u64, CallError> {
     #[cfg(feature = "audio-capture")]
     if obj.is_capture() {
         return capture::query(obj, selector);
