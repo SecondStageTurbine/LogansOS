@@ -1069,11 +1069,13 @@ impl EcmNetDevice {
             let mut inner = self.inner.lock();
             let now = super::halt::ticks();
             let mut budget = core::mem::take(&mut inner.halt.budget);
-            let admit = inner.guard(which).admit(&mut budget, now);
+            let (admit, line) = inner.guard(which).admit(&mut budget, now);
             inner.halt.budget = budget;
             let k = match admit {
                 Admit::Go { k } => k,
                 Admit::GiveUp { .. } => {
+                    drop(inner);
+                    line.emit();
                     self.latch_dead();
                     return;
                 }
@@ -1081,9 +1083,11 @@ impl EcmNetDevice {
             };
             if inner.claimed.is_none() || inner.pipe_slot(which).is_none() {
                 // Another attempt has the device out: try again next pass.
-                inner
+                let line = inner
                     .guard(which)
                     .finish(Outcome::Failed(super::halt_logic::Stage::Admission), k);
+                drop(inner);
+                line.emit();
                 return;
             }
             let (Some(claimed), Some(pipe)) = (inner.claimed.take(), inner.pipe_slot(which).take())
@@ -1099,12 +1103,13 @@ impl EcmNetDevice {
         *inner.pipe_slot(which) = Some(pipe);
         let guard = inner.guard(which);
         guard.absorb(&plan);
-        guard.finish(outcome, k);
+        let line = guard.finish(outcome, k);
         let dead = guard.dead();
         if outcome == Outcome::Recovered {
             inner.reclaim(which);
         }
         drop(inner);
+        line.emit();
         if dead {
             self.latch_dead();
         }

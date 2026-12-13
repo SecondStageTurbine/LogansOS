@@ -38,6 +38,10 @@ use crate::drivers::block::DmaBuffer;
 use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::sync::irqsafe_mutex::{IrqSafeGuard, IrqSafeMutex};
 
+#[cfg(feature = "usb-halt-recovery")]
+use super::halt::{DeviceBudget, Disposition, Guard, Staged};
+#[cfg(feature = "usb-halt-recovery")]
+use super::halt_logic::{Admit, Outcome, PipeKind};
 use super::hid_logic::{BOOT_MOUSE_REPORT_MIN_LEN, BootMouseDecoder, PointerEvent};
 use super::host::{Claimed, Pipe};
 use super::usb_parse;
@@ -138,9 +142,19 @@ fn bind_inner(
         Err(reason) => return Err((claimed, reason)),
     }
 
+    #[cfg(feature = "usb-halt-recovery")]
+    let halt = HidHalt {
+        guard: Guard::new("hid-mouse", &claimed, &int_in, PipeKind::Interrupt),
+        budget: DeviceBudget::default(),
+        held: Vec::new(),
+        staged: Vec::new(),
+        withdrawn: false,
+    };
     let mut inner = Inner {
-        _claimed: claimed,
-        int_in,
+        claimed: Some(claimed),
+        int_in: Some(int_in),
+        #[cfg(feature = "usb-halt-recovery")]
+        halt,
         report_buf: report_buf.clone(),
         report_len,
         report_table: [const { None }; super::host::SLOT_TABLE],
@@ -160,6 +174,9 @@ fn bind_inner(
     let bound = Arc::new(Mouse {
         inner: IrqSafeMutex::new_ordered(inner, crate::sync::lock_order::USB_DEVICE),
     });
+    // B-23: the usb-service thread recovers this mouse's halted pipe.
+    #[cfg(feature = "usb-halt-recovery")]
+    super::halt::register(bound.clone());
     // CP-37: `PRIMARY` is only ever held IF=0 (see `primary`).
     #[cfg(not(feature = "usb-hotplug"))]
     crate::arch::x86_64::without_interrupts(|| *primary_slot() = Some(bound));
@@ -239,8 +256,12 @@ impl Mouse {
 }
 
 struct Inner {
-    _claimed: Claimed,
-    int_in: Pipe,
+    /// The device and its interrupt pipe; out only while the usb-service
+    /// thread recovers the pipe (B-23 §3.2), when a missing pipe is held.
+    claimed: Option<Claimed>,
+    int_in: Option<Pipe>,
+    #[cfg(feature = "usb-halt-recovery")]
+    halt: HidHalt,
     report_buf: Arc<DmaBuffer>,
     report_len: usize,
     report_table: [Option<usize>; super::host::SLOT_TABLE],
@@ -253,15 +274,28 @@ struct Inner {
 
 impl Inner {
     fn post_report(&mut self, slot: usize) -> Result<(), &'static str> {
+        // B-23: a halted, recovering or withdrawn pipe takes no new report.
+        #[cfg(feature = "usb-halt-recovery")]
+        if self.halt.guard.held() {
+            self.halt.held.push(slot);
+            return Ok(());
+        }
         let addr = fence_report_slot(&self.report_buf, slot)?;
-        let index = self.int_in.submit(addr, self.report_len as u32);
+        let pipe = self
+            .int_in
+            .as_mut()
+            .ok_or("interrupt pipe out for recovery")?;
+        let index = pipe.submit(addr, self.report_len as u32);
         self.report_table[index] = Some(slot);
         Ok(())
     }
 
     fn drain(&mut self) {
         super::host::poll_events();
-        for event in self.int_in.completions() {
+        let Some(events) = self.int_in.as_mut().map(|p| p.completions()) else {
+            return;
+        };
+        for event in events {
             let Some(index) = event.index else {
                 continue;
             };
@@ -269,6 +303,16 @@ impl Inner {
                 continue;
             };
             let code = event.code;
+            #[cfg(feature = "usb-halt-recovery")]
+            {
+                let (disposition, line) = self.halt.guard.on_completion(code);
+                self.halt.staged.push(line);
+                if disposition == Disposition::Hold {
+                    EP_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    self.halt.held.push(slot);
+                    continue;
+                }
+            }
             // Completion code 1 = Success, 13 = Short Packet (a boot mouse report
             // shorter than the posted length — normal, decode it).
             if code == super::host::CC_SUCCESS || code == super::host::CC_SHORT_PACKET {
@@ -318,6 +362,113 @@ impl Inner {
         }
         #[cfg(feature = "atrium-input-routing")]
         crate::atrium::focus::flush_pointer_staged(&mut self.stage);
+    }
+}
+
+// --- B-23: halted-endpoint recovery ---------------------------------------------
+
+/// As the keyboard's: the pipe's state, the device budget, the held report
+/// slots and the lines staged under the IF=0 device lock (CP-71).
+#[cfg(feature = "usb-halt-recovery")]
+struct HidHalt {
+    guard: Guard,
+    budget: DeviceBudget,
+    held: Vec<usize>,
+    staged: Vec<Staged>,
+    withdrawn: bool,
+}
+
+#[cfg(feature = "usb-halt-recovery")]
+impl Inner {
+    fn reclaim(&mut self) {
+        let mut back: Vec<usize> = core::mem::take(&mut self.halt.held);
+        back.extend(self.report_table.iter_mut().filter_map(Option::take));
+        for slot in back {
+            let _ = self.post_report(slot);
+        }
+    }
+
+    /// The pipe was given up on (§3.4): release the held buttons (a no-motion
+    /// event with no buttons down, and the raw button latch cleared), drop
+    /// what is queued or staged, and take the mouse out of the input route.
+    fn withdraw(&mut self) {
+        if self.halt.withdrawn {
+            return;
+        }
+        self.halt.withdrawn = true;
+        #[cfg(feature = "atrium-input-routing")]
+        if crate::atrium::input_routing_enabled() {
+            crate::atrium::focus::note_raw_buttons(0);
+            crate::atrium::focus::stage_event(
+                &mut self.stage,
+                crate::atrium::input_logic::InputEventV1::pointer_wheel(0, 0, 0, 0),
+            );
+            crate::atrium::focus::flush_pointer_staged(&mut self.stage);
+        }
+        self.decoder = BootMouseDecoder::new();
+        self.pending.clear();
+        let stage_only = crate::log::enter_stage_only();
+        crate::serial_println!("hid-mouse: withdrawn from input - replug the mouse");
+        crate::log::leave_stage_only(stage_only);
+    }
+}
+
+#[cfg(feature = "usb-halt-recovery")]
+impl super::halt::Service for Mouse {
+    fn service(&self) {
+        let staged = device_section(|| {
+            let mut inner = self.device();
+            inner.drain();
+            core::mem::take(&mut inner.halt.staged)
+        });
+        for line in staged {
+            line.emit();
+        }
+        let taken = device_section(|| {
+            let mut inner = self.device();
+            let now = super::halt::ticks();
+            let mut budget = core::mem::take(&mut inner.halt.budget);
+            let (admit, line) = inner.halt.guard.admit(&mut budget, now);
+            inner.halt.budget = budget;
+            let k = match admit {
+                Admit::Go { k } => k,
+                Admit::GiveUp { .. } => {
+                    inner.withdraw();
+                    return Err(line);
+                }
+                Admit::Wait => return Err(Staged::None),
+            };
+            let (Some(claimed), Some(pipe)) = (inner.claimed.take(), inner.int_in.take()) else {
+                return Err(inner
+                    .halt
+                    .guard
+                    .finish(Outcome::Failed(super::halt_logic::Stage::Admission), k));
+            };
+            let plan = inner.halt.guard.plan(&claimed, &pipe);
+            Ok((claimed, pipe, plan, k))
+        });
+        let (mut claimed, mut pipe, mut plan, k) = match taken {
+            Ok(t) => t,
+            Err(line) => {
+                line.emit();
+                return;
+            }
+        };
+        let outcome = super::halt::attempt(&mut claimed, &mut pipe, &mut plan);
+        let line = device_section(|| {
+            let mut inner = self.device();
+            inner.claimed = Some(claimed);
+            inner.int_in = Some(pipe);
+            inner.halt.guard.absorb(&plan);
+            let line = inner.halt.guard.finish(outcome, k);
+            if outcome == Outcome::Recovered {
+                inner.reclaim();
+            } else if inner.halt.guard.dead() {
+                inner.withdraw();
+            }
+            line
+        });
+        line.emit();
     }
 }
 
