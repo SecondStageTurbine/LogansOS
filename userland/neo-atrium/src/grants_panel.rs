@@ -87,6 +87,9 @@ pub const WHENEVER_EMPTY: &str = "No standing grants.";
 pub const CUT: &str = "cut";
 /// A failed revoke's second line (Seat L, A0b-2 §2).
 pub const NOT_TAKEN_BACK: &str = "Couldn't be taken back. Try again.";
+/// A busy revoke's second line (Seat L's `RevokeResult::Busy`): nothing was
+/// changed, and the earlier revokes holding it up clear when Arthur is done.
+pub const NOT_YET: &str = "Not yet: try again once Arthur is done.";
 pub const HINTS: &str = "Delete revoke    \u{2191}\u{2193} choose    Esc close";
 
 /// The vault's state, as the WM reports it (Seat L's addition 4). Only the
@@ -200,6 +203,9 @@ pub struct Row<'a> {
     /// couldn't be rewritten, so the grant may still stand). The row stays,
     /// its second line saying so ([`NOT_TAKEN_BACK`]).
     pub failed: bool,
+    /// A revoke of it was refused as busy (Seat L's `RevokeResult::Busy`):
+    /// nothing changed; its second line says when to retry ([`NOT_YET`]).
+    pub busy: bool,
 }
 
 impl<'a> Row<'a> {
@@ -217,6 +223,7 @@ impl<'a> Row<'a> {
             context,
             cut: entry.outcome == outcome::GRANT_REVOKED,
             failed: false,
+            busy: false,
         })
     }
 
@@ -792,6 +799,8 @@ pub fn lines(view: &View<'_>, g: &Geometry) -> Vec<Line> {
                 // primary colour: the grant may still stand.
                 if row.failed {
                     text(SMALL_PX, NOT_TAKEN_BACK, row_x, r.y + 44, LABEL_PRIMARY);
+                } else if row.busy {
+                    text(SMALL_PX, NOT_YET, row_x, r.y + 44, LABEL_PRIMARY);
                 } else {
                     text(SMALL_PX, row.context, row_x, r.y + 44, LABEL_SECONDARY);
                 }

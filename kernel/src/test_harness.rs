@@ -598,9 +598,13 @@ const SCENARIO: &str = "login_grants_view";
 /// OT-125 A0b-2 check 4: the same kernel; the owner revokes a grant there.
 #[cfg(all(
     feature = "neo-test-grants-revoke",
-    not(feature = "neo-test-grants-revoke-crash")
+    not(feature = "neo-test-grants-revoke-crash"),
+    not(feature = "neo-test-grants-revoke-done")
 ))]
 const SCENARIO: &str = "login_grants_revoke";
+/// Janus 754 item 4: pending marks cleared by a DONE, not the hand revoke.
+#[cfg(feature = "neo-test-grants-revoke-done")]
+const SCENARIO: &str = "login_grants_revoke_done";
 /// Depak 721 F1, Janus 735: a revoke cut short by a crash at each step, and
 /// the boot after it.
 #[cfg(feature = "neo-test-grants-revoke-crash-new")]

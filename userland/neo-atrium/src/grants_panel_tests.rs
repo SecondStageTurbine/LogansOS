@@ -51,6 +51,7 @@ const NOTES: Row<'static> = Row {
     context: "turn 3 \u{b7} read my notes",
     cut: false,
     failed: false,
+    busy: false,
 };
 const BOOK: Row<'static> = Row {
     object: "book-draft.txt",
@@ -59,6 +60,7 @@ const BOOK: Row<'static> = Row {
     context: "granted in turn 1, 4 December",
     cut: false,
     failed: false,
+    busy: false,
 };
 
 fn geometry() -> Geometry {
@@ -417,6 +419,7 @@ fn grants_preview() {
             context: "granted in turn 2, 4 December",
             cut: true,
             failed: false,
+            busy: false,
         },
     ];
     let v = view(&lent, &whenever, Some(0));
@@ -685,6 +688,7 @@ fn every_text_pixel_background_meets_4_5_to_1() {
     let rows = many(20);
     let failed = [Row {
         failed: true,
+        busy: false,
         ..BOOK
     }];
     let views = [
@@ -763,6 +767,7 @@ fn a_failed_revoke_keeps_the_row_and_says_so() {
     use crate::grants_panel::NOT_TAKEN_BACK;
     let failed = [Row {
         failed: true,
+        busy: false,
         ..BOOK
     }];
     let v = view(&[], &failed, Some(0));
@@ -775,4 +780,23 @@ fn a_failed_revoke_keeps_the_row_and_says_so() {
     let ok = [BOOK];
     let plain = lines(&view(&[], &ok, Some(0)), &geometry());
     assert!(!plain.iter().any(|l| l.text == NOT_TAKEN_BACK));
+}
+
+/// A busy revoke (Seat L's `RevokeResult::Busy`, Seat M's proposal) keeps
+/// its row; the second line says to retry once Arthur is done, and it is
+/// never the failed line.
+#[test]
+fn a_busy_revoke_keeps_the_row_and_says_when_to_retry() {
+    use crate::grants_panel::{NOT_TAKEN_BACK, NOT_YET};
+    let busy = [Row {
+        failed: false,
+        busy: true,
+        ..BOOK
+    }];
+    let v = view(&[], &busy, Some(0));
+    let ls = lines(&v, &geometry());
+    assert!(ls.iter().any(|l| l.text == NOT_YET));
+    assert!(!ls.iter().any(|l| l.text == NOT_TAKEN_BACK));
+    assert!(!ls.iter().any(|l| l.text == BOOK.context));
+    assert!(revoke_target(&v).is_some());
 }

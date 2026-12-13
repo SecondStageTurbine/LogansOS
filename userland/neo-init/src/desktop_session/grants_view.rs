@@ -47,6 +47,7 @@ struct Held {
     entries: Vec<Entry>,
     context: Vec<String>,
     failed: Vec<bool>,
+    busy: Vec<bool>,
 }
 
 impl Held {
@@ -64,10 +65,12 @@ impl Held {
             })
             .collect();
         let failed = alloc::vec![false; entries.len()];
+        let busy = failed.clone();
         Self {
             entries,
             context,
             failed,
+            busy,
         }
     }
 
@@ -86,6 +89,7 @@ impl Held {
             .filter_map(|i| {
                 let mut row = Row::from_entry(&self.entries[i], &self.context[i])?;
                 row.failed = self.failed[i];
+                row.busy = self.busy[i];
                 Some(row)
             })
             .collect()
@@ -95,6 +99,7 @@ impl Held {
         self.entries.remove(i);
         self.context.remove(i);
         self.failed.remove(i);
+        self.busy.remove(i);
     }
 }
 
@@ -242,6 +247,7 @@ pub fn open(scene: &mut Scene, focus: &HomeFocus, owner: Handle) -> Result<(), i
                         RevokeResult::Revoked => b"revoked" as &[u8],
                         RevokeResult::NotFound => b"not-found",
                         RevokeResult::Failed => b"failed",
+                        RevokeResult::Busy => b"busy",
                     })
                     .s(b"\n")
                     .emit();
@@ -250,10 +256,18 @@ pub fn open(scene: &mut Scene, focus: &HomeFocus, owner: Handle) -> Result<(), i
                     entries: held.entries.clone(),
                     context: held.context.clone(),
                     failed: held.failed.clone(),
+                    busy: held.busy.clone(),
                 };
                 match result {
                     RevokeResult::Revoked | RevokeResult::NotFound => held.remove(i),
-                    RevokeResult::Failed => held.failed[i] = true,
+                    RevokeResult::Failed => {
+                        held.failed[i] = true;
+                        held.busy[i] = false;
+                    }
+                    RevokeResult::Busy => {
+                        held.busy[i] = true;
+                        held.failed[i] = false;
+                    }
                 }
                 let (ol, ow) = (old.rows(Section::Lent), old.rows(Section::Whenever));
                 let (nl, nw) = (held.rows(Section::Lent), held.rows(Section::Whenever));
@@ -265,7 +279,9 @@ pub fn open(scene: &mut Scene, focus: &HomeFocus, owner: Handle) -> Result<(), i
                 };
                 // The selection follows its row by identity; a row gone
                 // leaves nothing selected.
-                let still = selected.clone().filter(|_| result == RevokeResult::Failed);
+                let still = selected
+                    .clone()
+                    .filter(|_| matches!(result, RevokeResult::Failed | RevokeResult::Busy));
                 let new_view = View {
                     vault,
                     lent: &nl,

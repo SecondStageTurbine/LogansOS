@@ -260,6 +260,10 @@ pub enum RevokeResult {
     /// The grant record couldn't be read or rewritten: any cap lent from it
     /// was revoked, but its entry may still stand (A0b-2, [`revoke`]).
     Failed,
+    /// Nothing was changed: too many earlier revokes still wait on caps
+    /// Arthur holds (Seat M). Each clears when its cap goes: Arthur's done,
+    /// the lock, or his session's end. The grant stands; try again then.
+    Busy,
 }
 
 /// The vault's state as plain data: never anything from inside it.
