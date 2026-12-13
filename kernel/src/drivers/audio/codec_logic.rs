@@ -15,6 +15,13 @@
 //! Host-tested in `tools/audio-hda-logic-tests` against a hand-built
 //! graph, including the emulated `hda-duplex` shape (pin 3 <- DAC 2) and a
 //! laptop-like one with a selector and a mixer between pin and DAC.
+//!
+//! Rung 2A (the Lenovo 80E3's Conexant CX20751/2) adds: a speaker route
+//! and a headphone route chosen from pin default configs, never from node
+//! numbers; attenuation from each amp's reported steps; EAPD tied to
+//! START/STOP; a debounced, polled headphone jack; readback expectations
+//! for every setting with a get form; and a shape check for the CX20751/2
+//! that reports a difference without refusing. Still no vendor verb.
 
 use alloc::vec::Vec;
 
@@ -22,7 +29,14 @@ use super::hda_logic::{verb4, verb12};
 
 /// 12-bit verbs.
 pub mod verb {
+    pub const GET_CONNECTION_SELECT: u16 = 0xf01;
     pub const GET_CONNECTION_LIST: u16 = 0xf02;
+    pub const GET_POWER_STATE: u16 = 0xf05;
+    pub const GET_CONVERTER_STREAM: u16 = 0xf06;
+    pub const GET_PIN_CONTROL: u16 = 0xf07;
+    pub const GET_PIN_SENSE: u16 = 0xf09;
+    pub const GET_EAPD: u16 = 0xf0c;
+    pub const GET_SUBSYSTEM_ID: u16 = 0xf20;
     pub const GET_CONFIG_DEFAULT: u16 = 0xf1c;
     pub const SET_CONNECTION_SELECT: u16 = 0x701;
     pub const SET_POWER_STATE: u16 = 0x705;
@@ -32,6 +46,8 @@ pub mod verb {
     /// 4-bit verbs (16-bit payload).
     pub const SET_CONVERTER_FORMAT: u8 = 0x2;
     pub const SET_AMP_GAIN_MUTE: u8 = 0x3;
+    pub const GET_CONVERTER_FORMAT: u8 = 0xa;
+    pub const GET_AMP_GAIN_MUTE: u8 = 0xb;
 }
 
 /// GetParameter ids.
@@ -58,6 +74,8 @@ pub mod wcap {
 
 pub const PCM_16BIT: u32 = 1 << 17;
 pub const PCM_48KHZ: u32 = 1 << 6;
+/// Presence detect capable (pin caps bit 2).
+pub const PIN_CAP_PRESENCE: u32 = 1 << 2;
 pub const PIN_CAP_OUTPUT: u32 = 1 << 4;
 pub const PIN_CAP_EAPD: u32 = 1 << 16;
 pub const PIN_CONTROL_OUT: u8 = 0x40;
@@ -72,6 +90,12 @@ pub const AMP_SET_RIGHT: u16 = 0x1000;
 pub const AMP_SET_INDEX_SHIFT: u16 = 8;
 pub const AMP_SET_MUTE: u16 = 0x0080;
 pub const AMP_GAIN_MASK: u16 = 0x007f;
+/// GetAmpGainMute payload: output amp (else input), left channel (else
+/// right), index in bits 3:0.
+pub const AMP_GET_OUTPUT: u16 = 0x8000;
+pub const AMP_GET_LEFT: u16 = 0x2000;
+/// GetPinSense response: presence detect.
+pub const PIN_SENSE_PRESENT: u32 = 1 << 31;
 
 /// Widget types (capability bits 23:20).
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -102,8 +126,18 @@ impl WidgetType {
 pub const DEVICE_LINE_OUT: u8 = 0x0;
 pub const DEVICE_SPEAKER: u8 = 0x1;
 pub const DEVICE_HP_OUT: u8 = 0x2;
-/// Port connectivity (bits 31:30): 1 means nothing is attached.
+/// Port connectivity (bits 31:30): 0 a jack, 1 nothing attached, 2 a fixed
+/// (internal) device, 3 both.
+pub const CONNECTIVITY_JACK: u8 = 0x0;
 pub const CONNECTIVITY_NONE: u8 = 0x1;
+pub const CONNECTIVITY_FIXED: u8 = 0x2;
+pub const CONNECTIVITY_BOTH: u8 = 0x3;
+
+/// Default config misc bit 0 (bit 8): "jack detect override", meaning the
+/// jack has no presence detect whatever the pin caps say.
+pub const fn pin_no_presence_detect(config: u32) -> bool {
+    (config >> 8) & 1 != 0
+}
 
 pub const fn pin_device(config: u32) -> u8 {
     ((config >> 20) & 0xf) as u8
@@ -116,6 +150,34 @@ pub const fn pin_connectivity(config: u32) -> u8 {
 /// The amp capability's 0 dB step: its offset (bits 6:0).
 pub const fn amp_zero_db_step(amp_cap: u32) -> u8 {
     (amp_cap & 0x7f) as u8
+}
+
+/// The amp's highest step (bits 14:8).
+pub const fn amp_steps(amp_cap: u32) -> u8 {
+    ((amp_cap >> 8) & 0x7f) as u8
+}
+
+/// One step's size in 0.25 dB units: bits 22:16, plus one.
+pub const fn amp_step_quarter_db(amp_cap: u32) -> u32 {
+    ((amp_cap >> 16) & 0x7f) + 1
+}
+
+/// Attenuation at START on hardware: 20 dB below 0 dB, in 0.25 dB units.
+pub const START_ATTENUATION_QDB: u32 = 80;
+
+/// The step `atten_qdb` (0.25 dB units) below the amp's 0 dB step, rounded
+/// to the nearest step, never below step 0. An amp whose 0 dB point lies
+/// outside its range (offset above its highest step) stays at its lowest
+/// step, as R2A's plan §5 says (Janus, relay 557 F6).
+pub const fn attenuated_step(amp_cap: u32, atten_qdb: u32) -> u8 {
+    let zero = amp_zero_db_step(amp_cap) as u32;
+    let steps = amp_steps(amp_cap) as u32;
+    if zero > steps {
+        return 0;
+    }
+    let step = amp_step_quarter_db(amp_cap);
+    let down = (atten_qdb + step / 2) / step;
+    zero.saturating_sub(down) as u8
 }
 
 /// One widget as the codec reported it.
@@ -265,12 +327,14 @@ fn resolve(
     widgets: &[Widget],
     nid: u8,
     afg_pcm: u32,
+    avoid: Option<u8>,
     depth: usize,
     path: &mut Vec<Hop>,
 ) -> Option<u8> {
     let w = widget(widgets, nid)?;
     if dac_plays(w, afg_pcm) {
-        return Some(nid);
+        // A DAC the other route already plays from is skipped when asked.
+        return (avoid != Some(nid)).then_some(nid);
     }
     if depth + 1 >= MAX_DEPTH {
         return None;
@@ -289,7 +353,7 @@ fn resolve(
             index: i as u8,
             inputs: w.conn.len() as u8,
         });
-        if let Some(dac) = resolve(widgets, next, afg_pcm, depth + 1, path) {
+        if let Some(dac) = resolve(widgets, next, afg_pcm, avoid, depth + 1, path) {
             return Some(dac);
         }
         path.pop();
@@ -297,44 +361,126 @@ fn resolve(
     None
 }
 
-/// Choose the playback route: the first output-capable, connected pin in
-/// preference order (speaker, headphone, line out; then node order) that
-/// reaches a DAC.
-pub fn find_route(widgets: &[Widget], afg_pcm: u32) -> Result<Route, RouteError> {
-    let mut pins: Vec<&Widget> = widgets
-        .iter()
-        .filter(|w| {
-            w.kind() == WidgetType::Pin
-                && w.pin_caps & PIN_CAP_OUTPUT != 0
-                && pin_connectivity(w.config) != CONNECTIVITY_NONE
-                && matches!(
-                    pin_device(w.config),
-                    DEVICE_LINE_OUT | DEVICE_SPEAKER | DEVICE_HP_OUT
-                )
-        })
-        .collect();
-    if pins.is_empty() {
-        return Err(RouteError::NoOutputPin);
-    }
-    let rank = |d: u8| match d {
-        DEVICE_SPEAKER => 0,
-        DEVICE_HP_OUT => 1,
-        _ => 2,
-    };
-    pins.sort_by_key(|w| (rank(pin_device(w.config)), w.nid));
-    for pin in pins {
-        let mut path = Vec::new();
-        if let Some(dac) = resolve(widgets, pin.nid, afg_pcm, 0, &mut path) {
-            return Ok(Route {
-                pin: pin.nid,
-                pin_device: pin_device(pin.config),
-                pin_eapd: pin.pin_caps & PIN_CAP_EAPD != 0,
-                hops: path,
-                dac,
-            });
+/// Which output a route drives.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum Output {
+    Speaker,
+    Headphone,
+}
+
+/// The playback routes a codec offers: a speaker (or line-out) route and a
+/// headphone-jack route, each optional but not both absent.
+#[derive(Clone, Eq, PartialEq, Debug)]
+pub struct Routes {
+    pub speaker: Option<Route>,
+    pub headphone: Option<Route>,
+    /// The headphone pin reports presence: its caps say so and its default
+    /// config doesn't override them.
+    pub hp_detect: bool,
+}
+
+impl Routes {
+    /// The route to play on: headphones when present and detectable, the
+    /// speaker otherwise, and whichever exists when only one does.
+    pub fn active(&self, hp_present: bool) -> (Output, &Route) {
+        match (&self.speaker, &self.headphone) {
+            (Some(_), Some(hp)) if hp_present && self.hp_detect => (Output::Headphone, hp),
+            (Some(spk), _) => (Output::Speaker, spk),
+            (None, Some(hp)) => (Output::Headphone, hp),
+            (None, None) => unreachable!("find_routes never returns no route"),
         }
     }
-    Err(RouteError::NoDac)
+
+    pub fn get(&self, out: Output) -> Option<&Route> {
+        match out {
+            Output::Speaker => self.speaker.as_ref(),
+            Output::Headphone => self.headphone.as_ref(),
+        }
+    }
+}
+
+fn output_pins(widgets: &[Widget]) -> impl Iterator<Item = &Widget> {
+    widgets.iter().filter(|w| {
+        w.kind() == WidgetType::Pin
+            && w.pin_caps & PIN_CAP_OUTPUT != 0
+            && pin_connectivity(w.config) != CONNECTIVITY_NONE
+    })
+}
+
+fn route_from(widgets: &[Widget], pin: &Widget, afg_pcm: u32, avoid: Option<u8>) -> Option<Route> {
+    let mut path = Vec::new();
+    let dac = resolve(widgets, pin.nid, afg_pcm, avoid, 0, &mut path)?;
+    Some(Route {
+        pin: pin.nid,
+        pin_device: pin_device(pin.config),
+        pin_eapd: pin.pin_caps & PIN_CAP_EAPD != 0,
+        hops: path,
+        dac,
+    })
+}
+
+/// The first pin, in node order, among `pins` that reaches a DAC (other
+/// than `avoid`).
+fn first_route<'a>(
+    widgets: &[Widget],
+    pins: impl Iterator<Item = &'a Widget>,
+    afg_pcm: u32,
+    avoid: Option<u8>,
+) -> Option<Route> {
+    let mut pins: Vec<&Widget> = pins.collect();
+    pins.sort_by_key(|w| w.nid);
+    pins.into_iter()
+        .find_map(|p| route_from(widgets, p, afg_pcm, avoid))
+}
+
+/// Choose the routes from the pins' default configs:
+/// - speaker: the first connected speaker pin that reaches a DAC, else the
+///   first line-out pin that does;
+/// - headphone: the first connected headphone pin that reaches a DAC;
+/// - **separate DACs when the graph allows them.** If both routes found the
+///   same DAC, the speaker is searched again avoiding it, then (failing
+///   that) the headphone; only when neither has another DAC do they share
+///   one. On the Lenovo 80E3's CX20751/2 both pins list `[0x10, 0x11]`:
+///   this gives the speaker `0x11` and the headphone `0x10`, the pairing the
+///   firmware selected (`docs/NOTE-2026-12-05-lenovo-80e3-codec-facts.md`).
+///   Separate DACs keep a jack switch from touching the stream on the DAC it
+///   moves to.
+pub fn find_routes(widgets: &[Widget], afg_pcm: u32) -> Result<Routes, RouteError> {
+    let of = |d: u8| output_pins(widgets).filter(move |w| pin_device(w.config) == d);
+    if of(DEVICE_SPEAKER).next().is_none()
+        && of(DEVICE_LINE_OUT).next().is_none()
+        && of(DEVICE_HP_OUT).next().is_none()
+    {
+        return Err(RouteError::NoOutputPin);
+    }
+    let speaker_with = |avoid| {
+        first_route(widgets, of(DEVICE_SPEAKER), afg_pcm, avoid)
+            .or_else(|| first_route(widgets, of(DEVICE_LINE_OUT), afg_pcm, avoid))
+    };
+    let mut speaker = speaker_with(None);
+    let mut headphone = first_route(widgets, of(DEVICE_HP_OUT), afg_pcm, None);
+    if let (Some(spk), Some(hp)) = (&speaker, &headphone)
+        && spk.dac == hp.dac
+    {
+        if let Some(other) = speaker_with(Some(hp.dac)) {
+            speaker = Some(other);
+        } else if let Some(other) = first_route(widgets, of(DEVICE_HP_OUT), afg_pcm, Some(spk.dac))
+        {
+            headphone = Some(other);
+        }
+    }
+    if speaker.is_none() && headphone.is_none() {
+        return Err(RouteError::NoDac);
+    }
+    let hp_detect = headphone
+        .as_ref()
+        .and_then(|r| widget(widgets, r.pin))
+        .is_some_and(|w| w.pin_caps & PIN_CAP_PRESENCE != 0 && !pin_no_presence_detect(w.config));
+    Ok(Routes {
+        speaker,
+        headphone,
+        hp_detect,
+    })
 }
 
 /// The SetAmpGainMute payload for both channels.
@@ -352,13 +498,15 @@ pub const fn amp_payload(output: bool, index: u8, mute: bool, gain: u8) -> u16 {
 }
 
 /// The amps on a route that are set at START and STOP: `(nid, output,
-/// index, 0 dB step)`. A widget's own amp caps when it overrides them, the
-/// function group's otherwise.
+/// index, step)`, the step `atten_qdb` (0.25 dB units) below 0 dB (see
+/// [`attenuated_step`]; 0 gives the 0 dB step). A widget's own amp caps
+/// when it overrides them, the function group's otherwise.
 pub fn route_amps(
     widgets: &[Widget],
     route: &Route,
     afg_amp_out: u32,
     afg_amp_in: u32,
+    atten_qdb: u32,
 ) -> Vec<(u8, bool, u8, u8)> {
     let mut amps = Vec::new();
     let caps_of = |w: &Widget, out: bool| {
@@ -373,7 +521,7 @@ pub fn route_amps(
     if let Some(d) = widget(widgets, route.dac)
         && d.caps & wcap::OUT_AMP != 0
     {
-        amps.push((d.nid, true, 0, amp_zero_db_step(caps_of(d, true))));
+        amps.push((d.nid, true, 0, attenuated_step(caps_of(d, true), atten_qdb)));
     }
     for hop in route.hops.iter().rev() {
         let Some(w) = widget(widgets, hop.nid) else {
@@ -386,19 +534,24 @@ pub fn route_amps(
             } else {
                 0
             };
-            amps.push((w.nid, false, index, amp_zero_db_step(caps_of(w, false))));
+            amps.push((
+                w.nid,
+                false,
+                index,
+                attenuated_step(caps_of(w, false), atten_qdb),
+            ));
         }
         if w.caps & wcap::OUT_AMP != 0 {
-            amps.push((w.nid, true, 0, amp_zero_db_step(caps_of(w, true))));
+            amps.push((w.nid, true, 0, attenuated_step(caps_of(w, true), atten_qdb)));
         }
     }
     amps
 }
 
 /// The verbs that configure the route, muted, for `format` on stream
-/// `tag` channel 0: power, selects, pin control, EAPD, converter format and
-/// stream, every amp muted at its 0 dB step. `None` if any field can't be
-/// packed.
+/// `tag` channel 0: power, selects, pin control, converter format and
+/// stream, every amp muted at its step. EAPD is not here: it follows
+/// START and STOP ([`eapd_verbs`]). `None` if any field can't be packed.
 pub fn setup_verbs(
     cad: u8,
     afg: u8,
@@ -434,15 +587,12 @@ pub fn setup_verbs(
         }
     }
     v.extend(amp_verbs(cad, amps, true)?);
-    let pin_ctl = if route.pin_device == DEVICE_HP_OUT {
-        PIN_CONTROL_OUT | PIN_CONTROL_HP
-    } else {
-        PIN_CONTROL_OUT
-    };
-    v.push(verb12(cad, route.pin, verb::SET_PIN_CONTROL, pin_ctl)?);
-    if route.pin_eapd {
-        v.push(verb12(cad, route.pin, verb::SET_EAPD, EAPD_ENABLE)?);
-    }
+    v.push(verb12(
+        cad,
+        route.pin,
+        verb::SET_PIN_CONTROL,
+        pin_control(route),
+    )?);
     v.push(verb4(cad, route.dac, verb::SET_CONVERTER_FORMAT, format)?);
     if tag == 0 || tag > 15 {
         return None;
@@ -470,6 +620,221 @@ pub fn amp_verbs(cad: u8, amps: &[(u8, bool, u8, u8)], mute: bool) -> Option<Vec
         .collect()
 }
 
+/// The pin control a route's pin plays with: OUT, plus HP for a
+/// headphone pin.
+pub const fn pin_control(route: &Route) -> u8 {
+    if route.pin_device == DEVICE_HP_OUT {
+        PIN_CONTROL_OUT | PIN_CONTROL_HP
+    } else {
+        PIN_CONTROL_OUT
+    }
+}
+
+/// EAPD on (START) or off (STOP) on the route's pin, if the pin has one.
+pub fn eapd_verbs(cad: u8, route: &Route, on: bool) -> Option<Vec<u32>> {
+    if !route.pin_eapd {
+        return Some(Vec::new());
+    }
+    let payload = if on { EAPD_ENABLE } else { 0 };
+    Some(alloc::vec![verb12(
+        cad,
+        route.pin,
+        verb::SET_EAPD,
+        payload
+    )?])
+}
+
+/// Take a route out of use when the other one takes over: its pin stops
+/// driving (pin control 0), and its DAC leaves the stream when the next
+/// route doesn't share it. Its amps were muted first by the caller.
+pub fn deselect_verbs(cad: u8, route: &Route, next_dac: u8) -> Option<Vec<u32>> {
+    let mut v = alloc::vec![verb12(cad, route.pin, verb::SET_PIN_CONTROL, 0)?];
+    if route.dac != next_dac {
+        v.push(verb12(cad, route.dac, verb::SET_CONVERTER_STREAM, 0)?);
+    }
+    Some(v)
+}
+
+/// One readback: send `word`, then `response & mask` must equal `value`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Expect {
+    pub word: u32,
+    pub mask: u32,
+    pub value: u32,
+    pub nid: u8,
+    pub what: &'static str,
+}
+
+/// The state a route was left in, for [`expectations`].
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Setting {
+    pub muted: bool,
+    pub eapd: bool,
+    pub format: u16,
+    pub tag: u8,
+}
+
+/// What a configured route reads back: power state D0 (actual state, bits
+/// 7:4) where power is controllable, each selector's choice, the pin
+/// control bits we set, the converter's format and stream, every amp's
+/// mute and gain on both channels, and EAPD, as `set` says. "Answered" is
+/// not "took"; these are the readbacks that tell them apart.
+pub fn expectations(
+    cad: u8,
+    afg: u8,
+    widgets: &[Widget],
+    route: &Route,
+    amps: &[(u8, bool, u8, u8)],
+    set: Setting,
+) -> Option<Vec<Expect>> {
+    let Setting {
+        muted,
+        eapd,
+        format,
+        tag,
+    } = set;
+    let mut v = Vec::new();
+    let power = |nid: u8| -> Option<Expect> {
+        Some(Expect {
+            word: verb12(cad, nid, verb::GET_POWER_STATE, 0)?,
+            mask: 0xf0,
+            value: (POWER_D0 as u32) << 4,
+            nid,
+            what: "power",
+        })
+    };
+    v.push(power(afg)?);
+    for nid in route.hops.iter().map(|h| h.nid).chain([route.dac]) {
+        if widget(widgets, nid).is_some_and(|w| w.caps & wcap::POWER_CONTROL != 0) {
+            v.push(power(nid)?);
+        }
+    }
+    for hop in &route.hops {
+        if hop.kind != WidgetType::Mixer && hop.inputs > 1 {
+            v.push(Expect {
+                word: verb12(cad, hop.nid, verb::GET_CONNECTION_SELECT, 0)?,
+                mask: 0xff,
+                value: hop.index as u32,
+                nid: hop.nid,
+                what: "select",
+            });
+        }
+    }
+    v.push(Expect {
+        word: verb12(cad, route.pin, verb::GET_PIN_CONTROL, 0)?,
+        mask: (PIN_CONTROL_OUT | PIN_CONTROL_HP) as u32,
+        value: pin_control(route) as u32,
+        nid: route.pin,
+        what: "pin-control",
+    });
+    if route.pin_eapd {
+        v.push(Expect {
+            word: verb12(cad, route.pin, verb::GET_EAPD, 0)?,
+            mask: EAPD_ENABLE as u32,
+            value: if eapd { EAPD_ENABLE as u32 } else { 0 },
+            nid: route.pin,
+            what: "eapd",
+        });
+    }
+    v.push(Expect {
+        word: verb4(cad, route.dac, verb::GET_CONVERTER_FORMAT, 0)?,
+        mask: 0xffff,
+        value: format as u32,
+        nid: route.dac,
+        what: "format",
+    });
+    v.push(Expect {
+        word: verb12(cad, route.dac, verb::GET_CONVERTER_STREAM, 0)?,
+        mask: 0xff,
+        value: (tag as u32) << 4,
+        nid: route.dac,
+        what: "stream",
+    });
+    for &(nid, out, index, gain) in amps {
+        for left in [true, false] {
+            let payload = if out { AMP_GET_OUTPUT } else { 0 }
+                | if left { AMP_GET_LEFT } else { 0 }
+                | (index as u16 & 0xf);
+            v.push(Expect {
+                word: verb4(cad, nid, verb::GET_AMP_GAIN_MUTE, payload)?,
+                mask: 0xff,
+                value: if muted { AMP_SET_MUTE as u32 } else { 0 } | gain as u32,
+                nid,
+                what: if left { "amp-left" } else { "amp-right" },
+            });
+        }
+    }
+    Some(v)
+}
+
+/// A headphone jack polled from the service thread: a change counts only
+/// after two equal reads in a row.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct Jack {
+    present: bool,
+    pending: Option<bool>,
+}
+
+impl Jack {
+    pub const fn new(present: bool) -> Self {
+        Self {
+            present,
+            pending: None,
+        }
+    }
+
+    pub const fn present(&self) -> bool {
+        self.present
+    }
+
+    /// Feed one read; `Some(new state)` when a change is confirmed.
+    pub fn sample(&mut self, present: bool) -> Option<bool> {
+        if present == self.present {
+            self.pending = None;
+            return None;
+        }
+        if self.pending == Some(present) {
+            self.present = present;
+            self.pending = None;
+            return Some(present);
+        }
+        self.pending = Some(present);
+        None
+    }
+}
+
+/// Codec vendor ids of the Conexant CX20751/2 (the Lenovo 80E3's codec).
+pub const CX20751_2: [u32; 2] = [0x14f1_510f, 0x14f1_5110];
+
+/// The CX20751/2's expected shape: a fixed (internal) speaker pin and a
+/// headphone jack pin with presence detect, each reaching a DAC. A
+/// difference is reported, never refused: a BIOS pin-config variation must
+/// not look like a dead codec.
+pub fn cx20751_2_shape(widgets: &[Widget], routes: &Routes) -> Result<(), &'static str> {
+    let Some(spk) = &routes.speaker else {
+        return Err("no-speaker-route");
+    };
+    if spk.pin_device != DEVICE_SPEAKER {
+        return Err("speaker-route-is-line-out");
+    }
+    if widget(widgets, spk.pin).map(|w| pin_connectivity(w.config)) != Some(CONNECTIVITY_FIXED) {
+        return Err("speaker-pin-not-fixed");
+    }
+    let Some(hp) = &routes.headphone else {
+        return Err("no-headphone-route");
+    };
+    if !matches!(
+        widget(widgets, hp.pin).map(|w| pin_connectivity(w.config)),
+        Some(CONNECTIVITY_JACK | CONNECTIVITY_BOTH)
+    ) {
+        return Err("headphone-pin-not-a-jack");
+    }
+    if !routes.hp_detect {
+        return Err("headphone-no-presence-detect");
+    }
+    Ok(())
+}
+
 /// Detach the converter from the stream (stream 0) at teardown.
 pub fn release_verbs(cad: u8, route: &Route) -> Option<Vec<u32>> {
     Some(alloc::vec![verb12(
@@ -478,4 +843,157 @@ pub fn release_verbs(cad: u8, route: &Route) -> Option<Vec<u32>> {
         verb::SET_CONVERTER_STREAM,
         0
     )?])
+}
+
+// --- route transitions (Janus, relay 557 F1, F2, F5) ---------------------------------------
+
+/// The codec command path a transition runs over. `Err` means the command
+/// transport failed (the driver has quarantined, or will), not that a
+/// setting read back different.
+pub trait CodecIo {
+    fn verb(&mut self, word: u32) -> Result<u32, ()>;
+}
+
+/// Why a transition stopped. Every one leaves the caller to fail closed.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum RouteFail {
+    /// A command got no answer: the transport is gone.
+    Transport,
+    /// A field didn't pack (a bad graph value).
+    BadField,
+    /// The old route's pin still drives after it was turned off, so the
+    /// new route can't safely be opened (a shared DAC would feed both).
+    OldPinStillDriving,
+}
+
+fn send_words(io: &mut impl CodecIo, words: Option<Vec<u32>>) -> Result<(), RouteFail> {
+    for w in words.ok_or(RouteFail::BadField)? {
+        io.verb(w).map_err(|()| RouteFail::Transport)?;
+    }
+    Ok(())
+}
+
+/// Send each readback; a transport failure is fatal, a value that differs is
+/// a diagnostic, reported through `mismatch` and counted.
+pub fn run_checks(
+    io: &mut impl CodecIo,
+    checks: &[Expect],
+    mismatch: &mut impl FnMut(&Expect, u32),
+) -> Result<u32, RouteFail> {
+    let mut bad = 0;
+    for e in checks {
+        let got = io.verb(e.word).map_err(|()| RouteFail::Transport)?;
+        if got & e.mask != e.value {
+            bad += 1;
+            mismatch(e, got & e.mask);
+        }
+    }
+    Ok(bad)
+}
+
+/// Close a route: mute its amps, then EAPD off. Best effort: every word is
+/// tried even after one fails. True only if every word was answered.
+pub fn close_route(
+    io: &mut impl CodecIo,
+    cad: u8,
+    route: &Route,
+    amps: &[(u8, bool, u8, u8)],
+) -> bool {
+    let mut ok = true;
+    let words = amp_verbs(cad, amps, true)
+        .into_iter()
+        .flatten()
+        .chain(eapd_verbs(cad, route, false).into_iter().flatten());
+    for w in words {
+        ok &= io.verb(w).is_ok();
+    }
+    ok && amp_verbs(cad, amps, true).is_some() && eapd_verbs(cad, route, false).is_some()
+}
+
+/// Open a configured route for START: EAPD on, unmute, then the readbacks.
+/// Any failure closes the route again (amps muted, EAPD off) before it
+/// returns, so a failed START never leaves the amplifier on. `Ok` carries
+/// the readback mismatches (diagnostics).
+#[allow(clippy::too_many_arguments)]
+pub fn start_route(
+    io: &mut impl CodecIo,
+    cad: u8,
+    afg: u8,
+    widgets: &[Widget],
+    route: &Route,
+    amps: &[(u8, bool, u8, u8)],
+    set: Setting,
+    mismatch: &mut impl FnMut(&Expect, u32),
+) -> Result<u32, RouteFail> {
+    let opened = send_words(io, eapd_verbs(cad, route, true))
+        .and_then(|()| send_words(io, amp_verbs(cad, amps, false)))
+        .and_then(|()| {
+            let checks =
+                expectations(cad, afg, widgets, route, amps, set).ok_or(RouteFail::BadField)?;
+            run_checks(io, &checks, mismatch)
+        });
+    if opened.is_err() {
+        close_route(io, cad, route, amps);
+    }
+    opened
+}
+
+/// Move playback from `from` to `to`, in three phases, each checked before
+/// the next:
+/// 1. close `from` (amps muted, EAPD off);
+/// 2. take `from` out (pin control 0; its DAC off the stream unless shared)
+///    and read its pin control back: it must be 0, or a shared DAC would
+///    feed both outputs;
+/// 3. configure `to` (muted) and, when the stream is running, open it.
+///
+/// On `Err` nothing is committed: the caller keeps `from` as the recorded
+/// route (both are cleaned up by quarantine) and fails closed. A failure in
+/// phase 3 closes `to` again first. `Ok` carries readback mismatches.
+#[allow(clippy::too_many_arguments)]
+pub fn switch_route(
+    io: &mut impl CodecIo,
+    cad: u8,
+    afg: u8,
+    widgets: &[Widget],
+    from: (&Route, &[(u8, bool, u8, u8)]),
+    to: (&Route, &[(u8, bool, u8, u8)]),
+    format: u16,
+    tag: u8,
+    running: bool,
+    mismatch: &mut impl FnMut(&Expect, u32),
+) -> Result<u32, RouteFail> {
+    let (old, old_amps) = from;
+    let (new, new_amps) = to;
+    if !close_route(io, cad, old, old_amps) {
+        return Err(RouteFail::Transport);
+    }
+    if old.pin != new.pin {
+        send_words(io, deselect_verbs(cad, old, new.dac))?;
+        let word = verb12(cad, old.pin, verb::GET_PIN_CONTROL, 0).ok_or(RouteFail::BadField)?;
+        let pin_ctl = io.verb(word).map_err(|()| RouteFail::Transport)?;
+        if pin_ctl & (PIN_CONTROL_OUT | PIN_CONTROL_HP) as u32 != 0 {
+            return Err(RouteFail::OldPinStillDriving);
+        }
+    }
+    let setup = send_words(
+        io,
+        setup_verbs(cad, afg, widgets, new, new_amps, format, tag),
+    );
+    if let Err(e) = setup {
+        close_route(io, cad, new, new_amps);
+        return Err(e);
+    }
+    let set = Setting {
+        muted: !running,
+        eapd: running,
+        format,
+        tag,
+    };
+    if running {
+        start_route(io, cad, afg, widgets, new, new_amps, set, mismatch)
+    } else {
+        let checks =
+            expectations(cad, afg, widgets, new, new_amps, set).ok_or(RouteFail::BadField)?;
+        run_checks(io, &checks, mismatch)
+    }
 }
