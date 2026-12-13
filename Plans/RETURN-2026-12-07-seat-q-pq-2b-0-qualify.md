@@ -246,6 +246,24 @@ after relay 775 (Jarvis), which failed the first version on two points; both are
 - **On the real tree, by hand, then reverted:** with neo-shell's pin moved under `rustdocflags`, and a new
   `userland/zz-new-image` with a `src/main.rs` and no config, the walk fails and names both.
 
+**Third version, after relay 809 (Jarvis), items 1 and 2.** The second version still matched line text: a table
+header with a trailing comment (`[target.y] # comment`) hid an unpinned target, and `[[bin]] # comment` hid a
+declared binary. The guard now **parses** every cargo config and manifest as TOML, so a table or a `bin` array is
+found however it is spelled. A config that does not parse is reported.
+- The parser is the `toml` crate, 0.8, as a **test-only** dependency of xtask (`default-features = false`,
+  `parse`). It adds five crates to the lockfile: `toml`, `toml_edit`, `toml_datetime`, `serde_spanned` (MIT OR
+  Apache-2.0) and `winnow` (MIT). No image and no shipped tool links them.
+- New tests: `a_table_is_found_however_its_header_is_spelled` (his input; a spaced header, a quoted key, a
+  sub-table, a dotted key, an inline table; the same spellings pinned; cargo's one-string `rustflags`; a config
+  that is not TOML) and `a_binary_is_found_however_its_manifest_declares_it` (his manifest; a spaced `[[ bin ]]`;
+  an inline `bin` array; an unparseable manifest counts as an image; `[[bin]]` inside a string does not; his
+  crate on disk with only a manifest and `image.rs`).
+- **On the real tree, by hand, then reverted:** his two inputs exactly. `[target.relay809_unpinned] # valid TOML
+  comment` appended to neo-shell's config, and `userland/zz-relay809-commented-bin` with his manifest. The walk
+  fails and names both.
+- **Still as before:** the walk covers the kernel and the immediate crate directories under `userland/`. He
+  enumerated nested manifests too and found no current image outside that set.
+
 **What neither guard covers (relay 775, item 1).** A build started outside the image's directory, for example
 `cargo build --manifest-path userland/fetch-broker/Cargo.toml --target …` from the repository root, does not read
 the image's cargo config, so it gets no pin and can select the vector backend. No checked-in CI, xtask or product

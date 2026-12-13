@@ -35,3 +35,8 @@ fatfs = { path = "../../third_party/fatfs", default-features = false, features =
 # OT-88 S1: the settings store scenario checks the WM's store writes against
 # the record's own encoder (no_std, no dependencies beyond blake3).
 settings-core = { path = "../../userland/settings-core" }
+
+[dev-dependencies]
+# OT-129 rung 2b.0: the serial-pin guard reads cargo configs and manifests as
+# TOML, not by line text (relay 809). MIT OR Apache-2.0. Tests only.
+toml = { version = "0.8", default-features = false, features = ["parse"] }

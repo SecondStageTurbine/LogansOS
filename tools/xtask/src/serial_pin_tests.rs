@@ -17,10 +17,14 @@
 //! binary or has a cargo config of its own:
 //! - the crate has a `.cargo/config.toml` (an image added without one is
 //!   reported, not skipped);
-//! - the config has at least one `[target.*]` section;
-//! - every `[target.*]` section has the pin **inside its `rustflags`
-//!   array**. The same text under another key (`rustdocflags`), in a
-//!   comment, or in another section does not count.
+//! - the config has at least one target table;
+//! - every target table has the pin **inside its `rustflags`**. The same
+//!   text under another key (`rustdocflags`), in a comment, or in another
+//!   table does not count.
+//!
+//! Configs and manifests are **parsed as TOML** (relay 809): the first two
+//! versions matched line text, and a header with a trailing comment hid a
+//! table from them.
 //!
 //! **What it does not cover:** a build started outside the image's directory
 //! (`cargo build --manifest-path userland/x/Cargo.toml` from the repository
@@ -33,67 +37,57 @@ use std::path::Path;
 
 use super::workspace_root;
 
-/// The pin's two array elements, as each config writes them.
-const PIN: [&str; 2] = ["\"--cfg\"", "'curve25519_dalek_backend=\"serial\"'"];
+/// The pin's two `rustflags` elements, as values (whatever quotes the
+/// config writes them in).
+const PIN: [&str; 2] = ["--cfg", "curve25519_dalek_backend=\"serial\""];
 /// The line to add, for the failure message.
 const PIN_LINE: &str = r#""--cfg", 'curve25519_dalek_backend="serial"',"#;
 
-/// A section header: `[name]`, not `[[name]]`.
-fn section_header(line: &str) -> Option<&str> {
-    let line = line.trim();
-    (line.starts_with('[') && !line.starts_with("[[") && line.ends_with(']'))
-        .then(|| &line[1..line.len() - 1])
-}
-
-/// The elements of the `rustflags` array in a section's lines, or `None`
-/// when the section has no `rustflags` key. Comment lines are not part of
-/// the array. Only the key `rustflags` counts: `rustdocflags` is another key.
-fn rustflags(section: &[&str]) -> Option<Vec<String>> {
-    let mut lines = section
-        .iter()
-        .map(|line| line.trim())
-        .filter(|line| !line.starts_with('#'));
-    let after_key = lines.by_ref().find_map(|line| {
-        let rest = line.strip_prefix("rustflags")?.trim_start();
-        Some(rest.strip_prefix('=')?.trim_start().to_owned())
-    })?;
-    // The array's text: from its `[` to its `]`, across lines.
-    let mut text = after_key.strip_prefix('[')?.to_owned();
-    while !text.contains(']') {
-        text.push('\n');
-        text.push_str(lines.next()?);
-    }
-    let text = &text[..text.find(']')?];
-    Some(
-        text.split(',')
-            .map(|element| element.trim().to_owned())
-            .filter(|element| !element.is_empty())
+/// A `rustflags` value as cargo reads it: an array of strings, or one
+/// string split on spaces. `None` for anything else.
+fn rustflags(value: &toml::Value) -> Option<Vec<String>> {
+    match value {
+        toml::Value::Array(items) => items
+            .iter()
+            .map(|item| item.as_str().map(str::to_owned))
             .collect(),
-    )
+        toml::Value::String(flags) => Some(flags.split_whitespace().map(str::to_owned).collect()),
+        _ => None,
+    }
 }
 
-/// The `[target.*]` sections of a cargo config whose `rustflags` array does
-/// not hold the pin (its two elements, adjacent and in order).
-fn sections_without_pin(config: &str) -> Vec<String> {
-    let lines: Vec<&str> = config.lines().collect();
-    let headers: Vec<(usize, &str)> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(at, line)| section_header(line).map(|name| (at, name)))
-        .collect();
+/// The target tables of a cargo config whose `rustflags` does not hold the
+/// pin (its two elements, adjacent and in order), or `Err` when the text is
+/// not TOML. The config is parsed, so a table is found however its header
+/// is spelled: with a trailing comment, as a dotted key, or inline.
+fn sections_without_pin(config: &str) -> Result<Vec<String>, String> {
+    let config: toml::Table = config.parse().map_err(|e| format!("not TOML: {e}"))?;
+    let Some(targets) = config.get("target") else {
+        return Ok(Vec::new());
+    };
+    let targets = targets
+        .as_table()
+        .ok_or_else(|| String::from("`target` is not a table"))?;
     let mut missing = Vec::new();
-    for (index, &(start, name)) in headers.iter().enumerate() {
-        if !name.starts_with("target.") {
-            continue;
-        }
-        let end = headers.get(index + 1).map_or(lines.len(), |&(at, _)| at);
-        let pinned = rustflags(&lines[start + 1..end])
+    for (name, target) in targets {
+        let pinned = target
+            .get("rustflags")
+            .and_then(rustflags)
             .is_some_and(|flags| flags.windows(2).any(|pair| pair == PIN));
         if !pinned {
-            missing.push(format!("[{name}]"));
+            missing.push(format!("[target.{name}]"));
         }
     }
-    missing
+    Ok(missing)
+}
+
+/// How many target tables a config has (0 when it is not TOML).
+fn target_count(config: &str) -> usize {
+    config
+        .parse::<toml::Table>()
+        .ok()
+        .and_then(|config| config.get("target")?.as_table().map(toml::Table::len))
+        .unwrap_or(0)
 }
 
 /// What is wrong with one image's cargo config (`None`: the crate has no
@@ -102,17 +96,16 @@ fn config_problems(config: Option<&str>) -> Vec<String> {
     let Some(config) = config else {
         return vec!["no .cargo/config.toml: an image must have one, with the pin".into()];
     };
-    if !config
-        .lines()
-        .filter_map(section_header)
-        .any(|name| name.starts_with("target."))
-    {
-        return vec!["no [target.*] section to carry the pin".into()];
+    match sections_without_pin(config) {
+        Err(why) => vec![format!(".cargo/config.toml is {why}")],
+        Ok(_) if target_count(config) == 0 => {
+            vec!["no [target.*] table to carry the pin".into()]
+        }
+        Ok(missing) => missing
+            .into_iter()
+            .map(|section| format!("{section} lacks the pin in its rustflags"))
+            .collect(),
     }
-    sections_without_pin(config)
-        .into_iter()
-        .map(|section| format!("{section} lacks the pin in its rustflags"))
-        .collect()
 }
 
 /// Is a userland crate an image: does it link a binary, or have a cargo
@@ -122,12 +115,26 @@ fn is_image_crate(has_binary: bool, has_config: bool) -> bool {
     has_binary || has_config
 }
 
-/// Does the crate at `dir` declare a binary target?
+/// Does a manifest declare a binary target (a non-empty `bin` array)? A
+/// manifest that is not TOML counts as declaring one, so that it is looked
+/// at and not skipped.
+fn manifest_declares_binary(manifest: &str) -> bool {
+    match manifest.parse::<toml::Table>() {
+        Ok(manifest) => manifest
+            .get("bin")
+            .and_then(toml::Value::as_array)
+            .is_some_and(|bins| !bins.is_empty()),
+        Err(_) => true,
+    }
+}
+
+/// Does the crate at `dir` have a binary target: declared in its manifest,
+/// or found by cargo at `src/main.rs` or under `src/bin`?
 fn has_binary(dir: &Path) -> bool {
     dir.join("src/main.rs").is_file()
         || dir.join("src/bin").is_dir()
         || fs::read_to_string(dir.join("Cargo.toml"))
-            .is_ok_and(|manifest| manifest.lines().any(|line| line.trim() == "[[bin]]"))
+            .is_ok_and(|manifest| manifest_declares_binary(&manifest))
 }
 
 #[test]
@@ -165,28 +172,33 @@ fn every_image_pins_the_serial_backend() {
     );
 }
 
+/// The unpinned target tables of a config that must parse.
+fn missing(config: &str) -> Vec<String> {
+    sections_without_pin(config).expect("the test's config is TOML")
+}
+
 #[test]
 fn a_config_without_the_pin_is_reported() {
     let pin = PIN_LINE;
     let unpinned = "[build]\ntarget = \"x.json\"\n\n[target.x]\nrustflags = [\n    \"-C\", \"link-arg=-static\",\n]\n";
-    assert_eq!(sections_without_pin(unpinned), ["[target.x]"]);
+    assert_eq!(missing(unpinned), ["[target.x]"]);
 
     // The pin in one section does not cover another.
     let half = format!("[target.x]\nrustflags = [\n    {pin}\n]\n[target.y]\nrustflags = []\n");
-    assert_eq!(sections_without_pin(&half), ["[target.y]"]);
+    assert_eq!(missing(&half), ["[target.y]"]);
 
     // A commented-out pin, or another backend, is not the pin.
     let commented = format!("[target.x]\nrustflags = [\n    # {pin}\n]\n");
-    assert_eq!(sections_without_pin(&commented), ["[target.x]"]);
+    assert_eq!(missing(&commented), ["[target.x]"]);
     let simd =
         "[target.x]\nrustflags = [\n    \"--cfg\", 'curve25519_dalek_backend=\"simd\"',\n]\n";
-    assert_eq!(sections_without_pin(simd), ["[target.x]"]);
+    assert_eq!(missing(simd), ["[target.x]"]);
 
     let pinned = format!("[target.x]\nrustflags = [\n    {pin}\n    \"-C\", \"opt-level=2\",\n]\n");
-    assert!(sections_without_pin(&pinned).is_empty());
+    assert!(missing(&pinned).is_empty());
     // On one line, and after other flags.
     let inline = "[target.x]\nrustflags = [\"-C\", \"opt-level=2\", \"--cfg\", 'curve25519_dalek_backend=\"serial\"']\n";
-    assert!(sections_without_pin(inline).is_empty());
+    assert!(missing(inline).is_empty());
 }
 
 #[test]
@@ -194,28 +206,25 @@ fn the_pin_under_another_key_is_not_the_pin() {
     // Relay 775: the pin's text under `rustdocflags`, with `rustflags`
     // empty. A real build gets no pin.
     let rustdoc = "[target.x86_64-neoplutarch-user]\nrustdocflags = [\"--cfg\", 'curve25519_dalek_backend=\"serial\"']\nrustflags = []\n";
-    assert_eq!(
-        sections_without_pin(rustdoc),
-        ["[target.x86_64-neoplutarch-user]"]
-    );
+    assert_eq!(missing(rustdoc), ["[target.x86_64-neoplutarch-user]"]);
     // The same over several lines, and with no `rustflags` key at all.
     let pin = PIN_LINE;
     let spread = format!("[target.x]\nrustdocflags = [\n    {pin}\n]\nrustflags = [\n]\n");
-    assert_eq!(sections_without_pin(&spread), ["[target.x]"]);
+    assert_eq!(missing(&spread), ["[target.x]"]);
     let no_key = format!("[target.x]\nrustdocflags = [\n    {pin}\n]\n");
-    assert_eq!(sections_without_pin(&no_key), ["[target.x]"]);
+    assert_eq!(missing(&no_key), ["[target.x]"]);
     // The pin's text after the array has closed.
     let after = format!("[target.x]\nrustflags = [\n]\nlinker = \"x\" # {pin}\n");
-    assert_eq!(sections_without_pin(&after), ["[target.x]"]);
+    assert_eq!(missing(&after), ["[target.x]"]);
     // The two elements apart, or in the other order, are not the pin.
     let apart =
         "[target.x]\nrustflags = [\"--cfg\", \"other\", 'curve25519_dalek_backend=\"serial\"']\n";
-    assert_eq!(sections_without_pin(apart), ["[target.x]"]);
+    assert_eq!(missing(apart), ["[target.x]"]);
     let swapped = "[target.x]\nrustflags = ['curve25519_dalek_backend=\"serial\"', \"--cfg\"]\n";
-    assert_eq!(sections_without_pin(swapped), ["[target.x]"]);
+    assert_eq!(missing(swapped), ["[target.x]"]);
     // A different key that only starts the same way.
     let prefix = format!("[target.x]\nrustflags_extra = [\n    {pin}\n]\n");
-    assert_eq!(sections_without_pin(&prefix), ["[target.x]"]);
+    assert_eq!(missing(&prefix), ["[target.x]"]);
 }
 
 #[test]
@@ -250,5 +259,81 @@ fn an_image_without_a_config_is_reported_not_skipped() {
     )
     .expect("a [[bin]] manifest");
     assert!(has_binary(&dir));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_table_is_found_however_its_header_is_spelled() {
+    // Relay 809, item 1: a header with a trailing comment hid `target.y`
+    // from a scan of line text; its lines were read as part of `target.x`.
+    let commented_header = "[target.x]\nrustflags = [\"--cfg\", 'curve25519_dalek_backend=\"serial\"']\n[target.y] # valid TOML comment\nrustflags = []\n";
+    assert_eq!(missing(commented_header), ["[target.y]"]);
+    assert_eq!(config_problems(Some(commented_header)).len(), 1);
+
+    // Other legal spellings of an unpinned table beside a pinned one.
+    let pinned_x = "[target.x]\nrustflags = [\"--cfg\", 'curve25519_dalek_backend=\"serial\"']\n";
+    for unpinned_y in [
+        "[ target . y ]\nrustflags = []\n",
+        "[target.\"y\"]\nrustflags = []\n",
+        "[target.y]\t# a tab and a comment\nlinker = \"z\"\n",
+        "[target.y.env]\nA = \"b\"\n",
+    ] {
+        let config = format!("{pinned_x}{unpinned_y}");
+        assert_eq!(missing(&config), ["[target.y]"], "{unpinned_y:?}");
+    }
+    // As a dotted key and as an inline table, with no header at all.
+    assert_eq!(missing("target.y.rustflags = []\n"), ["[target.y]"]);
+    assert_eq!(
+        missing("[target]\ny = { rustflags = [] }\n"),
+        ["[target.y]"]
+    );
+    // The same spellings, pinned, pass.
+    for pinned in [
+        "[target.y] # comment\nrustflags = [\"--cfg\", \"curve25519_dalek_backend=\\\"serial\\\"\"]\n",
+        "target.y.rustflags = [\"-C\", \"opt-level=2\", \"--cfg\", 'curve25519_dalek_backend=\"serial\"']\n",
+        "[target]\ny = { rustflags = ['--cfg', 'curve25519_dalek_backend=\"serial\"'] }\n",
+        // Cargo also takes one string, split on spaces.
+        "[target.y]\nrustflags = '--cfg curve25519_dalek_backend=\"serial\" -C opt-level=2'\n",
+    ] {
+        assert!(missing(pinned).is_empty(), "{pinned:?}");
+    }
+    // A config that is not TOML is a problem, not a pass.
+    assert!(sections_without_pin("[target.y\nrustflags = []\n").is_err());
+    let problems = config_problems(Some("[target.y\nrustflags = []\n"));
+    assert_eq!(problems.len(), 1);
+    assert!(problems[0].contains("not TOML"));
+}
+
+#[test]
+fn a_binary_is_found_however_its_manifest_declares_it() {
+    // Relay 809, item 2: `[[bin]]` with a trailing comment was not seen.
+    let commented = "[package]\nname = \"zz-relay809-commented-bin\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n[[bin]] # valid TOML comment\nname = \"zz-relay809-commented-bin\"\npath = \"image.rs\"\n";
+    assert!(manifest_declares_binary(commented));
+    for manifest in [
+        "[package]\nname = \"x\"\n\n[[bin]]\nname = \"y\"\npath = \"y.rs\"\n",
+        "[package]\nname = \"x\"\n[[ bin ]]\nname = \"y\"\n",
+        "bin = [{ name = \"y\", path = \"y.rs\" }]\n[package]\nname = \"x\"\n",
+        // Not TOML: looked at, not skipped.
+        "[package\nname = \"x\"\n",
+    ] {
+        assert!(manifest_declares_binary(manifest), "{manifest:?}");
+    }
+    for manifest in [
+        "[package]\nname = \"x\"\n",
+        "[package]\nname = \"x\"\n[lib]\npath = \"src/lib.rs\"\n",
+        "[package]\nname = \"x\"\ndescription = \"mentions [[bin]] in text\"\n",
+        "bin = []\n[package]\nname = \"x\"\n",
+    ] {
+        assert!(!manifest_declares_binary(manifest), "{manifest:?}");
+    }
+
+    // On disk: his crate, a manifest and an `image.rs`, no `src/`.
+    let dir = std::env::temp_dir().join(format!("serial-pin-bin-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("a scratch crate");
+    fs::write(dir.join("Cargo.toml"), commented).expect("its manifest");
+    fs::write(dir.join("image.rs"), "fn main() {}\n").expect("its source");
+    assert!(has_binary(&dir));
+    assert!(is_image_crate(has_binary(&dir), false));
     let _ = fs::remove_dir_all(&dir);
 }
