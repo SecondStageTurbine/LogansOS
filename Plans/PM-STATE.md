@@ -232,7 +232,7 @@ PR comments before a comment watcher existed; four reviews were never queued. On
 files fall under the existing vendoring rule, so that needed no decision.
 
 **Pitfall-bank (CP) numbers are claimed here before use (2026-12-07).** Unlanded branches were picking the same next
-**Syscall numbers are claimed here too (2026-12-13).** Claimed, not on main yet: 0x56 SYS_MACHINE_REPORT (Seat N, T0 branches); 0x60 SYS_MAP_SECRET, 0x61 SYS_WIFI_JOIN, 0x62 SYS_WIFI_STATUS, 0x63-0x6F reserved for that block (Seat R). Test probes: 0xF0C lineage seam (Seat D, K1); 0xF0D net-dial seam (Seat D, K0); 0xF0E secret-frame number, 0xF0F frame-is-zero (Seat R). Next free test probe: 0xF10. Ask the PM before using a number.
+**Syscall numbers are claimed here too (2026-12-13).** Claimed, not on main yet: 0x56 SYS_MACHINE_REPORT (Seat N, T0 branches); 0x60 SYS_MAP_SECRET, 0x61 SYS_WIFI_JOIN, 0x62 SYS_WIFI_STATUS, 0x63-0x6F reserved for that block (Seat R). Test probes: 0xF0C lineage seam (Seat D, K1); 0xF0D net-dial seam (Seat D, K0); 0xF0E secret-frame number, 0xF0F frame-is-zero (Seat R); 0xF10 tick-phase marker (Seat N, #249). Next free test probe: 0xF11. Ask the PM before using a number.
 
 **Backlog row numbers are claimed here too (2026-12-13).** `docs/BACKLOG.md` on main ends at B-16. Claimed: B-17 #249 (Seat N, boot thread yield-spin); B-18, B-19, B-20 the T0c branch (Seat N; it wrote them as 17-19); B-21 the revoke build (Seat L; it wrote B-17); B-22 the ELF loader accepting a segment inside the heap window (Seat L); B-23 USB HID and CDC-ECM have no endpoint-halt recovery (Seat K, design note first). Next free: B-24. Ask the PM before using a number.
 
