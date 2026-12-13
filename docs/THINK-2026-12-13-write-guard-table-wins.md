@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: the block write guard — the table wins, and one superblock is not a volume
+# THINK: the block write guard — looking like our format is not permission to write (r2)
 
-**Date:** 2026-12-13. **Seat:** Q. **Status:** design only. No guard code is changed on this branch.
+**Date:** 2026-12-13. **Seat:** Q. **Status:** design only, **revision 2**. No guard code is changed on this branch.
+**r1** (`ab8c9db84`) was failed by relay 900 (`Plans/RETURN-2026-12-13-write-guard-think-jarvis.md`); section 2
+says what was wrong with it. This revision replaces r1's rules.
 **Why:** relay 892 (`Plans/RETURN-2026-12-13-write-guard-type2-jarvis.md`) failed the type-2 guard change and found
 that the guard on `main` can be armed by less evidence than it should need.
 **Rule this is under:** the guard keeps the kernel off a disk that is not ours (I-17). No guard change of any kind
@@ -32,267 +34,323 @@ The causes, in `kernel/src/drivers/block/write_guard_logic.rs`:
    off the partition table, the whole-disk signatures and the blank-start rule together (B, C, C′).
 2. With no primary, any one valid copy is believed if no other valid copy disagrees (A).
 3. Nothing checks that a superblock describes a volume that is there: no second copy, no root inode.
-4. In a typed partition one superblock arms the whole span (D). This one is by design; section 3.4 says what to keep.
+4. In a typed partition one superblock arms the whole span (D). This one is by design; section 4.5 says what to keep.
 
-## 2. What the guard can and cannot know
+## 2. What r1 got wrong
 
-The guard reads a few sectors and decides. It does not mount. Evidence it can use:
+r1 added hurdles to "this looks like our format": two copies, a root-inode hash, a repair path for a damaged
+primary. Relay 900's point is that none of that is evidence that a volume of ours is what the disk holds *now*:
 
-- **Negative:** someone else's partition table or filesystem signature. Listed formats only.
-- **Positive:** our sealed markers, and whether they hang together as a volume.
-
-Two facts about NeoFS bound what is safe to check (verified in `kernel/src/fs/neofs/inode.rs` and
-`tools/neofs-mkfs`):
-
-- **Only block 0 is ours for ever.** The superblock is bytes `[0, 512)`; `[512, 4096)` is never written by mkfs or
-  the kernel and reads zero. The copies at 1 MiB and 64 MiB are marked live. Every other block, including blocks 1
-  to 16,383 that mkfs leaves empty, can hold file data after the first GC (`build_swept_free_map` frees every
-  unreachable block from 1).
-- So **a signature probe at 4096 or beyond can be matched by a stored file** (an ISO's ninth block starts
-  `\x01CD001`; if it lands on physical block 8 it is the ISO 9660 probe). A rule that disarms on those would let
-  file content lock a volume read-only.
-
-And one limit no rule here removes: a foreign format we do not recognise, freshly made over an old and otherwise
-intact NeoFS volume, which leaves block 0, a second copy and the root inode untouched, still looks like our volume.
-Section 3.2 says which formats that could be.
-
-## 3. The rules
-
-### 3.1 Rule T: the table is always read
-
-`read_table` runs for every disk. What changes is only how LBA 0 is read:
-
-- **LBA 0 is a sealed superblock** (magic, checksum, known versions): it is not parsed as an MBR. Its bytes
-  446 to 510 are 34 zero bytes and then checksum, so an MBR reading of it is noise; a 256-bit seal under our magic
-  is stronger evidence of what the sector is than a 2-byte signature. This is the mimic case, kept writable.
-- **Everything else is as today,** including on that disk:
-  - a GPT header at LBA 1 or the last LBA that validates is `Allocated`: its metadata and every partition remove
-    any claim they overlap. A whole-disk NeoFS claim starts at 0, and a GPT always allocates `[0, first usable)`,
-    so **a valid GPT always removes a whole-disk NeoFS claim**. Input B is refused.
-  - a GPT header that is present and does not validate is `opaque-gpt-invalid`: nothing arms.
-- **A protective MBR** at LBA 0 is by definition not a superblock, so that disk takes today's path unchanged:
-  valid GPT → allocated; none → opaque.
-- **Block 0's remainder must be zero.** With a superblock at LBA 0, bytes `[512, 4096)` must read zero, else the
-  NeoFS claim is dropped (`table=neofs-block0-in-use`). This is an allow-list, like the blank-start rule, over the
-  one area NeoFS never writes. It covers the probes that live there (LVM at 512, HFS+/HFSX/f2fs at 1024, ext at
-  1080, swap at 4086) without naming them, and a 512-byte-sector GPT header's remains.
-- **Probes at 4096 and beyond** (md 1.2, ISO 9660, btrfs, ZFS) are not applied when LBA 0 is our superblock, for
-  the reason in section 2. That is today's behaviour, now stated. See the open question in section 8.
-
-**Cost for real disks:** a disk that had a GPT and then had a NeoFS image copied over its start still has a valid
-backup GPT in its last sectors. Today the superblock hides it. Under rule T that disk does not arm until the old
-table is wiped. That is the right answer on both sides: another OS reading that disk sees the old partitions and
-may "repair" the primary GPT over our superblock. Provisioning must wipe both GPT copies first (section 6).
-
-### 3.2 Rule N: a NeoFS claim is a volume, not a sector
-
-A whole-disk NeoFS claim needs all of:
-
-- **N1. Byte 0 is ours.** Either a valid primary, or a sector that starts with the NeoFS magic and fails its
-  checks (our own damaged primary). A copied image file can never put anything at byte 0 of a disk. Input A (text
-  at 0) is refused.
-- **N2. Two copies.** At least two of the copy slots present on the device (0, 1 MiB, 64 MiB) hold valid, sealed
-  superblocks with the same format and type version. On a device with only one slot (under 1 MiB + 512 bytes; none
-  is provisioned) that one must be the primary.
-- **N3. A live root.** At least one of those copies names a root inode block inside the volume whose 256 bytes
-  hash to its `root_inode_hash`.
-- **N4. Extent.** `[0, the smallest volume any counted copy names)`. A stale or mid-grow copy can only narrow it
-  (R1-6 kept).
-- Then rule T is applied to the claim.
-
-Why these and not others:
-
-| Option | Buys | Costs | Verdict |
-|---|---|---|---|
-| Primary alone (today) | — | One sector arms megabytes | Replace |
-| All present copies valid | Most evidence | One bad sector at 1 MiB makes the volume read-only for ever, since we could not rewrite it | No |
-| Two of the present copies (N2) | A second, distant witness | One extra condition; every provisioned volume has three copies | **Yes** |
-| Root inode hash (N3) | The superblock points at something real | One 4 KiB read and one hash per counted copy, at arming only | **Yes** |
-| Free-map hash too | A larger live structure | One block read per 128 MiB of volume: 32 MiB of reads on a 1 TiB disk at every boot | No; mount already does it |
-| Arm only after a successful mount | The full check | The guard would depend on the code it guards, and mount accepts a lone secondary | No |
-
-The damaged-primary path in N1 exists so that a volume whose first sector rots can still be repaired by its own
-next commit (mount takes the newest valid copy; the commit rewrites all three). Without it such a volume is
-read-only until another OS fixes it.
-
-What still passes N wrongly: a foreign format we do not recognise that leaves sector 0, `[512, 4096)`, one of the
-1 MiB / 64 MiB sectors and the root inode all untouched. Read from each format's own source (section 7):
-
-| Format made over an old NeoFS disk | What it writes at the start | Result under T and N |
+| r1 | Why it fails (relay 900) | Counterexample |
 |---|---|---|
-| Anything with a boot sector, XFS, APFS, LUKS, md 1.1, a raw ISO | Sector 0 | Refused: byte 0 is no longer ours |
-| btrfs | `mkfs.btrfs` zeroes the first 2 MiB, 2 MiB at each superblock mirror, and the last 2 MiB | Refused |
-| swap | `mkswap` zeroes the first 1,024 bytes, then writes its signature at the end of the first page | Refused |
-| ext2/3/4 | `mke2fs` leaves sectors 0 and 1 alone by default and writes its superblock at 1,024 | Refused by the block-0 rule |
-| LVM, HFS/HFS+, f2fs | Label or superblock inside `[512, 4096)` | Refused by the block-0 rule |
-| **md 1.2** | Superblock at 4,096; nothing in sector 0 or `[512, 4096)`; data starts 4 KiB to 64 MiB in | **Still armed** until the array's contents overwrite a copy or the root |
-| **md 0.90 and 1.0** | Nothing at the start: the superblock is at the end of the device | **Still armed**, likewise |
-| **ZFS on a raw device** | Labels at 0 and 256 KiB, but the first 8 KiB of a label is padding ZFS never writes; 512 KiB to 4 MiB is a reserved gap | **Still armed** if the root inode lies outside the labels |
+| Two agreeing copies and a root hash | Stale leftovers satisfy them; an unkeyed hash proves neither ownership nor freshness; the hash of 256 zero bytes passes | N-F, T-F, I-F |
+| Probes at 4096 and beyond switched off behind a primary | md 1.2, a raw ISO, btrfs laid without wiping and raw ZFS can all sit over old witnesses | T-F, I-F |
+| A repair path: our magic on a damaged primary | Magic and a bad seal do not make it *our* damaged primary; and it arms a disk `main` refuses | D-F |
+| "New allows only where old allowed" | False for the repair path and for a typed partition with a damaged primary | D-F, the second additive layout |
+| The typed partition's span is ours | A hybrid MBR entry can allocate inside it | P-F |
+| The residual-format list | Wrong for ISO and btrfs: a format's layout is not its formatter's default wiping | I-F |
+| The survey, from memory | Not a survey; three of its claims were inexact | section 9 |
 
-So the residue is md (0.90, 1.0, 1.2) and raw-device ZFS made over a disk that held NeoFS and was not wiped.
-Section 8, question 1.
+## 3. Two questions, three kinds of evidence
 
-### 3.3 Rule S: a sink or scratch marker stands on its own
+The guard answers **"may this kernel write here?"**. It used to answer it with **"does this look like our
+format?"**. They are different questions.
 
-- **Log sink.** It arms only on a disk with no table whose first 1 MiB is zero, or beyond a valid table's
-  allocations: today's rule, with the exemption for a NeoFS primary **removed**. No provisioned disk has a
-  superblock at 0 and a sink at 256 MiB (section 6), and NeoFS reserves nothing at 256 MiB, so a sink inside a
-  whole-disk volume would be overwritten by file data anyway. Input C is refused.
-- **Scratch.** No new rule: it was only ever wrong because the superblock hid the table. Under rule T, C′ is
-  refused by the GPT.
+| Evidence | What it can show | Who produces it |
+|---|---|---|
+| **Exclusion** | Someone else has a claim here: a partition table, a recognised signature, a marker of ours that contradicts another | The guard itself, from a few sectors. Pure, independent of the filesystem |
+| **A live volume** | Our whole metadata tree is here and consistent, now: not two sectors of it | A **read-only mount**, which already does this work. The guard takes its result; it does not redo it |
+| **Provenance** | The owner said this disk, or this partition, is ours | The installer, a provisioning tool, a first-boot confirmation. Never the guard |
 
-### 3.3a Rule M: an md member is someone's disk
+Rule of r2: **a NeoFS claim needs all of the first two, and nothing on the disk can supply the third.** A disk
+that held our volume and was then given to something that overwrote none of what we check is indistinguishable,
+from the disk alone, from our volume. That residue is stated in section 6 and handled where the owner is: at
+install and at first boot.
 
-Added to scope by the PM (2026-12-13): the same guard, the same class of hole, fixed in the same change.
+Three consequences that shape the rules:
 
-On a disk with no table, the whole-disk probes also read the two places an md superblock sits at the end of a
-device (offsets from `mdadm`'s `super1.c` and `libblkid`'s `linux_raid.c`, section 7):
+- **No repair in the guard.** A damaged primary means no writes. Repair is a separate, owner-invoked tool.
+- **Arming is in two steps.** At registration the guard can only say "candidate" for a NeoFS claim. The volume
+  arms when a read-only mount has verified it and hands the guard a witness. Sinks and scratch never have a
+  witness and are judged at registration, as now.
+- **r2 only removes.** It is built as a filter over what `main`'s guard allows, so the containment holds for every
+  input by construction, not by a corpus.
 
-| Format | Offset of the superblock | Magic at its first 4 bytes |
+## 4. The rules
+
+`old` is what `main`'s guard gives today (`judge`, or `judge_with_partitions` with `neofs-partition`). Each rule
+removes claims from `old`; none adds one. (The one addition is type 2, section 4.7.)
+
+### 4.1 The witness
+
+What a read-only mount hands the guard for a volume it has verified:
+
+- the 512 bytes of the superblock copy it selected;
+- which blocks its verified tree accounts for (a predicate over block numbers).
+
+What "verified" means, from `kernel/src/fs/neofs/mount.rs` today: the root inode's hash; the root parsed as a
+directory with its contents hash-checked; every root entry's inode read and checked, and its contents hash-checked
+unless it is a model file; the free map's hash; and the free map against the set of blocks reachable from the
+root by a walk of the whole inode tree. The live set of that walk is the predicate.
+
+- **Cost:** none new at mount; the walk and its live set already exist (`collect_live_blocks`). The guard adds
+  about twenty probe reads and one 3,584-byte read per volume.
+- **Not verified by mount today:** the contents of model files and of files below the root's own entries. A block
+  of those that a foreign owner overwrote is still "live". So when a foreign signature is found in a live *data*
+  block, the guard asks the filesystem to hash-check the one file that owns it before treating it as ours (rule
+  4.3). That is one file read, only when a probe hits.
+
+### 4.2 Rule V: a whole-disk NeoFS claim
+
+Kept only if all hold:
+
+1. **A valid primary at byte 0.** No other copy stands in for it. (No repair path: D-F, input A.)
+2. **Block 0's remainder, `[512, 4096)`, is zero.** NeoFS never writes it. (ext, LVM, HFS, f2fs, swap, a 512-byte
+   GPT header's remains.)
+3. **Every sealed copy says the same thing.** Each of the other present slots (1 MiB, 64 MiB) is read. A slot that
+   is sealed under our magic must name the same block count and versions this kernel knows; if one does not, it
+   is a conflict and **nothing arms**, neither the smaller nor the larger. A slot that is not sealed is not
+   counted. At least two copies are counted (one, on a device with one slot).
+4. **A witness**, whose superblock is byte for byte one of the counted copies, and whose live blocks lie inside
+   the volume.
+5. **Nothing foreign is left** (rule 4.3).
+
+The extent is the primary's, which rule 3 makes every copy's.
+
+*A grow in flight:* a cut between a grow's copy writes leaves copies of two sizes, so rule 3 refuses. Grow runs
+under the installer's claim (`neofs_grow_write`), and that is where it is finished.
+
+### 4.3 Rule X: what is left must look like an empty disk
+
+Take the region (the disk, or the partition). Read its first sector as zero and every block the witness accounts
+for as zero. Run the table and signature checks on what remains: `read_table`, with every probe it has, plus the
+two md places of rule 4.6. The answer must be "no table, nothing recognised". Otherwise the claim is removed.
+
+- A valid GPT (either copy) → removed. Input B.
+- A GPT header that does not validate, in a block the volume has free → removed. In a live block it has been
+  blanked: it is file content, checked as in 4.1.
+- md 1.2 at 4096, ISO 9660 at 32,769, btrfs at 0x10040, ZFS at 0x20000, md at the end: in a free block →
+  removed (T-F, I-F). In a live block → ours.
+- The sector-0 mimic (a checksum ending `55 aa`) is not read as an MBR, because sector 0 is blanked only when
+  rule 4.2 has found a valid primary there.
+
+This is what r1 lacked: the probes run **always**, and a stored file can no longer lock its own volume, because
+the witness says which blocks are ours. It needs no format change and no reserved blocks.
+
+### 4.4 Rule S: a sink or a scratch marker stands alone
+
+- **Log sink:** `old`'s rule without the exemption for a NeoFS primary. A disk with a sealed superblock at byte 0
+  never arms a sink (input C). No provisioned disk has both (section 8).
+- **Scratch:** "the whole device is scratch" cannot be true beside a volume. If any copy slot carries our
+  magic, sealed or not, the scratch claim is removed (C′, T-F with a retained marker). With table-first, a
+  scratch disk also gets every probe, with no witness to excuse a hit.
+
+### 4.5 Rule P: a typed partition
+
+`old`'s five conditions, then:
+
+- **No other allocation overlaps it.** An MBR entry that is not the protective one and overlaps the partition's
+  span removes the claim (P-F). `old` checks GPT metadata and the entry's type, not a hybrid MBR.
+- **Rules V and X inside the partition,** with offsets from its start and a witness for that partition. `old`
+  already needs the partition's own primary, so nothing here can add (the second additive layout stays refused).
+- The claim stays the **whole span**: the persistence census needs exactly that (`fs/mod.rs`), and `grow` needs
+  the space past the seed.
+
+### 4.6 Rule M: an md member is someone's disk
+
+On a disk with no table, the probes also read the two places an md superblock sits at the end of a device
+(`mdadm` `super1.c`, `libblkid` `linux_raid.c`):
+
+| Format | Offset | Magic |
 |---|---|---|
 | md 1.0 | `(capacity & !0xfff) - 0x2000` | `fc 4e 2b a9` |
-| md 0.90 | `(capacity & !0xffff) - 0x10000` | `fc 4e 2b a9` or `a9 2b 4e fc` (it is written in the host's byte order) |
+| md 0.90 | `(capacity & !0xffff) - 0x10000` | `fc 4e 2b a9` or `a9 2b 4e fc` |
 
-A match is `opaque-filesystem`: nothing arms. The magic alone is enough; `libblkid` also checks version fields,
-and we are stricter. A read error there is `opaque-unreadable`, as for the other probes.
+A match, or a read error there, removes every claim. Inside a volume it goes through rule X like any other probe.
+xtask's sink disk is 288 MiB with the sink at `[256, 272)` MiB, so neither place is inside its own log.
 
-- It applies where the other probes at 4096 and beyond apply: not when LBA 0 is our superblock (section 2: the end
-  of a whole-disk volume is file data). That case stays in question 1.
-- It does not apply inside a claimed sink's own region. xtask's sink disk is 288 MiB with the sink at
-  `[256, 272)` MiB, so both offsets (301,981,696 and 301,924,352) are outside it. A probe offset that fell inside
-  a sink's region would be reading our own log bytes; such a disk (272 MiB to 272 MiB + 64 KiB) is refused rather
-  than special-cased, and none is provisioned.
+### 4.7 Type 2
 
-### 3.4 Rule P: inside a typed partition
+One validator for every rule: magic, seal, format 1, 4 KiB blocks, a non-zero count that fits, and a type version
+this kernel mounts (1; or 1 to 2 with `trust-store`), from a pure constant shared with mount. This is the **only
+addition** over `old`, it applies to NeoFS claims only, and a type-2 claim passes rules V, X and P like any other.
+A kernel that does not know type 2 counts no copy on such a disk. The feature-off kernel is measured against
+`main` in the build.
 
-Keep the five conditions, and replace condition 4 ("the first block is a valid superblock") with rule N applied
-inside the partition: N2 and N3 with offsets from the partition's start, and `[512, 4096)` of the partition zero.
-N1 is the GPT entry itself. The claim stays the **whole partition**: the entry's type is the statement that the
-span is ours, nothing foreign is allocated inside it, the installer's `grow` needs the space past the seed, and
-the persistence census requires exactly one claim equal to the span (`fs/mod.rs`). Input D's disk (one superblock,
-no second copy, no root) is refused; a real installed partition is armed as before.
+### 4.8 How arming works
 
-### 3.5 How a type-2 volume is recognised
+1. **Registration:** the guard runs `old` and rules S and M. Sinks and scratch arm or not, finally. A NeoFS claim
+   that passes 4.2's rules 1 to 3 (and 4.5's first rule, in a partition) is a **candidate**: not writable.
+2. **Read-only mount** of the candidate. It needs no write (a volume the guard does not arm mounts and reads:
+   measured on the 2b.1a branch, a type-2 volume under `main`'s guard).
+3. **The filesystem asks the guard to arm,** with the witness. The guard re-reads the copies itself, checks rule
+   4 and rule X, and arms the extent.
+4. A failed mount, or no request, leaves the device unarmed. Nothing is retried in the background.
 
-One validator, used by every rule above. A superblock counts when its magic and checksum hold, format version is
-1, block size is 4 KiB, the block count is non-zero and fits, and **its type version is one this kernel mounts**:
-1, or 1 to 2 with `trust-store`, taken from the same constant mount uses (`MAX_SUPERBLOCK_TYPE_VERSION`), so the
-guard and mount cannot disagree. N2's copies must carry the same type version. A kernel that does not know type 2
-finds no counted copy on such a disk: it is not armed, which is what its boot message already promises ("not
-mounted and nothing on it is changed"). The feature-off function must compile to what it does today; the
-measurement that caught the first attempt is repeated on the build.
+What moves in the kernel: the read-write decision for a persistence partition (`fs/mod.rs`, which reads the
+arming report) comes after the read-only verification; `GuardedDevice`'s arming gains a candidate state. How
+that sits with the installer's claim and the write path's read of the arming is the build's pitfall-bank item
+(section 10); I have not read that locking for this note.
 
-## 4. The hand-laid disks, both directions
+## 5. The counterexamples, run
 
-All built from the existing helpers (`Image`, `neofs_superblock`, `put_gpt`, `provisioning_log_header`,
-`scratch_sector`) plus one new one: `live_volume(img, base, blocks)` lays three sealed copies and a root inode at
-a stated block whose hash the copies carry. The superblock bytes are the hand-laid ones of
-`docs/specs/neofs-format.md` 3.1a.
+Because "no guard code" must hold and an argument is not a result, the r2 rules are written as an **executable
+model in the test crate** (`tools/block-guard-logic-tests/src/r2_model.rs`): a filter over `main`'s
+`judge_with_partitions`, with the witness supplied by the host verifier (`neofs-mkfs verify`) run on the volume's
+bytes. Volumes are real `neofs-mkfs` images. Every test also asserts that each claim the model keeps is one of
+`main`'s. Thirteen tests, all passing (`e83ede36e`):
 
-| Rule | Must stay unarmed | Must arm |
-|---|---|---|
-| T, GPT | B: 512 MiB, valid GPT + foreign partition, live volume written over the start | Same bytes with both GPT headers zeroed: `[0, volume)` |
-| T, backup only | Live volume; a valid backup GPT at the last LBA with one foreign entry | Same with the backup header's CRC broken **and** its signature zeroed |
-| T, invalid GPT | Live volume; `EFI PART` at LBA 1 with a bad CRC → `opaque-gpt-invalid` | — |
-| T, mimic | — | Live volume whose primary ends `55 aa`, and one whose byte 482 is also `ee` |
-| T, protective MBR | Real protective MBR, no GPT, copies at 1 MiB and 64 MiB → opaque | — |
-| T, block 0 | Live volume with `53 ef` at 1080; with `LABELONE` at 512; with one non-zero byte at 4095 | Live volume with `\x01CD001` at 32,768 and md magic at 4096 (file data) |
-| N1 | A: text at 0, copies at 1 MiB and 64 MiB, live root | Primary with byte 480 flipped (magic intact), two good copies, live root |
-| N2 | Primary and root only; primary + a copy of another type version | Primary + 64 MiB copy, 1 MiB sector zero |
-| N3 | Three copies, root block zeroed; root block number ≥ total blocks | Newest copy's root bogus (the rotation scenario's shape), another copy's root live |
-| N4 | A write at `[small, large)` when copies name 1,000 and 2,000 blocks | A write below 1,000 blocks on that disk |
-| S, sink | C: live volume at 0 + sealed header at 256 MiB → NeoFS claim only | 288 MiB zeros + header (today's sink disk); header beyond our ISO's GPT |
-| M | E: the 288 MiB sink disk with `fc 4e 2b a9` at 301,981,696; with it at 301,924,352; with `a9 2b 4e fc` at 301,924,352 | The sink disk without them; the same four bytes 4,096 lower (301,977,600), which is no superblock's place |
-| S, scratch | C′ | 16 MiB seed disk with the scratch sector (today's default disk) |
-| P | D; three copies in the partition with the root zeroed; `[512, 4096)` of the partition non-zero | The oracle partition holding a live volume: the whole span |
-| Type 2, feature off | Live type-2 volume | Live type-1 volume |
-| Type 2, feature on | Copies of mixed type 1 and 2; type 3 | Live type-2 volume |
+| Case | Disk | `main` | r2 model | Test |
+|---|---|---|---|---|
+| A live volume | 128 MiB mkfs image | Arms `[0, 128 MiB)` | The same claim | `r2_a_live_volume_arms_exactly_as_main_does` |
+| **T-F** | 256 MiB; copies at 0 and 1 MiB and the old root inode kept; directory, children, free map replaced; md 1.2 magic at 4096 | Lets `[4096, 8192)` be written | Nothing | `r2_tf_md_member_over_old_witnesses` |
+| T-F with a retained scratch marker | The same, sealed scratch sector at the end | The whole disk | Nothing | same |
+| **N-F** | 128 MiB; copies and root kept, tree replaced | Arms the volume | Nothing | `r2_nf_stale_copies_and_root_without_a_tree` |
+| N-F, forged | Two copies naming a zero block as root, with the hash of 256 zero bytes | Arms | Nothing | same |
+| **I-F** | Old primary, copy and root inode under an ISO descriptor at 32,769; and under a btrfs magic at 0x10040 | Lets the descriptor's block be written | Nothing | `r2_if_iso_and_btrfs_over_old_witnesses` |
+| **D-F** | Damaged primary; sealed secondaries of 32,768 and 49,152 blocks | Nothing | Nothing (cannot add) | `r2_df_a_damaged_primary_never_arms` |
+| r1's repair case | Damaged primary over a fully live volume | **Arms** from the secondaries | Nothing | same |
+| Copies that disagree | Valid primary, a sealed 64 MiB copy naming a larger volume | Arms the primary's extent | Nothing | `r2_copies_that_disagree_arm_nothing` |
+| **P-F** | Oracle GPT, live volume in the typed partition, MBR entry type 07 at LBA 1,050,624 for 8,192 sectors | Writes under the entry | Nothing; without the entry, the whole span | `r2_pf_a_hybrid_mbr_entry_over_the_typed_partition` |
+| D, the damaged partition, a stale partition | Typed partition with one superblock; damaged primary; stale copies and root | Arms; nothing; arms | Nothing ×3 | `r2_a_typed_partition_needs_a_live_volume` |
+| A, B, C, C′ | The first review's inputs | Arm | Nothing | `r2_the_first_reviews_inputs` |
+| Block 0's remainder | Live volume with `53 ef` at 1080; `LABELONE` at 512; one byte at 4095 (the verifier still passes) | Arms | Nothing | `r2_block_zero_remainder_must_be_zero` |
+| A signature in a free block, and in a live one | Live volume with md, ISO, btrfs or ZFS magic at its probe offset | Arms | Nothing when the block is free; arms when the witness accounts for it | `r2_a_foreign_signature_counts_only_outside_our_live_blocks` |
+| Sink, md at the end | The sink disk; with an md magic at each of three places; the same bytes 4,096 lower; a volume and a sink together; an md magic at the end of a volume's disk | Arms each | Sink alone arms; md → nothing; lower → arms; the volume alone; nothing | `r2_sink_and_md_at_the_end` |
+| **The residue** | Live volume, foreign bytes of no known format in a free block | Arms | **Arms** | `r2_residue_unknown_foreign_bytes_in_our_free_blocks_still_arm` |
 
-## 5. The proof that this only tightens
+**Mutation controls on the model:** nine, running; results are added in the next commit.
 
-The guard's kill-switch is the differential oracle: `main`'s `judge` frozen in the test crate. The build keeps
-today's function there and proves, over the corpus and the mutation sweep (about 2,000 mutants), that **every
-range the new guard allows, the old guard allowed**. Two named exceptions, each its own test: a type-2 volume
-with `trust-store`, and nothing else. The seven `today_` tests are flipped on purpose in the same change, each to
-"refused".
+**What the model is not.** It is not the build: the witness in the kernel comes from mount, not from the host
+verifier; "the witness accounts for this block" is stood in for by adding the block to the live set; 4 KiB-sector
+disks, read errors, truncated slots and both feature states are tests the build owes (section 10).
 
-## 6. Every image and scenario whose behaviour would change
+## 6. What no check on the disk can close
+
+Stated plainly, so it is decided and not discovered:
+
+1. **An intact old volume, and a new owner who wrote only where we check nothing.** Our whole metadata tree
+   verifies; the new owner's bytes are in blocks our volume has free and are in no format the probes know; or they
+   replaced the contents of one of our files that mount does not hash. From the disk alone this is our volume.
+   The model's residue test shows it arming.
+2. **A disk someone built to pass.** Whoever can write the disk can write a volume of ours on it. That is not a
+   leftover; it is their disk and their choice.
+3. **Formats the probes do not list.** The list is finite. Rule X makes an unknown format in free space the same
+   case as 1.
+
+Where it is handled:
+
+- **The installer** already writes only under its own claim, on a target the owner chose, and makes the table.
+  It is the one place a disk becomes ours.
+- **A first-boot confirmation** for a volume this installation has not seen before (decision 5 below).
+- **Narrowing what is looked at** (a follow-up, not this change): the boot configuration the installer writes
+  names the partition by its GPT unique GUID, and the kernel considers only that one, instead of every disk
+  attached. A stale volume on another disk is then never a candidate.
+
+## 7. The proof that this only tightens
+
+- **By construction:** every r2 claim is one of `old`'s claims, unchanged in extent, or it is absent. The build
+  keeps `main`'s guard file at a pinned commit (`b35811ed2`, the guard blob relay 900 read) as `old`, for both
+  `judge` and `judge_with_partitions`. The older frozen file (`e0a59501`) keeps its own name and role.
+- **Checked on the semantics:** `allows(start, end)` over range starts, ends and one-sector boundaries of every
+  claim, on every test disk, in both directions: new ⇒ old always; old ⇒ new on every provisioned layout
+  (section 8), where the two must be **equal**.
+- **One named addition:** a type-2 NeoFS claim with `trust-store`. Nothing else, and never a sink or scratch.
+- **Not a safety proof:** agreement with `old` says nothing about `old` being right. The independent expected
+  results are section 5's.
+
+## 8. Every image and scenario whose behaviour would change
 
 From a sweep of `tools/xtask`, the kernel's writers and the runbooks.
 
-**No change (still armed exactly as now):**
-- Every mkfs whole-disk volume (128 MiB to 3 GiB): mkfs refuses images under 64 MiB + 36 KiB and always writes
-  three copies and a root. That includes the `corrupt-primary` variant (flips byte 480: N1's damaged-primary
-  path), `highest-generation`, and the variants that rewrite copy 2.
-- The superblock-rotation scenario's sealed copy with a bogus root: another copy's root is live (N3).
-- `neofs_grow_write` (65 MiB volume on a 96 MiB disk): three copies; N4 takes the smaller size during a grow.
-- Every scratch disk, every 288 MiB sink disk, sinks beyond our ISO's GPT.
-- Installed and persistence partitions (seed 128 MiB, persistence area ≥ 65 MiB): three copies inside the span.
-- Everything already refused stays refused (rule: section 5).
+**Armed as now** (the model's live-volume test is the pattern; each is re-run in the build):
+- every mkfs whole-disk volume (128 MiB to 3 GiB; mkfs always writes three copies, a root and a free map);
+- `highest-generation` and the variants that rewrite copy 2 with a newer superblock of the same size, if the copy
+  mount selects verifies;
+- the superblock-rotation scenario's sealed copy with a bogus root: mount selects another;
+- every scratch disk, every 288 MiB sink disk, sinks beyond our ISO's GPT;
+- installed and persistence partitions.
 
 **Changes:**
-- Host tests: the seven `today_` tests; `neofs_claims_its_volume` and `r1_p5_neofs_primary_alone_sets_the_extent`
-  (lone-primary disks, need a live volume); the differential corpus's "whole-disk neofs" entry and the Windows
-  disks with sealed copies (become named, one-way divergences); xtask's build-time checks that include the logic
-  file.
-- `usb_persist_corrupt` (byte 100 of all three copies damaged): refused today and after; the refusal line's
-  wording may differ.
-- Any hand-made disk with one superblock and nothing else. None is provisioned by xtask or a runbook.
-- **Real disks:** a whole-disk NeoFS volume on a disk that still carries an old GPT (primary at LBA 1 if the image
-  was copied sparse, or the backup at the end) stops arming until the table is wiped. The runbooks'
-  provisioning steps gain a wipe of both GPT copies before the image is written.
-- `docs/complexity-governance.md` I-17's row and audit entry, the three bare-metal runbooks' guard sections, and
-  `docs/specs/neofs-format.md` (block 0's remainder is reserved zero; that is already true, now a rule).
-- Found on the way, not part of this: `docs/runbook-gpu-p1-slice4-optiplex.md` still tells the operator to zero the
-  sink, which has not armed since the sealed header.
+- **`phase3_neofs_mount_rejects_bad_superblock`** (`corrupt-primary`: byte 480 of copy 0 flipped): the volume
+  mounts from a secondary as now and is **read-only**. Whether the scenario writes after mounting is checked in
+  the build; if it does, it changes to assert the refusal.
+- **When a volume becomes writable:** after its read-only mount, not at registration. Any scenario that writes a
+  NeoFS device without mounting it would change; the sweep found none (the installer writes under its claim).
+- A grow cut between copy writes: read-only until the installer path finishes it.
+- Host tests: the seven `today_` tests flip to their r2 results (the mimic and C keep a positive form with a live
+  volume); `neofs_claims_its_volume` and `r1_p5_neofs_primary_alone_sets_the_extent` need a live volume; the
+  differential corpus's lone-superblock disks become named one-way differences; xtask's build-time checks.
+- `usb_persist_corrupt`: refused before and after.
+- A whole-disk volume on a disk that still carries an old GPT stops arming. Provisioning steps say to remove an
+  old table deliberately, as part of choosing the destination; nothing wipes a table because our markers are also
+  there.
+- Docs: I-17's row and audit entry; the three bare-metal runbooks' guard sections; `docs/specs/neofs-format.md`
+  (block 0's remainder is reserved zero); `docs/runbook-gpu-p1-slice4-optiplex.md` still says to zero the sink,
+  which has not armed since the sealed header.
 
-**Arming cost:** today about 3 superblock reads, the log header, the scratch sector and the table. New: the table
-always; one 3,584-byte read; up to three 4 KiB root reads and hashes. Per typed partition the same again. All at
-device registration, none on the write path.
+## 9. Prior art
 
-## 7. Standing rules
+Fetched with `git` on 2026-12-13 (shallow clones of each default branch; files read at the commit named). **No
+code or data is taken.** GPL, LGPL and CDDL sources are read for principle and layout facts only.
 
-- **Prior art.** Fetched with `git` on 2026-12-13 (shallow clone of each repository's default branch; the files
-  below read at that commit). **No code or data is taken from any of them**; the GPL, LGPL and CDDL sources are
-  read for the principle and for layout facts only. Nothing fits to vendor: the rule is ours because the markers
-  are.
+| Project | Commit, commit date | Licence | Files read | What it does | Limit of the comparison |
+|---|---|---|---|---|---|
+| util-linux `libblkid`, `wipefs` | `4eceaacc1c1d`, 2026-12-08 | LGPL-2.1-or-later for libblkid (`README.licensing`); the utilities' own headers were not checked, and nothing of theirs is used | `libblkid/src/superblocks/superblocks.c` (`superblocks_safeprobe`), `probe.c`, `superblocks/{zfs,linux_raid,btrfs,ext,xfs,lvm,iso9660,hfs,f2fs,swap,apfs}.c`, `disk-utils/mkswap.c`, `misc-utils/wipefs.c` | Safeprobe counts every signature found. It **stops at the first RAID or crypto signature and returns it**; otherwise more than one signature with at least one not marked tolerant is "ambivalent" and no answer. A tiny device returns its first result. wipefs lists every signature and erases only what it is told to | It identifies; it does not authorise. r1's "two signatures means nobody's" overstated it: RAID wins, and tolerant formats may coexist. Rule X is stricter: any recognised signature in space we do not account for removes the claim |
+| systemd `systemd-repart` | `ca10c5696ac1`, 2026-12-13 | LGPL-2.1-or-later | `man/systemd-repart.xml` (`--empty=`), `man/repart.d.xml` | By default refuses a disk with no table. On an existing table it matches its definitions to existing partitions by type UUID in order, creates the rest in free space, and never shrinks, moves or deletes. Erasing is an explicit mode | r1 said "writes only its own table"; it also extends someone else's. Ownership of a partition comes from its type UUID, as in rule P; it does not look inside |
+| FreeBSD GEOM | `fc71b89d21ee`, 2026-12-13 | BSD-2-Clause | `sys/geom/part/g_part_gpt.c` | Takes a GPT only when LBA 0 is an MBR or protective MBR | We take a valid GPT header whatever LBA 0 holds: stricter |
+| OpenZFS | `47e36ce1d587`, 2026-12-11 | CDDL-1.0 | `include/sys/vdev_impl.h`, `include/sys/uberblock_impl.h`, `module/zfs/vdev_label.c` | Label: 8 KiB pad, 8 KiB boot block, 112 KiB config, 128 KiB uberblock ring; two labels in front, two at the end. Import picks the **best uberblock**: highest transaction group, then latest timestamp, then reads the config from the same device | Not a quorum, as r1 said. What selects is freshness (the transaction group), which is what our copies cannot give as proof of ownership: the reason r2 leans on a live tree, not on copies agreeing |
+| mdadm | `d3c623aea8a6`, 2026-12-10 | GPL-2.0-or-later | `super1.c` | 1.1 at 0, 1.2 at 4 KiB, 1.0 near the end | Offsets only |
+| btrfs-progs | `9525e3973cd1`, 2026-12-13 | GPL-2.0 | `common/device-utils.c`, `kernel-shared/ctree.h` | Superblock at 64 KiB, a mirror at 64 MiB. `mkfs.btrfs` zeroes the first 2 MiB, each mirror's place and the last 2 MiB | That is the formatter's habit, not the format: relay 900's I-F lays btrfs without it |
+| e2fsprogs | `76b5934a82da`, 2026-11-26 | GPL-2.0 (mke2fs) | `misc/mke2fs.c` | Wipes sectors 2 to 7; sectors 0 and 1 only under a build option that is off by default | Likewise a habit |
+| UEFI 2.10 §5, ECMA-119 | — | — | Not fetched by me | Relay 900 cites them for the GPT rules and the ISO system area | Taken from the review, not checked by me |
 
-  | Project (repository) | Commit, date | Licence | Read | What it tells us |
-  |---|---|---|---|---|
-  | util-linux `libblkid` (`util-linux/util-linux`) | `4eceaacc1c1d`, 2026-12-08 | LGPL-2.1-or-later (`README.licensing`) | `libblkid/src/probe.c`, `superblocks/{zfs,linux_raid,btrfs,ext,xfs,lvm,iso9660,hfs,f2fs,swap,apfs}.c`, `disk-utils/mkswap.c` | `blkid_do_safeprobe` returns "ambivalent" and no answer when more than one signature that does not tolerate company is found: two claimants means nobody's. That is rule T. Its magic offsets match the guard's probes; it also probes md at the end of the device and swap at larger page sizes, which the guard does not |
-  | systemd `systemd-repart` (`systemd/systemd`) | `ca10c5696ac1`, 2026-12-13 | LGPL-2.1-or-later | `man/systemd-repart.xml` (`--empty=`) | By default it refuses a disk with no partition table, writes a blank disk only when told to, and decides what is its own from the table's type GUIDs, never from contents. That is rule P's reliance on the entry's type |
-  | FreeBSD GEOM (`freebsd/freebsd-src`) | `fc71b89d21ee`, 2026-12-13 | BSD-2-Clause | `sys/geom/part/g_part_gpt.c` (probe) | It accepts a GPT only when LBA 0 is an MBR or protective MBR. We are stricter on purpose: a valid GPT header wins whatever is at LBA 0 |
-  | OpenZFS (`openzfs/zfs`) | `47e36ce1d587`, 2026-12-11 | CDDL-1.0 | `include/sys/vdev_impl.h`, `include/sys/uberblock_impl.h`, `module/zfs/vdev_label.c` | Label layout: 8 KiB pad (not written), 8 KiB boot block, 112 KiB config, 128 KiB uberblocks; two labels at the start, two at the end; 3.5 MiB reserved after the front labels. A pool is found from several labels, not one: the principle behind N2 |
-  | mdadm (`md-raid-utilities/mdadm`) | `d3c623aea8a6`, 2026-12-10 | GPL-2.0-or-later | `super1.c` | 1.1 superblock at 0, 1.2 at 4 KiB, 1.0 near the end; the data offset choices |
-  | btrfs-progs (`kdave/btrfs-progs`) | `9525e3973cd1`, 2026-12-13 | GPL-2.0 | `common/device-utils.c`, `kernel-shared/ctree.h` | What `mkfs.btrfs` zeroes; superblock at 64 KiB |
-  | e2fsprogs (`tytso/e2fsprogs`) | `76b5934a82da`, 2026-11-26 | GPL-2.0 (mke2fs) | `misc/mke2fs.c` | Sectors 2 to 7 are wiped; sectors 0 and 1 only under `ZAP_BOOTBLOCK`, which is not the default |
+**A format's layout and its formatter's defaults are different things.** r1's table of "what each format writes
+at the start" mixed them. r2 does not depend on either: a foreign signature anywhere the probes look, outside our
+accounted blocks, removes the claim; and what the probes cannot see is section 6.
 
-  All seven are active (latest commit within three weeks of this note).
-- **Concurrency pitfalls / I-14:** not touched. The logic is pure, runs once at registration under the locks it
-  runs under today, and adds no lock, interrupt path or DMA.
-- **Byte oracle:** section 4's disks are the oracle; the root inode's bytes are laid by hand in the test, not by
-  mkfs.
-- **Nothing weakened:** every existing refusal test stays; two tests that assert arming on a lone primary change
-  to need a real volume, stated above.
+## 10. Standing rules, and what the build owes
 
-## 8. Decisions wanted
+- **Kill-switch (I-2):** the previous layer is `main`'s guard, which r2 calls unchanged. The regression is
+  section 7: equal on every provisioned layout, contained everywhere. There is no run-time switch that loosens a
+  guard; the feature-off kernel is measured against `main`.
+- **Concurrency:** arming gains a state (candidate) and a second transition. The build consults
+  `docs/concurrency-pitfalls.md` for the lock it shares with the installer's claim and the write path's read of
+  the arming, and states the discriminator for each class it touches.
+- **Byte oracle:** section 5's disks; the superblock bytes are the hand-laid ones of the format spec. The witness
+  interface is not a byte layout.
+- **Nothing weakened:** every existing refusal stays (containment). Two tests that assert arming on a lone
+  primary change to need a real volume; one scenario may change from writing to asserting a refusal (section 8).
+- **Tests the build owes beyond the model:** 512- and 4,096-byte sectors for every case; read errors at each
+  read; truncated slots; mixed and unknown type versions in both feature states; a volume after GC with a stored
+  ISO chunk on block 8, armed through a real witness; the file hash-check on a probe hit in a live data block;
+  the candidate state under the installer's claim; the persistence read-write decision; every scenario of
+  section 8.
 
-1. **Probes at 4096 and beyond when LBA 0 is ours.** Recommended: leave them off (as today) and accept the residue
-   in 3.2 (md 0.90, 1.0 or 1.2, or raw-device ZFS, made over an old NeoFS disk). The stronger form turns them on and has NeoFS
-   never place file data in blocks 1, 8, 16 and 32, which is a format rule, an allocator change and new image
-   hashes for every fixture. To catch md 0.90 and 1.0 as well it must also keep file data out of the device's
-   last 128 KiB and probe there. It can follow as its own rung.
-2. **Two copies or all.** Recommended: two (3.2's table).
-3. **The damaged-primary path.** Recommended: keep it (magic at 0, two good copies, live root). The stricter
-   choice is "no valid primary, no writes", at the price of a volume that cannot heal itself.
-4. **An invalid backup GPT header inside our own volume's last sector** (a stored disk image could end there).
-   Recommended: refuse, as for any GPT we cannot believe; the alternative is to ignore an invalid header there when
-   rule N holds.
-5. **Retire the frozen oracle's old role** (its header says after R3) and keep it as the one-way proof of section 5.
+## 11. Decisions wanted
 
-## 9. Build order, once approved
+Each has a recommendation. 1 and 2 answer relay 900's item 9.
 
-One PR, `full-alone` (it changes the guard), no other content: the validator and rules T, N, S, M, P; the flipped
-`today_` tests and section 4's disks; the one-way differential; the feature-off kernel measured against `main`;
-`block_write_guard`, the persistence and install scenarios re-run; a security read from another model family.
-The type-2 line (3.5) rides in it, and rung 2b.1a lands after it.
+1. **No repair path in the guard** (replaces r1's decision 3). A damaged primary is read-only. Repair is an
+   explicit tool the owner runs against a named device, under the installer's kind of claim, after read-only
+   validation and the same conflict checks. *Recommended.* Cost: `corrupt-primary` volumes stop self-healing.
+2. **Probes always, judged against the witness** (replaces r1's decision 1). No format change, no reserved
+   blocks. *Recommended.* Cost: the file hash-check on a hit; arming waits for the read-only mount.
+3. **Copies:** at least two, every sealed copy agreeing, a conflict arms nothing. *Recommended*, as a redundancy
+   rule, not as ownership evidence.
+4. **An invalid GPT header in space we do not account for** is refused; inside an accounted block it is file
+   content. *Recommended.*
+5. **A first-boot confirmation** before a whole-disk volume this installation has not seen is armed, and the
+   boot configuration naming the installed partition by GUID. *Recommended as a follow-up rung*: it is where the
+   residue of section 6 is closed, and it is installer and boot work, not guard work. Until then the residue
+   stands as stated.
+6. **Scratch outside test images.** The scratch marker has no structure to verify. *Recommended:* keep it as
+   ruled in 4.4 for now, and ask whether a product image should honour it at all; I did not establish which
+   product paths rely on it.
+
+## 12. Build order, once approved
+
+One PR, `full-alone`, nothing else in it: the validator; rules V, X, S, P, M as a filter over the pinned `old`;
+the candidate state and the witness hand-off from mount; the model's tests moved onto the real function, with
+the tests of section 10; the feature-off kernel measured against `main`; the scenarios of section 8 re-run; a
+security read from another model family. The type-2 line rides in it, and rung 2b.1a lands after it.
