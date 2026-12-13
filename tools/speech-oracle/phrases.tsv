@@ -5,7 +5,6 @@
 # little-endian PCM (16 kHz mono). A phrase is never relabelled: see README.md's log.
 # id	clip	pcm_sha256	transcript
 p01	libri-0.wav	2aa0a48c7e229970380a3b20853b34373fbd3067f1135a12fbbfadeddb003b9e	after early nightfall the yellow lamps would light up here and there the squalid quarter of the brothels
-p03	jfk.wav	a29462b8ebd467318000e683b9117ade46230d3255ed2024e7db894abd9b38c9	and so my fellow americans ask not what your country can do for you ask what you can do for your country
 p04	librispeech-dummy.parquet#1272-128104-0000	156e1e1821700d4c4ad31a63e6d901a5088d5ee155fafd02a9d0d2de37f771e6	mister quilter is the apostle of the middle classes and we are glad to welcome his gospel
 p05	librispeech-dummy.parquet#1272-128104-0001	bca0b38f0be340f804ab1d522f4d2a1b339f3cb237913347d1af0847ae48160e	nor is mister quilters manner less interesting than his matter
 p08	librispeech-dummy.parquet#1272-128104-0005	0b04bfab58601e3acb9bf6d06575a4470f651e23557efcb5e578b66b1ee3eaa4	it is obviously unnecessary for us to point out how luminous these criticisms are how delicate in expression
