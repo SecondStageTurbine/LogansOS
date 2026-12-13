@@ -337,7 +337,9 @@ const PERMISSION1: &[SerialScriptStep] = &[
         b"PERMISSION picker action=read path=/neofs/escape.txt",
         PICK_ONCE,
     ),
-    step(b"DESKTOP arthur lend delay armed", &[PAUSE, HMP_SUPER_L]),
+    // Arthur holds until the lock takes his route (at most 4 s), so the lock
+    // goes at once: it must engage inside the WM's 5 s lend bound.
+    step(b"DESKTOP arthur lend delay armed", &[HMP_SUPER_L]),
     step(
         b"DESKTOP arthur permission action=read path=/neofs/escape.txt status=31",
         P1,
@@ -2216,6 +2218,19 @@ fn arthur_permission(
         &[&log.verify_line()],
         "boot 2's action log must carry on boot 1's chain",
     )?;
+    // Janus 811 item 1: `holdready` is sequenced on the lock, and a hold
+    // whose cap ran out (or that began unrouted) fails by name.
+    for needle in [
+        "DESKTOP arthur lend delay capped",
+        "DESKTOP arthur lend delay unrouted",
+    ] {
+        absent(
+            scenario,
+            &first,
+            needle,
+            "the lock must take Arthur's route before his lend hold's cap",
+        )?;
+    }
     absent(
         scenario,
         &second,
