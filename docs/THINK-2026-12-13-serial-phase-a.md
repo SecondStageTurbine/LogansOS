@@ -1,276 +1,284 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: serial phase A — presence probe, print timing, and the hot call sites
+# THINK: serial phase A — the UART presence probe and print timing (r2)
 
-**Seat:** J. **Date:** 2026-12-13. **Base:** `main` 899c75114. **Status:** design, for one review round, then the build.
-**Context:** the PM split the serial lane after relay 912. Phase A is three small changes, wanted before the Lenovo
-80E3 run. Phase B, the ring, stays in `docs/THINK-2026-12-13-serial-print-ring.md` and continues separately.
-**Phase A adds no ring and no interrupt, and changes nothing about what is synchronous.** Every print still writes
-the UART the way it does today, when there is one.
+**Seat:** J. **Date:** 2026-12-13. **Base:** `main` 6d5b0c522. **Status:** design r2, for one review round, then
+the build resumes against it.
 
-**Background:**
-- `Plans/NOTE-2026-12-13-prints-under-locks.md` (the audit);
-- relay 912, item 1 (`Plans/RETURN-2026-12-13-serial-print-ring-think-reread-chad.md`): the absent-UART report could
-  disappear.
+**r2** answers relay 921 (`Plans/RETURN-2026-12-13-serial-phase-a-janus.md`, FAIL) item by item. Section 8 maps
+each item to its answer.
+
+**r2 cuts phase A to two changes:**
+- the UART presence probe, with exactly-once delivery of its report;
+- print timing.
+
+**The two hot-site changes are moved out** of phase A (section 6): admission traces printed after the lock, and
+the per-completion throttle. Relay 921's cases against them (items 4 and 5) need designs that can't be made tight
+in one round:
+- the cross-CPU reordering of admission traces;
+- per-code visibility and a device-level recovery test for the throttle.
+
+The probe is what the Lenovo run needs most; that machine has no serial port.
+
+**Phase A adds no ring and no interrupt, and changes nothing about what is synchronous.** Phase B, the ring, stays
+in `docs/THINK-2026-12-13-serial-print-ring.md`.
 
 ## 1. The UART presence probe (`serial-probe`)
 
-**What it does, in `serial::init` (`drivers/console/serial.rs:71`), before the crate's `init` programs the port:**
+**Where and when.** `serial::init` (`drivers/console/serial.rs:71`) runs first in `_kernel_start`
+(`main.rs:618`), before the crate's `init` programs the port.
+- It is a **first-owner boot probe:** no kernel code has used COM1 yet, and receive is not enabled.
+- The scratch writes and the LSR read happen only here, once, on the BSP.
+
+**The probe:**
 1. Save the scratch register (COM1 + 7).
 2. Write `0x5A` and read it back.
 3. Write `0xA5` and read it back.
 4. **Restore the saved value.**
 5. Read LSR (COM1 + 5).
 
-**Verdict:** **absent** if either readback differs, or if LSR reads `0xFF`; **present** otherwise.
-- The verdict and the raw values (`scr_ok`, `lsr`) are kept in statics, set once.
-- `0xFF` is Linux 8250's "likely no UART here" (`8250_port.c:2358`, pinned in the ring THINK's section 13).
+**Verdict:** absent if either readback differs, or LSR reads `0xFF`; present otherwise.
 
-**Absent means no writes, ever.** Every function that touches COM1 checks the verdict first:
-- `serial::init`'s own crate `init`, which programs the port, is skipped when absent;
-- `_print`, `print_except_progress`, `_print_isr`, `write_bytes`, `print_panicking`'s raw path, `print_stopped`
-  and `try_read_byte` (which returns `None`);
-- the test harness's trap-in-trap COM1 writer (`test_harness.rs:11490`).
+**Properties.**
+- It is a fixed sequence of port operations, with no software wait or poll loop.
+- On a 16550 the scratch register is isolated from baud, modem control, FIFO and transmit state (TL16C550C data
+  sheet, section 7.7.13).
+- Reading LSR **clears a pending overrun/error latch** (section 7.7.8). This is acceptable here, because no one has
+  received through COM1 yet. A UART that firmware left with a latched receive error loses that latch; the probe
+  doesn't promise to preserve it.
+- The probe can't guarantee that broken hardware completes an I/O instruction. It adds no wait of its own on an
+  absent port.
 
-Present means today's path, unchanged.
+**The verdict and its raw values** (`scr_ok`, `lsr`) are stored in plain atomics, written once, read without a lock
+or GS. That matters because the trap-in-trap raw writer runs before any GS correction
+(`test_harness.rs:11487-11509`).
 
-**The report must not disappear (relay 912, item 1).** One line, built from the stored verdict:
+**When absent: no COM1 writes after the probe completes.** The probe's own three scratch writes are the only COM1
+writes on such a machine. Relay 921 checked this inventory complete against main; each writer checks the verdict,
+and only its UART work is skipped:
 
-```
-uart: com1 absent scr_ok=0 lsr=0xff
-uart: com1 present scr_ok=1 lsr=0x60
-```
+| Writer (main) | Absent |
+|---|---|
+| init / programming, `serial.rs:72-74` | skipped: no port object is created (`SERIAL` stays `None`) |
+| `_print`, `serial.rs:177-205` | its UART half sees `None`; **the sink and the mirror halves still run** |
+| `print_except_progress`, `:213-225` | UART half sees `None`; sink runs |
+| `_print_isr`, `:244-258` | UART half sees `None` |
+| `write_bytes`, `:264-278` | UART half sees `None`; sink runs |
+| `print_panicking`, `:92-115` | locked path sees `None`; the raw fallback needs `READY`, which is set only when present |
+| `print_stopped`, `:46-51` | returns before the raw handle |
+| `try_read_byte`, `:284-291` | returns `None` |
+| trap-in-trap raw writer, `test_harness.rs:11487-11499` | skips its bytes, still exits |
 
-It is emitted at three moments, each to the recipient that just became ready:
+Panic (`panic.rs:42-49`) and the fatal traps (`idt.rs:818-830`) reach the UART only through these.
 
-| When | To | Why |
-|---|---|---|
-| Right after the probe (`main.rs:618`) | UART only, if present (through `_print`, so the same line reaches the sink and the mirror if they're up, but they aren't yet) | the serial capture |
-| Right after `progress::start` turns the mirror on (`fb/progress.rs`, after its own `fb-progress: on` line, `main.rs:744-746`) | **the mirror directly** (`progress::write_fmt`), and the UART too if present | the boot photo on a laptop with no serial port |
-| Right after a block log sink installs (`log/block_sink.rs` `install`, the test harness's three install sites) | **the sink directly** (`log::write_fmt`) | the bare-metal sink readback |
+### 1.1 The report: exactly once per recipient
 
-**Rules:**
-- A recipient that is never enabled gets no delivery promise.
-- The replay reads only the stored verdict, never the hardware again.
+The line is `uart: com1 present|absent scr_ok=<0|1> lsr=<hex>`, built from the stored verdict, never from the
+port again. There are three recipients, and **each gets its own single delivery through its own path.** None goes
+through `_print`, so no recipient gets a second copy.
 
-**Test.** Scenario `serial_probe_absent`.
+| Recipient | When | How | Delivered means | On bounded failure |
+|---|---|---|---|---|
+| **UART** | at the end of `serial::init`, only if present | the port just programmed, under `SERIAL` (UART only) | the bytes were written to the transmitter (the existing writer, its wait unchanged) | none possible beyond today's writer |
+| **Mirror** | inside `progress::start`, right after its own `fb-progress: on` line, before `start` returns | under `CONSOLE` taken with `lock()`, drawing the line and checking every glyph cell was drawn (`undrawn == 0`, the check `write_fmt_drawn` uses) | every glyph drawn | not retried. Recorded as `mirror=failed` in the boot summary (section 2), so the photo shows it |
+| **Sink** | in `BlockDeviceLogSink::install`, after the `SINK` assignment's guard drops, only when install succeeded | `SINK.lock()`, then the sink's own `append` | the bytes are in the sink's staging (persisted by its next flush, as every line is) | a degraded sink drops them, the same as every line, and its degradation marker records it. Delivery is recorded as `sink=failed` when degraded |
 
-**Setup.**
-- QEMU runs with `-serial none`, so no 16550 sits at 0x3F8.
-- The transcript goes to QEMU's debug console instead: `-debugcon file:…`, port 0xE9, write-only, no wait. In
-  this scenario's test build only, `_print` also copies every line to 0xE9.
-- xtask reads that file as the scenario's transcript. That is the one harness change.
-- The scenario's first check is its own premise: the probe must say `absent`. If QEMU still decodes 0x3F8, the
-  scenario fails on that check rather than passing.
+**Why the mirror and sink paths can take a lock instead of trying it.**
+- **The mirror:** `progress::start` runs on the BSP before any AP starts (`main.rs:745`, APs at `:922`), and it is
+  the only caller of `start`.
+  - Interrupts are already on there (`main.rs:688`), so the delivery runs inside `without_interrupts`.
+  - With no other CPU and no interrupt, nothing else can hold `CONSOLE` or the framebuffer lock, so `lock()`
+    returns at once and every glyph's framebuffer try succeeds.
+  - A debug assert checks that no AP is online.
+- **The sink:** `install`'s callers (`test_harness.rs:2552`, `:23271`, `:44922`) run in normal context at IF=1, so
+  waiting for `SINK` is the ordinary wait. CP-71 forbids that wait only at IF=0 or while holding a sink-dependent
+  lock (section 4).
+- **Install runs once:** a second install is refused (`SINK` already `Some`), and a refused install never
+  delivers. So the sink gets at most one delivery.
 
-**Run:**
-1. The kernel decides absent and boots normally.
-2. The mirror starts after the probe (`fb-progress-console` on).
-3. A sink is installed after the probe.
+**Order, per recipient.**
+- **UART:** the report is the first line after the port is programmed.
+- **Mirror:** the report is the line right after `fb-progress: on`.
+- **Sink:** the report is the first line staged after the header rewrite, before any line from the install's
+  caller.
 
-**Checks, made in the guest and reported on 0xE9:**
-- the sink region, read back after `log::flush`, contains `uart: com1 absent`;
-- the mirror received the line (the same "drawn" record `write_fmt_drawn` uses);
-- a `neo-test` counter of COM1 writes after the probe is 0.
+**Counting.** Three test-visible delivery counters (`uart`, `mirror`, `sink`), each incremented once on a successful
+delivery. A scenario asserts their **exact** values, plus the exact number of occurrences of the line in the
+transcript and in the sink.
 
-**The present-UART half** is every existing scenario: they all run with a UART. One check line in an existing smoke
-scenario matches `uart: com1 present`.
+### 1.2 Tests
 
-**Before and after.**
-- **Before (feature off):** the same build. The control asserts that no `uart: com1` line reached the sink, and
-  that the COM1 write counter is above 0.
-- **After:** the line is in the sink and the mirror, and the counter is 0.
+**`serial_probe_absent`.** QEMU runs with `-serial none`. The transcript goes to QEMU's debug console: in this test
+build only, `_print` also copies each line to port 0xE9, and xtask reads that file as the transcript.
 
-**Open fact this settles.** On the Lenovo and the Zenbook, the boot photo will show which line it is. "Present"
-says a UART answers there; it doesn't measure its cost. Section 2 does.
+The scenario's first assertion is its premise: the stored verdict must be absent. A present verdict fails the run,
+so `-serial none` alone proves nothing.
+
+**Assertions:**
+- delivery counters `uart=0`, `mirror=1`, `sink=1`;
+- the sink region, read back after `log::flush`, contains the line **exactly once**;
+- COM1 writes **after the probe**: 0.
+  - The counter is incremented at every writer in the table above (the actual write sites, not `_print` calls).
+  - Its epoch is the end of `serial::init` in both builds.
+
+**The control** (`-control`: no probe, today's init). It has the same capture, devices, mirror, sink and counters.
+It must FAIL, with both:
+- a positive COM1 write count;
+- no report line in the sink.
+
+So a dead counter can't pass both halves.
+
+**`serial_probe_present`.** The same build on QEMU's normal COM1:
+- the verdict is present;
+- delivery counters `uart=1`, `mirror=1`, `sink=1`;
+- the line appears **exactly once** in the serial transcript, and exactly once in the sink.
+
+That is the duplicate case relay 921 gave: a present UART with the mirror on.
+
+**Scope.**
+- Only `serial_probe_absent` uses the debug console. Every other scenario keeps its COM1 capture.
+- The debugcon copy is in `_print` only. This scenario doesn't validate COM1 byte fidelity or ISR-only
+  diagnostics.
+- The existing timeout rejection, debug-success exit, BEGIN and single-PASS checks stay in force for it
+  (`tools/xtask/src/main.rs` `require_observed_pass` and `require_observed_terminal_pass`).
 
 ## 2. Print timing (`serial-timing`)
 
-**What it measures.** In `_print` and `write_bytes`, the TSC is read around:
-- the UART half: the `SERIAL` section;
-- the mirror half: `progress::write_fmt`.
+**What is timed:**
+- **the UART half of `_print` and of `write_bytes`:** the `SERIAL` section, lock wait included, counted only when a
+  port exists;
+- **the mirror half of `_print`:** `progress::write_fmt`, counted only when the mirror was on.
 
-**Per half, kept in relaxed atomics:**
-- `count`;
-- `total_cycles`;
-- `worst_cycles` (`fetch_max`).
+**The counters.** Per half: `count`, `total_cycles`, `worst_cycles`. They are **shared relaxed atomics**, not
+per-CPU.
+- **Why not per-CPU:** a per-CPU slot needs `gs:[24]` (`per_cpu.rs:155-170`). The BSP's GS is set only at trap
+  init (`main.rs:640`), after the first prints (the probe report among them). Shared atomics need no slot, no GS
+  and no lock, so an early print, a nested interrupt print or a trap print can update them safely.
+- **The costs:**
+  - One shared cache line per half takes cross-CPU traffic.
+  - `fetch_max` is a compare-and-swap loop that can retry under contention.
+  - No time bound is claimed. The update is lock-free and allocation-free.
 
-The sink half is not timed. It is test-only, and its cost is the block write, a separate question.
+**TSC endpoints.**
+- **The UART half:** both reads are inside `without_interrupts` on the same CPU, so no migration.
+- **The mirror half** runs at IF=1 and can be preempted or migrated between its two reads. It measures elapsed
+  time including any preemption. That is the time the caller (and its locks) waited, which is the quantity of
+  interest.
+- This assumes an invariant, synchronised TSC. The summary prints `tsc_invariant=` from CPUID 0x80000007 EDX bit 8,
+  so a reader can discount the mirror figure where it's 0.
 
-**The summary line:**
+**Arithmetic.** Cycles are `u64`; overflow needs more than 2^64 cycles, about 190 years at 3 GHz. Microseconds are
+`cycles * 1_000_000 / hz` in `u128`. With `tsc_hz == 0` (no calibrated rate, `lapic_timer.rs:103-104`) the line
+prints cycles and `tsc_hz=0`, never a time.
 
-```
-serial-timing: uart n=1234 total_us=25700 worst_us=22 mirror n=1100 total_us=1800 worst_us=19 tsc_hz=2400000000
-```
+**The boot summary** (image A, just before `progress::stop()`, `main.rs:1113`):
+1. **Snapshot:** read all six counters once. The summary's own output is not part of this snapshot. Prints by
+   other CPUs after the snapshot are not in it: the line is "as of the snapshot", and says `at=boot`.
+2. **UART:** write the line through the UART half only, if present.
+3. **Mirror,** acknowledged and bounded:
+   - try `CONSOLE` up to `SUMMARY_MIRROR_TRIES` (2,000,000 spins, about a millisecond, the panic takeover's bound);
+   - draw the line;
+   - check `undrawn == 0`.
 
-- It is converted with `lapic_timer::tsc_hz()`. When that is 0, the line prints cycles and `tsc_hz=0`, never a
-  made-up time.
-- **When it prints:**
-  - at the boot summary: in `main.rs` just before `progress::stop()` (`main.rs:1113`), so it is the last line of
-    the boot console and on the photo;
-  - again at test exit, in `debug_exit`.
-- The mirror half stops counting when the mirror stops, so the boot summary is its complete record. The UART half
-  keeps counting for the exit line.
+   This is the `write_fmt_drawn` mechanism, now built with `serial-timing` as well as `dma-isolation`.
+4. **On failure** (another CPU kept `CONSOLE`, or glyphs were dropped, or the mirror already stopped), count it in
+   `summary_mirror_failed`:
+   - when a UART is present, a second UART line says `serial-timing: mirror=not-drawn`;
+   - when absent, nothing can carry it, and the photo simply lacks the line. That limit is stated, not fixed:
+     another drawer can stop the mirror earlier (`fb/mod.rs:286-293`).
+5. **Then** `progress::stop()`.
 
-**Cost in product.** Per print: 4 `rdtsc` plus 6 relaxed atomic operations on two shared cache lines.
-- That's tens of nanoseconds against a UART write measured in hundreds of microseconds on a real port.
-- On a machine with no UART, the UART half is skipped (section 1), so it costs nothing there.
-- The shared lines could add cross-CPU traffic under heavy printing. Per-CPU counters remove that, and the design
-  uses them: one slot per CPU in `per_cpu`, summed at the summary.
-- **So the feature goes in image A.** The question is a real machine's numbers, and image A is what runs on the
-  laptops.
+**The exit summary** (`debug_exit`, `test_harness.rs:45466`): snapshot and print through `_print` **before**
+`log::flush`, so it reaches the sink before the flush.
 
-**Test.** An existing desktop scenario (`desktop_session_boot`) matches the summary line's shape: `n` > 0 for the
-UART half, a numeric `worst_us`, `tsc_hz` present. QEMU's values mean nothing about hardware, and no threshold is
-asserted.
+**Test.** `serial_probe_present` and `serial_probe_absent` build with `serial-timing`. Both have `serial-timing` on
+for every print from the first one, including the probe report and the prints before trap init. That is the
+early-GS case relay 921 gave, so these boots fault if timing used GS.
 
-## 3. The hot call sites (`print-after-lock`, `print-throttle`)
+| Scenario | `uart n=` | `mirror n=` | Other checks |
+|---|---|---|---|
+| `serial_probe_present` | above 0 | above 0 | the exit line is present once and its fields parse |
+| `serial_probe_absent` | exactly 0 (no port) | above 0 | the line reaches the debugcon transcript |
 
-These are the audit's per-request and per-completion sites that print while holding a lock (note, section 4).
+QEMU's values say nothing about hardware, and no time threshold is asserted.
 
-### 3.1 Admission traces: print after `QUEUES` drops (`print-after-lock`)
-
-**`complete` and `cancel_pid`** (`ai/admission.rs:179`, `:236`) print `ADMITTED`/`WITHDRAWN` lines while holding
-`QUEUES`, and `cancel_pid` can do it at IF=0.
-- Each event is recorded under the lock into a fixed stack array: 8 entries of small `Copy` structs (device,
-  principal, priority or reason).
-- The array is printed after `drop(queues)`, through the same stage-only `trace_line`.
-- If there are more than 8 events in one call, the rest are counted, and one line says so:
-  `accel-sched: N more trace lines omitted`.
-- **The order of the lines is unchanged:** the same events, in the same order, just later. They still come before
-  the caller returns.
-- `submit` already prints after its drop.
-
-**Accepted exception: `submit_and_park`'s `DEFERRED` line** (`:116`). It is printed before the park, and the park
-consumes the guard (`block_current_with_token_and_guard`) and releases `QUEUES` only on the context switch.
-- Moving it after the park would put it after the wake. That changes the order the admission scenarios match
-  (DEFERRED, then the other principal's events).
-- So it stays under the lock, once per deferral, stage-only as today. Phase B's ring turns its cost into a copy.
-
-**Before and after.**
-- A `neo-test` counter counts `trace_line` calls made while `QUEUES.is_locked()`.
-- A new SMP=1 scenario, `admission_trace_outside_lock`, drives `submit`, `complete` and `cancel_pid` through the
-  kernel-side test API, with no `submit_and_park`.
-- SMP=1 means nobody else can hold `QUEUES`, so the counter is exact.
-- **Feature off (before):** the counter equals the number of `complete` and `cancel_pid` traces. The control
-  asserts it is above 0.
-- **On (after):** 0.
-- Both runs match the same trace lines in the same order.
-
-### 3.2 Per-completion error lines: throttle (`print-throttle`)
-
-**The sites:**
-- `hid_keyboard.rs:360` and `hid_mouse.rs:315` (under the device's `Inner`);
-- `cdc_ecm.rs:645` and `:678` (bulk TX/RX, under `Inner`; this driver is in the product build via `boot-eth0`);
-- `virtio_accel.rs:784` (each completion, from the ISR).
-
-**The fix:** each site prints its first 8 error lines, then one line:
-
-```
-hid-keyboard: completion errors throttled after 8 (count continues in EP_ERRORS)
-```
-
-After that, nothing more. The existing counters (`EP_ERRORS`, `stats.ep_errors`, `COMPLETIONS`) keep the totals,
-as `virtio_blk`'s `COMPLETION_TRACE_LIMIT` already does (`virtio_blk.rs:212`).
-- The throttle is one small type, `log_throttle::Throttle { limit, emitted: AtomicU32 }`, with
-  `fn should_print(&self) -> Verdict { Print, PrintSuppression, Silent }`.
-- It is host-tested.
-- For `virtio_accel`, which is not an error line, the same throttle bounds its per-completion success line.
-
-**Before and after, per site.** One `neo-test` injection feature, `neo-test-inject-completion-errors`, turns the
-next K = 32 completions at a named site into errors, through a one-line hook on the completion code.
-- **Why it is safe:** each site's error branch already discards the report or frame and re-posts the transfer.
-  That is the path a real error takes.
-- **The scenarios:** `hid_completion_error_throttle` (QEMU `usb-kbd` and `usb-mouse`) and
-  `cdc_completion_error_throttle` (QEMU `usb-net`) inject at their sites.
-- **Off (before):** K error lines.
-- **On (after):** 8 lines and one suppression line.
-- **Both:** the error counter is K and the device keeps working; a later report or frame is delivered.
-- **`virtio_accel`:** the existing `virtio_accel_*` scenarios count the completion lines. On, they are at most 8
-  plus 1, and `COMPLETIONS` is unchanged.
-
-### 3.3 Not in phase A
-
-From the audit:
-- `futex::dump_waiters` (test-only, not per request);
-- `block::register_device`/`unregister_device` (probe and hot-plug);
-- the S3 rows.
-
-They stay as the audit left them.
-
-## 4. Kill-switches and size
+## 3. Off modes and the text gate
 
 | Feature | Off | Image A |
 |---|---|---|
-| `serial-probe` | today's unconditional init and writes; no line | on |
-| `serial-timing` | no counters, no line | on |
-| `print-after-lock` | admission traces under the lock, as today | on |
-| `print-throttle` | every error line, as today | on |
+| `serial-probe` | today's unconditional init and writers; no report | on |
+| `serial-timing` | no counters, no summary | on |
 
-**Proof that off is today's code:** each is a `cfg` split, so off compiles today's code. The release check is the
-product kernel built with all four off: its `.text` matches main's byte for byte (`cargo xtask size-budget` reads
-`.text`; the build compares the two ELFs' `.text` hashes).
+**The gate.**
+1. Build image A's kernel twice from the same tree, with identical toolchain, profile, flags and a fixed
+   `NEO_BUILD_ID`:
+   - once with the product feature list as it ships;
+   - once with exactly these features removed and every other feature kept.
+2. Save both ELFs.
+3. Build main's image A kernel at the pinned base with the same `NEO_BUILD_ID`.
 
-**Product size delta:**
-- measured at build time as image A's `.text` with the four on, minus with them off;
-- the build's RETURN reports it, and the PR states it;
-- estimated at under 4 KiB (the probe, one formatter line, the throttle type, four call-site changes, the timing
-  counters).
+**Pass condition:** the off build's `.text` bytes hash equal to main's. Any mismatch fails the gate and is
+investigated. The build's RETURN gives the three hashes and the on-minus-off size.
 
-## 5. Pitfall consultation (`docs/concurrency-pitfalls.md`)
+**What the off build must not contain:** the test debugcon copy, the COM1 write counter and the delivery counters
+are `neo-test` features, absent from the product.
+
+## 4. Pitfall consultation (`docs/concurrency-pitfalls.md`)
 
 | CP | Trap | Phase A | Discriminator |
 |---|---|---|---|
-| CP-37 | One lock taken preemptibly and at IF=0 | **N/A:** no new lock. Timing uses per-CPU atomics; the probe runs once on the BSP before anything else | review |
-| CP-71 | Waiting on `SINK` at IF=0 | **Guarded, unchanged.** The replay to the sink uses `log::write_fmt`, which never waits; the admission traces stay stage-only | existing `admission_park_kill_sink_held` |
-| CP-109 | Fatal trap printing before panic | **N/A, unchanged:** absent only removes UART writes | existing `fb_gp_holding_serial` |
-| CP-115 | ISR lock held for slow work | **Guards:** `virtio_accel`'s ISR stops printing after 8 completions | the `virtio_accel` line count |
-| CP-111 | Work done under a global lock | **Guards:** admission traces move out of `QUEUES` (except `DEFERRED`, stated) | `admission_trace_outside_lock` |
-| New | A write to an I/O port no device owns | **Guards:** absent means no writes | `serial_probe_absent`'s write counter |
+| CP-44 | Per-CPU state read through GS before GS is valid | **Guarded:** the timing counters are shared atomics, and the probe verdict is a plain atomic. Nothing on the print path reads GS | both `serial_probe_*` scenarios print through the timed path before trap init (the probe report is the first print) |
+| CP-2 / CP-3 | IF-off spin awaiting a resource | **Unchanged, retained:** the UART half stays a synchronous write at IF=0 under `SERIAL` (phase B's subject). Phase A adds two TSC reads and three atomic updates inside that section, with no wait | the existing suite; the timing counters measure this cost on a real machine |
+| CP-37 | One lock taken preemptibly and at IF=0 | **N/A:** no new lock. The mirror delivery takes `CONSOLE` with `lock()` only in `progress::start`, inside `without_interrupts`, before APs start. Every other `CONSOLE` user only tries it, so no one waits for the delivery and it waits for no one | debug assert in `start`: no AP online |
+| CP-71 | Waiting on `SINK` at IF=0 | **Guarded:** the sink delivery waits for `SINK` only in `install`, whose callers run at IF=1 with no sink-dependent lock. Its `append` may do the sink's synchronous block write when staging fills, as every line may; it never runs at IF=0. Every other phase A path uses the sink's existing try-only `write_fmt` | `serial_probe_*` install the sink in normal context; existing `admission_park_kill_sink_held` |
+| CP-109 | Fatal trap printing before panic | **N/A, unchanged:** absent only removes UART writes, and the panic path is the same | existing `fb_gp_holding_serial` |
+| New | A write to an I/O port no device owns | **Guarded:** no COM1 writes after the probe on an absent UART. The probe's own three scratch writes remain | `serial_probe_absent`'s post-probe COM1 write counter = 0 |
 
-## 6. What phase A deliberately leaves to phase B
+## 5. What phase A doesn't do
 
-- The 20 ms per line on a real UART is still paid, synchronously, as today.
-- Phase A measures it (section 2) and removes the per-request and per-completion places where a lock was held
-  across it (section 3).
-- Phase B's ring is the fix for the cost itself.
+- The synchronous UART cost (about 0.26 ms per wire character at 38400 baud, derived, not measured) is unchanged.
+  Phase A only **measures** it (section 2). Phase B's ring is the fix.
+- **The admission traces still print under `QUEUES`.** This is moved out, not dropped (section 6).
+- **The per-completion lines still print every time.** Moved out too (section 6).
 
-## 7. As built (added with the build; sections 1-6 are the design under review)
+## 6. Moved out of phase A, and why
 
-These are the places the build differs from the text above. Each difference is the smaller or the more honest
-choice.
+**Admission traces after `QUEUES` drops.** Relay 921 item 4's cross-CPU case reorders traces:
+1. A admits B and pauses before printing.
+2. B completes on another CPU and admits C, printing C's line first.
 
-**Timing counters are shared, not per-CPU** (section 2).
-- **Why:** `per_cpu::current_cpu_id()` reads GS, and prints run before GS is set up (the first is in
-  `serial::init`).
-- **What:** the counters are three relaxed atomics per half, shared.
-- **The cost:** cross-CPU traffic on one cache line per print, small next to a UART write.
+Fixing it needs either a consumer change (per-call order only) or an ordering mechanism. There are other
+obligations too: every exit path must replay; the ninth and later events must be counted and said in one line
+(the PM's addition, kept); and a test-only raw-bit accessor for `QUEUES`. Its own note will cover these.
 
-**The throttle's before-and-after calls each site's own error function** (section 3.2), instead of injecting
-device completions.
-- **Why:** QEMU's USB devices can't be made to fail completions without a fault-injection layer in the xHCI path.
-- **What changed at each site:** the error print moved into a small function (`note_completion_error` in
-  `hid_keyboard`, `hid_mouse` and `cdc_ecm`; `completion_line` in `virtio_accel`). The call site calls it with
-  the feature on, and keeps its old inline print with it off.
-- **What the scenario does:** it calls those functions 32 times each.
-- **So:** "the device keeps working after the errors" is **not** tested. The site's counting and printing are.
+**The completion throttle.** Relay 921 item 5 shows a site-wide lifetime budget hides a new error class: eight
+errors of one code, then a first STALL is silent. Fixing it needs:
+- per-code first-occurrence visibility, with saturation at silent;
+- success separated from failure in `virtio_accel`'s line;
+- a suppression line naming the site (the PM's addition, kept);
+- a device-level recovery test (fresh keyboard and mouse reports; a new ECM TX and a verified RX after injection).
 
-**The mirror check** (section 1) records that the report was written to the mirror while it was on. It does not
-check each glyph was drawn: `write_fmt_drawn` exists only in `dma-isolation` builds.
+Its own note will cover these.
 
-**Every feature off is byte-identical to main.** Each change is a `cfg` split that keeps main's code with the
-feature off (for admission, main's `complete` and `cancel_pid` verbatim).
+**Both are already built** on `claude/serial-phase-a-full-b1` (5b295c806), from r1. They're kept there for the
+follow-up, not merged.
 
-| Kernel | Base | `.text` bytes | SHA-256 (first 16 hex) |
-|---|---|---|---|
-| Image A, main | main 899c75114 | 1,612,293 | `3fdd75ae60e53e79` |
-| Image A, branch, all four features off | main 899c75114 | 1,612,293 | `3fdd75ae60e53e79` |
-| Image A, branch, all four on (as shipped) | main 899c75114 | 1,617,861 | — |
+## 7. Prior art
 
-- All three were built with the same `NEO_BUILD_ID`. The ID is embedded in `.rodata`, so builds with different
-  IDs don't compare.
-- **The size delta is +5,568 B,** under the 1,633,221 B ceiling in `tools/size-budget.toml`.
+The presence policy (skip the port when init finds no device) and "LSR all-ones is no UART" are from the pinned
+sources in the ring THINK's section 13:
+- Asterinas `ostd/src/arch/x86/serial.rs` @ 44ea402b8c98, MPL-2.0;
+- Linux `8250_port.c` @ 09a36f3815fa, GPL-2.0+, read only.
 
-**The test kernels.**
-- `print_throttle_sites` also carries `serial-probe` and `serial-timing`. QEMU's COM1 must read `present`, and the
-  `serial-timing: at=exit` line is checked for its shape.
-- That test build has no `lapic-timer`, so the line prints cycles and `tsc_hz=0`.
+Nothing is copied.
+
+## 8. Relay 921, item by item
+
+| Item | Verdict | Answered in |
+|---|---|---|
+| 1: writer inventory complete; LSR read side effect; "no writes" wording; gate only UART work; trap gate without GS or lock; **duplicate UART delivery**; **mirror and sink delivery best-effort**; one install hook after the guard; exact counts; order per recipient | FAIL | §1 (first-owner probe, overrun latch stated; "no COM1 writes after the probe"; per-writer table, sink and mirror kept; atomics), §1.1 (three single deliveries, none through `_print`; exclusive acknowledged mirror at boot; sink in `install` after the guard, success only; failure recording; order), §1.2 (exact counts; the present+mirror case is `serial_probe_present`) |
+| 2: scenario premise and control | PASS | §1.2 keeps it, adding the epoch, actual-write counting at every writer, the counters kept in the control, and the scope limits |
+| 3: early GS; TSC endpoints; summary lost to a busy mirror; snapshot boundary; cost claim; exit order | FAIL | §2 (shared atomics, no GS; UART half on one CPU; mirror half elapsed time with `tsc_invariant=`; snapshot "as of"; acknowledged bounded mirror write before stop, with a stated failure; no time bound claimed; exit summary before `log::flush`) |
+| 4: admission trace ordering, exits, ninth event, DEFERRED limit, raw-bit accessor | FAIL | §6: moved out of phase A, with the obligations named for its own note |
+| 5: throttle hides a new code; virtio success/failure; device recovery test | FAIL | §6: moved out of phase A, likewise |
+| 6: off modes and the text gate | PASS | §3 (procedure: same tree, every other feature kept, fixed `NEO_BUILD_ID`, saved ELFs, pinned main; test hooks absent from the product) |
+| 7: CP-111 and CP-115 misapplied; CP-44 and CP-2/3 missing; the "no writes" claim; exclusions qualified | FAIL | §4 (CP-44 and CP-2/3 rows; CP-111 and CP-115 leave with the moved-out changes; the probe's writes acknowledged), §5 (what remains, stated) |
