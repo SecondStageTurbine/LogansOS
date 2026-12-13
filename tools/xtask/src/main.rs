@@ -31308,8 +31308,10 @@ fn arthur_path() -> PathBuf {
 enum FirmwareStage {
     /// The vendor blob (and its licence) if present on disk, as before.
     IfPresent,
-    /// The synthetic test blob as `/mt7601u-fw`, its short, long and
-    /// wrong-hash variants, and a placeholder licence (`mt7601u_fw_check`).
+    /// The synthetic test blob as `/mt7601u-fw`, a long variant whose first
+    /// 45,412 bytes carry one flipped byte (the kernel cell cuts its short and
+    /// wrong-hash variants from these two: the boot extent array holds only
+    /// eight modules), and a placeholder licence (`mt7601u_fw_check`).
     TestBlob,
     /// No firmware module at all, even if the blob is on disk
     /// (`mt7601u_fw_check_absent`).
@@ -31412,16 +31414,12 @@ fn firmware_modules() -> Result<Vec<(&'static str, Vec<u8>)>, String> {
         FirmwareStage::Nothing => Ok(Vec::new()),
         FirmwareStage::TestBlob => {
             let blob = test_firmware_blob();
-            let short = blob[..blob.len() - 1].to_vec();
             let mut long = blob.clone();
+            long[blob.len() / 2] ^= 0x01;
             long.push(0);
-            let mut badhash = blob.clone();
-            badhash[blob.len() / 2] ^= 0x01;
             Ok(vec![
                 ("mt7601u-fw", blob),
-                ("fwtest-short", short),
                 ("fwtest-long", long),
-                ("fwtest-badhash", badhash),
                 (FIRMWARE_LICENCE_MODULE, TEST_FIRMWARE_LICENCE.to_vec()),
             ])
         }
@@ -32895,27 +32893,23 @@ mod tests {
         set_firmware_stage(FirmwareStage::TestBlob);
         let modules = firmware_modules().unwrap();
         let names: Vec<&str> = modules.iter().map(|(n, _)| *n).collect();
-        assert_eq!(
-            names,
-            [
-                "mt7601u-fw",
-                "fwtest-short",
-                "fwtest-long",
-                "fwtest-badhash",
-                "mt7601u-fw-licence"
-            ]
-        );
+        assert_eq!(names, ["mt7601u-fw", "fwtest-long", "mt7601u-fw-licence"]);
         let sha = |b: &[u8]| sha256_digest(b);
         let pin = &fw_check_logic::TEST_PIN;
-        let want = [
-            fw_check_logic::FwCheck::Ok,
-            fw_check_logic::FwCheck::Short,
-            fw_check_logic::FwCheck::Long,
-            fw_check_logic::FwCheck::HashMismatch,
-        ];
-        for ((name, bytes), want) in modules.iter().zip(want) {
-            assert_eq!(fw_check_logic::check(Some(bytes), pin, sha), want, "{name}");
-        }
+        let (blob, long) = (&modules[0].1, &modules[1].1);
+        // The kernel cell's four refusals, cut exactly as it cuts them.
+        use fw_check_logic::FwCheck;
+        assert_eq!(fw_check_logic::check(Some(blob), pin, sha), FwCheck::Ok);
+        assert_eq!(
+            fw_check_logic::check(Some(&blob[..pin.len - 1]), pin, sha),
+            FwCheck::Short
+        );
+        assert_eq!(fw_check_logic::check(Some(long), pin, sha), FwCheck::Long);
+        assert_eq!(
+            fw_check_logic::check(Some(&long[..pin.len]), pin, sha),
+            FwCheck::HashMismatch
+        );
+        assert_eq!(fw_check_logic::check(None, pin, sha), FwCheck::Absent);
         set_firmware_stage(FirmwareStage::Nothing);
         assert!(firmware_modules().unwrap().is_empty());
         set_firmware_stage(FirmwareStage::IfPresent);

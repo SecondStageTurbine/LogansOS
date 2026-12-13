@@ -19211,9 +19211,12 @@ const USB_STORAGE_FIXTURE_BLOCKS: u64 = 64 * 1024 * 1024 / 512;
 /// (46f4:0001, interface class 8) and no block device is registered for it.
 /// OT-131 (the dongle note §1.3): the boot check passed the synthetic blob
 /// staged as `/mt7601u-fw`, so the driver registered and holds exactly that
-/// slice. The same check, run on the short, long and wrong-hash variants and on
-/// a module that isn't staged, refuses each and hands out no slice. The licence
-/// module is staged beside the blob.
+/// slice. The same check refuses each other variant and hands out no slice:
+/// short (the valid module less its last byte), long (`/fwtest-long`, one byte
+/// more), wrong hash (`/fwtest-long`'s first 45,412 bytes, which carry one
+/// flipped byte) and a module that isn't staged. Two test modules, not four:
+/// the boot extent array holds eight. The licence module is staged beside the
+/// blob.
 #[cfg(feature = "neo-test-mt7601u-fw-check")]
 fn run_mt7601u_fw_check() -> ! {
     use crate::drivers::usb::mt7601u::{self, fw_check_logic::FwCheck};
@@ -19231,19 +19234,26 @@ fn run_mt7601u_fw_check() -> ! {
         }
         _ => fail("reason=validated_slice_is_not_the_module"),
     }
-    let variants: [(&str, FwCheck); 4] = [
-        ("/fwtest-short", FwCheck::Short),
-        ("/fwtest-long", FwCheck::Long),
-        ("/fwtest-badhash", FwCheck::HashMismatch),
-        ("/fwtest-not-staged", FwCheck::Absent),
+    let len = mt7601u::fw_check_logic::TEST_PIN.len;
+    let Some(long) = crate::find_module_by_path_suffix("/fwtest-long") else {
+        fail("reason=long_variant_not_staged");
+    };
+    if long.len() != len + 1 {
+        fail("reason=long_variant_wrong_length");
+    }
+    let variants: [(&str, Option<&'static [u8]>, FwCheck); 4] = [
+        ("short", Some(&staged[..len - 1]), FwCheck::Short),
+        ("long", Some(long), FwCheck::Long),
+        ("hash-mismatch", Some(&long[..len]), FwCheck::HashMismatch),
+        (
+            "absent",
+            crate::find_module_by_path_suffix("/fwtest-not-staged"),
+            FwCheck::Absent,
+        ),
     ];
-    for (suffix, want) in variants {
-        let (got, slice) = mt7601u::check_firmware_module(suffix);
-        serial_println!(
-            "mt7601u: firmware module {} (variant {})",
-            got.word(),
-            suffix
-        );
+    for (name, bytes, want) in variants {
+        let (got, slice) = mt7601u::check_firmware_bytes(bytes);
+        serial_println!("mt7601u: firmware module {} (variant {})", got.word(), name);
         if got != want {
             fail("reason=variant_misclassified");
         }

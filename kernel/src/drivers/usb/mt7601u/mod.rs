@@ -128,7 +128,14 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// exact length, SHA-256. The boot path and the QEMU cell's other variants both
 /// run exactly this.
 pub fn check_firmware_module(suffix: &str) -> (fw_check_logic::FwCheck, Option<&'static [u8]>) {
-    let module = crate::find_module_by_path_suffix(suffix);
+    check_firmware_bytes(crate::find_module_by_path_suffix(suffix))
+}
+
+/// The check itself, on bytes already found (or not): what
+/// [`check_firmware_module`] runs after the lookup.
+pub fn check_firmware_bytes(
+    module: Option<&'static [u8]>,
+) -> (fw_check_logic::FwCheck, Option<&'static [u8]>) {
     let result = fw_check_logic::check(module, &FIRMWARE_PIN, sha256);
     (result, module.filter(|_| result.driver_enabled()))
 }
