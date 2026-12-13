@@ -585,11 +585,12 @@ pub mod stall {
     any(not(feature = "agentic-actions"), feature = "arthur-real-vocab")
 ))]
 fn model_bytes(backend: &SyscallBackend) -> Option<u64> {
-    // The stalled-load leg reports an empty model, so the WM's bound is its
-    // test floor.
+    // The stalled-load leg reports the smallest model (1 byte: a size of 0
+    // reads as unsized), so the WM's bound is its test floor plus one MiB's
+    // allowance.
     #[cfg(feature = "arthur-stall-probe")]
     if stall::is(b'm') {
-        return Some(0);
+        return Some(1);
     }
     let path = backend.active_model_entry().path;
     // The pinned boot module: its size is the pin's (the kernel builds it only
