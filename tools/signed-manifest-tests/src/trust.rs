@@ -1624,12 +1624,22 @@ fn a_power_cut_around_a_key_change_leaves_the_old_floor_or_the_new_one() {
     let records = key_change_history();
     // Every record has the old key with the old floor or the new key with
     // its own: there is no record with one's key and the other's floor.
-    let pairs: Vec<(u32, u64)> = records
+    // The policy epoch moves in the same write: root 2 carries epoch 2, the
+    // pending rotation does not raise the floor before good, and the write
+    // that marks good takes the root and its epoch together.
+    let pairs: Vec<(u32, u64, u32)> = records
         .iter()
-        .map(|record| (record.release_key_version(), record.good_sequence()))
+        .map(|record| {
+            (
+                record.release_key_version(),
+                record.good_sequence(),
+                record.policy_epoch(),
+            )
+        })
         .collect();
-    let old = (1, OLD_FLOOR);
-    assert_eq!(pairs, [old, old, old, old, (2, 1), (2, 1), (2, 1)]);
+    let old = (1, OLD_FLOOR, 1);
+    let new = (2, 1, 2);
+    assert_eq!(pairs, [old, old, old, old, new, new, new]);
     // And a cut at any write leaves the record before it or the one after.
     let mut store = Store::new();
     let mut rng = Lcg(0x4B45_595F_4348_4E47);
