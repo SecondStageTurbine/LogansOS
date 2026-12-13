@@ -14928,6 +14928,7 @@ fn run_two_boot_scenario_with_retries(
         neo_test_retry::Wording {
             kind: " two-boot",
             retrying: "with a freshly seeded persistence disk",
+            ..neo_test_retry::Wording::QEMU
         },
         |attempt| run(scenario, attempt),
         |attempt, err| {
@@ -15677,7 +15678,11 @@ fn run_arthur_memory_scenario_with_retries(
 ) -> Result<(), String> {
     neo_test_retry::run_attempts(
         scenario.name,
-        neo_test_retry::Wording::QEMU,
+        neo_test_retry::Wording {
+            // As this loop always did: the last attempt's own error.
+            bare_last_error: true,
+            ..neo_test_retry::Wording::QEMU
+        },
         |attempt| {
             run_test_scenario(scenario, attempt, mode)
                 .and_then(|observed| {
@@ -17383,7 +17388,18 @@ fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), St
     Ok(())
 }
 
+/// Build a scenario's kernel, userland and image. A failure is recorded as a
+/// build failure where it arises, whatever QEMU runs the attempt made before
+/// it (`neo_test_retry`).
 fn build_test_artifacts_for_scenario(
+    scenario: TestScenario,
+    mode: ScenarioBundleMode,
+) -> Result<(), String> {
+    build_test_artifacts_for_scenario_inner(scenario, mode)
+        .inspect_err(|_| neo_test_retry::record_build_failure())
+}
+
+fn build_test_artifacts_for_scenario_inner(
     scenario: TestScenario,
     mode: ScenarioBundleMode,
 ) -> Result<(), String> {
@@ -17560,6 +17576,14 @@ fn is_desktop_session_scenario(scenario_name: &str) -> bool {
 }
 
 fn build_test_artifacts_for_arthur_memory_off(
+    scenario: TestScenario,
+    mode: ScenarioBundleMode,
+) -> Result<(), String> {
+    build_test_artifacts_for_arthur_memory_off_inner(scenario, mode)
+        .inspect_err(|_| neo_test_retry::record_build_failure())
+}
+
+fn build_test_artifacts_for_arthur_memory_off_inner(
     scenario: TestScenario,
     mode: ScenarioBundleMode,
 ) -> Result<(), String> {
@@ -19275,11 +19299,11 @@ fn captures_for_scenario(scenario_name: &str) -> &'static [(usize, &'static [u8]
 }
 
 fn reserve_tcp_addr(label: &str) -> Result<SocketAddr, String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("reserve {label} TCP port: {e}"))?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| neo_test_retry::host_error(format!("reserve {label} TCP port: {e}")))?;
     let addr = listener
         .local_addr()
-        .map_err(|e| format!("read {label} TCP addr: {e}"))?;
+        .map_err(|e| neo_test_retry::host_error(format!("read {label} TCP addr: {e}")))?;
     drop(listener);
     Ok(addr)
 }
@@ -19536,8 +19560,10 @@ fn drive_serial_script(plan: SerialScriptPlan) -> Result<(), String> {
                 thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
-                neo_test_retry::record_host_error();
-                return Err(format!("connect serial chardev {}: {e}", plan.addr));
+                return Err(neo_test_retry::host_error(format!(
+                    "connect serial chardev {}: {e}",
+                    plan.addr
+                )));
             }
         }
     };
@@ -19756,12 +19782,18 @@ fn connect_command_target(
                     Err(_) if Instant::now() < connect_deadline => {
                         thread::sleep(Duration::from_millis(25));
                     }
-                    Err(e) => return Err(format!("connect QEMU HMP monitor {}: {e}", addr)),
+                    Err(e) => {
+                        return Err(neo_test_retry::host_error(format!(
+                            "connect QEMU HMP monitor {addr}: {e}"
+                        )));
+                    }
                 }
             };
             stream
                 .set_read_timeout(Some(Duration::from_millis(100)))
-                .map_err(|e| format!("set QEMU HMP read timeout: {e}"))?;
+                .map_err(|e| {
+                    neo_test_retry::host_error(format!("set QEMU HMP read timeout: {e}"))
+                })?;
             stream
                 .set_write_timeout(Some(Duration::from_millis(500)))
                 .map_err(|e| format!("set QEMU HMP write timeout: {e}"))?;
@@ -20234,7 +20266,7 @@ fn start_virtio_accel_host(scenario_name: &str) -> Result<VirtioAccelHostProcess
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| format!("launch {}: {e}", binary.display()))?;
+        .map_err(|e| neo_test_retry::host_error(format!("launch {}: {e}", binary.display())))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if socket.exists() {
@@ -20246,11 +20278,11 @@ fn start_virtio_accel_host(scenario_name: &str) -> Result<VirtioAccelHostProcess
         }
         if let Some(status) = child
             .try_wait()
-            .map_err(|e| format!("poll virtio-accel host: {e}"))?
+            .map_err(|e| neo_test_retry::host_error(format!("poll virtio-accel host: {e}")))?
         {
-            return Err(format!(
+            return Err(neo_test_retry::host_error(format!(
                 "virtio-accel host exited before socket ready: {status}"
-            ));
+            )));
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -23178,9 +23210,9 @@ fn run_with_timeout_and_dump(
             neo_test_retry::record_host_error();
             format!("poll QEMU for `{label}`: {e}")
         })? {
-            let output = child
-                .wait_with_output()
-                .map_err(|e| format!("collect QEMU output for `{label}`: {e}"))?;
+            let output = child.wait_with_output().map_err(|e| {
+                neo_test_retry::host_error(format!("collect QEMU output for `{label}`: {e}"))
+            })?;
             if !output.stderr.is_empty() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 eprintln!("[xtask] qemu stderr for `{label}`:\n{stderr}");
@@ -23207,9 +23239,11 @@ fn run_with_timeout_and_dump(
                 attempt_timeout_monitor_dump(label, dump_path);
             }
             let _ = child.kill();
-            let output = child
-                .wait_with_output()
-                .map_err(|e| format!("collect timed-out QEMU output for `{label}`: {e}"))?;
+            let output = child.wait_with_output().map_err(|e| {
+                neo_test_retry::host_error(format!(
+                    "collect timed-out QEMU output for `{label}`: {e}"
+                ))
+            })?;
             if !output.stderr.is_empty() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 eprintln!("[xtask] qemu stderr for timed-out `{label}`:\n{stderr}");

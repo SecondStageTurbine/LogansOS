@@ -6,8 +6,9 @@ use std::cell::{Cell, RefCell};
 
 use super::neo_test_retry::{
     AttemptFacts, AttemptFailure, GUEST_FAIL_STATUS, GUEST_PASS_STATUS, QemuEnd,
-    RETRY_ONLY_INFRASTRUCTURE, Wording, classify, one_line, run_attempts_with, serial_frames,
-    serial_path, take_attempt_record,
+    RETRY_ONLY_INFRASTRUCTURE, Wording, attempt_facts, begin_attempt, classify, one_line,
+    record_build_failure, record_qemu_end, run_attempts_with, serial_frames, serial_path,
+    take_attempt_record,
 };
 
 /// The record is one static: tests that run the loop take turns.
@@ -18,6 +19,7 @@ fn facts(runs: u32, end: Option<QemuEnd>) -> AttemptFacts {
         qemu_runs: runs,
         last_end: end,
         host_error: false,
+        build_failed: false,
         serial_begin: true,
         serial_fail: false,
     }
@@ -552,4 +554,184 @@ fn the_serial_logs_of_a_retried_pass_are_kept() {
     );
     assert_eq!(found.trim(), "found=true");
     assert_eq!(kept, ["two.attempt1.boot1.serial.log"]);
+}
+
+/// Relay 990 item 1, through the recording path: an HMP-scripted scenario
+/// whose monitor refuses connections after the guest began. The script's
+/// connect fails, QEMU then runs to its timeout, and the attempt must be a
+/// host attach error (retried under the rule), not a timeout after BEGIN.
+#[test]
+fn a_refused_monitor_connection_is_a_host_attach_error() {
+    use std::time::Instant;
+    let _turn = LOOP.lock().unwrap_or_else(|e| e.into_inner());
+    // A loopback port nothing listens on.
+    let addr = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr")
+    };
+    let dir = std::env::temp_dir().join(format!("xtask-retry-hmp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let serial = dir.join("ps2_keyboard.attempt1.serial.log");
+    std::fs::write(
+        &serial,
+        "boot\nNEO_TEST/1 event=BEGIN name=ps2_keyboard\nwaiting for keys\n",
+    )
+    .expect("write");
+
+    let runs_before = begin_attempt();
+    let connect = super::connect_command_target(
+        super::CommandTarget::HmpKeyboard {
+            addr,
+            screenshot_rel: None,
+        },
+        Instant::now(),
+    );
+    let err = connect.err().expect("the monitor refuses the connection");
+    assert!(err.contains("connect QEMU HMP monitor"), "{err}");
+    // The runner then sees QEMU hit its timeout.
+    record_qemu_end(QemuEnd::Timeout);
+    let timeout = format!(
+        "QEMU timed out after 180s for `ps2_keyboard`; serial={}",
+        serial.display()
+    );
+    let facts = attempt_facts(&timeout, runs_before);
+    assert!(
+        facts.host_error && facts.serial_begin && facts.qemu_runs == 1,
+        "{facts:?}"
+    );
+    assert_eq!(facts.last_end, Some(QemuEnd::Timeout));
+    let class = classify(facts);
+    assert_eq!(class, AttemptFailure::HostAttach);
+    assert!(
+        class.retried(true),
+        "an attach error is retried under the rule"
+    );
+
+    // The same timeout without the refused connection is a timeout after
+    // BEGIN: the next attempt starts clean.
+    let runs_before = begin_attempt();
+    record_qemu_end(QemuEnd::Timeout);
+    assert_eq!(
+        classify(attempt_facts(&timeout, runs_before)),
+        AttemptFailure::TimeoutAfterBegin
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Every place the host starts or attaches to QEMU, or a helper, records a
+/// host error with its message (relay 990 item 1: audit all of them).
+#[test]
+fn every_attach_and_connect_failure_records_a_host_error() {
+    let main = std::fs::read_to_string(super::workspace_root().join("tools/xtask/src/main.rs"))
+        .expect("main.rs");
+    let qmp = std::fs::read_to_string(super::workspace_root().join("tools/xtask/src/qmp.rs"))
+        .expect("qmp.rs");
+    for (source, message) in [
+        (&main, "connect serial chardev"),
+        (&main, "connect QEMU HMP monitor"),
+        (&main, "set QEMU HMP read timeout"),
+        (&main, "failed to launch QEMU for"),
+        (&main, "poll QEMU for"),
+        (&main, "collect QEMU output for"),
+        (&main, "collect timed-out QEMU output for"),
+        (&main, "poll virtio-accel host"),
+        (&main, "virtio-accel host exited before socket ready"),
+        (&main, "TCP port: {e}"),
+        (&qmp, "qmp: bind loopback"),
+        (&qmp, "qmp: QEMU did not connect within"),
+    ] {
+        let at = source
+            .find(message)
+            .unwrap_or_else(|| panic!("`{message}` is no longer in the source"));
+        let before = &source[at.saturating_sub(220)..at];
+        assert!(
+            before.contains("host_error(") || before.contains("record_host_error()"),
+            "`{message}` is returned without recording a host error"
+        );
+    }
+}
+
+/// Relay 990 item 2: the second boot's artifacts fail to build after the
+/// first boot passed. One QEMU run, ended with the guest's PASS status: it
+/// is a build failure, not a host assertion.
+#[test]
+fn a_build_failure_after_a_passed_boot_is_a_build_failure() {
+    let _turn = LOOP.lock().unwrap_or_else(|e| e.into_inner());
+    let runs_before = begin_attempt();
+    record_qemu_end(QemuEnd::Code(GUEST_PASS_STATUS));
+    let before = attempt_facts("cargo build failed", runs_before);
+    assert_eq!(
+        classify(before),
+        AttemptFailure::HostAssertion,
+        "without the record"
+    );
+    record_build_failure();
+    let facts = attempt_facts("cargo build failed", runs_before);
+    assert!(facts.build_failed && facts.qemu_runs == 1, "{facts:?}");
+    assert_eq!(classify(facts), AttemptFailure::Build);
+    assert!(
+        !AttemptFailure::Build.retried(true),
+        "a build failure is final under the rule"
+    );
+    // The next attempt does not inherit it.
+    let runs_before = begin_attempt();
+    record_qemu_end(QemuEnd::Code(GUEST_PASS_STATUS));
+    assert_eq!(
+        classify(attempt_facts("x", runs_before)),
+        AttemptFailure::HostAssertion
+    );
+
+    // Both build entry points record it where the failure arises.
+    let main = std::fs::read_to_string(super::workspace_root().join("tools/xtask/src/main.rs"))
+        .expect("main.rs");
+    for inner in [
+        "build_test_artifacts_for_scenario_inner(scenario, mode)",
+        "build_test_artifacts_for_arthur_memory_off_inner(scenario, mode)",
+    ] {
+        let at = main.find(inner).unwrap_or_else(|| panic!("{inner}"));
+        assert!(
+            main[at..at + 160].contains(".inspect_err(|_| neo_test_retry::record_build_failure())"),
+            "{inner}"
+        );
+    }
+}
+
+/// Relay 990 item 3: the Arthur-memory loop returned the last attempt's
+/// error as it was, and still does; the other loops name the one before too.
+#[test]
+fn the_arthur_memory_loop_keeps_its_bare_last_error() {
+    let _turn = LOOP.lock().unwrap_or_else(|e| e.into_inner());
+    let script: [Result<(), &str>; 3] = [Err("e1"), Err("e2"), Err("e3")];
+    let run_with = |wording: Wording| {
+        run_attempts_with(
+            "arthur_memory",
+            3,
+            wording,
+            false,
+            guest_fail,
+            |n| script[n - 1].map_err(str::to_string),
+            |_, _| {},
+        )
+    };
+    let bare = Wording {
+        bare_last_error: true,
+        ..Wording::QEMU
+    };
+    assert_eq!(run_with(bare), Err("e3".to_string()));
+    assert_eq!(take_attempt_record().attempts, 3);
+    assert_eq!(
+        run_with(Wording::QEMU),
+        Err(
+            "`arthur_memory` failed after 3 attempts; last error: e3; previous error: e2"
+                .to_string()
+        )
+    );
+    let _ = take_attempt_record();
+    // The Arthur-memory wrapper asks for it.
+    let main = std::fs::read_to_string(super::workspace_root().join("tools/xtask/src/main.rs"))
+        .expect("main.rs");
+    let wrapper = &main[main
+        .find("fn run_arthur_memory_scenario_with_retries(")
+        .expect("the wrapper")..];
+    assert!(wrapper[..600].contains("bare_last_error: true"));
 }
