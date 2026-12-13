@@ -32682,11 +32682,57 @@ mod tests {
             1,
             "one product-real-lm entry"
         );
-        let gate = read("scripts/worker-close-gate.sh");
-        assert!(
-            gate.contains("cargo xtask product-kernel-features"),
-            "the close-gate must lint image A's features too"
+        // Relay 834 item 3: the captured list is what reaches clippy, in
+        // both readers, not merely that the command is named.
+        // CI: within the one step that captures it, the capture feeds the
+        // product-real-lm entry, the loop takes each entry's features, and
+        // those are the `--features` clippy gets. Nothing reassigns it.
+        let capture = "product_features=\"$(cargo xtask product-kernel-features)\"";
+        let step_start = ci.find(capture).expect("capture");
+        let step_end = step_start + ci[step_start..].find("\n      - name:").expect("step end");
+        let step = &ci[step_start..step_end];
+        for flow in [
+            "\"product-real-lm|${product_features}\"",
+            "for entry in \"${configs[@]}\"; do",
+            "features=\"${entry#*|}\"",
+            "cargo clippy -Zjson-target-spec --features \"${features}\"",
+        ] {
+            assert!(
+                step.contains(flow),
+                "ci.yml's product clippy step lacks `{flow}`"
+            );
+        }
+        assert_eq!(
+            step.matches("product_features=").count(),
+            1,
+            "product_features is assigned once"
         );
+        assert_eq!(
+            step.matches("features=\"").count(),
+            2,
+            "features is set only from the entry"
+        );
+        // The close-gate: one command captures the list and passes exactly
+        // that capture to clippy.
+        let gate = read("scripts/worker-close-gate.sh");
+        let lines: Vec<&str> = gate
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter(|l| l.contains("cargo xtask product-kernel-features"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "one close-gate line reads image A's features"
+        );
+        assert!(
+            lines[0].contains(
+                "f=\"$(cargo xtask product-kernel-features)\" && [ -n \"$f\" ] && cd kernel && \
+                 cargo clippy -Zjson-target-spec --features \"$f\" "
+            ),
+            "the close-gate must pass the captured list itself to clippy"
+        );
+        assert_eq!(lines[0].matches("--features").count(), 1);
         assert_eq!(
             super::product_kernel_features_csv()
                 .split(',')
