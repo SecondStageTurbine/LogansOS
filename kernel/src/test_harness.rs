@@ -38433,17 +38433,23 @@ fn run_machine_report() -> ! {
 
 /// The late scenarios: the held AP was released at the freeze; wait
 /// (bounded) for it to halt late, or, in the open-admission control, to come
-/// up.
+/// up. Neither by the limit is a failure of its own (relay 887 item 7),
+/// distinct from every check after it: the scenario and both controls stop
+/// here rather than reach their checks on an unsettled AP.
 #[cfg(feature = "neo-test-machine-report-late")]
 fn machine_report_settle_late_ap() {
     let h = crate::machine_report::held_cpu();
+    let settled = || {
+        crate::machine_report::admission_for_test().1 != 0
+            || crate::arch::x86_64::per_cpu::tlb_shootdown_ready(h)
+    };
     let mut spins = 0u64;
-    while crate::machine_report::admission_for_test().1 == 0
-        && !crate::arch::x86_64::per_cpu::tlb_shootdown_ready(h)
-        && spins < 4_000_000_000
-    {
+    while !settled() && spins < 4_000_000_000 {
         core::hint::spin_loop();
         spins += 1;
+    }
+    if !settled() {
+        fail("reason=machine_report_late_ap_unsettled");
     }
 }
 
