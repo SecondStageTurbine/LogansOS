@@ -4877,11 +4877,9 @@ pub fn spawn_user_by_name_budgeted(
     inherited: &[InheritedHandle],
     limit_frames: u64,
 ) -> Result<ProcessId, SpawnError> {
-    let mut path_suffix = alloc::string::String::with_capacity(name.len() + 5);
-    path_suffix.push_str("/neo-");
-    path_suffix.push_str(name);
-    let bytes = crate::find_module_by_path_suffix(&path_suffix)
-        .ok_or(SpawnError::Elf(ElfError::TooSmall))?;
+    // Exactly `/modules/neo-<name>`, never a suffix match (a module staged
+    // elsewhere with the same file name is not this one).
+    let bytes = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
     let account =
         crate::mm::mem_account_logic::MemAccount::child(&caller_mem_account(), limit_frames);
     spawn_user_in(
@@ -4934,11 +4932,9 @@ pub fn spawn_user_by_name_budgeted2(
     limit_frames: u64,
     obj_limit: u64,
 ) -> Result<ProcessId, SpawnError> {
-    let mut path_suffix = alloc::string::String::with_capacity(name.len() + 5);
-    path_suffix.push_str("/neo-");
-    path_suffix.push_str(name);
-    let bytes = crate::find_module_by_path_suffix(&path_suffix)
-        .ok_or(SpawnError::Elf(ElfError::TooSmall))?;
+    // Exactly `/modules/neo-<name>`, never a suffix match (a module staged
+    // elsewhere with the same file name is not this one).
+    let bytes = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
     let account = crate::mm::mem_account_logic::MemAccount::child_with_obj_limit(
         &caller_mem_account(),
         limit_frames,
@@ -4953,8 +4949,8 @@ pub fn spawn_user_by_name_budgeted2(
     )
 }
 
-/// Phase 1.5 sys_spawn entry: look up a Limine module whose path ends
-/// with `/neo-<name>` and ELF-load it as a new user process. Returns
+/// Phase 1.5 sys_spawn entry: look up the Limine module whose path is exactly
+/// `/modules/neo-<name>` and ELF-load it as a new user process. Returns
 /// the new process's pid on success, propagates SpawnError otherwise.
 ///
 /// Per Bible Article 5.5 (spawn-only, no fork). The hybrid model is in
@@ -4966,13 +4962,9 @@ pub fn spawn_user_by_name(
     name: &str,
     inherited: &[InheritedHandle],
 ) -> Result<ProcessId, SpawnError> {
-    // Match against `/neo-<name>` so callers pass "worker" and find
-    // `/modules/neo-worker`. Limited concatenation; small bounded alloc.
-    let mut path_suffix = alloc::string::String::with_capacity(name.len() + 5);
-    path_suffix.push_str("/neo-");
-    path_suffix.push_str(name);
-    let bytes = crate::find_module_by_path_suffix(&path_suffix)
-        .ok_or(SpawnError::Elf(ElfError::TooSmall))?;
+    // Exactly `/modules/neo-<name>`, never a suffix match (a module staged
+    // elsewhere with the same file name is not this one).
+    let bytes = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
     spawn_user(name_to_static(name), bytes, inherited)
 }
 
@@ -4984,11 +4976,9 @@ pub fn spawn_user_by_name_stdio(
     inherited: &[InheritedHandle],
     stdio: SpawnStdio,
 ) -> Result<ProcessId, SpawnError> {
-    let mut path_suffix = alloc::string::String::with_capacity(name.len() + 5);
-    path_suffix.push_str("/neo-");
-    path_suffix.push_str(name);
-    let bytes = crate::find_module_by_path_suffix(&path_suffix)
-        .ok_or(SpawnError::Elf(ElfError::TooSmall))?;
+    // Exactly `/modules/neo-<name>`, never a suffix match (a module staged
+    // elsewhere with the same file name is not this one).
+    let bytes = crate::find_spawn_module(name).ok_or(SpawnError::Elf(ElfError::TooSmall))?;
     spawn_user_stdio(name_to_static(name), bytes, inherited, stdio)
 }
 

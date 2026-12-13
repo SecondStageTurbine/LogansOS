@@ -10206,6 +10206,120 @@ fn std_real_bins_for(scenario: &str) -> &'static [&'static str] {
     }
 }
 
+/// The scenario whose extra spawnable modules this build stages (`None` for a
+/// default or product build). Set with the other per-scenario staging flags
+/// in [`build_user_for_scenario`], and cleared wherever they are.
+static STAGED_SCENARIO: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+fn set_staged_scenario(name: Option<&'static str>) {
+    *STAGED_SCENARIO.lock().expect("staged scenario lock") = name;
+}
+
+fn staged_scenario() -> Option<&'static str> {
+    *STAGED_SCENARIO.lock().expect("staged scenario lock")
+}
+
+/// The kernel's spawn path prefix (`kernel/src/main.rs`
+/// `SPAWN_MODULE_PREFIX`): `sys_spawn("worker")` loads exactly
+/// `/modules/neo-worker`.
+const SPAWN_MODULE_PREFIX: &str = "/modules/neo-";
+
+/// The spawnable modules a scenario stages beyond the base
+/// `boot/limine.conf`, as module paths. The one source for them:
+/// `write_limine_conf` writes these lines, and the host test
+/// `every_staged_image_has_exact_spawn_modules` checks every image's.
+fn spawn_module_extras(scenario: Option<&str>) -> Vec<String> {
+    let Some(name) = scenario else {
+        return Vec::new();
+    };
+    let mut bins: Vec<&str> = std_real_bins_for(name).to_vec();
+    if name == FETCH_BROKER_SCENARIO {
+        bins.extend(["fetch-broker", "fetch-content"]);
+    }
+    if fault_probe_for(name).is_some() {
+        bins.extend(["fault-probe", "fault-probe-ok"]);
+    }
+    bins.iter()
+        .map(|bin| format!("{SPAWN_MODULE_PREFIX}{bin}"))
+        .collect()
+}
+
+/// Every spawnable module (`/modules/neo-*`) an image stages: the base
+/// conf's, then the scenario's extras.
+fn staged_module_paths(base_conf: &str, scenario: Option<&str>) -> Vec<String> {
+    let mut paths: Vec<String> = module_paths_in(base_conf)
+        .into_iter()
+        .filter(|p| p.starts_with(SPAWN_MODULE_PREFIX))
+        .collect();
+    paths.extend(spawn_module_extras(scenario));
+    paths
+}
+
+/// The module paths a limine.conf lists (`module_path: boot():<path>`).
+fn module_paths_in(conf: &str) -> Vec<String> {
+    conf.lines()
+        .filter_map(|l| l.trim_start().strip_prefix("module_path:"))
+        .map(|rest| {
+            let rest = rest.trim();
+            rest.strip_prefix("boot():").unwrap_or(rest).to_string()
+        })
+        .collect()
+}
+
+/// Refuse an image whose spawnable modules aren't exactly what
+/// `staged_module_paths` says, or could be confused by a suffix lookup:
+/// - every `/neo-` module is exactly `/modules/neo-<name>`;
+/// - no two module paths share a `/neo-<name>` ending;
+/// - each spawn name matches exactly one module (the kernel's exact lookup).
+///
+/// `write_limine_conf` runs it on every image it writes; the host test runs
+/// it on the product image and every scenario's.
+fn check_spawn_modules(conf: &str, base_conf: &str, scenario: Option<&str>) -> Result<(), String> {
+    let paths = module_paths_in(conf);
+    let neo: Vec<&String> = paths.iter().filter(|p| p.contains("/neo-")).collect();
+    for p in &neo {
+        let exact = p
+            .strip_prefix(SPAWN_MODULE_PREFIX)
+            .is_some_and(|name| !name.is_empty() && !name.contains('/'));
+        if !exact {
+            return Err(format!("{p} is not exactly {SPAWN_MODULE_PREFIX}<name>"));
+        }
+    }
+    for (i, a) in neo.iter().enumerate() {
+        let tail = &a[a.rfind("/neo-").unwrap_or(0)..];
+        if let Some(b) = neo[i + 1..].iter().find(|b| b.ends_with(tail)) {
+            return Err(format!("{a} and {b} collide on {tail}"));
+        }
+    }
+    for p in &neo {
+        let name = &p[SPAWN_MODULE_PREFIX.len()..];
+        let hits = paths
+            .iter()
+            .filter(|q| q.strip_prefix(SPAWN_MODULE_PREFIX) == Some(name))
+            .count();
+        if hits != 1 {
+            return Err(format!("spawn name {name} matches {hits} modules"));
+        }
+    }
+    let listed: Vec<String> = neo.iter().map(|p| p.to_string()).collect();
+    let staged = staged_module_paths(base_conf, scenario);
+    if listed != staged {
+        return Err(format!(
+            "the image lists {listed:?}, but staged_module_paths says {staged:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Add the scenario's extra spawnable module lines to `conf`.
+fn with_spawn_modules(conf: &str, scenario: Option<&str>) -> Result<String, String> {
+    let mut conf = conf.to_string();
+    for path in spawn_module_extras(scenario) {
+        conf = inject_module_line(&conf, &path)?;
+    }
+    Ok(conf)
+}
+
 /// Desktop S1: the framebuffer mode pinned into the staged limine.conf
 /// (`resolution: WxH` inside the boot entry) for desktop builds only. `None`
 /// (every other build and scenario) leaves Limine's automatic choice — and
@@ -10495,6 +10609,7 @@ fn build_user() -> Result<(), String> {
     // Default / production build: NEVER build or stage the real-std test smoke.
     set_stage_std_real_smoke(&[]);
     set_fault_probe_stage(None);
+    set_staged_scenario(None);
     set_stage_reclaim_probe(false);
     set_stage_kat_model(false);
     set_boot_model_stage(None);
@@ -10505,6 +10620,7 @@ fn build_user_for_scenario(scenario: TestScenario) -> Result<(), String> {
     // Build the real-std ELFs + apply the overlay ONLY for their scenarios.
     set_stage_std_real_smoke(std_real_bins_for(scenario.name));
     set_fault_probe_stage(fault_probe_for(scenario.name));
+    set_staged_scenario(Some(scenario.name));
     STAGE_FETCH_BROKER.store(
         scenario.name == FETCH_BROKER_SCENARIO,
         std::sync::atomic::Ordering::SeqCst,
@@ -13141,6 +13257,7 @@ fn split_product_kernel(args: &[String]) -> Result<Option<ProductKernelIso>, Str
 fn cmd_iso_product_kernel(options: &ProductKernelIso) -> Result<(), String> {
     set_stage_std_real_smoke(&[]);
     set_fault_probe_stage(None);
+    set_staged_scenario(None);
     set_stage_reclaim_probe(false);
     set_stage_kat_model(false);
     set_boot_model_stage(None);
@@ -13396,6 +13513,7 @@ fn cmd_iso_with_model(neom: &Path, rest: &[String]) -> Result<(), String> {
     check_product_model_files(neom, &vocab)?;
     set_stage_std_real_smoke(&[]);
     set_fault_probe_stage(None);
+    set_staged_scenario(None);
     set_stage_reclaim_probe(false);
     set_stage_kat_model(false);
     set_boot_model_stage(Some(BootModelStage {
@@ -13463,7 +13581,6 @@ fn assemble_iso_with_limine_kaslr(kaslr_override: Option<bool>) -> Result<(), St
         &staging_boot.join("limine.conf"),
         kaslr_override,
         stage_firmware,
-        stage_std_real_smoke(),
         &staged_model_modules(),
     )?;
     // Phase 1.4: ship neo-init as a Limine module. Limine reads the
@@ -30138,7 +30255,6 @@ fn write_limine_conf(
     dst: &Path,
     kaslr_override: Option<bool>,
     firmware_module: bool,
-    std_real_smoke_module: bool,
     model_modules: &[&str],
 ) -> Result<(), String> {
     let mut conf = fs::read_to_string(src).map_err(|e| format!("read {}: {e}", src.display()))?;
@@ -30148,24 +30264,16 @@ fn write_limine_conf(
     if firmware_module {
         conf = inject_firmware_module(&conf)?;
     }
-    // OT-61 C0.5 (AAG bounce, Finding 2): the neo-std-real-smoke module line is
-    // kept OUT of the source boot/limine.conf and injected ONLY for its scenario
-    // (same discipline as the firmware blob), so a default/prod ISO never
-    // references a module it does not stage.
-    if std_real_smoke_module {
-        conf = inject_std_real_smoke_module(&conf, std_real_staged_bins())?;
-    }
+    // Every scenario-only spawnable module (the real-std ELFs, the fetch
+    // broker and its content process, the ring-3 fault probes), from the one
+    // source `spawn_module_extras`. They stay out of the source
+    // boot/limine.conf, so a default or product ISO never lists a module it
+    // doesn't stage.
+    let base = conf.clone();
+    conf = with_spawn_modules(&conf, staged_scenario())?;
+    check_spawn_modules(&conf, &base, staged_scenario())?;
     if STAGE_LOGIN_CUT.load(std::sync::atomic::Ordering::SeqCst) {
         conf = inject_module_line(&conf, "/modules/login-cut")?;
-    }
-    // OT-83: the ring-3 fault probes, only for their scenario.
-    if stage_fetch_broker() {
-        conf = inject_module_line(&conf, "/modules/neo-fetch-broker")?;
-        conf = inject_module_line(&conf, "/modules/neo-fetch-content")?;
-    }
-    if fault_probe_stage().is_some() {
-        conf = inject_module_line(&conf, "/modules/neo-fault-probe")?;
-        conf = inject_module_line(&conf, "/modules/neo-fault-probe-ok")?;
     }
     for name in model_modules {
         conf = inject_module_line(&conf, &format!("/models/{name}"))?;
@@ -30252,40 +30360,6 @@ fn check_boot_module_count(conf: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// OT-61 C0.5: inject the `module_path:` lines for the real-std smoke ELFs
-/// (`/modules/neo-std-real-smoke`, then the panic arm
-/// `/modules/neo-std-real-panic`, then C1.3's threads battery
-/// `/modules/neo-std-real-threads` and `/modules/neo-std-real-thread-abort`)
-/// after the last existing `module_path:` line,
-/// mirroring [`inject_firmware_module`]. Injected only when the smokes are
-/// staged (their scenario), so a default ISO never lists a missing module.
-fn inject_std_real_smoke_module(conf: &str, bins: &[&str]) -> Result<String, String> {
-    let last_idx = conf
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| l.trim_start().starts_with("module_path:"))
-        .map(|(i, _)| i)
-        .last()
-        .ok_or_else(|| {
-            "limine.conf has no module_path: line to anchor the std-real-smoke module".to_string()
-        })?;
-    let mut out = String::new();
-    for (i, line) in conf.lines().enumerate() {
-        out.push_str(line);
-        out.push('\n');
-        if i == last_idx {
-            let indent_len = line.len() - line.trim_start().len();
-            for bin in bins {
-                out.push_str(&line[..indent_len]);
-                out.push_str("module_path: boot():/modules/neo-");
-                out.push_str(bin);
-                out.push('\n');
-            }
-        }
-    }
-    Ok(out)
 }
 
 /// OT-27a (ISC-2): inject a `module_path:` line for the MT7601U firmware blob
@@ -30563,6 +30637,7 @@ fn cmd_run_desktop(args: &[String]) -> Result<(), String> {
     };
     set_stage_std_real_smoke(&[]);
     set_fault_probe_stage(None);
+    set_staged_scenario(None);
     build_user_with_feature(Some(wm))?;
     build_kernel_default(&BuildOptions {
         no_default_features: false,
@@ -33498,9 +33573,6 @@ mod tests {
         assert_eq!(PRODUCT_IMAGE_KERNEL_CODEGEN_UNITS, "1");
     }
 
-    /// OT-61 C0.5 (AAG bounce, Finding 2): `inject_std_real_smoke_module` adds
-    /// the neo-std-real-smoke `module_path` line INSIDE the boot entry (same
-    /// indentation, after the last module line), only when the smoke is staged.
     #[test]
     fn fxsave_kernel_defaults_are_the_defaults_without_xsave() {
         // OT-61 C2.3b: the FXSAVE scenario kernel is `--no-default-features`
@@ -33523,13 +33595,40 @@ mod tests {
         assert_eq!(want, FXSAVE_KERNEL_DEFAULTS);
     }
 
+    /// The latent defect behind this test (PM-STATE, 2026-12-13): the kernel
+    /// used to load the first module whose path ended in `/neo-<name>`, so an
+    /// image staging two such paths would hand a spawn (and the installer
+    /// gate's `shell`) to whichever came first. The kernel now matches
+    /// `/modules/neo-<name>` exactly; this checks every image xtask builds,
+    /// the product one and every scenario's, through the same functions
+    /// `write_limine_conf` uses:
+    /// - every `/neo-` module is exactly `/modules/neo-<name>`;
+    /// - no two module paths share a `/neo-<name>` ending (a suffix
+    ///   collision);
+    /// - the exact lookup finds each spawn name once;
+    /// - the image's spawnable modules are `staged_module_paths`, and the
+    ///   image fits the kernel's module capacity.
     #[test]
-    fn inject_std_real_smoke_module_places_line_in_entry() {
+    fn every_staged_image_has_exact_spawn_modules() {
+        let base = fs::read_to_string(workspace_root().join("boot/limine.conf")).expect("conf");
+        let images = std::iter::once(None).chain(TEST_SCENARIOS.iter().map(|s| Some(s.name)));
+        for scenario in images {
+            let label = scenario.unwrap_or("product");
+            let conf = with_spawn_modules(&base, scenario).expect("inject");
+            check_spawn_modules(&conf, &base, scenario).unwrap_or_else(|e| panic!("{label}: {e}"));
+            check_boot_module_count(&conf).unwrap_or_else(|e| panic!("{label}: {e}"));
+        }
+    }
+
+    /// OT-61 C0.5 (AAG bounce, Finding 2), kept from the old injector's test:
+    /// the std-real `module_path` lines land INSIDE the boot entry (same
+    /// indentation, after the last module line), once each.
+    #[test]
+    fn with_spawn_modules_places_lines_in_entry() {
         let conf = "/NeoPlutarch\n    protocol: limine\n    kaslr: yes\n    \
                     module_path: boot():/modules/neo-init\n    \
                     module_path: boot():/modules/neo-arthur\n";
-        let out = inject_std_real_smoke_module(conf, std_real_bins_for("std_real_smoke"))
-            .expect("inject");
+        let out = with_spawn_modules(conf, Some("std_real_smoke")).expect("inject");
         assert_eq!(
             out,
             "/NeoPlutarch\n    protocol: limine\n    kaslr: yes\n    \
@@ -33543,10 +33642,67 @@ mod tests {
         assert_eq!(out.matches("/modules/neo-std-real-panic").count(), 1);
     }
 
-    /// A conf with no `module_path:` anchor fails loud (no column-0 line).
+    /// A conf with no `module_path:` anchor fails loud for a scenario that
+    /// stages extras (kept from the old injector's test).
     #[test]
-    fn inject_std_real_smoke_module_errors_without_anchor() {
-        assert!(inject_std_real_smoke_module("/NeoPlutarch\n    kaslr: yes\n", &["x"]).is_err());
+    fn with_spawn_modules_errors_without_anchor() {
+        assert!(
+            with_spawn_modules("/NeoPlutarch\n    kaslr: yes\n", Some("std_real_smoke")).is_err()
+        );
+    }
+
+    /// The check has teeth: a suffix collision, a module outside
+    /// `/modules/`, and a list that differs from `staged_module_paths` each
+    /// fail it.
+    #[test]
+    fn check_spawn_modules_refuses_a_collision() {
+        let base = "/Neo\n    module_path: boot():/modules/neo-shell\n";
+        let collide = format!("{base}    module_path: boot():/modules/x/neo-shell\n");
+        assert!(check_spawn_modules(&collide, base, None).is_err());
+        let outside = format!("{base}    module_path: boot():/other/neo-thing\n");
+        assert!(check_spawn_modules(&outside, base, None).is_err());
+        let unlisted = format!("{base}    module_path: boot():/modules/neo-extra\n");
+        assert!(check_spawn_modules(&unlisted, base, None).is_err());
+        assert!(check_spawn_modules(base, base, None).is_ok());
+    }
+
+    /// `write_limine_conf` writes spawnable modules only through
+    /// `with_spawn_modules` (the one source), never a literal of its own.
+    #[test]
+    fn write_limine_conf_stages_spawn_modules_from_one_source() {
+        let src = fs::read_to_string(workspace_root().join("tools/xtask/src/main.rs")).unwrap();
+        let start = src.find("fn write_limine_conf(").unwrap();
+        let end = start + src[start..].find("\n}\n").unwrap();
+        let body = &src[start..end];
+        assert!(body.contains("with_spawn_modules(&conf, staged_scenario())"));
+        assert!(body.contains("check_spawn_modules(&conf, &base, staged_scenario())?"));
+        assert!(
+            !body.contains("/modules/neo-"),
+            "a literal spawn module in write_limine_conf"
+        );
+    }
+
+    /// The extras of a scenario that stages them (the std smoke, the broker,
+    /// a fault probe), and none for the product image.
+    #[test]
+    fn spawn_module_extras_cover_the_staged_scenarios() {
+        assert!(spawn_module_extras(None).is_empty());
+        assert_eq!(
+            spawn_module_extras(Some("std_real_smoke")),
+            [
+                "/modules/neo-std-real-smoke",
+                "/modules/neo-std-real-panic",
+                "/modules/neo-std-real-entropy"
+            ]
+        );
+        assert_eq!(
+            spawn_module_extras(Some("fetch_broker")),
+            ["/modules/neo-fetch-broker", "/modules/neo-fetch-content"]
+        );
+        assert_eq!(
+            spawn_module_extras(Some("ring3_fault_ud")),
+            ["/modules/neo-fault-probe", "/modules/neo-fault-probe-ok"]
+        );
     }
 
     /// ISC-2 / ISC-4 oracle: for every shard count, the union over all shards
