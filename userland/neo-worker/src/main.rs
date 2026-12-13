@@ -2680,8 +2680,9 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     sys_exit(254);
 }
 
-/// OT-93 (`kill_ready_in_kernel`): take init's "go", yield so init is parked
-/// in its recv, then send. The send hands init the CPU, and the kernel's hold keeps this thread
+/// OT-93 (`kill_ready_in_kernel`): take init's "go", then send. The kernel's
+/// test wait in `Channel::send` holds this send until init is parked in its
+/// recv (this kernel has no `SYS_SCHED_YIELD`, and needs none). The send hands init the CPU, and the kernel's hold keeps this thread
 /// Ready inside the send until init's kill of it has returned. It never
 /// returns here: the kill ends it at the send's syscall return.
 #[cfg(feature = "kill-ready-in-kernel-test")]
@@ -2690,19 +2691,10 @@ fn kill_ready_in_kernel_worker() -> i32 {
     if sys_recv(MAIN, &mut b) < 1 {
         return 90;
     }
-    // The yields give init the CPU to park in its recv. They must be in
-    // this kernel: an ENOSYS yield returns at once. Without them, exit
-    // without the report, so init's recv fails (step 3).
-    for _ in 0..200 {
-        // SAFETY: SYS_SCHED_YIELD() takes no arguments and touches no memory.
-        if unsafe { libneo::raw3(libneo::SYS_SCHED_YIELD, 0, 0, 0) } != 0 {
-            return 92;
-        }
-    }
     sys_send(MAIN, &[0]);
     // Reached only if the kill left this thread running.
     loop {
-        libneo::sys_sched_yield();
+        core::hint::spin_loop();
     }
 }
 

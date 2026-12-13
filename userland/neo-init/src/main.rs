@@ -9851,8 +9851,8 @@ mod atrium_interactive_compositor_tests {
 }
 
 /// OT-93, the `kill_ready_in_kernel` scenario. Init sends the worker "go" and
-/// parks in a recv; the worker yields first, so init is parked, then sends, which hands init the
-/// CPU and leaves the worker Ready inside its send (the kernel's hold keeps it
+/// parks in a recv; the worker sends once init is parked (the kernel's test wait
+/// in `Channel::send` holds it until then), which hands init the CPU and leaves the worker Ready inside its send (the kernel's hold keeps it
 /// there). Init kills it. The kernel checks the victim's pmap is freed and
 /// every frame came back. Returns 0, or the step that failed.
 #[cfg(feature = "kill-ready-in-kernel-test")]
@@ -9869,8 +9869,8 @@ mod kill_ready_in_kernel_tests {
             Ok((_, ph)) => ph,
             Err(_) => return 2,
         };
-        // The worker takes "go", then yields while init parks in the recv
-        // below, so its report hands init the CPU.
+        // The worker takes "go"; the kernel holds its report until init is
+        // parked in the recv below, so the report hands init the CPU.
         if sys_send(mine, b"go") < 0 {
             return 5;
         }
