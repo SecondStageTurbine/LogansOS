@@ -23,8 +23,9 @@ I5b (kernel input stamps) is a measurement, not something J.c. sees. I3b depends
 - **Arthur starts answering.** The light rises with the rate the model actually produces tokens, and shifts from
   Electric Blue toward cyan as it brightens (§6b of the ladder THINK). A slow answer still shows, and a fast one
   doesn't saturate at once (the host half maps rate to level by square root).
-- **A thread of light** runs from the pool to the surface Arthur is touching: the newest member of the turn's
-  Workfield (the Lens he opened, the file window he is writing to).
+- **A thread of light** runs from the pool to the surface the turn most recently opened: the newest member of the
+  turn's Workfield (the Lens he opened, the file window he is writing to). This stands in for "the surface he is
+  touching", and the design claims no more than that (relay 846; J.c. confirms the stand-in, §7).
 - **Arthur waits on J.c.** (a permission picker, a confirm): the pool holds at the low waiting level, and the thread
   runs to the picker. Waiting on the owner reads as work, not as rest.
 - **He finishes**, or the turn ends any other way: the light falls back to rest over about half a second (the
@@ -44,7 +45,7 @@ kernel** measures, never from a message Arthur sends.
 | A picker or confirm of the turn is up | The WM (it owns the trusted panels) | The waiting level; the thread runs to the panel |
 | Tokens decoded so far by Arthur's process | **The kernel**, in the decode loop | The rate, so the level, measured with the WM's own clock |
 | Prefill or decode phase | **The kernel** | Prefill reads as waiting, decode as rate |
-| The surface Arthur touches | The WM (the turn's Workfield members, newest first) | The thread's end |
+| The surface the turn most recently opened (a stand-in for the one Arthur touches) | The WM (the turn's Workfield members, newest first) | The thread's end |
 
 ### 2.1 The kernel counter (the one kernel-touching part)
 
@@ -59,13 +60,70 @@ has a per-step hook (`watchdog::set_step`).
   - `infer_phase`, an `AtomicU8`: idle, prefill or decode.
 - The generate paths store them: the phase at prefill start, at decode start and at the end; `decoded` gets one
   `fetch_add` per token, beside `set_step`. They are written only by the generating thread.
-- `SYS_INSPECT` grows a v2 snapshot: `ProcessSnapshotV2`, the v1 layout followed by `decoded: u64`,
-  `infer_phase: u32` and a `_pad: u32`. The caller's buffer size picks the version, as the call already passes
-  `size_of` the struct. A 68-byte buffer still gets v1, byte for byte. v2 gets its own hand-laid byte oracle beside
-  v1's I-12 oracle (the format rule).
+- `SYS_INSPECT` grows a v2 snapshot: `ProcessSnapshotV2`, 88 bytes. It is the v1 layout, then four explicit
+  fields, so there is no implicit padding (an implicit pad byte the kernel never writes would copy kernel stack to
+  userland). The caller's buffer size picks the version, as the call already passes `size_of` the struct:
+  - 68 bytes gets v1, byte for byte, written by today's writer;
+  - 88 bytes gets v2;
+  - any other size is refused with `EINVAL`, as today. A larger buffer is never read as v2.
+
+  v2 gets its own hand-laid byte oracle beside v1's I-12 oracle (the format rule). It is in §2.1a below, and its
+  expected bytes are written out by hand, never derived from the struct under test.
 - The WM already holds Arthur's process handle (it spawned him; containment and kill use it). It reads the snapshot
   once per frame while a turn is in flight, and computes the rate as Δ`decoded` over Δ(its own monotonic clock). It
   never uses a rate the kernel or Arthur computed.
+
+### 2.1a The byte oracle: v1 and v2 for the same process
+
+**Layout.** v1 is today's (`kernel/src/arch/x86_64/syscall.rs`, the I-12 oracle). v2 adds offsets 68 to 87.
+All fields are little-endian.
+
+| Offset | Size | Field | v1 | v2 |
+|---|---|---|---|---|
+| 0 | 4 | `version` | 1 | 2 |
+| 4 | 4 | `state` | yes | yes |
+| 8 | 4 | `pid` | yes | yes |
+| 12 | 4 | `exit_code` (i32) | yes | yes |
+| 16 | 4 | `thread_count` | yes | yes |
+| 20 | 4 | `handle_count` | yes | yes |
+| 24 | 4 | `channel_handle_count` | yes | yes |
+| 28 | 4 | `network_handle_count` | yes | yes |
+| 32 | 4 | `name_len` | yes | yes |
+| 36 | 32 | `name` | yes | yes |
+| 68 | 4 | `_align`, always 0 | (end: 68 bytes) | yes |
+| 72 | 8 | `decoded` (u64) | | yes |
+| 80 | 4 | `infer_phase`: 0 idle, 1 prefill, 2 decode | | yes |
+| 84 | 4 | `_pad`, always 0 | | yes (end: 88 bytes) |
+
+**The example process:**
+- state 1, pid 7, exit code 0, 2 threads, 9 handles, 3 channel handles, 0 network handles;
+- name `arthur` (6 bytes: `61 72 74 68 75 72`);
+- 0x0102030405060708 tokens decoded (a value chosen so every byte differs and byte order shows), in decode phase.
+
+**v1, 68 bytes** (offsets in hex):
+
+```text
+00: 01 00 00 00  01 00 00 00  07 00 00 00  00 00 00 00   version=1 state=1 pid=7 exit=0
+10: 02 00 00 00  09 00 00 00  03 00 00 00  00 00 00 00   threads=2 handles=9 channels=3 network=0
+20: 06 00 00 00  61 72 74 68  75 72 00 00  00 00 00 00   name_len=6 name="arth" "ur" then zeros
+30: 00 00 00 00  00 00 00 00  00 00 00 00  00 00 00 00   name (zeros)
+40: 00 00 00 00                                          name (zeros); end at 68
+```
+
+**v2, 88 bytes:** the same as v1 except byte 0, plus the tail.
+
+```text
+00: 02 00 00 00  01 00 00 00  07 00 00 00  00 00 00 00   version=2 state=1 pid=7 exit=0
+10: 02 00 00 00  09 00 00 00  03 00 00 00  00 00 00 00   threads=2 handles=9 channels=3 network=0
+20: 06 00 00 00  61 72 74 68  75 72 00 00  00 00 00 00   name_len=6 name="arth" "ur" then zeros
+30: 00 00 00 00  00 00 00 00  00 00 00 00  00 00 00 00   name (zeros)
+40: 00 00 00 00  00 00 00 00  08 07 06 05  04 03 02 01   name end | _align=0 | decoded (LE)
+50: 02 00 00 00  00 00 00 00                             infer_phase=2 | _pad=0; end at 88
+```
+
+The kernel KAT fills a snapshot with these values through the writer and compares all 88 (and all 68) bytes with
+these literals. A compile-time assert pins the v2 offsets (68, 72, 80, 84) and size (88), as v1's does. Chad's
+relay 846 laid out the same tail (offsets 68 to 87) independently, from the proposal alone; it matches.
 
 **Why not the alternatives.**
 - **Arthur reports samples (a new `OP_PRESENCE` message):** self-reported, so it fails the rule above. And Arthur
@@ -105,7 +163,15 @@ by their own thread. Under OT-58 the PR is kernel-touching but not SMP-core.
   - `desktop-presence` (neo-init), off: no reads, no light, the busy emblem as today. The witness is
     `desktop_home_boot` and `desktop_workfield_boot` unchanged and passing.
   - `inference-progress` (kernel), off: the fields aren't written, and v2 reads them as zero. On or off, a v1 caller
-    gets v1 bytes (the oracle).
+    gets v1 bytes (the oracle). Two named tests prove the off mode:
+    - **`inspect_progress_off`** (kernel boot test, built without `inference-progress`): Arthur's stand-in runs
+      `sys_generate` for at least 4 tokens; then `SYS_INSPECT` v2 must return `decoded == 0`, `infer_phase == 0`
+      and `_align == _pad == 0`, and the 68-byte read must equal the same process's v1 bytes from before the
+      generate, apart from the counts that legitimately changed (none in this test: it opens and closes nothing).
+    - **`presence_progress_off_is_i3b0`** (WM host KAT): the WM's per-frame target function, fed a recorded
+      sequence of frames (turn starts, panel up and down, turn ends) with every progress read at zero (the off
+      mode), gives exactly the I3b-0 target sequence for the same frames, frame for frame. So with the kernel
+      switch off, the light is I3b-0's light, never brighter and never earlier.
   - Reduce Motion: the emblem, no light.
 
 ## 4. Gates and falsification
@@ -160,10 +226,25 @@ ours already (`SYS_INSPECT`). So this survey is about the look and the measureme
 | llama.cpp's per-token timing (`llama_perf`, ggml-org/llama.cpp) | Tokens per second from a decoded count over wall time | MIT | The principle: rate is a count difference over the observer's clock, not a value the generator reports. Not read for code. |
 | Linux `/proc/<pid>/stat` counters | Per-process kernel counters read by an observer | GPL-2.0 | The principle only (never copied, per the GPL rule): monotone per-process counters, read without stopping the process. |
 
-**Last commit dates are not checked:** this session's GitHub access covers only this repository. That is fine for a
-survey that borrows nothing. If a later build borrows code, its dates are checked then.
+**Dates (relay 846 item 6).** Checked 2026-12-13 by web search, not at a commit:
+- **Apple's glow:** a shipped product, no repository. It is in Apple's current releases; nothing to date.
+- **llama.cpp:** the newest *dated* release found is build b9537, 2026-06-06 04:34 UTC, from a release-feed mirror.
+  A release index lists builds up to b10816 with no date. So it is active, but **undated at a SHA**.
+- **Linux:** active. The 6.18 series is current; this session's own host runs 6.18.44. **Undated at a SHA.**
 
-## 7. Seams
+This session's GitHub access covers only this repository, so no commit SHA was read for either project. Nothing in
+this survey is borrowed as code, so the undated rows support no decision. If a later build borrows code from
+either, it records the last commit date and SHA from the raw repository first, as the survey rule requires.
+
+## 7. Seams and J.c.'s review
+
+- **J.c. (relay 846 item 7):**
+  - The thread ends at the turn's newest Workfield member, a WM-measured stand-in for the surface Arthur is
+    actually touching.
+  - Recommendation: accept it for I3b, and label it as the surface the turn most recently opened.
+  - Move to the surface of the turn's last logged action once Seat L's action records name the window an action
+    touched.
+  - J.c. also reviews the rest and mid-answer captures (§4, the look).
 
 - **Seat J (park rule, `f47fd4a52`, cleared and waiting to land):** one more `PendingWork` input (`PresenceAnimating`) and its row in the pinned list
   `the_list_is_the_reviewed_one`, reviewed like `GrantsRequested`.
