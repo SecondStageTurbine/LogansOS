@@ -87,9 +87,9 @@ That is its own OT row, with its own falsifiers. B is a first stage toward it, n
 **C. Leave the shootdown-ready mask** for a section that can't be split. It fixes point 1 of §1, not point 2. Spawn
 uses it today. Last resort.
 
-**Recommendation: B, starting with the primitive and two rows** (§6: MAP_REGION and the console write). Those two
-have falsifiers the review passed and boundaries that are simple to state. Every other row gets its own design read
-before its build, with the falsifier contract in §7. A follows, as its own design.
+**Recommendation: B, starting with the primitive, then the console write** (§6; r3 moved MAP_REGION to its own design
+read). Every other row gets its own design read before its build, with the falsifier contract in §7. A follows, as its
+own design.
 
 ## 5. The primitive and the held-lock count (relay 910 item 3)
 
@@ -236,7 +236,7 @@ The feature is `syscall-irq-windows`.
 - **Each row's restructuring is behind the same feature.** MAP's reserve-then-batch loop has a `cfg` twin: the
   current single-guard loop, verbatim, is the off build (when MAP's own design comes). So off runs today's body,
   failure behaviour included, not today's helper around a new body.
-- **The primitive's own acceptance (relay 935 item 7, before either row lands).** The count and the lock, `Once` and
+- **The primitive's own acceptance (relay 935 item 7, before any row lands).** The count and the lock, `Once` and
   `Lazy` migration are in both builds, so on/off row results can't isolate a regression common to both. So the
   primitive build proves its functional equivalence with main's locks on its own, using the production KAT plus the
   guest timer, switch, kill and steal tests. It covers:
@@ -305,7 +305,7 @@ upstream is the model for A's lock classification, which §4 leaves to its own d
 | 2 (resumable boundary; publication, invalidation, user access, CPU-local, kill) | FAIL → | §3, rules B1–B6 with the sequence each excludes (MAP has since moved to its own design read, §13) |
 | 3 (every spin primitive; owner; exactly once; interrupts; the skip's meaning) | FAIL → | §5.1 (every primitive counted or forbidden by lint), §5.2, §5.3 |
 | 4 (the count is not A's audit) | FAIL → | §4: A as its own design, with what it needs |
-| 5 (a falsifier per row) | FAIL → | §6: two rows built with passed falsifiers, sharpened; the others with the falsifier each must carry, behind their own design reads |
+| 5 (a falsifier per row) | FAIL → | §6 (as r3 revised it): the console row built with its falsifier, sharpened; MAP_REGION and the others with the falsifier each must carry, behind their own design reads |
 | 6 (the shared test is not enough) | FAIL → | §7 |
 | 7 (off ≠ today) | FAIL → | §8 |
 | 8 (introduced classes) | FAIL → | §10 |
