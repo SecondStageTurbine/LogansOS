@@ -240,3 +240,13 @@ run and reverted: the verifier taking "at least the root's" (1 test fails), `goo
 **Not tested:** rule 3's new clause (a stored root with a lower epoch than the one before). Making one needs a
 rotation that `advance` refuses to be signed and placed in a record by hand; the verifier's refusal of it is rung
 2a's test. **Not run:** close-gate, QEMU.
+
+**After relay 878, item 7** (the reviewer's conditions for the epoch rule). Each was already in the commit; one
+test now says so for the cut model:
+- equality at initial creation (`Record::first`) and when a record is decoded (rule 8, in `Record::check`);
+- a pending rotation does not raise the floor before good, and the write that marks good takes the root and its
+  epoch together: `a_power_cut_around_a_key_change_leaves_the_old_floor_or_the_new_one` now asserts the triple
+  (key version, sequence floor, policy epoch) for every record of that history, `(1, 2^64 − 2, 1)` four times and
+  then `(2, 1, 2)`, and the cut model leaves one or the other;
+- a rotation that keeps the epoch, and one that raises it, through trial and good:
+  `the_floors_and_the_chain_move_at_good_and_not_before` and `mark_good_carries_the_roots_epoch_and_no_other`.
