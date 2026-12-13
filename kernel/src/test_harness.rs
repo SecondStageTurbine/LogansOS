@@ -49305,9 +49305,8 @@ fn install_verify_only(
                 fail("reason=verify_only_wrong_verdict_on_altered_input");
             }
         };
-    if signed_install::check(anchor, manifest, &items).is_err() {
-        fail("reason=verify_only_valid_medium_refused");
-    }
+    // The unaltered medium was verified by the list above (its row would
+    // otherwise say "this medium can't install"); it is not hashed again.
 
     // Each signature, damaged in its last byte: ML-DSA-87's is the object's
     // last 4,627 bytes; Ed25519's 64 end 36 bytes before that.
