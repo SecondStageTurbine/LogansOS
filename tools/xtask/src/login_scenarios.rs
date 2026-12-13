@@ -56,6 +56,7 @@ pub const LOGIN_TERMINAL_LOCK_SCENARIO: &str = "login_terminal_lock";
 /// window set is frozen while locked and thawed at each unlock.
 pub const LOGIN_WINDOWS_LOCK_SCENARIO: &str = "login_windows_lock";
 pub const LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO: &str = "login_windows_open_with_lock";
+pub const LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO: &str = "login_windows_open_with_yield";
 pub const LOGIN_SWITCH_LOCK_SCENARIO: &str = "login_switch_lock";
 pub const SETTINGS_STORE_SCENARIO: &str = "login_settings_store";
 pub const SETTINGS_CUT_SCENARIO: &str = "login_settings_cut";
@@ -102,6 +103,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | LOGIN_TERMINAL_LOCK_SCENARIO
             | LOGIN_WINDOWS_LOCK_SCENARIO
             | LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO
+            | LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO
             | LOGIN_SWITCH_LOCK_SCENARIO
             | SETTINGS_STORE_SCENARIO
             | SETTINGS_CUT_SCENARIO
@@ -599,6 +601,35 @@ const OPEN_WITH_LOCK: &[SerialScriptStep] = &[
     step(b"LOCK prompt=password", P1),
 ];
 
+/// `login_windows_open_with_yield` (relay 739): `login_windows_open_with_lock`
+/// with Arthur in front. Enter in Files asks to open `notes.txt` (Files sends
+/// it 1.5 s later); Super+Tab puts Arthur in front, Super+L locks, and the
+/// request is held. The password, then Esc as soon as the unlock is logged
+/// (sent with the password, the lock prompt would take it): Arthur yields to
+/// Home (`open-with-yield-test` holds the client turns for a second after the
+/// unlock, so his Yield is read before the turn that would release it). The held request
+/// must be answered as the loop leaves for Home, not left until Arthur is
+/// back. Home holds him three seconds; `again` resumes him; Super+L and the
+/// password end the boot.
+const OPEN_WITH_YIELD: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", b"files\n"),
+    step(b"FILES shown fnv1a64=", &[PAUSE, b'\n', HMP_SUPER_TAB]),
+    step(b"DESKTOP apps front client=0 via=sak-tab", &[HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+    step(b"LOCK unlocked failures=0", b"\x1b"),
+    step(
+        b"DESKTOP home hold client=arthur",
+        &[PAUSE, PAUSE, PAUSE, b'a', b'g', b'a', b'i', b'n'],
+    ),
+    step(b"DESKTOP home keystroke ascii=110\n", b"\n"),
+    step(b"DESKTOP home resume client=arthur", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
 /// `login_switch_lock` (A2, Muse's #98 observation): the account; `open
 /// terminal` from Home; while the WM holds the SAK latch (2 s from the
 /// terminal's launch), Super+Tab and Super+L, so both come out of one take and
@@ -966,6 +997,7 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         | LOGIN_TERMINAL_LOCK_SCENARIO
         | LOGIN_WINDOWS_LOCK_SCENARIO
         | LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO
+        | LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO
         | LOGIN_SWITCH_LOCK_SCENARIO => {
             lock(scenario, attempt, &dir, &ovmf, &vars, &boot_disk, &data)?
         }
@@ -1460,6 +1492,7 @@ fn lock(
     let park = scenario.name == LOGIN_LOCK_PARK_SCENARIO;
     let windows = scenario.name == LOGIN_WINDOWS_LOCK_SCENARIO;
     let open_with = scenario.name == LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO;
+    let open_with_yield = scenario.name == LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO;
     let terminal = scenario.name == LOGIN_TERMINAL_LOCK_SCENARIO || windows;
     let switch = scenario.name == LOGIN_SWITCH_LOCK_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
@@ -1483,6 +1516,8 @@ fn lock(
             SWITCH_LOCK
         } else if open_with {
             OPEN_WITH_LOCK
+        } else if open_with_yield {
+            OPEN_WITH_YIELD
         } else {
             LOCK_IDLE
         }),
@@ -1504,6 +1539,8 @@ fn lock(
         switch_lock_checks(scenario, &observed)
     } else if open_with {
         open_with_lock_checks(scenario, &observed)
+    } else if open_with_yield {
+        open_with_yield_checks(scenario, &observed)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -2546,6 +2583,48 @@ fn unchanged_while_frozen(scenario: TestScenario, observed: &ObservedTest) -> Re
         rest = &held[end..];
     }
     Ok(())
+}
+
+/// Relay 739 (Janus): an "open with" held over the lock, with Arthur's Yield
+/// read on the unlock's pass, is answered (refused) as the session loop
+/// leaves for Home. Files has its reply before Home's hold, and the request
+/// is never launched behind Home or after it.
+fn open_with_yield_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP files lock seed ret=0",
+            "FILES open-with name=notes.txt module=",
+            // Files sends 1.5 s after its Enter, before or after the
+            // switch: only the hold is ordered after it.
+            "DESKTOP apps front client=0 via=sak-tab",
+            "DESKTOP apps open-with held lock",
+            "LOCK unlocked failures=0",
+            "DESKTOP apps turns held test=after-unlock",
+            "DESKTOP apps open-with refused why=yield files=live",
+            "FILES open-with status=44",
+            "DESKTOP home hold client=arthur",
+            "DESKTOP home resume client=arthur",
+            "LOCK boot test done",
+        ],
+        "relay 739: the held \"open with\" is answered as Arthur yields on the unlock's pass, not left until he is back",
+    )?;
+    let serial = read_serial(observed)?;
+    for never in [
+        "DESKTOP apps open-with released",
+        "DESKTOP apps front client=4",
+        "DESKTOP apps open-with status=0",
+    ] {
+        if let Some(line) = serial.lines().find(|l| l.contains(never)) {
+            return Err(format!(
+                "`{}`: the held \"open with\" was launched, not refused: `{line}`; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            ));
+        }
+    }
+    unchanged_while_frozen(scenario, observed)
 }
 
 /// A1b relay 668 item 3 (Janus): an "open with" Files sends with the session
