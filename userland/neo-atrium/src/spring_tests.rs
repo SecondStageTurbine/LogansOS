@@ -9,7 +9,8 @@
 //! under test.
 
 use crate::spring::{
-    BLOOM, GENTLE, MAX_FRAMES, Motion, REST_U, REST_X, SNAPPY, SUB, Spring, SpringSpec,
+    BLOOM, DURATION_MS, GENTLE, M_MAX, MAX_FRAMES, Motion, POS_MAX, REST_U, REST_X, SNAPPY, SUB,
+    Spring, SpringSpec, U_MAX, X_MAX,
 };
 
 const OVER: SpringSpec = SpringSpec {
@@ -31,7 +32,7 @@ const ORACLE: [(SpringSpec, [i64; 4]); 4] = [
 #[test]
 fn the_frame_matrix_is_the_oracles() {
     for (spec, want) in ORACLE {
-        let got = Spring::new(spec).m;
+        let got = Spring::new(spec).matrix();
         for i in 0..4 {
             assert!(
                 (got[i] - want[i]).abs() <= 2,
@@ -85,7 +86,7 @@ fn the_integer_steps_are_the_oracles() {
     ];
     for (spec, frames) in want {
         let m = ORACLE.iter().find(|(s, _)| *s == spec).unwrap().1;
-        let spring = Spring { m };
+        let spring = Spring::from_q30(m);
         let (mut x, mut u) = (100 * SUB, 0);
         for (k, &f) in frames.iter().enumerate() {
             (x, u) = spring.step(x, u);
@@ -226,7 +227,7 @@ fn bounce_zero_is_smooth_for_every_duration() {
                 duration_ms: d,
                 bounce_permille: b,
             })
-            .m
+            .matrix()
         };
         let (lo, mid, hi) = (at(-1), at(0), at(1));
         for i in 0..4 {
@@ -239,5 +240,116 @@ fn bounce_zero_is_smooth_for_every_duration() {
                 hi[i]
             );
         }
+    }
+}
+
+// Relay 919 items 2 and 3: the domain, and what each entry point does
+// outside it.
+
+/// Every spec in the domain (every duration from 16 ms to 10 s, bounce in
+/// steps of 0.025, and the clamped extremes past both ends) has every matrix
+/// entry within ±M_MAX. The largest seen is reported; it is about 1.0.
+#[test]
+fn every_spec_in_the_domain_has_a_bounded_matrix() {
+    let mut worst = 0i64;
+    let mut check = |d: u32, b: i32| {
+        let m = Spring::new(SpringSpec {
+            duration_ms: d,
+            bounce_permille: b,
+        })
+        .matrix();
+        for e in m {
+            assert!(e.abs() <= M_MAX, "{d} ms {b}: {m:?}");
+            worst = worst.max(e.abs());
+        }
+    };
+    for d in DURATION_MS.0..=DURATION_MS.1 {
+        for b in (-500..=500).step_by(25) {
+            check(d, b);
+        }
+    }
+    for d in [0, 1, 15, 10_001, u32::MAX] {
+        for b in [i32::MIN, -501, 0, 501, i32::MAX] {
+            check(d, b);
+        }
+    }
+    // The real entries stay far inside the bound (about 1.0 in Q30).
+    assert!(worst < (1 << 30) + (1 << 28), "{worst}");
+}
+
+/// At every corner of the domain, for the named springs and for the worst
+/// matrices the type allows (every sign of ±M_MAX), the step equals the exact
+/// i128 rounding and fits within 2^28: no overflow, no narrowing.
+#[test]
+fn steps_at_the_domain_corners_are_exact() {
+    let mut springs: alloc::vec::Vec<Spring> =
+        [SNAPPY, BLOOM, GENTLE, OVER].map(Spring::new).to_vec();
+    for signs in 0..16u32 {
+        let e = |i: u32| if signs >> i & 1 == 1 { M_MAX } else { -M_MAX };
+        springs.push(Spring::from_q30([e(0), e(1), e(2), e(3)]));
+    }
+    let edges = |max: i64| [-max, -max + 1, -1, 0, 1, max - 1, max];
+    for spring in springs {
+        let m = spring.matrix();
+        for x in edges(X_MAX) {
+            for u in edges(U_MAX) {
+                let exact = |a: i64, b: i64| {
+                    (i128::from(a) * i128::from(x) + i128::from(b) * i128::from(u) + (1 << 29))
+                        >> 30
+                };
+                let (want_x, want_u) = (exact(m[0], m[1]), exact(m[2], m[3]));
+                assert!(want_x.abs() <= 1 << 28 && want_u.abs() <= 1 << 28);
+                let got = spring.step_exact(x, u);
+                assert_eq!((i128::from(got.0), i128::from(got.1)), (want_x, want_u));
+            }
+        }
+    }
+}
+
+/// A hand-built matrix past the bound is clamped into it, so the reviewer's
+/// input (every entry and both state values at i64::MIN) steps without
+/// overflow, inside the domain.
+#[test]
+fn an_extreme_matrix_and_state_are_clamped() {
+    let spring = Spring::from_q30([i64::MIN; 4]);
+    assert_eq!(spring.matrix(), [-M_MAX; 4]);
+    let (x, u) = spring.step(i64::MIN, i64::MIN);
+    assert!(x.abs() <= X_MAX && u.abs() <= U_MAX, "{x} {u}");
+    // The reviewer's second input: SNAPPY from i64::MAX.
+    let (x, u) = Spring::new(SNAPPY).step(i64::MAX, i64::MAX);
+    assert!(x.abs() <= X_MAX && u.abs() <= U_MAX, "{x} {u}");
+}
+
+/// Outside the domain every entry point clamps; nothing overflows.
+#[test]
+fn entry_points_clamp_outside_the_domain() {
+    let spring = Spring::new(SNAPPY);
+    let mut m = Motion::at_rest(spring, i64::MAX);
+    assert_eq!(m.value(), POS_MAX, "at_rest clamps");
+    // The reviewer's input: from i64::MAX to i64::MIN.
+    m.retarget(i64::MIN);
+    assert_eq!(m.target(), -POS_MAX, "retarget clamps the target");
+    assert_eq!(m.value(), POS_MAX, "and keeps the value");
+    for _ in 0..MAX_FRAMES {
+        m.step();
+    }
+    assert_eq!(m.value(), -POS_MAX);
+    // Repeated flings add until the velocity bound, then hold it.
+    m.fling(i64::MAX);
+    assert_eq!(m.velocity(), U_MAX);
+    m.fling(1);
+    assert_eq!(m.velocity(), U_MAX, "clamped, not wrapped");
+    m.fling(-1);
+    assert_eq!(m.velocity(), U_MAX - 1, "adds exactly inside the domain");
+    m.fling(i64::MIN);
+    assert_eq!(m.velocity(), -1);
+    m.jump(i64::MIN);
+    assert_eq!((m.value(), m.velocity()), (-POS_MAX, 0), "jump clamps");
+    // Stepping at the edge with the largest velocity stays in the domain.
+    m.fling(i64::MIN);
+    for _ in 0..MAX_FRAMES {
+        let v = m.step();
+        assert!(v.abs() <= POS_MAX + X_MAX, "{v}");
+        assert!(m.velocity().abs() <= U_MAX);
     }
 }

@@ -37,6 +37,25 @@ window carries its momentum into its place. Nothing ever waits for an animation 
 - **Rest.** Within ¼ px of the target and moving under 1/16 px a frame, the value snaps to the target and stops. Past
   600 frames (10 s) it snaps regardless. That guard is never reached by the named springs: from ±4000 px and ±200 px
   a frame, they rest within 240 frames (KAT).
+- **The domain (relay 919).** The stepper holds only values inside it, and every public entry point clamps into it:
+  - positions within ±2²⁴ sub-pixels (±65 536 px: four times a 16K screen's width);
+  - displacements within ±2²⁵ (between any two positions);
+  - velocities within ±2²⁴ a frame;
+  - matrix entries within ±2³² (4.0 in Q30). The matrix is private and built only by `Spring::new`; the real
+    entries are about 1.0 (tested over every duration from 16 ms to 10 s and bounce in steps of 0.025);
+  - durations are clamped to 16 ms to 10 s.
+
+  Inside the domain each product is at most 2⁵⁷, so the sum is at most 2⁵⁸ and the result at most 2²⁸: no
+  overflow and no narrowing. A test proves it at every corner, for the named springs and for every sign of the
+  largest matrix the type allows.
+
+  Outside the domain:
+  - `at_rest`, `retarget` and `jump` clamp the position;
+  - `fling` clamps its argument, then the sum;
+  - `step` clamps its inputs, then its result.
+
+  A test covers each, including the reviewer's two inputs (an all-`i64::MIN` matrix and state, and `SNAPPY` from
+  `i64::MAX`).
 - **Pacing.** One step per frame (`motion::FRAME_NS`), as DM-1: a slow frame delays the motion, it never skips a step.
 - **Named springs (provisional, for J.c.'s look):**
 

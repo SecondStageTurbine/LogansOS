@@ -31,6 +31,18 @@
 //! its target and stops; past [`MAX_FRAMES`] it snaps regardless (a guard the
 //! named springs never reach, by test).
 //!
+//! **The domain (relay 919).** A position (a target, a value) lies within
+//! ±[`POS_MAX`] (2²⁴ sub-pixels: ±65 536 px, four times a 16K screen's width,
+//! so any on-screen coordinate with room to spare); a displacement within
+//! ±[`X_MAX`] (the distance between any two positions); a velocity within
+//! ±[`U_MAX`] (2²⁴ a frame). Every public entry point clamps its argument into
+//! the domain, and the step clamps its result into it, so nothing outside
+//! is ever held. The matrix is private, built only by [`Spring::new`], and its
+//! entries lie within ±[`M_MAX`] (2³², four in Q30; the real springs' are
+//! within 1.1). Inside the domain the step cannot overflow or narrow: each
+//! product is at most 2³²·2²⁵ = 2⁵⁷, their sum 2⁵⁸, and the result 2²⁸
+//! (`steps_at_the_domain_corners_are_exact`).
+//!
 //! **Pacing.** One step per 60 Hz frame (`motion::FRAME_NS`), as DM-1: a
 //! slow frame delays the motion, it never skips a step.
 
@@ -42,6 +54,16 @@ pub const REST_X: i64 = SUB / 4;
 pub const REST_U: i64 = SUB / 16;
 /// Ten seconds at 60 Hz: the guard. No named spring gets near it.
 pub const MAX_FRAMES: u32 = 600;
+/// The largest position, sub-pixels (65 536 px).
+pub const POS_MAX: i64 = 1 << 24;
+/// The largest displacement: between any two positions.
+pub const X_MAX: i64 = 2 * POS_MAX;
+/// The largest velocity, sub-pixels a frame.
+pub const U_MAX: i64 = 1 << 24;
+/// The largest matrix entry, Q30 (4.0).
+pub const M_MAX: i64 = 1 << 32;
+/// A spring's duration is clamped to this range, milliseconds.
+pub const DURATION_MS: (u32, u32) = (16, 10_000);
 /// One frame, seconds (60 Hz, `motion::FRAME_NS`).
 const DT: f64 = 1.0 / 60.0;
 const Q: u32 = 30;
@@ -49,7 +71,8 @@ const Q: u32 = 30;
 /// A spring's perceptual description (Flutter's and SwiftUI's).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SpringSpec {
-    /// About the time to settle; for a bouncy spring, its period. Positive.
+    /// About the time to settle; for a bouncy spring, its period. Clamped to
+    /// [`DURATION_MS`].
     pub duration_ms: u32,
     /// Bounce, thousandths: 0 is critically damped, up to 500 bouncy, down to
     /// −500 sluggish. Clamped to that range.
@@ -77,29 +100,57 @@ pub const GENTLE: SpringSpec = SpringSpec {
 /// One frame of a spring, Q30: `(x, u) ← M·(x, u)`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Spring {
-    pub m: [i64; 4],
+    /// Private: only [`Spring::new`] builds one, so every entry is within
+    /// ±[`M_MAX`].
+    m: [i64; 4],
 }
 
 impl Spring {
     pub fn new(spec: SpringSpec) -> Self {
         let [x1, x2, v1, v2] = unit_responses(spec, DT);
         // Velocity per frame, u = v·dt: x' = x1·x + (x2/dt)·u, u' = (v1·dt)·x + v2·u.
+        Self::from_q30([q30(x1), q30(x2 / DT), q30(v1 * DT), q30(v2)])
+    }
+
+    /// A matrix from Q30 entries, each clamped to ±[`M_MAX`]. For the tests'
+    /// oracle matrices; [`Spring::new`]'s entries are within the bound by
+    /// test (`every_spec_in_the_domain_has_a_bounded_matrix`), so the clamp
+    /// never changes them.
+    pub(crate) fn from_q30(m: [i64; 4]) -> Self {
         Self {
-            m: [q30(x1), q30(x2 / DT), q30(v1 * DT), q30(v2)],
+            m: m.map(|e| e.clamp(-M_MAX, M_MAX)),
         }
     }
 
-    /// One frame from `(x, u)`.
+    pub fn matrix(&self) -> [i64; 4] {
+        self.m
+    }
+
+    /// One frame from `(x, u)`, both clamped into the domain first, and the
+    /// result clamped into it after.
     pub fn step(&self, x: i64, u: i64) -> (i64, i64) {
+        let (x2, u2) = self.step_exact(x.clamp(-X_MAX, X_MAX), u.clamp(-U_MAX, U_MAX));
+        (x2.clamp(-X_MAX, X_MAX), u2.clamp(-U_MAX, U_MAX))
+    }
+
+    /// The rounded products for an `(x, u)` inside the domain: no overflow,
+    /// and a result that fits in i64 without narrowing (module docs).
+    pub(crate) fn step_exact(&self, x: i64, u: i64) -> (i64, i64) {
+        debug_assert!(x.abs() <= X_MAX && u.abs() <= U_MAX);
         let half = 1i128 << (Q - 1);
         let row = |a: i64, b: i64| {
-            ((i128::from(a) * i128::from(x) + i128::from(b) * i128::from(u) + half) >> Q) as i64
+            let r = (i128::from(a) * i128::from(x) + i128::from(b) * i128::from(u) + half) >> Q;
+            // Never reached inside the domain (|r| <= 2^28, tested); kept
+            // as a saturation so the WM can't fault on it.
+            debug_assert!(r.abs() <= 1 << 28, "{r}");
+            r.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
         };
         (row(self.m[0], self.m[1]), row(self.m[2], self.m[3]))
     }
 }
 
 fn q30(v: f64) -> i64 {
+    // A non-finite or huge float saturates in `as`; `from_q30` bounds it.
     libm::round(v * f64::from(1u32 << Q)) as i64
 }
 
@@ -149,7 +200,7 @@ fn unit_responses(spec: SpringSpec, t: f64) -> [f64; 4] {
 
 /// `(k, c)` for mass 1 (Flutter's `withDurationAndBounce`).
 fn constants(spec: SpringSpec) -> (f64, f64) {
-    let t = f64::from(spec.duration_ms.max(1)) / 1000.0;
+    let t = f64::from(spec.duration_ms.clamp(DURATION_MS.0, DURATION_MS.1)) / 1000.0;
     let pi = core::f64::consts::PI;
     let k = 4.0 * pi * pi / (t * t);
     let bounce = f64::from(spec.bounce_permille.clamp(-500, 500)) / 1000.0;
@@ -174,10 +225,11 @@ pub struct Motion {
 
 impl Motion {
     /// At rest at `at` (sub-pixels).
+    /// `at` is clamped to ±[`POS_MAX`].
     pub fn at_rest(spring: Spring, at: i64) -> Self {
         Self {
             spring,
-            target: at,
+            target: at.clamp(-POS_MAX, POS_MAX),
             x: 0,
             u: 0,
             frames: 0,
@@ -204,20 +256,27 @@ impl Motion {
 
     /// Redirect toward `target` from where it is, at the speed it has: no
     /// jump, no stop (the interruption).
+    ///
+    /// `target` is clamped to ±[`POS_MAX`]. The value is kept exactly unless it
+    /// lies outside ±`POS_MAX` (an overshoot past the domain's edge); then it
+    /// is clamped to the edge first.
     pub fn retarget(&mut self, target: i64) {
-        let at = self.value();
+        let at = self.value().clamp(-POS_MAX, POS_MAX);
+        let target = target.clamp(-POS_MAX, POS_MAX);
         self.target = target;
         self.x = at - target;
         self.frames = 0;
     }
 
-    /// Add velocity (a fling's release), sub-pixels per frame.
+    /// Add velocity (a fling's release), sub-pixels per frame. The sum is
+    /// clamped to ±[`U_MAX`] (the argument first, so the sum can't overflow).
     pub fn fling(&mut self, u: i64) {
-        self.u = self.u.saturating_add(u);
+        self.u = (self.u + u.clamp(-U_MAX, U_MAX)).clamp(-U_MAX, U_MAX);
         self.frames = 0;
     }
 
-    /// Reduce Motion, or any cut: there at once, still.
+    /// Reduce Motion, or any cut: there at once, still. `target` is clamped to
+    /// ±[`POS_MAX`].
     pub fn jump(&mut self, target: i64) {
         *self = Self::at_rest(self.spring, target);
     }
