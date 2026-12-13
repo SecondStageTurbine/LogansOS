@@ -981,6 +981,30 @@ const SCENARIO: &str = "serial_probe_absent";
 const SCENARIO: &str = "serial_probe_present";
 #[cfg(feature = "neo-test-serial-probe-sink-failed")]
 const SCENARIO: &str = "serial_probe_sink_failed";
+#[cfg(feature = "neo-test-serial-b0-holding")]
+const SCENARIO: &str = "panic_holding_serial";
+#[cfg(feature = "neo-test-serial-b0-holding-audio")]
+const SCENARIO: &str = "audio_hda_panic_holding_serial";
+#[cfg(feature = "neo-test-serial-b0-early")]
+const SCENARIO: &str = "panic_holding_serial_early";
+#[cfg(feature = "neo-test-serial-b0-other-halts")]
+const SCENARIO: &str = "panic_serial_other_cpu_halts";
+#[cfg(feature = "neo-test-serial-b0-wedged")]
+const SCENARIO: &str = "panic_serial_wedged_other";
+#[cfg(feature = "neo-test-serial-b0-second")]
+const SCENARIO: &str = "panic_serial_second_cpu";
+#[cfg(feature = "neo-test-serial-b0-absent")]
+const SCENARIO: &str = "panic_serial_absent";
+#[cfg(feature = "neo-test-serial-b0-other-halts-isr")]
+const SCENARIO: &str = "panic_serial_other_cpu_halts_isr";
+#[cfg(feature = "neo-test-serial-b0-other-halts-bytes")]
+const SCENARIO: &str = "panic_serial_other_cpu_halts_bytes";
+#[cfg(feature = "neo-test-serial-b0-nested")]
+const SCENARIO: &str = "panic_serial_nested_admission";
+#[cfg(feature = "neo-test-serial-b0-nmi-window")]
+const SCENARIO: &str = "panic_serial_nmi_window";
+#[cfg(feature = "neo-test-serial-b0-before-init")]
+const SCENARIO: &str = "panic_serial_before_init";
 #[cfg(feature = "neo-test-input-queue-flood")]
 const SCENARIO: &str = "input_queue_flood";
 #[cfg(feature = "neo-test-hid-contention")]
@@ -1815,6 +1839,18 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-serial-probe-absent",
     feature = "neo-test-serial-probe-present",
     feature = "neo-test-serial-probe-sink-failed",
+    feature = "neo-test-serial-b0-holding",
+    feature = "neo-test-serial-b0-holding-audio",
+    feature = "neo-test-serial-b0-early",
+    feature = "neo-test-serial-b0-other-halts",
+    feature = "neo-test-serial-b0-wedged",
+    feature = "neo-test-serial-b0-second",
+    feature = "neo-test-serial-b0-absent",
+    feature = "neo-test-serial-b0-other-halts-isr",
+    feature = "neo-test-serial-b0-other-halts-bytes",
+    feature = "neo-test-serial-b0-nested",
+    feature = "neo-test-serial-b0-nmi-window",
+    feature = "neo-test-serial-b0-before-init",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
     feature = "neo-test-wait-any-core",
@@ -2232,6 +2268,18 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-serial-probe-absent",
         feature = "neo-test-serial-probe-present",
         feature = "neo-test-serial-probe-sink-failed",
+        feature = "neo-test-serial-b0-holding",
+        feature = "neo-test-serial-b0-holding-audio",
+        feature = "neo-test-serial-b0-early",
+        feature = "neo-test-serial-b0-other-halts",
+        feature = "neo-test-serial-b0-wedged",
+        feature = "neo-test-serial-b0-second",
+        feature = "neo-test-serial-b0-absent",
+        feature = "neo-test-serial-b0-other-halts-isr",
+        feature = "neo-test-serial-b0-other-halts-bytes",
+        feature = "neo-test-serial-b0-nested",
+        feature = "neo-test-serial-b0-nmi-window",
+        feature = "neo-test-serial-b0-before-init",
         feature = "neo-test-ipc-rendezvous-translate-fault",
         feature = "neo-test-phase3-pci-virtio-blk-probe-smoke",
         feature = "neo-test-phase3-virtio-blk-raw-rw-smoke",
@@ -5865,6 +5913,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-serial-probe-sink-failed"
     ))]
     run_serial_probe();
+    #[cfg(feature = "neo-test-serial-b0")]
+    run_serial_b0();
 
     #[cfg(feature = "neo-test-input-queue-flood")]
     run_input_queue_flood();
@@ -7130,6 +7180,8 @@ pub fn unexpected_trap(kind: &str) -> ! {
 pub fn panic_failed(_info: &PanicInfo) -> ! {
     #[cfg(feature = "neo-test-fb-panic-holding-serial")]
     fb_panic_holding_serial_verdict();
+    #[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+    serial_b0_verdict();
     // B1c AAG J1 control: the pre-fix owner (IF kept at 0) cannot ACK, so
     // CPU 1's shootdown must time out and panic.
     #[cfg(feature = "neo-test-inference-shootdown-control")]
@@ -11507,7 +11559,7 @@ pub fn syscall_msr_trap(kind: SyscallMsrTrap, sf: &InterruptStackFrame, err: u64
         // SAFETY: COM1 was initialized at boot; polled writes only.
         let mut com1 = unsafe { uart_16550::SerialPort::new(0x3F8) };
         // Serial phase A: an absent COM1 is never written.
-        #[cfg(feature = "serial-probe")]
+        #[cfg(serial_verdict)]
         let parts_to_write: &[&str] = if crate::drivers::console::serial::presence::uart_present() {
             &[
                 "NEO_TEST/1 event=FAIL name=",
@@ -11517,7 +11569,7 @@ pub fn syscall_msr_trap(kind: SyscallMsrTrap, sf: &InterruptStackFrame, err: u64
         } else {
             &[]
         };
-        #[cfg(not(feature = "serial-probe"))]
+        #[cfg(not(serial_verdict))]
         let parts_to_write: &[&str] = &[
             "NEO_TEST/1 event=FAIL name=",
             SCENARIO,
@@ -11527,7 +11579,7 @@ pub fn syscall_msr_trap(kind: SyscallMsrTrap, sf: &InterruptStackFrame, err: u64
             for &b in part.as_bytes() {
                 com1.send(b);
             }
-            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            #[cfg(feature = "neo-test-com1-count")]
             crate::drivers::console::serial::note_com1_write();
         }
         write_debug_exit_port(EXIT_FAILURE);
@@ -22848,6 +22900,451 @@ extern "C" fn fb_panic_ap_drawer() -> ! {
             core::hint::spin_loop();
         }
     }
+}
+
+/// Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`): set just
+/// before the scenario's intended panic, so an earlier panic isn't taken for it.
+#[cfg(feature = "neo-test-serial-b0")]
+static SERIAL_B0_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// B0: prints by CPU 1 (`panic_serial_other_cpu_halts`).
+#[cfg(feature = "neo-test-serial-b0")]
+static SERIAL_B0_AP_PRINTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// B0: CPU 1 is in place (printing, holding `SERIAL`, or waiting to panic).
+#[cfg(feature = "neo-test-serial-b0")]
+static SERIAL_B0_AP_READY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// B0: the nested hook fires once, on CPU 1's outer print.
+#[cfg(feature = "neo-test-serial-b0-nested")]
+static SERIAL_B0_NESTED_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// B0: the nested (interrupt-context) print is inside its UART section.
+#[cfg(feature = "neo-test-serial-b0-nested")]
+static SERIAL_B0_NESTED_HOLDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// B0: CPU 1's outer print returned (it wrote: the control's schedule).
+#[cfg(feature = "neo-test-serial-b0-nested")]
+static SERIAL_B0_OUTER_RETURNED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// `panic_serial_nested_admission`, from `_print` before its UART section
+/// (IF=1): once, an interrupt-context print, as a timer tick here would make.
+#[cfg(feature = "neo-test-serial-b0-nested")]
+pub fn serial_b0_nested_hook() {
+    if SERIAL_B0_NESTED_ARMED.swap(false, Ordering::AcqRel) {
+        SERIAL_B0_NESTED_HOLDING.store(true, Ordering::Release);
+        crate::serial_println_isr!("serial_b0: cpu1 nested print");
+    }
+}
+
+/// `panic_serial_nested_admission`, inside the nested print's UART section
+/// (after its gate read no claim): signal CPU 0, then hold until the panic
+/// is claimed.
+#[cfg(feature = "neo-test-serial-b0-nested")]
+pub fn serial_b0_nested_hold() {
+    if SERIAL_B0_NESTED_HOLDING.swap(false, Ordering::AcqRel) {
+        SERIAL_B0_AP_READY.store(true, Ordering::Release);
+        #[cfg(serial_b0)]
+        while !crate::drivers::console::serial::claimed_for_test() {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// B0: both CPUs panic when this is set (`panic_serial_second_cpu`).
+#[cfg(feature = "neo-test-serial-b0")]
+static SERIAL_B0_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(
+    feature = "neo-test-serial-b0-other-halts",
+    feature = "neo-test-serial-b0-other-halts-isr",
+    feature = "neo-test-serial-b0-other-halts-bytes",
+    feature = "neo-test-serial-b0-nested",
+    feature = "neo-test-serial-b0-wedged",
+    feature = "neo-test-serial-b0-second"
+))]
+extern "C" fn serial_b0_ap() -> ! {
+    // A live writer through one entry point per boot: it must halt at that
+    // entry point's gate once CPU 0 has claimed the panic.
+    #[cfg(any(
+        feature = "neo-test-serial-b0-other-halts",
+        feature = "neo-test-serial-b0-other-halts-isr",
+        feature = "neo-test-serial-b0-other-halts-bytes"
+    ))]
+    loop {
+        let n = SERIAL_B0_AP_PRINTS.load(Ordering::Relaxed);
+        #[cfg(feature = "neo-test-serial-b0-other-halts")]
+        serial_println!("serial_b0: cpu1 print {}", n);
+        #[cfg(feature = "neo-test-serial-b0-other-halts-isr")]
+        crate::serial_println_isr!("serial_b0: cpu1 print {}", n);
+        #[cfg(feature = "neo-test-serial-b0-other-halts-bytes")]
+        {
+            let _ = n;
+            crate::drivers::console::serial::write_bytes(b"serial_b0: cpu1 print raw\n");
+        }
+        SERIAL_B0_AP_PRINTS.fetch_add(1, Ordering::AcqRel);
+        SERIAL_B0_AP_READY.store(true, Ordering::Release);
+    }
+    // Relay 976's schedule: one outer print, inside which (before its UART
+    // section) the nested hook makes an interrupt-context print.
+    #[cfg(feature = "neo-test-serial-b0-nested")]
+    {
+        SERIAL_B0_NESTED_ARMED.store(true, Ordering::Release);
+        serial_println!("serial_b0: cpu1 outer print");
+        // Reached only if the outer print wrote (the control): park here.
+        SERIAL_B0_OUTER_RETURNED.store(true, Ordering::Release);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(feature = "neo-test-serial-b0-wedged")]
+    {
+        crate::drivers::console::serial::hold_forever_for_test();
+        SERIAL_B0_AP_READY.store(true, Ordering::Release);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(feature = "neo-test-serial-b0-second")]
+    {
+        SERIAL_B0_AP_READY.store(true, Ordering::Release);
+        while !SERIAL_B0_GO.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        panic!("serial_b0: second-cpu panic from cpu1");
+    }
+}
+
+/// B0: put `serial_b0_ap` on CPU 1 and wait until it is in place.
+#[cfg(any(
+    feature = "neo-test-serial-b0-other-halts",
+    feature = "neo-test-serial-b0-other-halts-isr",
+    feature = "neo-test-serial-b0-other-halts-bytes",
+    feature = "neo-test-serial-b0-nested",
+    feature = "neo-test-serial-b0-wedged",
+    feature = "neo-test-serial-b0-second"
+))]
+fn serial_b0_start_ap() {
+    if !crate::sched::scheduler::cpu_scheduler_ready(1) {
+        fail("reason=cpu1_scheduler_not_ready (needs NEO_SMP>=2)");
+    }
+    let ap = crate::sched::thread::Thread::new("serial-b0-ap", serial_b0_ap);
+    if crate::sched::scheduler::place_thread_on_cpu(ap, 1).is_err() {
+        fail("reason=serial_b0_ap_not_placed");
+    }
+    for _ in 0..10_000_000 {
+        if SERIAL_B0_AP_READY.load(Ordering::Acquire) {
+            return;
+        }
+        crate::sched::yield_now();
+    }
+    fail("reason=serial_b0_ap_never_ready");
+}
+
+/// `panic_serial_absent`: the sink the panic is read back from.
+#[cfg(feature = "neo-test-serial-b0-absent")]
+fn serial_b0_install_sink() {
+    use crate::log::block_sink::{BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE};
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+}
+
+/// `panic_serial_absent`: how many times `needle` is in the sink region's
+/// first 4 KiB of data (after the panic's flush).
+#[cfg(feature = "neo-test-serial-b0-absent")]
+fn serial_b0_sink_count(needle: &[u8]) -> Option<usize> {
+    use crate::log::block_sink::{DEFAULT_REGION_OFFSET, HEADER_SIZE};
+    let device = crate::drivers::block::get_device(0)?;
+    let block = device.geometry().logical_block_size as u64;
+    let lba = (DEFAULT_REGION_OFFSET + HEADER_SIZE as u64) / block;
+    let buffer = crate::drivers::block::DmaBuffer::alloc_zeroed(4096).ok()?;
+    device
+        .read_block(lba, core::slice::from_ref(&buffer))
+        .ok()?;
+    // SAFETY: filled by the read; not shared with a request.
+    let bytes = unsafe { buffer.as_slice() };
+    Some(bytes.windows(needle.len()).filter(|w| *w == needle).count())
+}
+
+/// B0's scenarios. Each ends in a panic; the verdict is `serial_b0_verdict`
+/// (or, for the NMI window, `serial_b0_nmi_verdict`).
+#[cfg(feature = "neo-test-serial-b0")]
+fn run_serial_b0() -> ! {
+    #[cfg(feature = "neo-test-serial-b0-holding-audio")]
+    if crate::drivers::audio::hda::state() != crate::drivers::audio::hda::State::Running {
+        fail("reason=audio_hda_not_running");
+    }
+    #[cfg(feature = "neo-test-serial-b0-absent")]
+    {
+        if crate::drivers::console::serial::presence::uart_present() {
+            fail("reason=premise_uart_present");
+        }
+        serial_b0_install_sink();
+    }
+    #[cfg(any(
+        feature = "neo-test-serial-b0-other-halts",
+        feature = "neo-test-serial-b0-other-halts-isr",
+        feature = "neo-test-serial-b0-other-halts-bytes",
+        feature = "neo-test-serial-b0-nested",
+        feature = "neo-test-serial-b0-wedged",
+        feature = "neo-test-serial-b0-second"
+    ))]
+    {
+        // Before CPU 1 starts: once it holds `SERIAL` (the wedged leg), an
+        // ordinary print here would wait for it.
+        serial_println!("serial_b0: {} - panicking", SCENARIO);
+        serial_b0_start_ap();
+    }
+    #[cfg(not(any(
+        feature = "neo-test-serial-b0-other-halts",
+        feature = "neo-test-serial-b0-other-halts-isr",
+        feature = "neo-test-serial-b0-other-halts-bytes",
+        feature = "neo-test-serial-b0-nested",
+        feature = "neo-test-serial-b0-wedged",
+        feature = "neo-test-serial-b0-second"
+    )))]
+    serial_println!("serial_b0: {} - panicking", SCENARIO);
+    SERIAL_B0_ARMED.store(true, Ordering::Release);
+    #[cfg(any(
+        feature = "neo-test-serial-b0-holding",
+        feature = "neo-test-serial-b0-holding-audio",
+        feature = "neo-test-serial-b0-early",
+        feature = "neo-test-serial-b0-nmi-window"
+    ))]
+    crate::drivers::console::serial::panic_holding_lock_for_test();
+    #[cfg(feature = "neo-test-serial-b0-second")]
+    SERIAL_B0_GO.store(true, Ordering::Release);
+    #[allow(unreachable_code)]
+    {
+        panic!("serial_b0: {} panic from cpu0", SCENARIO);
+    }
+}
+
+/// `panic_holding_serial_early`: the same panic, after SSE and before trap
+/// init sets GS (the claim must not read GS).
+#[cfg(feature = "neo-test-serial-b0-early")]
+pub fn serial_b0_early() {
+    serial_println!("NEO_TEST/1 event=BEGIN name={} phase=early", SCENARIO);
+    SERIAL_B0_ARMED.store(true, Ordering::Release);
+    crate::drivers::console::serial::panic_holding_lock_for_test();
+}
+
+/// `panic_serial_before_init`: a panic with `serial::init` never run.
+#[cfg(feature = "neo-test-serial-b0-before-init")]
+pub fn serial_b0_before_init() {
+    serial_println!("NEO_TEST/1 event=BEGIN name={} phase=before_init", SCENARIO);
+    SERIAL_B0_ARMED.store(true, Ordering::Release);
+    panic!("serial_b0: {} panic", SCENARIO);
+}
+
+/// `panic_serial_nmi_window`, from the panic handler right after the claim:
+/// an NMI to this CPU. Its `dump` must take the owner's path (it can't wait
+/// for `SERIAL`, which this CPU holds) and reach `serial_b0_nmi_verdict`.
+#[cfg(feature = "neo-test-serial-b0-nmi-window")]
+pub fn serial_b0_nmi_window_hook() {
+    if !SERIAL_B0_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    crate::arch::x86_64::apic::send_nmi_ipi(crate::arch::x86_64::per_cpu::current_cpu_id());
+    for _ in 0..200_000_000u64 {
+        core::hint::spin_loop();
+    }
+    serial_println!(
+        "NEO_TEST/1 event=FAIL name={} reason=nmi_not_delivered",
+        SCENARIO
+    );
+    debug_exit(EXIT_FAILURE);
+}
+
+/// B0, from the NMI handler after its `dump`.
+#[cfg(feature = "neo-test-serial-b0-nmi")]
+pub fn serial_b0_nmi_verdict() {
+    #[cfg(feature = "neo-test-serial-b0-nmi-window")]
+    {
+        let forced = crate::drivers::console::serial::forced_for_test();
+        if !forced {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=nmi_print_not_forced",
+                SCENARIO
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+        serial_println!(
+            "NEO_TEST/1 event=PASS name={} nmi_after_claim=owner_path forced=1",
+            SCENARIO
+        );
+        debug_exit(EXIT_SUCCESS);
+    }
+}
+
+/// B0: wait (bounded) until `done` holds.
+#[cfg(any(
+    feature = "neo-test-serial-b0-other-halts",
+    feature = "neo-test-serial-b0-other-halts-isr",
+    feature = "neo-test-serial-b0-other-halts-bytes",
+    feature = "neo-test-serial-b0-nested",
+    feature = "neo-test-serial-b0-wedged",
+    feature = "neo-test-serial-b0-second"
+))]
+fn serial_b0_wait(done: impl Fn() -> bool) -> bool {
+    for _ in 0..400_000_000u64 {
+        if done() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    done()
+}
+
+/// B0, from the panic handler: the expected panic, on the CPU that won the
+/// claim. A failed check prints and exits failed.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+fn serial_b0_verdict() {
+    use crate::drivers::console::serial;
+    if !SERIAL_B0_ARMED.load(Ordering::Acquire) {
+        serial_println!("serial_b0: unexpected panic before the scenario");
+        return;
+    }
+    let me = serial::cpu_id_for_test();
+    let owner = serial::panic_cpu_for_test();
+    let forced = serial::forced_for_test();
+    let fail_with = |reason: &str| -> ! {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason={} panic_cpu={:?} this_cpu={} forced={} gate_halts={:?} losers={}",
+            SCENARIO,
+            reason,
+            owner,
+            me,
+            forced,
+            serial::gate_halts_for_test(),
+            serial::claim_losers_for_test()
+        );
+        debug_exit(EXIT_FAILURE);
+    };
+    if owner != Some(me) {
+        fail_with("verdict_not_on_panic_cpu");
+    }
+    // The lock was held at the panic (by this CPU, or by CPU 1 for good):
+    // the forced write ran, and said so.
+    if cfg!(any(
+        feature = "neo-test-serial-b0-holding",
+        feature = "neo-test-serial-b0-holding-audio",
+        feature = "neo-test-serial-b0-early",
+        feature = "neo-test-serial-b0-wedged"
+    )) && !forced
+    {
+        fail_with("forced_write_not_marked");
+    }
+    // A live writer on CPU 1: its next entry halted at the gate (the
+    // witness says which entry point), and its prints stopped.
+    #[cfg(any(
+        feature = "neo-test-serial-b0-other-halts",
+        feature = "neo-test-serial-b0-other-halts-isr",
+        feature = "neo-test-serial-b0-other-halts-bytes"
+    ))]
+    {
+        // The entry point under test: print, print_isr, write_bytes.
+        let entry = if cfg!(feature = "neo-test-serial-b0-other-halts-isr") {
+            1
+        } else if cfg!(feature = "neo-test-serial-b0-other-halts-bytes") {
+            2
+        } else {
+            0
+        };
+        let halted = || serial::gate_halts_for_test()[entry] != 0;
+        if !serial_b0_wait(halted) {
+            fail_with("other_cpu_never_halted_at_gate");
+        }
+        if serial::post_claim_sections_for_test() > 1 {
+            fail_with("more_than_one_post_claim_section");
+        }
+        let before = SERIAL_B0_AP_PRINTS.load(Ordering::Acquire);
+        for _ in 0..20_000_000 {
+            core::hint::spin_loop();
+        }
+        if SERIAL_B0_AP_PRINTS.load(Ordering::Acquire) != before {
+            fail_with("other_cpu_still_printing");
+        }
+    }
+    // Relay 976's schedule: the nested print was admitted before the claim
+    // and is CPU 1's one residual section; the outer print, admitted earlier
+    // but not yet in its section, halts at its gate.
+    #[cfg(feature = "neo-test-serial-b0-nested")]
+    {
+        let settled = || {
+            serial::gate_halts_for_test()[0] != 0
+                || SERIAL_B0_OUTER_RETURNED.load(Ordering::Acquire)
+        };
+        if !serial_b0_wait(settled) {
+            fail_with("nested_never_settled");
+        }
+        let sections = serial::post_claim_sections_for_test();
+        if sections != 1 || serial::gate_halts_for_test()[0] != 1 {
+            serial_println!("serial_b0: post_claim_sections={}", sections);
+            fail_with("nested_bound");
+        }
+    }
+    // A silent holder on CPU 1: an NMI there, after the claim, halts at the
+    // gate before its dump can wait for the lock it holds.
+    #[cfg(feature = "neo-test-serial-b0-wedged")]
+    {
+        crate::arch::x86_64::apic::send_nmi_ipi(1);
+        let halted = || serial::gate_halts_for_test()[0] != 0;
+        if !serial_b0_wait(halted) {
+            fail_with("holder_nmi_never_halted_at_gate");
+        }
+    }
+    // Two panics: the loser lost the claim and halted, before this exits.
+    #[cfg(feature = "neo-test-serial-b0-second")]
+    if !serial_b0_wait(|| serial::claim_losers_for_test() != 0) {
+        fail_with("no_loser_witness");
+    }
+    // No COM1: the panic wrote nothing to it, and reached the sink.
+    #[cfg(feature = "neo-test-serial-b0-absent")]
+    {
+        if forced {
+            fail_with("forced_write_with_no_uart");
+        }
+        let writes = serial::com1_writes_after_probe_for_test();
+        if writes != 0 {
+            serial_println!("serial_b0: com1_writes_after_probe={}", writes);
+            fail_with("com1_written_after_probe");
+        }
+        crate::log::panic_flush();
+        match serial_b0_sink_count(b"panic_serial_absent panic from cpu0") {
+            Some(1..) => {}
+            other => {
+                serial_println!("serial_b0: sink panic lines={:?}", other);
+                fail_with("panic_not_in_sink");
+            }
+        }
+    }
+    // Before init: nothing was written to COM1 at all.
+    #[cfg(feature = "neo-test-serial-b0-before-init")]
+    {
+        if forced {
+            fail_with("forced_write_before_init");
+        }
+        let writes = serial::com1_writes_after_probe_for_test();
+        if writes != 0 {
+            serial_println!("serial_b0: com1_writes={}", writes);
+            fail_with("com1_written_before_init");
+        }
+    }
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} panic_cpu={} forced={} gate_halts={:?} losers={}",
+        SCENARIO,
+        me,
+        forced,
+        serial::gate_halts_for_test(),
+        serial::claim_losers_for_test()
+    );
+    debug_exit(EXIT_SUCCESS);
 }
 
 /// Janus F4: a CPU that panics while holding the serial lock (mid-print)

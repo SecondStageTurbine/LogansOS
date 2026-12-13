@@ -615,6 +615,8 @@ extern "C" fn _kernel_start() -> ! {
     // Bring up serial FIRST so any panic from the BASE_REVISION check
     // below has a place to land. If we asserted before init, a protocol
     // mismatch would panic into a black hole.
+    // (Serial B0's `panic_serial_before_init` panics before it, below.)
+    #[cfg(not(feature = "neo-test-serial-b0-before-init"))]
     drivers::console::serial::init();
     #[cfg(feature = "size-budget-probe")]
     core::hint::black_box(size_budget_probe(core::hint::black_box(1)));
@@ -632,6 +634,16 @@ extern "C" fn _kernel_start() -> ! {
     unsafe {
         arch::enable_sse();
     }
+
+    // Serial phase B0: `panic_holding_serial_early` panics here, holding the
+    // serial lock, before trap init sets GS (after SSE: formatting the panic
+    // needs it, and a fault before trap init has no IDT to land on).
+    #[cfg(feature = "neo-test-serial-b0-early")]
+    test_harness::serial_b0_early();
+    // Serial B0: `panic_serial_before_init` panics here, with `serial::init`
+    // never run (after SSE, which formatting the panic needs).
+    #[cfg(feature = "neo-test-serial-b0-before-init")]
+    test_harness::serial_b0_before_init();
 
     // Phase 1.0: install the GDT (with TSS for IST) and IDT before anything
     // else might fault. After this returns, exceptions print a diagnostic

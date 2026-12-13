@@ -7773,6 +7773,102 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). This CPU holds the serial lock and panics, in a build without the console. Control: NEO_TEST_EXTRA_FEATURES=serial-panic-blocking (must FAIL by timeout).
+        name: "panic_holding_serial",
+        feature: "neo-test-serial-b0-holding",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). The same with the audio driver running (the audio lane's configuration).
+        name: "audio_hda_panic_holding_serial",
+        feature: "neo-test-serial-b0-holding-audio",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). The same, right after `serial::init`, before trap init sets GS.
+        name: "panic_holding_serial_early",
+        feature: "neo-test-serial-b0-early",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). CPU 1 prints in a loop; after the panic it halts at its next print. Needs NEO_SMP>=2.
+        name: "panic_serial_other_cpu_halts",
+        feature: "neo-test-serial-b0-other-halts",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). CPU 1 holds the serial lock for good; CPU 0 panics. Needs NEO_SMP>=2. Control: serial-panic-blocking (must FAIL by timeout).
+        name: "panic_serial_wedged_other",
+        feature: "neo-test-serial-b0-wedged",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). Two CPUs panic at once: exactly one message. Needs NEO_SMP>=2.
+        name: "panic_serial_second_cpu",
+        feature: "neo-test-serial-b0-second",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). The same through `_print_isr`. Needs NEO_SMP>=2.
+        name: "panic_serial_other_cpu_halts_isr",
+        feature: "neo-test-serial-b0-other-halts-isr",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). The same through `write_bytes`. Needs NEO_SMP>=2.
+        name: "panic_serial_other_cpu_halts_bytes",
+        feature: "neo-test-serial-b0-other-halts-bytes",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). Relay 976: an interrupt-context print admitted inside an outer print before its UART section, then the claim; one residual section, then the outer print halts at its gate. Needs NEO_SMP>=2. Control: NEO_TEST_EXTRA_FEATURES=neo-test-serial-b0-nested-control (the gate at entry: must FAIL nested_bound).
+        name: "panic_serial_nested_admission",
+        feature: "neo-test-serial-b0-nested",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). An NMI to the panicking CPU right after its claim, before any panic print: its dump must take the owner's path. Control: NEO_TEST_EXTRA_FEATURES=neo-test-serial-b0-nmi-window-control (must FAIL by timeout).
+        name: "panic_serial_nmi_window",
+        feature: "neo-test-serial-b0-nmi-window",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). A panic before `serial::init`: no COM1 write; the transcript is the debug console.
+        name: "panic_serial_before_init",
+        feature: "neo-test-serial-b0-before-init",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`). No COM1 (`-serial none`): the panic writes nothing to it; the transcript is the debug console.
+        name: "panic_serial_absent",
+        feature: "neo-test-serial-b0-absent",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // Janus F4: a panic while this CPU holds the serial lock still lands
         // on the screen and the UART. Control:
         // NEO_TEST_EXTRA_FEATURES=neo-test-fb-panic-holding-serial-control
@@ -19277,7 +19373,10 @@ fn configure_serial_for_scenario(
 ) -> Result<Option<SerialScriptPlan>, String> {
     // Serial phase A: no COM1 at all; the kernel writes its transcript to
     // QEMU's debug console (0xE9), captured where the serial log would be.
-    if scenario_name == "serial_probe_absent" {
+    if scenario_name == "serial_probe_absent"
+        || scenario_name == "panic_serial_absent"
+        || scenario_name == "panic_serial_before_init"
+    {
         qemu.arg("-serial").arg("none");
         qemu.arg("-debugcon")
             .arg(format!("file:{}", serial_log.display()));
@@ -20371,6 +20470,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "serial_probe_absent"
         || scenario.name == "serial_probe_present"
         || scenario.name == "serial_probe_sink_failed"
+        || scenario.name == "panic_serial_absent"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -20624,6 +20724,7 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "serial_probe_absent"
         || scenario_name == "serial_probe_present"
         || scenario_name == "serial_probe_sink_failed"
+        || scenario_name == "panic_serial_absent"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =
@@ -23513,6 +23614,135 @@ fn parse_test_serial(serial: &str, scenario_name: &str) -> ParsedSerial {
     }
 }
 
+/// Serial phase B0's scenarios.
+fn serial_b0_scenario(name: &str) -> bool {
+    matches!(
+        name,
+        "panic_holding_serial"
+            | "audio_hda_panic_holding_serial"
+            | "panic_holding_serial_early"
+            | "panic_serial_other_cpu_halts"
+            | "panic_serial_wedged_other"
+            | "panic_serial_second_cpu"
+            | "panic_serial_absent"
+            | "panic_serial_nmi_window"
+            | "panic_serial_before_init"
+            | "panic_serial_other_cpu_halts_isr"
+            | "panic_serial_other_cpu_halts_bytes"
+            | "panic_serial_nested_admission"
+    )
+}
+
+const SERIAL_B0_MARKER: &str = "[serial] panic: SERIAL held, unlocked writes (forced=1)";
+const SERIAL_B0_BANNER: &str = "!!  KERNEL PANIC  !!";
+
+/// Serial phase B0: the host-visible half of each panic scenario.
+/// - exactly one panic banner (a second panic writes nothing);
+/// - where the lock was held at the panic: the forced-write marker exactly
+///   once, before the banner, and the panic message whole after it;
+/// - with no COM1: no marker;
+/// - `panic_serial_other_cpu_halts`: at most one CPU-1 line after the banner
+///   (the call that was in flight at the claim).
+fn check_serial_b0_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    let lines: Vec<&str> = serial.lines().collect();
+    // The NMI lands right after the claim, before the banner: the marker,
+    // then the NMI's trap line, and the run ends in the NMI path.
+    if scenario == "panic_serial_nmi_window" {
+        let marker = lines.iter().position(|l| l.contains(SERIAL_B0_MARKER));
+        let nmi = lines.iter().position(|l| l.contains("[ trap  ] NMI"));
+        return match (marker, nmi) {
+            (Some(m), Some(n)) if m < n => {
+                if lines
+                    .iter()
+                    .filter(|l| l.contains(SERIAL_B0_MARKER))
+                    .count()
+                    != 1
+                {
+                    Err("the forced-write marker more than once".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            other => Err(format!(
+                "want the marker, then the NMI trap line; got (marker, nmi) = {other:?}"
+            )),
+        };
+    }
+    let banners: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains(SERIAL_B0_BANNER))
+        .map(|(i, _)| i)
+        .collect();
+    if banners.len() != 1 {
+        return Err(format!("{} panic banners (want 1)", banners.len()));
+    }
+    let banner = banners[0];
+    let markers: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains(SERIAL_B0_MARKER))
+        .map(|(i, _)| i)
+        .collect();
+    let forced = matches!(
+        scenario,
+        "panic_holding_serial"
+            | "audio_hda_panic_holding_serial"
+            | "panic_holding_serial_early"
+            | "panic_serial_wedged_other"
+    );
+    if forced {
+        if markers.len() != 1 || markers[0] > banner {
+            return Err(format!(
+                "forced-write marker at lines {markers:?} (want exactly one, before the banner at {banner})"
+            ));
+        }
+        let message = if scenario == "panic_holding_serial"
+            || scenario.ends_with("_early")
+            || scenario.starts_with("audio_")
+        {
+            "panicked holding SERIAL"
+        } else {
+            "panic_serial_wedged_other panic from cpu0"
+        };
+        if !lines[banner..].iter().any(|l| l.contains(message)) {
+            return Err(format!(
+                "the panic message `{message}` is not whole after the banner"
+            ));
+        }
+    } else if (scenario == "panic_serial_absent" || scenario == "panic_serial_before_init")
+        && !markers.is_empty()
+    {
+        return Err("a forced-write marker with no COM1".to_string());
+    }
+    if scenario == "panic_serial_second_cpu" {
+        let messages = lines
+            .iter()
+            .filter(|l| {
+                l.contains("second-cpu panic from")
+                    || l.contains("panic_serial_second_cpu panic from")
+            })
+            .count();
+        if messages != 1 {
+            return Err(format!(
+                "{messages} panic messages (want 1: the second panic writes nothing)"
+            ));
+        }
+    }
+    if scenario.starts_with("panic_serial_other_cpu_halts") {
+        let after = lines[banner..]
+            .iter()
+            .filter(|l| l.contains("serial_b0: cpu1 print"))
+            .count();
+        if after > 1 {
+            return Err(format!(
+                "{after} CPU-1 lines after the banner (want at most the one in flight)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Serial phase A: one `serial-timing:` line's fields, parsed (every value
 /// required, numbers numeric).
 #[derive(Debug, PartialEq, Eq)]
@@ -23727,6 +23957,20 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 observed.serial_log.display()
             )
         })?;
+    }
+    // Serial phase B0: what the panic put on the transcript.
+    if serial_b0_scenario(scenario.name) {
+        let bytes = fs::read(&observed.serial_log)
+            .map_err(|e| format!("read {}: {e}", observed.serial_log.display()))?;
+        check_serial_b0_transcript(scenario.name, &String::from_utf8_lossy(&bytes)).map_err(
+            |e| {
+                format!(
+                    "`{}`: {e}; serial={}",
+                    scenario.name,
+                    observed.serial_log.display()
+                )
+            },
+        )?;
     }
     // OT-90 P2: the kill-switch build has no power module, so boot logs no plan.
     if scenario.name == "ot90_kill_switch_off" {
@@ -32209,6 +32453,72 @@ mod tests {
 
     /// F7: xtask's module ceiling is the kernel's early-boot extent capacity.
     /// R1-4: the provisioning header goes only to a regular file.
+    #[test]
+    fn serial_b0_transcripts() {
+        let held = format!(
+            "serial_b0: x - panicking\n{SERIAL_B0_MARKER}\n\n====\n{SERIAL_B0_BANNER}\npanicked at x: fb_panic_holding_serial: panicked holding SERIAL\n====\nNEO_TEST/1 event=PASS name=panic_holding_serial\n"
+        );
+        assert_eq!(
+            check_serial_b0_transcript("panic_holding_serial", &held),
+            Ok(())
+        );
+        // No marker, a marker after the banner, two markers, two banners.
+        let no_marker = held.replace(&format!("{SERIAL_B0_MARKER}\n"), "");
+        assert!(check_serial_b0_transcript("panic_holding_serial", &no_marker).is_err());
+        let late = format!("{no_marker}{SERIAL_B0_MARKER}\n");
+        assert!(check_serial_b0_transcript("panic_holding_serial", &late).is_err());
+        let twice = held.replace(
+            SERIAL_B0_MARKER,
+            &format!("{SERIAL_B0_MARKER}\n{SERIAL_B0_MARKER}"),
+        );
+        assert!(check_serial_b0_transcript("panic_holding_serial", &twice).is_err());
+        let two_banners = format!("{held}{SERIAL_B0_BANNER}\n");
+        assert!(check_serial_b0_transcript("panic_holding_serial", &two_banners).is_err());
+        // The message cut.
+        let cut = held.replace("panicked holding SERIAL", "panicked hol");
+        assert!(check_serial_b0_transcript("panic_holding_serial", &cut).is_err());
+        // Absent: no marker allowed.
+        let absent = format!(
+            "{SERIAL_B0_BANNER}\npanicked at: serial_b0: panic_serial_absent panic from cpu0\n"
+        );
+        assert_eq!(
+            check_serial_b0_transcript("panic_serial_absent", &absent),
+            Ok(())
+        );
+        let absent_marked = format!("{SERIAL_B0_MARKER}\n{absent}");
+        assert!(check_serial_b0_transcript("panic_serial_absent", &absent_marked).is_err());
+        // Second CPU: one message only.
+        let one = format!("{SERIAL_B0_BANNER}\npanicked: serial_b0: second-cpu panic from cpu1\n");
+        assert_eq!(
+            check_serial_b0_transcript("panic_serial_second_cpu", &one),
+            Ok(())
+        );
+        let two = format!("{one}panicked: serial_b0: panic_serial_second_cpu panic from cpu0\n");
+        assert!(check_serial_b0_transcript("panic_serial_second_cpu", &two).is_err());
+        // NMI window: the marker, then the NMI's trap line.
+        let nmi = format!(
+            "serial_b0: x\n{SERIAL_B0_MARKER}\n[ trap  ] NMI InterruptStackFrame {{}}\nNEO_TEST/1 event=PASS\n"
+        );
+        assert_eq!(
+            check_serial_b0_transcript("panic_serial_nmi_window", &nmi),
+            Ok(())
+        );
+        let nmi_first = format!("[ trap  ] NMI x\n{SERIAL_B0_MARKER}\n");
+        assert!(check_serial_b0_transcript("panic_serial_nmi_window", &nmi_first).is_err());
+        assert!(
+            check_serial_b0_transcript("panic_serial_nmi_window", "[ trap  ] NMI x\n").is_err()
+        );
+        // Other CPU: one in-flight line after the banner, not two.
+        let halts =
+            format!("serial_b0: cpu1 print 5\n{SERIAL_B0_BANNER}\nserial_b0: cpu1 print 6\n");
+        assert_eq!(
+            check_serial_b0_transcript("panic_serial_other_cpu_halts", &halts),
+            Ok(())
+        );
+        let still = format!("{halts}serial_b0: cpu1 print 7\n");
+        assert!(check_serial_b0_transcript("panic_serial_other_cpu_halts", &still).is_err());
+    }
+
     #[test]
     fn serial_probe_transcripts_are_parsed_and_counted_exactly() {
         let exit = "serial-timing: at=exit uart n=40 total_us=100 worst_us=9 mirror n=9 total_us=50 worst_us=8 tsc_hz=1000 tsc_invariant=1 probe_mirror=ok probe_sink=ok summary_mirror_failed=1\n";

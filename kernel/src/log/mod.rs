@@ -48,13 +48,13 @@ pub fn flush_pending() {
 }
 
 /// Panic path: stage only, never block or flush (`block_sink`).
-#[cfg(feature = "fb-progress-console")]
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
 pub fn write_fmt_panicking(args: fmt::Arguments<'_>) {
     block_sink::write_fmt_panicking(args);
 }
 
 /// Panic path: one bounded attempt to write the staged lines out.
-#[cfg(feature = "fb-progress-console")]
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
 pub fn panic_flush() {
     block_sink::panic_flush();
 }
