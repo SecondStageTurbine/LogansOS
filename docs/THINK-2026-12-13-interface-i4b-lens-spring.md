@@ -6,12 +6,22 @@
 
 ## 1. What changes for J.c.
 
-Today the Lens blooms when Arthur answers `list /`: a 12-frame iris grows from the Lens's halo. If Esc is pressed
-during the bloom (Esc closes the Lens), nothing happens until all 12 frames have played; then a 10-frame close plays
-from the fully open Lens. That costs about 0.4 s, during which the room ignores the person.
+**Corrected at build time (r4).** The cleared text said Esc closes the Lens. It doesn't. On main, `show_lens(false)`
+is called on only three paths: a failed bloom, the Lens's session ending (`lens::end`), and the Lens dying
+(`lens::watch`). Esc in the window view makes Arthur yield to Home, and no user gesture closes the Lens. So:
 
-With I4b, Esc mid-bloom turns the iris back from where it is, at the speed it has. The Lens never finishes opening
-just to close. The bloom has a little overshoot (`BLOOM`, bounce 0.15), so it reads as arriving, not as a wipe.
+- **The Lens closing mid-bloom** (its session ends, or it dies) turns the iris back from where it is, at the speed it
+  has. The Lens never finishes opening just to close. `desktop_spring_lens_boot` kills the Lens at the held frame:
+  the close starts at weight 89, carries its speed to 114, then closes.
+- **Esc mid-bloom** is a `view` cut (§3.3). Today the yield waits out up to 12 bloom frames. With I4b it is served
+  on the next loop pass: the spring jumps to the Lens's state, and the view changes. `desktop_spring_esc_boot` holds
+  the bloom, presses Esc and checks the cut comes before the switch.
+- **A gesture to close the Lens** would be a new UI feature, J.c.'s call. It isn't in I4b.
+- **The overshoot doesn't show.** `BLOOM`'s bounce of 0.15 carries the scale past open, but the weight is clamped at
+  256, where the iris already covers the Lens. The bounce only shapes the timing: the bloom reaches open at frame 22.
+  A visible overshoot needs the Lens's own geometry to scale, a later rung.
+
+The frame strips are in `docs/design/interface-2026-12-13/i4b-*.png` on the build branch.
 
 ## 2. What we learnt from today's code
 
