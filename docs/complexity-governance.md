@@ -287,7 +287,7 @@ re-read lands.
 
 **OT-126 rung 1B: no new invariant (2026-12-05).** The audio playback ABI (syscalls `0x1D0`..`0x1D3`, `AudioPlayback` and `AudioStream` handles) instantiates existing rows and adds none, as the design (§6) predicted:
 - **I-14:** one more fenced span (the 7,680-byte ring, `DMA_PAGES` 3 → 5, inside the design's 16); the descriptor list is written once from a `FencedDmaAddr` and never changed while a stream runs; a stream that won't stop quarantines with exact span balance (`audio_hda_recovery`).
-- **I-15 / I-13:** streams are children of the playback cap, rights only narrow, and a stream's authority ends when its last table entry goes, before the close or revoke returns (CP-117); `audio_hda_playback` revokes across two processes.
+- **I-15 / I-13:** streams are children of the playback cap, rights only narrow, and a stream's authority ends when its last table entry goes, before the close or revoke returns (CP-118); `audio_hda_playback` revokes across two processes.
 - **I-12:** `AudioConfigV1` and the PCM layout are asserted against the design's hand-laid bytes (`tools/audio-hda-logic-tests`), and the captured WAV against `tools/audio-wav-oracle` (its parser against a hand-laid RIFF).
 - **I-18:** a stream handle charges its object and staging where `obj-quota` is built.
 - **I-2:** with `audio-hda` off the default kernel is byte-identical to `main`'s in every allocated section (`NEO_BUILD_ID` pinned, `-Zlocation-detail=none`); the playback root is installed only by `audio-playback-root`, which only the neo-test fixture kernels pull.
