@@ -95,7 +95,7 @@ read at its raw source on 2026-12-13.
 | misaki core and its lexicons `us_gold.json`, `us_silver.json`, `gb_gold.json`, `gb_silver.json` | English word → phoneme dictionaries in Kokoro's alphabet | `hexgrad/misaki` `fba1236595f2` (2025-08-11) | Apache-2.0 (`LICENSE`); the README states no other terms for `misaki/data/` | **Yes**, under the repository's Apache grant. Provenance of the entries isn't documented; recorded as a known gap. |
 | misaki's `en` extras | number spelling, POS tagging, fallback | same `pyproject.toml`: `num2words`, `spacy`, `phonemizer-fork`, `espeakng-loader`, `torch`, `transformers` | `num2words` is **LGPL-2.1** (`savoirfairelinux/num2words` `07814cb11415`, 2025-05-30, `COPYING`); `phonemizer-fork`/`espeakng-loader` load **GPL** eSpeak NG | **No.** We don't take the extras: number and abbreviation spelling is written here; no POS tagger at first (homographs take the first reading, as Moonshine's English G2P does). |
 | CMU Pronouncing Dictionary | 135k English words in ARPAbet | `cmusphinx/cmudict` `74790861f652` (2025-10-24) | BSD-2-Clause (`LICENSE`, "Copyright (C) 1993-2015 Carnegie Mellon University") | **Yes**, with the notice. Needs an ARPAbet → misaki mapping (our code). |
-| Kyubyong `g2p_en` | an Apache neural G2P for out-of-vocabulary words: a small GRU seq2seq (`checkpoint20.npz`) trained on CMUdict, plus a homograph list | `Kyubyong/g2p` `c6439c274c42` (2019-12-31) | Apache-2.0 (`LICENSE.txt`); the checkpoint ships inside the Apache repository | **Yes**, but abandoned (no commit for 6 years): if vendored, the PR names who maintains our copy. Its Python package also pulls `nltk` and its tagger data, which we don't take. |
+| Kyubyong `g2p_en` | an Apache neural G2P for out-of-vocabulary words: a small GRU seq2seq (`checkpoint20.npz`) trained on CMUdict, plus a homograph list | `Kyubyong/g2p` `c6439c274c42` (2019-12-31) | Apache-2.0 (`LICENSE.txt`); the checkpoint ships inside the Apache repository | **Yes**, but abandoned (no commit for 6 years); our vendored copy is maintained by the OT-126 speech lane (§3b). Its Python package also pulls `nltk` and its tagger data, which we don't take. |
 | Moonshine English G2P bundle | `dict_filtered_heteronyms.tsv` (CMUdict-derived, filtered with eSpeak NG) and `oov/model.onnx` (trained in their repository) | `moonshine-ai/moonshine` `d8d8fa29d05c`, `core/moonshine-tts/data/en_us/README.md` | **None stated.** `docs/license.md`: TTS and G2P models and data are "licensed under the terms listed in their readmes and their source repositories"; the en_us README lists provenance only | **No**, until a grant exists. Nobody here asks upstream (lane rule), so this is treated as unavailable. |
 | `roedoejet/g2p` | a rule-mapping G2P toolkit; its English mapping is an aligned CMUdict lookup | `roedoejet/g2p` `1031728f77b0` (2026-12-08) | MIT | Shippable, but adds nothing for English beyond CMUdict itself; no out-of-vocabulary model. Not needed. |
 | eSpeak NG and its data | formant synthesis and rule phonemes | `espeak-ng/espeak-ng` `5790a03d4477` | GPL-3.0-or-later | **No** (read only). |
@@ -106,10 +106,22 @@ gold and silver lexicons (Apache-2.0) + CMUdict (BSD-2-Clause) for words misaki 
 checkpoint (Apache-2.0) for words in neither + our own number, date and abbreviation spelling. No GPL or LGPL
 asset is in it, so the phonemizer needs no exception. Its costs:
 - an ARPAbet → misaki phoneme mapping, host-tested against words that appear in both lexicons;
-- a maintainer for the abandoned `g2p_en` copy;
+- maintaining our copy of the abandoned `g2p_en` (§3b);
 - homographs read wrong at first ("read", "lead"), as in Moonshine's own English G2P.
 
 If J.c. later prefers Moonshine's G2P bundle, it would need a written grant first.
+
+### 3b. Who maintains the vendored `g2p_en` (PM ruling, relay 868)
+
+The OT-126 speech lane (the seat holding OT-126, under the PM) maintains our vendored copy. That means:
+- **We own the fixes.** A wrong pronunciation, a crash on odd input or a security issue in the copy is fixed in
+  our tree, by this lane, with a test for the case. There is no upstream to wait for.
+- **The upstream commit is pinned.** The copy records `Kyubyong/g2p` at `c6439c274c42b9724a7fee1dc07ca6a4c68a0538`
+  and the SHA-256 of `checkpoint20.npz`; our changes sit on top as separate commits, so what we changed stays
+  visible against the pin.
+- **Nothing is filed upstream** (the lane's standing rule), and the copy is not re-synced from upstream without a
+  reason recorded in the PR.
+- The Apache-2.0 licence file and copyright stay with the copy under `third_party/`.
 
 ## 4. How speech runs on this kernel
 
@@ -158,7 +170,9 @@ Node counts include both branches of a merged decoder's `If`.
 How to read it:
 - **"Shape bookkeeping"** (Shape, Unsqueeze, Concat, Slice, Cast, Range, ConstantOfShape, Equal, Where, Expand,
   Constant, Squeeze, If and their kind) is INT64 arithmetic on tensor shapes. With the input shapes fixed at
-  import, a converter folds it away; it is converter work, not kernel ops. How much folds was not measured.
+  import, a converter folds it away; it is converter work, not kernel ops. That assumes the shapes are fixed
+  at import (one fixed input length per graph, or a small set); how much would fold was **not measured** here
+  (slice S2 measures it).
 - **Every graph is exported decomposed.** LayerNorm appears as ReduceMean/Sub/Pow/Add/Sqrt/Div; GELU as
   Div/Erf/Add/Mul; SiLU as Sigmoid+Mul; RoPE as Sin/Cos/Neg/Slice/Concat. A converter that fuses those patterns
   maps most of the "elementwise" column onto ops we have, with two gaps: our Gelu is the tanh approximation and
@@ -221,7 +235,7 @@ names the thing it is checked against that **was not produced by the code under 
 
 | Slice | Checked against | Independent because | Tolerance |
 |---|---|---|---|
-| **S0** | (a) **Hand-written transcripts**: a fixture set of spoken phrases (recorded, or synthesized by a permitted voice), each with its expected text typed before any model runs, in `fixtures/speech/*.txt`. (b) The pinned files: each WAV's and each weight file's SHA-256, the reference runtime's version (whisper.cpp at `c331e9ca30b5`, `onnxruntime` pinned in a lock file), and the exact command. | The text is authored by a person, not by the engines; the hashes make the inputs reproducible. | Each reference engine must produce the hand-written text after normalisation (lower case, punctuation stripped); a phrase it gets wrong is dropped from the fixture set rather than its text changed, so the goldens never learn a mistake. The R1B tones are kept as transport fixtures only, not as speech labels. |
+| **S0** | (a) **Hand-written transcripts**: a fixture set of spoken phrases (recorded, or synthesized by a permitted voice), each with its expected text typed before any model runs, in `fixtures/speech/*.txt`. (b) The pinned files: each WAV's and each weight file's SHA-256, the reference runtime's version (whisper.cpp at `c331e9ca30b5`, `onnxruntime` pinned in a lock file), and the exact command. | The text is authored by a person, not by the engines; the hashes make the inputs reproducible. | Each reference engine must produce the hand-written text after normalisation (lower case, punctuation stripped); a phrase it gets wrong is dropped from the fixture set rather than its text changed, so the goldens never learn a mistake. A dropped phrase is recorded as a fixture-set change (the phrase, the engine that failed it, and the commit), never removed silently. The R1B tones are kept as transport fixtures only, not as speech labels. |
 | **S1** | (a) A **hand-computed frame**: a pure 1 kHz tone at a stated amplitude, whose expected peak bin and log-energy are worked out on paper from the published formula (window, FFT size, mel filter edges) and written into the test. (b) The upstream reference implementation of the same frontend (Whisper's `log_mel_spectrogram` at the pinned `openai/whisper` commit; `kaldi-native-fbank` for the Zipformer) on the S0 WAVs. | (a) needs no engine; (b) is upstream code, not ours. | (a) peak bin exact, energy within 0.01 dB. (b) max absolute error ≤ 1e-4 per log-mel value (f32), stated per feature type. The QEMU cell's input comes from a neo-test seam that stages the S0 WAV's samples (stock QEMU has no deterministic audio input), and its features must match the host's bit for bit, since the code is the same. |
 | **S2** | The ONNX files themselves (SHA-256 pinned), parsed by the `onnx` package; the op list is reproducible by a script in the PR. | A mechanical count of a pinned file. | Exact: same op types and node counts on re-run. |
 | **S3** | Per op: (a) a **hand-laid example** (e.g. a 1-channel Conv1D on 5 values with a 3-tap kernel, worked on paper), and for any new `.neom` layout a hand-laid byte example (the oracle rule); (b) the op's output under `onnxruntime` (pinned version, CPU execution provider) on the real input tensors captured from the S0 run. | (a) is by hand; (b) is a different implementation. | (a) exact. (b) elementwise ops max abs error ≤ 1e-6; reductions, MatMul and Conv relative error ≤ 1e-4 of the output's max magnitude; stated per op in its PR, never loosened without a stated reason. |
