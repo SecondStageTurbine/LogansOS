@@ -1142,6 +1142,8 @@ const SCENARIO: &str = "net_dial_cap_kill_switch";
 const SCENARIO: &str = "tensor_create_query_drop";
 #[cfg(feature = "neo-test-mount-authority")]
 const SCENARIO: &str = "mount_authority";
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+const SCENARIO: &str = "frame_audit_dirty_exit";
 #[cfg(feature = "neo-test-arthur-store-gate")]
 const SCENARIO: &str = "arthur_store_gate";
 
@@ -1720,6 +1722,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-tcp-listen-bounds",
     feature = "neo-test-exit-codes-bounded",
     feature = "neo-test-mount-authority",
+    feature = "neo-test-frame-audit-dirty-exit",
     feature = "neo-test-arthur-store-gate",
     feature = "neo-test-user-copy-fault",
     feature = "neo-test-vault-phase-b",
@@ -2725,6 +2728,53 @@ fn strict_bare_metal_halt(display_reason: &'static str, frame_reason: &'static s
     );
     crate::log::flush();
     crate::arch::halt_forever();
+}
+
+/// `frame_audit_dirty_exit`: NeoFS blocks dirty when neo-init was reaped, the
+/// virtio-blk request's DMA buffers seen in flight just before the audit, and
+/// the passes the audit waited (`u64::MAX`: it never reported).
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+static FRAME_AUDIT_DIRTY_AT_EXIT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+static FRAME_AUDIT_IN_FLIGHT_BUFFERS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+static FRAME_AUDIT_WAITED_PASSES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// `frame_audit_dirty_exit`, called just before the frame audit: record how
+/// many blocks neo-init left dirty, release the writeback hold, and return
+/// as soon as a virtio-blk request is in flight. The audit's read follows
+/// with nothing in between, so it meets that request's buffers.
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+pub fn frame_audit_dirty_exit_start_writeback() {
+    use core::sync::atomic::Ordering;
+    let dirty = crate::fs::debug_neofs_cache_stats().map_or(0, |stats| stats.dirty_blocks);
+    FRAME_AUDIT_DIRTY_AT_EXIT.store(dirty, Ordering::Release);
+    if crate::fs::debug_neofs_set_writeback_hold(false).is_err() {
+        return;
+    }
+    for _ in 0..10_000_000u64 {
+        let in_flight = crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers();
+        if in_flight != 0 {
+            FRAME_AUDIT_IN_FLIGHT_BUFFERS.store(in_flight, Ordering::Release);
+            serial_println!(
+                "[ frame-audit ] {} blocks dirty at exit; writeback released; a request with {} DMA buffers is in flight",
+                dirty,
+                in_flight
+            );
+            return;
+        }
+        crate::sched::yield_now();
+    }
+}
+
+/// `frame_audit_dirty_exit`: the audit found the block layer idle after
+/// `passes` passes.
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+pub fn frame_audit_dirty_exit_waited(passes: u64) {
+    FRAME_AUDIT_WAITED_PASSES.store(passes, core::sync::atomic::Ordering::Release);
 }
 
 pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
@@ -5970,6 +6020,53 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             exit_code
         );
         debug_exit(EXIT_FAILURE);
+    }
+
+    // The frame audit after neo-init exits with NeoFS blocks dirty. Writeback
+    // is held while neo-init runs, so every block it writes is still dirty
+    // when it exits; the audit (in `spawn_neo_init`) then lets writeback go
+    // and is reached with a write in flight
+    // (`frame_audit_dirty_exit_start_writeback`). The audit must wait for the
+    // block layer and then find the frame count exactly at its baseline.
+    #[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+    {
+        use core::sync::atomic::Ordering;
+        if crate::fs::mount_neofs_from_device0_readwrite().is_err() {
+            fail("reason=frame_audit_dirty_exit_mount_neofs_rw_failed");
+        }
+        if crate::fs::debug_neofs_set_writeback_hold(true).is_err() {
+            fail("reason=frame_audit_dirty_exit_hold_failed");
+        }
+        // Returns only if the audit was clean: a mismatch panics there.
+        let exit_code = _ipc_smoke();
+        if exit_code != 0 {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=frame_audit_dirty_exit_user code={}",
+                SCENARIO,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+        let dirty = FRAME_AUDIT_DIRTY_AT_EXIT.load(Ordering::Acquire);
+        let in_flight = FRAME_AUDIT_IN_FLIGHT_BUFFERS.load(Ordering::Acquire);
+        let passes = FRAME_AUDIT_WAITED_PASSES.load(Ordering::Acquire);
+        if dirty == 0 {
+            fail("reason=frame_audit_dirty_exit_nothing_dirty_at_exit");
+        }
+        if in_flight == 0 {
+            fail("reason=frame_audit_dirty_exit_no_request_in_flight");
+        }
+        if passes == u64::MAX {
+            fail("reason=frame_audit_dirty_exit_audit_did_not_wait_for_the_block_layer");
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FRAME_AUDIT_DIRTY_EXIT name={} dirty_blocks_at_exit={} in_flight_dma_buffers_at_audit={} waited_passes={}",
+            SCENARIO,
+            dirty,
+            in_flight,
+            passes
+        );
+        pass("frame_audit=clean dirty_at_exit=1 request_in_flight_at_audit=1 block_idle_wait=1");
     }
 
     // The `.arthur` gate (THINK §6): neo-init's legs and four workers.

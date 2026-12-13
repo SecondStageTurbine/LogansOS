@@ -408,6 +408,11 @@ fn spawn_neo_init() -> i32 {
     // flight accounting, and the debug_assert below catches any leak.
     let baseline_frames = mm::frames_in_use();
     mm::frame_audit("baseline-pre-spawn");
+    // The DMA buffers that hold frames now. The audit below reads its frame
+    // count only when no more than these are live: see
+    // `frames_after_block_idle`.
+    #[cfg(feature = "neo-test")]
+    let baseline_dma_buffers = crate::drivers::block::dma::debug_live_frame_buffers();
 
     // Trusted root capabilities are installed only into neo-init, assembled
     // COMPOSITIONALLY (OT-61 C1.1 blocker D): each enabled root authority
@@ -533,8 +538,25 @@ fn spawn_neo_init() -> i32 {
     serial_println!("[ kernel ] proc: neo-init exit code {}", exit_code);
 
     crate::drivers::net::virtio_net::service_all();
-    mm::frame_audit("final-post-reap");
+    // `frame_audit_dirty_exit`: neo-init left NeoFS blocks dirty with
+    // writeback held. Let it go and arrive here with a write in flight.
+    #[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+    crate::test_harness::frame_audit_dirty_exit_start_writeback();
+    #[cfg(all(
+        feature = "neo-test",
+        not(feature = "neo-test-frame-audit-dirty-exit-control")
+    ))]
+    let final_frames = frames_after_block_idle(baseline_dma_buffers);
+    // Without `neo-test` there is no buffer count to wait on, and the
+    // control reads the way the audit used to: once, at once.
+    #[cfg(any(
+        not(feature = "neo-test"),
+        feature = "neo-test-frame-audit-dirty-exit-control"
+    ))]
     let final_frames = mm::frames_in_use();
+    #[cfg(feature = "neo-test-frame-audit-dirty-exit-control")]
+    let _ = baseline_dma_buffers;
+    mm::frame_audit("final-post-reap");
     debug_assert!(
         final_frames == baseline_frames,
         "frame leak: baseline={} final={} (delta=+{})",
@@ -1268,4 +1290,64 @@ pub(crate) fn root_inherited_caps() -> alloc::vec::Vec<sched::process::Inherited
         parent: None,
     });
     caps
+}
+
+/// How long the frame audit waits for block requests in flight to finish:
+/// 3,000 timer ticks (30 s at the nominal 100 Hz).
+#[cfg(feature = "neo-test")]
+const BLOCK_IDLE_BOUND_TICKS: u64 = 3_000;
+
+/// The frame count for the audit after neo-init is reaped, read when the
+/// block layer has no request in flight.
+///
+/// A block request holds frames while it is in flight: its DMA buffers
+/// (`drivers::block::dma`). neo-init can exit with NeoFS blocks dirty, and
+/// the writeback worker, a kernel thread, is then still writing them. A
+/// frame count read at that moment is one to three frames high, and it is
+/// not a leak: the request frees them when it completes
+/// (`Plans/NOTE-2026-12-13-frame-audit-and-writeback.md`).
+///
+/// So the count is read only at a moment when no DMA buffer is being
+/// allocated or freed and no more frame-backed ones are live than before neo-init started
+/// (`debug_frames_when_quiet`). The audit stays exact: the count returned
+/// is still compared with the baseline for equality. If that moment does
+/// not come within [`BLOCK_IDLE_BOUND_TICKS`], this panics, and says the
+/// block layer was not idle; it does not call that a frame leak.
+#[cfg(feature = "neo-test")]
+#[cfg_attr(feature = "neo-test-frame-audit-dirty-exit-control", allow(dead_code))]
+fn frames_after_block_idle(baseline_dma_buffers: usize) -> u64 {
+    use crate::arch::x86_64::timer::TICKS;
+    use crate::drivers::block::dma;
+
+    let start = TICKS.load(core::sync::atomic::Ordering::Relaxed);
+    let deadline = start.saturating_add(BLOCK_IDLE_BOUND_TICKS);
+    let mut passes = 0u64;
+    loop {
+        if let Some((frames, live)) = dma::debug_frames_when_quiet()
+            && live <= baseline_dma_buffers
+        {
+            serial_println!(
+                "[ kernel ] frame: block layer idle after {} passes, {} ticks (bound {} ticks)",
+                passes,
+                TICKS.load(core::sync::atomic::Ordering::Relaxed) - start,
+                BLOCK_IDLE_BOUND_TICKS
+            );
+            #[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+            crate::test_harness::frame_audit_dirty_exit_waited(passes);
+            return frames;
+        }
+        if TICKS.load(core::sync::atomic::Ordering::Relaxed) >= deadline {
+            panic!(
+                "block layer not idle: {} frame-backed DMA buffers live, {} before neo-init, after {} ticks \
+                 ({} passes): a request still in flight, or a buffer never released. \
+                 The frame audit was not run.",
+                dma::debug_live_frame_buffers(),
+                baseline_dma_buffers,
+                BLOCK_IDLE_BOUND_TICKS,
+                passes
+            );
+        }
+        passes += 1;
+        sched::yield_now();
+    }
 }

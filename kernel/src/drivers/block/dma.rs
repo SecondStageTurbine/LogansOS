@@ -11,7 +11,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use core::ptr;
 #[cfg(feature = "neo-test")]
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use x86_64::structures::paging::{PhysFrame, Size4KiB};
 use x86_64::{PhysAddr, VirtAddr};
@@ -22,6 +22,44 @@ const PAGE_SIZE: usize = 4096;
 
 #[cfg(feature = "neo-test")]
 static LIVE_DMA_BUFFERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Live buffers whose frames came from the frame allocator
+/// (`alloc_zeroed`). A buffer in the connectivity or graphics arena holds
+/// no frame of the allocator's: its region is reserved for the kernel's
+/// lifetime.
+#[cfg(feature = "neo-test")]
+static LIVE_FRAME_BUFFERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Allocations and frees of a buffer that have started, and those running
+/// now. Both rise before the buffer's frames or `LIVE_FRAME_BUFFERS`
+/// change, so a reader that sees none running, and the same number started
+/// before and after its read, read while no buffer was changing
+/// ([`debug_frames_when_quiet`]).
+#[cfg(feature = "neo-test")]
+static BUFFER_CHANGES_STARTED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "neo-test")]
+static BUFFER_CHANGES_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// One allocation or free of a buffer, from before it touches a frame
+/// until after it has.
+#[cfg(feature = "neo-test")]
+struct BufferChange;
+
+#[cfg(feature = "neo-test")]
+impl BufferChange {
+    fn begin() -> Self {
+        BUFFER_CHANGES_RUNNING.fetch_add(1, Ordering::SeqCst);
+        BUFFER_CHANGES_STARTED.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(feature = "neo-test")]
+impl Drop for BufferChange {
+    fn drop(&mut self) {
+        BUFFER_CHANGES_RUNNING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum DmaError {
@@ -71,6 +109,8 @@ impl DmaBuffer {
         if len == 0 {
             return Err(DmaError::ZeroLength);
         }
+        #[cfg(feature = "neo-test")]
+        let _change = BufferChange::begin();
         let pages = len.checked_add(PAGE_SIZE - 1).ok_or(DmaError::TooLarge)? / PAGE_SIZE;
         let order = order_for_pages(pages).ok_or(DmaError::TooLarge)?;
         let allocated_pages = 1usize << order;
@@ -89,6 +129,8 @@ impl DmaBuffer {
             ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, allocation_len);
         }
 
+        #[cfg(feature = "neo-test")]
+        LIVE_FRAME_BUFFERS.fetch_add(1, Ordering::SeqCst);
         #[cfg(feature = "neo-test")]
         LIVE_DMA_BUFFERS.fetch_add(1, Ordering::AcqRel);
 
@@ -238,6 +280,33 @@ pub fn debug_live_buffers() -> usize {
     LIVE_DMA_BUFFERS.load(Ordering::Acquire)
 }
 
+/// Live buffers that hold frames of the frame allocator.
+#[cfg(feature = "neo-test")]
+pub fn debug_live_frame_buffers() -> usize {
+    LIVE_FRAME_BUFFERS.load(Ordering::SeqCst)
+}
+
+/// The frame count and the number of live buffers that hold frames of the
+/// frame allocator, read together while no such buffer was being allocated
+/// or freed. `None` when one was: read again.
+///
+/// A block request holds these buffers only while it is in flight (the
+/// caller's data buffer on every driver; virtio-blk's header and status
+/// too). So a caller that gets `Some` with the count it saw before the
+/// requests began has a frame count no request was part of.
+#[cfg(feature = "neo-test")]
+pub fn debug_frames_when_quiet() -> Option<(u64, usize)> {
+    let started = BUFFER_CHANGES_STARTED.load(Ordering::SeqCst);
+    let running = BUFFER_CHANGES_RUNNING.load(Ordering::SeqCst);
+    let live = LIVE_FRAME_BUFFERS.load(Ordering::SeqCst);
+    let frames = mm::frames_in_use();
+    let quiet = running == 0
+        && LIVE_FRAME_BUFFERS.load(Ordering::SeqCst) == live
+        && BUFFER_CHANGES_RUNNING.load(Ordering::SeqCst) == 0
+        && BUFFER_CHANGES_STARTED.load(Ordering::SeqCst) == started;
+    quiet.then_some((frames, live))
+}
+
 impl Drop for DmaBuffer {
     fn drop(&mut self) {
         #[cfg(feature = "neo-test")]
@@ -260,6 +329,10 @@ impl Drop for DmaBuffer {
             }
             Backing::Buddy => {}
         }
+        #[cfg(feature = "neo-test")]
+        let _change = BufferChange::begin();
+        #[cfg(feature = "neo-test")]
+        LIVE_FRAME_BUFFERS.fetch_sub(1, Ordering::SeqCst);
         let base = self.phys.as_u64();
         mm::with_frame_alloc(|fa| {
             for page in 0..self.allocated_pages {

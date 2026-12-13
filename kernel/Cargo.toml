@@ -917,6 +917,12 @@ neo-test-wait-claim-park-control = ["neo-test-exit-codes-bounded"]
 neo-test-mount-authority = ["neo-test", "mount-authority"]
 # Revert-check: every process passes the authority check, as before.
 neo-test-mount-authority-control = ["neo-test-mount-authority"]
+# frame_audit_dirty_exit: neo-init exits with NeoFS blocks dirty and a write
+# in flight; the frame audit waits for the block layer and is then exact.
+neo-test-frame-audit-dirty-exit = ["neo-test"]
+# Its control, run by hand: the audit reads at once, as it did before, and
+# reports the in-flight request's frames as a leak.
+neo-test-frame-audit-dirty-exit-control = ["neo-test-frame-audit-dirty-exit"]
 # The `.arthur` gate's revert-check (THINK §4): a caller holding no
 # `ArthurStore` passes the path rule and the ancestor walk. A bound cap is
 # still checked against its tree, so the cross-account leg reads the same.

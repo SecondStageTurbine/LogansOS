@@ -7229,6 +7229,20 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // neo-init writes NeoFS files and exits without fsync, with
+        // writeback held; the kernel then releases writeback and reaches
+        // the frame audit with a virtio-blk request in flight. The audit
+        // waits for the block layer and finds the frame count exactly at
+        // its baseline. Control (run by hand):
+        // NEO_TEST_EXTRA_FEATURES=neo-test-frame-audit-dirty-exit-control,
+        // under which the audit reads at once and panics "frame leak".
+        name: "frame_audit_dirty_exit",
+        feature: "neo-test-frame-audit-dirty-exit",
+        user_feature: Some("frame-audit-dirty-exit-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // The `.arthur` gate (docs/THINK-2026-12-04-arthur-private-tree-gate.md
         // §6): neo-init, the session root, lays out Arthur's tree, two homes'
         // trees and an attic tree with its every-tree cap; the mint is refused
@@ -20334,6 +20348,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "graphics_vtd_domain"
         || scenario.name == "model_load_cascade"
         || scenario.name == "mount_authority"
+        || scenario.name == "frame_audit_dirty_exit"
         || scenario.name == "arthur_store_gate"
         || scenario.name == "desktop_arthur_scope"
         || scenario.name == "desktop_arthur_store"
@@ -21321,6 +21336,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "phase3_neofs_writeback_worker_stop_join" => Some("normal"),
         "neo_shell_builtins" => Some("normal"),
         "mount_authority" => Some("normal"),
+        "frame_audit_dirty_exit" => Some("normal"),
         "arthur_store_gate" => Some("normal"),
         "phase3_neofs_writeback_reboot_after_drain" => Some("normal"),
         "phase3_neofs_writeback_crash_before_drain" => Some("normal"),
