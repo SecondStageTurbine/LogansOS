@@ -116,7 +116,8 @@ mod tests {
         assert_eq!(
             lines(&e, &[stick, adapter]),
             vec![
-                "net-summary: eth0 status=lease dhcp_attempts=1/4 rx_frames=12 offers=1 acks=1 tx_complete=4 fence_refusals=0 ep_errors=0",
+                "net-summary: eth0 status=lease dhcp_attempts=1/4 rx_frames=12 offers=1 acks=1",
+                "net-summary: eth0 tx_complete=4 fence_refusals=0 ep_errors=0",
                 "net-summary: adapter host=xhci port=1 route=0x1 speed=high vid=0b95 pid=1790 class=ff claimed=cdc-ecm",
             ]
         );
@@ -132,13 +133,18 @@ mod tests {
                 &ev(status),
                 &[dev(0x0b95, 0x1790, 0xff, Some(CDC_ECM_DRIVER))],
             );
-            assert_eq!(l.len(), 2);
+            assert_eq!(l.len(), 3);
             assert!(
                 l[0].starts_with(&format!("net-summary: eth0 status={word} ")),
                 "{}",
                 l[0]
             );
-            assert!(l[1].starts_with("net-summary: adapter "), "{}", l[1]);
+            assert!(
+                l[1].starts_with("net-summary: eth0 tx_complete="),
+                "{}",
+                l[1]
+            );
+            assert!(l[2].starts_with("net-summary: adapter "), "{}", l[2]);
         }
     }
 
@@ -156,7 +162,8 @@ mod tests {
         assert_eq!(
             l,
             vec![
-                "net-summary: eth0 status=not-run dhcp_attempts=0/0 rx_frames=0 offers=0 acks=0 tx_complete=0 fence_refusals=0 ep_errors=0",
+                "net-summary: eth0 status=not-run dhcp_attempts=0/0 rx_frames=0 offers=0 acks=0",
+                "net-summary: eth0 tx_complete=0 fence_refusals=0 ep_errors=0",
                 "net-summary: usb 1/2 host=xhci port=1 route=0x1 speed=high vid=0781 pid=5567 class=00 claimed=usb-storage",
                 "net-summary: usb 2/2 host=xhci port=1 route=0x1 speed=high vid=0b95 pid=1790 class=ff claimed=none",
             ]
@@ -167,25 +174,25 @@ mod tests {
     fn no_device_and_nothing_enumerated_says_so() {
         let l = lines(&ev(BootEth0Status::NoDevice), &[]);
         assert_eq!(
-            l[1],
+            l[2],
             "net-summary: no usb devices enumerated (hubs are not listed)"
         );
-        assert_eq!(l.len(), 2);
+        assert_eq!(l.len(), 3);
     }
 
     #[test]
     fn the_device_list_is_capped() {
         let all: Vec<SeenDevice> = (0..11u16).map(|i| dev(0x1000 + i, 1, 0, None)).collect();
         let l = lines(&ev(BootEth0Status::NoDevice), &all);
-        assert_eq!(l.len(), 1 + SEEN_SHOWN + 1);
-        assert!(l[1].starts_with("net-summary: usb 1/11 "), "{}", l[1]);
+        assert_eq!(l.len(), 2 + SEEN_SHOWN + 1);
+        assert!(l[2].starts_with("net-summary: usb 1/11 "), "{}", l[2]);
         assert!(
-            l[SEEN_SHOWN].starts_with("net-summary: usb 8/11 "),
+            l[SEEN_SHOWN + 1].starts_with("net-summary: usb 8/11 "),
             "{}",
-            l[SEEN_SHOWN]
+            l[SEEN_SHOWN + 1]
         );
         assert_eq!(
-            l[SEEN_SHOWN + 1],
+            l[SEEN_SHOWN + 2],
             "net-summary: ... 3 more usb devices not shown"
         );
         assert_eq!(SEEN_SHOWN, 8);
@@ -202,9 +209,9 @@ mod tests {
         assert_eq!(seen.kept().count(), SEEN_SHOWN);
         assert_eq!(seen.adapter().map(|d| d.vid), Some(0x0b95));
         let l = lines(&ev(BootEth0Status::NoLease), &all);
-        assert_eq!(l.len(), 2);
+        assert_eq!(l.len(), 3);
         assert_eq!(
-            l[1],
+            l[2],
             "net-summary: adapter host=xhci port=1 route=0x1 speed=high vid=0b95 pid=1790 class=ff claimed=cdc-ecm"
         );
     }
@@ -369,8 +376,8 @@ mod tests {
         let mut e = ev(BootEth0Status::NoLease);
         e.ep_errors = 2;
         let l = lines(&e, &[]);
-        assert!(l[0].ends_with(" fence_refusals=0 ep_errors=2"), "{}", l[0]);
-        line_is_private(&l[0]).unwrap();
+        assert!(l[1].ends_with(" fence_refusals=0 ep_errors=2"), "{}", l[1]);
+        line_is_private(&l[1]).unwrap();
     }
 
     #[test]
@@ -439,6 +446,60 @@ mod tests {
                 }
             }
         }
-        assert!(checked >= 5 * (2 + 10 + 2), "{checked}");
+        assert!(checked >= 5 * (3 + 11 + 3), "{checked}");
+    }
+
+    #[test]
+    fn every_line_fits_the_screen_at_its_widest() {
+        // Relay 1004 (2): 170 columns at 1366 pixels. Every counter and the
+        // attempts at their maxima, the longest status word, and devices at
+        // their widest (an EHCI device on port 255 at a five-tier route, the
+        // longest speed and driver names, numbered past the cap).
+        assert_eq!(LINE_MAX, 170);
+        let max = Evidence {
+            status: BootEth0Status::NoDevice,
+            attempts: u32::MAX,
+            attempts_max: u32::MAX,
+            rx_frames: u64::MAX,
+            offers: u64::MAX,
+            acks: u64::MAX,
+            tx_complete: u64::MAX,
+            fence_refusals: u64::MAX,
+            ep_errors: u64::MAX,
+        };
+        let mut widest = 0;
+        for status in [
+            BootEth0Status::NotStarted,
+            BootEth0Status::NoDevice,
+            BootEth0Status::NoLink,
+            BootEth0Status::NoLease,
+            BootEth0Status::Lease,
+        ] {
+            let e = Evidence { status, ..max };
+            let mut wide = dev(0xffff, 0xffff, 0xff, Some("hid-keyboard"));
+            wide.port = u8::MAX;
+            wide.route = u32::MAX;
+            wide.host = UsbHost::Ehci;
+            wide.speed = "unknown";
+            let many: Vec<SeenDevice> = (0..20).map(|_| wide).collect();
+            let mut adapter = wide;
+            adapter.claimed_by = Some(CDC_ECM_DRIVER);
+            for devices in [&many[..], &[adapter][..], &[][..]] {
+                for line in lines(&e, devices) {
+                    assert!(
+                        line.len() <= LINE_MAX,
+                        "{} > {}: {line}",
+                        line.len(),
+                        LINE_MAX
+                    );
+                    widest = widest.max(line.len());
+                }
+            }
+        }
+        // The two status lines at their maxima.
+        let l = lines(&max, &[]);
+        assert_eq!(l[0].len(), 128, "{}", l[0]);
+        assert_eq!(l[1].len(), 90, "{}", l[1]);
+        assert!(widest <= LINE_MAX);
     }
 }
