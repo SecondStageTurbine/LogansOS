@@ -6574,6 +6574,17 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-129 rung 2b.3: the signature-verification stack. The fixture's root
+    // and release objects verified on it, alone and under contention from
+    // two and four CPUs, with shootdowns from another CPU; the longest masked
+    // section against the 10 ms budget. Needs NEO_SMP>=2 (the gate runs 4).
+    TestScenario {
+        name: "verify_stack",
+        feature: "neo-test-verify-stack",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // B1c AAG J3/J4 (CP-65): force-kill of inference participants. Holder A
     // parks on the stack, waiter B yields; CPU 1 terminates B, then A, each
     // while Ready. Both cancel and exit at the syscall boundary; the model Arc,
@@ -18563,6 +18574,11 @@ fn scenario_qemu_icount(scenario_name: &str) -> Option<&'static str> {
         // CP-50: a LAPIC timer swept across the syscall exit, one count
         // (1 ns = one instruction) at a time.
         "syscall_exit_irq_window" => Some("shift=0,sleep=off"),
+        // OT-129 rung 2b.3: the masked-section budget is a time, and wall
+        // time under TCG depends on the host. With `shift=0` the guest's
+        // clock counts instructions (1 ns each), so the scenario measures
+        // instructions per masked section, the same on every runner.
+        "verify_stack" => Some("shift=0,sleep=off"),
         _ => None,
     }
 }
@@ -26337,6 +26353,21 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 observed,
                 needle,
                 "the inference-stack owner must ACK a concurrent shootdown, keep the BSP timer, and be preemptible",
+            )?;
+        }
+    }
+    if scenario.name == "verify_stack" {
+        for needle in [
+            "[ kernel ] verify stack: 192 KiB at",
+            "if_on_kept=true if_off_kept=true",
+            "verify_stack verdicts damaged_refused=3 short_stack=Some(StackTooSmall) enough_stack=true",
+            "verify_stack=ok verdicts=right if_restored=yes shootdown_timeouts=0 masked=within_budget",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "the verification stack must give right verdicts, keep the caller's interrupt state and stay within the masked budget",
             )?;
         }
     }

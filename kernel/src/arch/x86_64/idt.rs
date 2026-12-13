@@ -288,7 +288,20 @@ static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
     set_exception_entry!(idt.x87_floating_point, x87_floating_point);
     set_error_code_entry!(idt.alignment_check, alignment_check);
     set_exception_entry!(idt.simd_floating_point, simd_floating_point);
+    #[cfg(not(feature = "verify-stack"))]
     set_exception_entry!(idt.machine_check, machine_check);
+    // OT-129 rung 2b.3: machine check is not maskable, so it can arrive
+    // while a signature check runs on the verification stack with most of
+    // that stack in use. Its handler is fatal and never returns, like the
+    // double fault's, so it shares that stack: a `#DF` raised while it
+    // prints overwrites a handler that was halting the machine anyway.
+    #[cfg(feature = "verify-stack")]
+    {
+        let machine_check_options = set_exception_entry!(idt.machine_check, machine_check);
+        // SAFETY: as for the three below; the slot is populated per CPU in
+        // gdt.rs before this runs.
+        unsafe { machine_check_options.set_stack_index(DOUBLE_FAULT_IST_INDEX) };
+    }
 
     // SAFETY (all three `set_stack_index` calls): DOUBLE_FAULT_IST_INDEX,
     // NMI_IST_INDEX, and TIMER_IST_INDEX are all valid IST slots populated in
@@ -1150,6 +1163,24 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
             crate::test_harness::inference_stack_overflow_trap(hit, cr2);
             #[cfg(not(feature = "neo-test-inference-stack-overflow"))]
             halt_forever();
+        }
+    }
+    // OT-129 rung 2b.3: the same for the verification stack. Its unmapped
+    // extent below is 1 MiB; a fault there is an overflow.
+    #[cfg(feature = "verify-stack")]
+    {
+        let cr2 = Cr2::read_raw();
+        let rsp = f.frame.stack_pointer.as_u64();
+        let hit = crate::mm::verify_stack::guard_hit(cr2)
+            .or_else(|| crate::mm::verify_stack::guard_hit(rsp));
+        if let Some(hit) = hit {
+            serial_println!(
+                "[ trap  ] verify stack overflow guard={:?} cr2={:#x} rsp={:#x} rip={:#x}",
+                hit,
+                cr2,
+                rsp,
+                f.frame.instruction_pointer.as_u64()
+            );
         }
     }
     fatal_kernel_trap(

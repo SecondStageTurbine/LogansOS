@@ -228,7 +228,7 @@ where
 
 /// The kernel image's virtual range `[start, end)` (B1c: the inference stack
 /// placement must not overlap it).
-#[cfg(feature = "inference-stack")]
+#[cfg(any(feature = "inference-stack", feature = "verify-stack"))]
 pub(crate) fn kernel_image_range() -> (u64, u64) {
     // SAFETY: linker-defined symbols; only their addresses are taken.
     unsafe {

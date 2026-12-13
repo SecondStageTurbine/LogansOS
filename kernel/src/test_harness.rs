@@ -893,6 +893,8 @@ const SCENARIO: &str = "generate_corunner_liveness_control";
 const SCENARIO: &str = "inference_stack_shootdown";
 #[cfg(feature = "neo-test-inference-shootdown-control")]
 const SCENARIO: &str = "inference_stack_shootdown_control";
+#[cfg(feature = "neo-test-verify-stack")]
+const SCENARIO: &str = "verify_stack";
 #[cfg(all(
     feature = "neo-test-inference-kill",
     not(feature = "neo-test-inference-kill-control")
@@ -1769,6 +1771,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-boot-model-ticks",
     feature = "neo-test-generate-corunners",
     feature = "neo-test-inference-shootdown",
+    feature = "neo-test-verify-stack",
     feature = "neo-test-inference-kill",
     feature = "neo-test-expect-pass-but-alloc-fail",
     feature = "neo-test-buddy-alloc-free-alloc-returns-same",
@@ -2183,6 +2186,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-boot-model-ticks",
         feature = "neo-test-generate-corunners",
         feature = "neo-test-inference-shootdown",
+        feature = "neo-test-verify-stack",
         feature = "neo-test-inference-kill",
         feature = "neo-test-expect-pass-but-alloc-fail",
         feature = "neo-test-buddy-alloc-free-alloc-returns-same",
@@ -5743,6 +5747,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-inference-shootdown")]
     run_inference_stack_shootdown();
+
+    #[cfg(feature = "neo-test-verify-stack")]
+    verify_stack_scenario::run();
 
     #[cfg(feature = "neo-test-inference-kill")]
     run_inference_stack_kill();
@@ -51433,4 +51440,455 @@ fn run_dma_isolation() -> ! {
     }
     serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
     debug_exit(EXIT_SUCCESS);
+}
+
+/// OT-129 rung 2b.3: the signature-verification stack (`mm::verify_stack`).
+/// The fixture's root and release objects are verified on it, from one CPU
+/// and under contention from two and four, with TLB shootdowns arriving
+/// from another CPU, and the longest masked section is measured against the
+/// 10 ms budget. The control (`-control`) holds the stack for a
+/// deliberately long check and must fail that budget.
+#[cfg(feature = "neo-test-verify-stack")]
+mod verify_stack_scenario {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use signed_manifest_core::verify::{Device, TrustedRoot, verify_release};
+    use signed_manifest_core::{Error, StackBounds};
+
+    use super::{fail, fail_with_hex, pass};
+    use crate::arch::x86_64 as arch;
+    use crate::arch::x86_64::timer::TICKS;
+    use crate::mm::tlb_shootdown::{self, CpuMask};
+    use crate::mm::verify_stack as stack;
+    use crate::mm::verify_stack_logic as logic;
+    use crate::serial_println;
+
+    /// The fixture objects, byte for byte what the host oracle builds
+    /// (`tools/signed-manifest-tests`, `the_stored_fixture_objects_are_the_oracles`).
+    static ROOT: &[u8] =
+        include_bytes!("../../tools/signed-manifest-tests/fixtures/root_v1.neosig");
+    static RELEASE: &[u8] =
+        include_bytes!("../../tools/signed-manifest-tests/fixtures/release.neosig");
+    const PRODUCT: [u8; 16] = *b"logansos\0\0\0\0\0\0\0\0";
+    const PLATFORM: [u8; 16] = *b"x86_64-uefi\0\0\0\0\0";
+    const NOW: Option<u64> = Some(1_850_000_000);
+    /// The fixture release's sequence.
+    const SEQUENCE: u64 = 7;
+    /// The timer's rate (`sched::scheduler::TIMER_HZ`).
+    const TICK_HZ: u64 = 100;
+    /// One masked section may last this long.
+    const BUDGET_MS: u64 = 10;
+    /// Rounds per contender; each round is two checks.
+    const ROUNDS: u64 = 6;
+    /// What the verifier needs below its entry
+    /// (`signed_manifest_core::verify`: 160 KiB and a 16 KiB margin).
+    const VERIFIER_NEEDS: usize = 176 * 1024;
+
+    static GO: AtomicBool = AtomicBool::new(false);
+    static STOP_SHOOTING: AtomicBool = AtomicBool::new(false);
+    static DONE: AtomicU64 = AtomicU64::new(0);
+    static BAD: AtomicU64 = AtomicU64::new(0);
+    static SHOT: AtomicU64 = AtomicU64::new(0);
+    static SHOOT_AT: AtomicU64 = AtomicU64::new(0);
+    static MAPPING_OK: AtomicU64 = AtomicU64::new(0);
+
+    fn rdtsc() -> u64 {
+        // SAFETY: RDTSC has no side effects.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+
+    fn device() -> Device<'static> {
+        Device {
+            product: &PRODUCT,
+            platform: &PLATFORM,
+            installed_release_key_version: 1,
+            installed_sequence: 5,
+            policy_epoch: 1,
+        }
+    }
+
+    /// The anchor's check, then the release's: two masked sections.
+    fn verify_pair(release: &[u8]) -> Result<(stack::CallReport, stack::CallReport), Error> {
+        let (root, first) = stack::run_one_checked(|bounds| TrustedRoot::anchor(ROOT, bounds));
+        let root = root?;
+        let device = device();
+        let (verdict, second) = stack::run_one_checked(|bounds| {
+            verify_release(&root, release, &device, NOW, bounds).map(|r| r.manifest().sequence)
+        });
+        if !first.canary_intact || !second.canary_intact {
+            fail("reason=canary_overwritten");
+        }
+        match verdict? {
+            SEQUENCE => Ok((first, second)),
+            _ => fail("reason=wrong_manifest_returned"),
+        }
+    }
+
+    /// Is `addr` mapped in the page tables this CPU is running on?
+    fn mapped_here(addr: u64) -> bool {
+        let (frame, _) = x86_64::registers::control::Cr3::read();
+        let mut table = frame.start_address().as_u64();
+        for level in (0..4).rev() {
+            let index = (addr >> (12 + 9 * level)) & 0x1ff;
+            // SAFETY: a page-table frame, read through the direct map.
+            let entry = unsafe { *((crate::mm::hhdm_offset() + table + index * 8) as *const u64) };
+            if entry & 1 == 0 {
+                return false;
+            }
+            if level > 0 && entry & 0x80 != 0 {
+                return true;
+            }
+            table = entry & 0x000f_ffff_ffff_f000;
+        }
+        true
+    }
+
+    /// The stack's pages are mapped and both unmapped extents are unmapped,
+    /// in this CPU's page tables.
+    fn mapping_is_right_here() -> bool {
+        let region = stack::region();
+        let bottom = logic::stack_bottom(region);
+        let top = logic::stack_top(region);
+        let mut ok = region != 0;
+        let mut addr = region;
+        while addr < bottom {
+            ok &= !mapped_here(addr);
+            addr += 4096;
+        }
+        while addr < top {
+            ok &= mapped_here(addr);
+            addr += 4096;
+        }
+        ok && !mapped_here(top)
+    }
+
+    fn contender_rounds() {
+        if mapping_is_right_here() {
+            MAPPING_OK.fetch_or(1 << arch::per_cpu::current_cpu_id(), Ordering::AcqRel);
+        }
+        while !GO.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        for _ in 0..ROUNDS {
+            if verify_pair(RELEASE).is_err() {
+                BAD.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        DONE.fetch_add(1, Ordering::AcqRel);
+    }
+
+    extern "C" fn contender() -> ! {
+        contender_rounds();
+        crate::sched::exit();
+    }
+
+    /// Shoots down the contenders' TLBs until told to stop.
+    extern "C" fn shooter() -> ! {
+        let mut targets = CpuMask::empty();
+        let bits = SHOOT_AT.load(Ordering::Acquire);
+        for cpu in 0..64 {
+            if bits & (1 << cpu) != 0 {
+                targets.insert(cpu);
+            }
+        }
+        while !GO.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        while !STOP_SHOOTING.load(Ordering::Acquire) {
+            tlb_shootdown::shootdown(None, targets);
+            SHOT.fetch_add(1, Ordering::AcqRel);
+        }
+        DONE.fetch_add(1, Ordering::AcqRel);
+        crate::sched::exit();
+    }
+
+    struct Leg {
+        max_masked: u64,
+        failed_tries: u64,
+        high_water: usize,
+        ticks: u64,
+        elapsed: u64,
+        shot: u64,
+    }
+
+    /// `cpus` CPUs (the BSP and the next ones) each run `ROUNDS` rounds at
+    /// once; `shooter_cpu`, if any, shoots their TLBs down meanwhile.
+    fn contend(cpus: u32, shooter_cpu: Option<u32>) -> Leg {
+        GO.store(false, Ordering::Release);
+        STOP_SHOOTING.store(false, Ordering::Release);
+        DONE.store(0, Ordering::Release);
+        SHOT.store(0, Ordering::Release);
+        stack::reset_measurements();
+        let mut mask = 0u64;
+        for cpu in 0..cpus {
+            mask |= 1 << cpu;
+        }
+        SHOOT_AT.store(mask, Ordering::Release);
+        for cpu in 1..cpus {
+            let thread = crate::sched::thread::Thread::new("verify-stack-contender", contender);
+            if crate::sched::scheduler::place_thread_on_cpu(thread, cpu).is_err() {
+                fail("reason=place_contender_failed");
+            }
+        }
+        if let Some(cpu) = shooter_cpu {
+            let thread = crate::sched::thread::Thread::new("verify-stack-shooter", shooter);
+            if crate::sched::scheduler::place_thread_on_cpu(thread, cpu).is_err() {
+                fail("reason=place_shooter_failed");
+            }
+        }
+        // Let the others reach their start line.
+        for _ in 0..200 {
+            crate::sched::yield_now();
+        }
+        let ticks_before = TICKS.load(Ordering::Acquire);
+        let started = rdtsc();
+        GO.store(true, Ordering::Release);
+        contender_rounds();
+        let elapsed = rdtsc().wrapping_sub(started);
+        let ticks = TICKS.load(Ordering::Acquire).wrapping_sub(ticks_before);
+        let deadline = TICKS.load(Ordering::Acquire) + 60 * TICK_HZ;
+        while DONE.load(Ordering::Acquire) < u64::from(cpus) {
+            if TICKS.load(Ordering::Acquire) > deadline {
+                fail_with_hex(
+                    "reason=contenders_did_not_finish done",
+                    DONE.load(Ordering::Acquire),
+                );
+            }
+            crate::sched::yield_now();
+        }
+        // Read before the shooter is stopped: its last shootdowns are not
+        // part of the contention.
+        let leg = Leg {
+            max_masked: stack::max_masked_cycles(),
+            failed_tries: stack::failed_tries(),
+            high_water: stack::high_water(),
+            ticks,
+            elapsed,
+            shot: SHOT.load(Ordering::Acquire),
+        };
+        STOP_SHOOTING.store(true, Ordering::Release);
+        if shooter_cpu.is_some() {
+            while DONE.load(Ordering::Acquire) < u64::from(cpus) + 1 {
+                if TICKS.load(Ordering::Acquire) > deadline {
+                    fail("reason=shooter_did_not_finish");
+                }
+                crate::sched::yield_now();
+            }
+        }
+        if stack::is_held() {
+            fail("reason=lock_left_held");
+        }
+        leg
+    }
+
+    /// TSC cycles per timer tick, measured over ten ticks.
+    fn cycles_per_tick() -> u64 {
+        let edge = TICKS.load(Ordering::Acquire);
+        while TICKS.load(Ordering::Acquire) == edge {
+            core::hint::spin_loop();
+        }
+        let from = TICKS.load(Ordering::Acquire);
+        let start = rdtsc();
+        while TICKS.load(Ordering::Acquire) < from + 10 {
+            core::hint::spin_loop();
+        }
+        rdtsc().wrapping_sub(start) / 10
+    }
+
+    pub(super) fn run() -> ! {
+        if arch::per_cpu::current_cpu_id() != 0 {
+            fail("reason=not_on_bsp");
+        }
+        // CPUs 0..n that can take a shootdown: online and running threads.
+        let online = (0..8u32)
+            .take_while(|&cpu| arch::per_cpu::tlb_shootdown_ready(cpu))
+            .count() as u32;
+        if online < 2 {
+            fail("reason=needs_two_cpus");
+        }
+        if !mapping_is_right_here() {
+            fail("reason=mapping_wrong_on_bsp");
+        }
+        arch::enable_interrupts();
+        let per_tick = cycles_per_tick();
+        let tsc_hz = per_tick * TICK_HZ;
+        let budget = logic::budget_cycles(tsc_hz, BUDGET_MS)
+            .unwrap_or_else(|| fail("reason=tsc_rate_unknown"));
+        let micros = |cycles: u64| cycles.saturating_mul(1_000_000) / tsc_hz.max(1);
+        serial_println!(
+            "verify_stack tsc_hz={} budget_ms={} budget_cycles={} online={}",
+            tsc_hz,
+            BUDGET_MS,
+            budget,
+            online
+        );
+
+        // One caller, interrupts on, then off: correct verdicts, the
+        // caller's interrupt state kept.
+        let (anchor, release) =
+            verify_pair(RELEASE).unwrap_or_else(|_| fail("reason=fixture_refused"));
+        let if_on_kept = arch::interrupts_enabled();
+        arch::disable_interrupts();
+        let off = verify_pair(RELEASE);
+        let if_off_kept = !arch::interrupts_enabled();
+        arch::enable_interrupts();
+        let (anchor_again, release_again) =
+            off.unwrap_or_else(|_| fail("reason=fixture_refused_with_interrupts_off"));
+        serial_println!(
+            "verify_stack second anchor_cycles={} anchor_us={} release_cycles={} release_us={}",
+            anchor_again.masked_cycles,
+            micros(anchor_again.masked_cycles),
+            release_again.masked_cycles,
+            micros(release_again.masked_cycles)
+        );
+        serial_println!(
+            "verify_stack single anchor_cycles={} anchor_us={} anchor_depth={} release_cycles={} release_us={} release_depth={} if_on_kept={} if_off_kept={}",
+            anchor.masked_cycles,
+            micros(anchor.masked_cycles),
+            anchor.depth,
+            release.masked_cycles,
+            micros(release.masked_cycles),
+            release.depth,
+            if_on_kept,
+            if_off_kept
+        );
+        if !if_on_kept || !if_off_kept {
+            fail("reason=interrupt_state_not_restored");
+        }
+        if anchor.depth == 0 || anchor.depth >= logic::SIZE as usize - logic::CANARY_LEN {
+            fail_with_hex("reason=depth_not_measured depth", anchor.depth as u64);
+        }
+
+        // The runner's own cost: a masked section around nothing.
+        let ((), empty) = stack::run_one_checked(|_| ());
+        serial_println!(
+            "verify_stack runner_only cycles={} us={} depth={}",
+            empty.masked_cycles,
+            micros(empty.masked_cycles),
+            empty.depth
+        );
+
+        // Each signature damaged in turn is refused, and so is one changed
+        // body byte: the verdict comes from the checks, not from the runner.
+        let mut refused = 0;
+        // The last byte of each signature (ML-DSA-87's is the object's last
+        // 4,627 bytes; Ed25519's 64 end 36 bytes before that), then a byte
+        // of the signed body (in its last artifact's digest, 100 bytes
+        // before the Ed25519 signature ends).
+        let mldsa87 = RELEASE.len() - 1;
+        let ed25519 = RELEASE.len() - 4627 - 36 - 1;
+        for at in [mldsa87, ed25519, ed25519 - 100 - 10] {
+            let mut damaged = alloc::vec::Vec::from(RELEASE);
+            damaged[at] ^= 1;
+            match verify_pair(&damaged) {
+                Err(Error::BadSignature) => refused += 1,
+                Err(_) => fail_with_hex("reason=damaged_refused_for_another_reason at", at as u64),
+                Ok(_) => fail_with_hex("reason=damaged_object_accepted at", at as u64),
+            }
+        }
+
+        // The entry bound: with one page less than the verifier needs below
+        // it, it refuses to start; with one page more, it runs.
+        let (short, _) = stack::run_one_checked(|_| {
+            TrustedRoot::anchor(ROOT, StackBounds::with_remaining(VERIFIER_NEEDS - 4096)).err()
+        });
+        let (enough, _) = stack::run_one_checked(|_| {
+            TrustedRoot::anchor(ROOT, StackBounds::with_remaining(VERIFIER_NEEDS + 4096)).is_ok()
+        });
+        serial_println!(
+            "verify_stack verdicts damaged_refused={} short_stack={:?} enough_stack={}",
+            refused,
+            short,
+            enough
+        );
+        if short != Some(Error::StackTooSmall) || !enough {
+            fail("reason=entry_bound_wrong");
+        }
+
+        // Contention: two CPUs, then four, then two with shootdowns from a
+        // third.
+        let mut worst = anchor.masked_cycles.max(release.masked_cycles);
+        let mut high_water = anchor.depth.max(release.depth);
+        let mut legs = 0;
+        for (cpus, shooter_cpu) in [(2, None), (4, None), (2, Some(2))] {
+            if online < cpus || shooter_cpu.is_some_and(|cpu| online <= cpu) {
+                serial_println!(
+                    "verify_stack contend cpus={} skipped online={}",
+                    cpus,
+                    online
+                );
+                continue;
+            }
+            tlb_shootdown::reset_test_counters();
+            BAD.store(0, Ordering::Release);
+            let leg = contend(cpus, shooter_cpu);
+            let bad = BAD.load(Ordering::Acquire);
+            let mut timeouts = 0;
+            let mut max_ack = 0;
+            let mut ipis = 0;
+            for cpu in 0..cpus {
+                if let Some(c) = tlb_shootdown::test_counters(cpu) {
+                    timeouts += c.timeouts;
+                    max_ack = max_ack.max(c.max_ack_cycles);
+                    ipis += c.ipis_received;
+                }
+            }
+            let expected_ticks = leg.elapsed / per_tick.max(1);
+            serial_println!(
+                "verify_stack contend cpus={} shooter={} checks={} bad={} max_masked_cycles={} max_masked_us={} failed_tries={} high_water={} ticks={} expected_ticks={} shootdowns={} ipis={} timeouts={} max_ack_us={}",
+                cpus,
+                shooter_cpu.map_or(-1, |cpu| cpu as i32),
+                u64::from(cpus) * ROUNDS * 2,
+                bad,
+                leg.max_masked,
+                micros(leg.max_masked),
+                leg.failed_tries,
+                leg.high_water,
+                leg.ticks,
+                expected_ticks,
+                leg.shot,
+                ipis,
+                timeouts,
+                micros(max_ack)
+            );
+            if bad != 0 {
+                fail_with_hex("reason=wrong_verdict_under_contention bad", bad);
+            }
+            if timeouts != 0 {
+                fail_with_hex("reason=shootdown_timeout timeouts", timeouts);
+            }
+            if shooter_cpu.is_some() && (leg.shot == 0 || ipis == 0) {
+                fail("reason=no_shootdown_reached_a_contender");
+            }
+            // The BSP was a contender for the whole leg: it must have taken
+            // its ticks (one may be late at either end).
+            if leg.ticks + 2 < expected_ticks {
+                fail_with_hex("reason=ticks_lost ticks", leg.ticks);
+            }
+            worst = worst.max(leg.max_masked);
+            high_water = high_water.max(leg.high_water);
+            legs += 1;
+        }
+        let mapping = MAPPING_OK.load(Ordering::Acquire);
+        let wanted = (1u64 << online.min(4)) - 1;
+        serial_println!(
+            "verify_stack summary legs={} worst_masked_cycles={} worst_masked_us={} budget_us={} high_water={} of={} mapping_ok_cpus={:#x}",
+            legs,
+            worst,
+            micros(worst),
+            BUDGET_MS * 1000,
+            high_water,
+            logic::SIZE,
+            mapping
+        );
+        if mapping & wanted != wanted {
+            fail_with_hex("reason=mapping_wrong_on_a_cpu ok", mapping);
+        }
+        if worst > budget {
+            fail_with_hex("reason=masked_section_over_budget cycles", worst);
+        }
+        pass(
+            "verify_stack=ok verdicts=right if_restored=yes shootdown_timeouts=0 masked=within_budget",
+        );
+    }
 }

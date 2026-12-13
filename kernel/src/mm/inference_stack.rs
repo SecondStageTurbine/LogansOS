@@ -160,6 +160,14 @@ pub fn guard_hit(addr: u64) -> Option<logic::GuardHit> {
     logic::guard_hit(REGION.load(Ordering::Acquire), addr)
 }
 
+/// The whole reserved span (guards included), once mapped: the
+/// verification stack is placed clear of it.
+#[cfg(feature = "verify-stack")]
+pub fn region_span() -> Option<(u64, u64)> {
+    let region = REGION.load(Ordering::Acquire);
+    (region != 0).then_some((region, region + logic::REGION_LEN))
+}
+
 /// The deepest use of the inference stack so far, in bytes.
 pub fn high_water() -> usize {
     HIGH_WATER.load(Ordering::Acquire)

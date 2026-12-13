@@ -53,6 +53,11 @@ pub mod paging;
 pub mod pmap;
 pub mod slab;
 pub mod tlb_shootdown;
+/// OT-129 rung 2b.3: the signature-verification stack.
+#[cfg(feature = "verify-stack")]
+pub mod verify_stack;
+#[cfg(feature = "verify-stack")]
+pub(crate) mod verify_stack_logic;
 
 /// Debug-only per-CPU reentrancy guard for `with_frame_alloc` (OT-24). Not
 /// compiled in release builds, where the `FRAME_ALLOC` mutex alone enforces
@@ -215,6 +220,10 @@ pub fn init(
     // table changes at run time and every later user pmap shares it.
     #[cfg(feature = "inference-stack")]
     inference_stack::init(&mut mapper, &mut frame_alloc);
+    // OT-129 rung 2b.3: the signature-verification stack, mapped once here
+    // for the same reason, after the inference stack so it stays clear of it.
+    #[cfg(feature = "verify-stack")]
+    verify_stack::init(&mut mapper, &mut frame_alloc);
 
     // Promote the buddy allocator to a global so Phase 1.4's Pmap, ELF loader,
     // and user-stack allocator can re-acquire it.

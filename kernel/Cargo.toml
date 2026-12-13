@@ -69,6 +69,9 @@ ccm = { version = "0.5", default-features = false, optional = true, features = [
 cmac = { version = "0.7", default-features = false, optional = true }
 sha1 = { version = "0.10", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
+# OT-129 rung 2b.3: the signed-manifest verifier (Ed25519 and ML-DSA-87,
+# both required). Only `verify-stack` links it.
+signed-manifest-core = { path = "../userland/signed-manifest-core", optional = true }
 hmac = { version = "0.12", default-features = false, optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
 # p256: WPA3 SAE (BUILD-W0b) needs the field element exposed (`expose-field`) and
@@ -1760,6 +1763,13 @@ neofs-cache-index = []
 # executable-file request. It needs the partition view and 4096-byte virtio
 # disks. Off: all of it is compiled out.
 installer = ["neofs-partition", "virtio-blk-size", "model-boot-module", "neofs-large-write"]
+# OT-129 rung 2b.3 (first half): the signature-verification stack. One
+# 192 KiB stack with 1 MiB unmapped below it, mapped at boot, on which one
+# dual-signature check at a time runs with interrupts off
+# (mm/verify_stack.rs). With it, machine check runs on the double-fault
+# stack. Off: the verifier is not linked, nothing is mapped, and the
+# exception table is today's.
+verify-stack = ["dep:signed-manifest-core"]
 # OT-87 R4.3: virtio-blk negotiates VIRTIO_BLK_F_BLK_SIZE and reports a
 # 4096-byte logical sector when the device has one (virtio 1.2 §5.2.4). Off:
 # the driver is bit-for-bit today's (512-byte geometry).
@@ -1795,6 +1805,11 @@ neo-test-boot-model-load-stack = ["neo-test", "inference-stack", "real-lm"]
 # tlb_shootdown_timeout.
 neo-test-inference-shootdown = ["neo-test", "inference-stack", "neo-test-instrumentation"]
 neo-test-inference-shootdown-control = ["neo-test-inference-shootdown"]
+# OT-129 rung 2b.3: the signature-verification stack. The fixture's root and
+# release objects verified on it, alone and under contention from two and
+# four CPUs with shootdowns from another; the longest masked section against
+# the 10 ms budget. Needs NEO_SMP>=2 (the gate runs 4).
+neo-test-verify-stack = ["neo-test", "verify-stack", "neo-test-instrumentation"]
 # B1c AAG J3/J4 (CP-65): force-kill of inference participants. Holder A parks
 # on the inference stack (BSP, preemptible); waiter B yields for the stack;
 # CPU 1 terminates B, then A, each while it sits Ready. Both must cancel

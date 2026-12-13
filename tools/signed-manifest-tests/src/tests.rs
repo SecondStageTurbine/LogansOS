@@ -245,6 +245,20 @@ fn hand_laid_objects_match_the_signer_byte_for_byte() {
     });
 }
 
+/// The two objects stored for the kernel's `verify_stack` scenario are the
+/// oracle's, byte for byte (regenerate with `examples/dump-fixture.rs`).
+#[test]
+fn the_stored_fixture_objects_are_the_oracles() {
+    assert_eq!(
+        include_bytes!("../fixtures/root_v1.neosig").as_slice(),
+        oracle::root_v1_object()
+    );
+    assert_eq!(
+        include_bytes!("../fixtures/release.neosig").as_slice(),
+        oracle::release_object()
+    );
+}
+
 /// The fixture, made without the code under test, is accepted by it.
 #[test]
 fn the_fixture_verifies() {
