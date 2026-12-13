@@ -78,10 +78,10 @@ Every request is a retarget from the current scale, at the current velocity. Its
 | Request | No spring (at rest) | Spring moving |
 |---|---|---|
 | `show_lens(true)` (a bloom) | F ← the screen now (Lens off), T ← a fresh Lens-on composition; spring at rest at 0, retargeted to 256 | T ← a fresh Lens-on composition (a new Lens session has new content); F kept; **retarget 256** from the current scale and velocity |
-| `show_lens(false)` (Esc, the Lens's session ending, the Lens dying) | F ← a fresh Lens-off composition, T ← the screen now (Lens on); spring at rest at 256, retargeted to 0 | F kept, T kept; **retarget 0** from the current scale and velocity |
-| The same request as the logical state (Esc twice; a second bloom while already shown) | No-op, as main's `set_lens` | No-op: the target is unchanged, nothing is recaptured |
+| `show_lens(false)` (the Lens's session ending, the Lens dying; r4: not Esc, §1) | F ← a fresh Lens-off composition, T ← the screen now (Lens on); spring at rest at 256, retargeted to 0 | F kept, T kept; **retarget 0** from the current scale and velocity |
+| The same request as the logical state (the Lens ending twice; a second bloom while already shown) | No-op, as main's `set_lens` | No-op: the target is unchanged, nothing is recaptured |
 
-So "bloom, Esc, bloom again before rest" is three retargets (256, 0, 256) from wherever the iris is. Only the third
+So "bloom, the Lens ends, bloom again before rest" is three retargets (256, 0, 256) from wherever the iris is. Only the third
 recomposes T, because the new Lens session's pixels are new. A failed present during a bloom is handled as main's
 `show_lens` handles it: the Lens is set hidden and the spring is cut (§3.3) to rest at 0.
 
@@ -249,8 +249,8 @@ a spring is moving. Springs for the other kinds (open, close, view, focus) follo
 **No spring.** DM-1's Reduce Motion is normative: "every kind is a 6-frame Dissolve; no spatial movement, only a short
 cross-fade". A spring's iris is spatial movement, and its overshoot is exactly what Reduce Motion exists to remove.
 So:
-- `Profile::Reduced`: the 6-frame dissolve, through today's blocking `play`, unchanged. Esc pressed during it waits
-  at most 5 frames (about 83 ms), as today.
+- `Profile::Reduced`: the 6-frame dissolve, through today's blocking `play`, unchanged. A key pressed during it
+  (Esc's yield, for one) waits at most 5 frames (about 83 ms), as today.
 - `Profile::Off`: one frame, as today.
 - **Feature on, profile Full, a later switch to Reduce Motion while a bloom moves** (when the setting becomes live,
   not today: the profile is read once at boot): the spring `jump`s to its target, and the next change uses the
@@ -263,36 +263,42 @@ So:
   - the spring path's frame for an interrupted bloom: every pixel is F, T, or their blend at the frame's weight,
     never anything else;
   - at rest at 256 the drawn rects equal T, and at rest at 0 they equal F.
-- **Scenario `desktop_spring_lens_boot`** (feature on, profile Full): `desktop_motion_boot`'s session with one
-  change. The `list /` answer blooms the Lens, and the WM holds the spring at a fixed frame (frame 4, a test-only
-  hold point as DM-1's `hold_point`, logging `DESKTOP spring hold kind=bloom frame=4 scale=S`). The harness captures
-  that frame, then sends Esc. Asserted:
-  - the mid capture's digest equals an oracle extension (`scene_oracle.py spring-fixture`). It computes frame 4 from
-    the spring's own integer steps, which `spring_oracle.py` already reproduces;
-  - the WM logs `DESKTOP spring kind=unbloom from_scale=S` with `S` below 256: the close started from mid-bloom,
-    not from open. It never logs a completed bloom for that Lens;
-  - the close comes to rest at 0 with `end_mismatch=0` against the fresh Lens-off composition, and the end capture
-    equals `desktop_lens_boot`'s Lens-off view;
-  - **presents = logged spring frames × the Lens's rects, asserted** (not only reported);
-  - every spring frame was presented and paced (no frame before its deadline; the oversleep witness, CP-14), and
-    damage stayed within the Lens's rects;
-  - **bounded completion: each spring motion rested within 60 frames** (1 s). A spring that rests later, or only
+- **The scenarios, as built (r4, the premise of §1 corrected).** All three run `desktop_full_boot`'s session (the
+  pointer, the Lens, resize and motion) with `desktop-park` and the feature. `desktop_motion_boot` has no pointer,
+  and without the pointer the session loop blocks in `recv_incoming`, where no spring can step.
+  - **`desktop_spring_lens_boot`:** the `list /` answer blooms the Lens. At spring frame 4 the WM holds it (test-only,
+    frozen: the loop keeps serving) and logs `DESKTOP spring hold kind=bloom frame=4 weight=W`. The harness captures
+    that frame, then moves the pointer. The move releases the hold and, with `desktop-spring-kill-test`, kills the
+    Lens. `lens::watch` hides it, so the spring retargets to 0 from where it is. Then `q` ends Arthur, and the end
+    capture is Home. Asserted:
+    - the bloom starts from 0, its first four frames carry the oracle's weights (6, 21, 41, 65), and it holds at
+      the oracle's frame and weight;
+    - the mid capture's digest over the Lens's two rects equals `scene_oracle.py spring-fixture`'s;
+    - the Lens is killed after the hold, and the close retargets with `0 < at < 256`. No completed bloom is ever
+      logged;
+    - the close's line: `from` equals the retarget's weight; at most 60 frames; presents = frames × rects; one
+      frame line per frame; paced (`early=0`, `elapsed ≥ paced`); `overslept_ms` at most two 60 Hz periods (the
+      WM's clock ticks every 10 ms, so one period can't be told from one tick); `end_mismatch=0` against the
+      fresh Lens-off composition;
+    - DM-1's other kinds (open, view, focus) still to their plans.
+  - **`desktop_spring_esc_boot`:** the same bloom and hold, then Esc. Arthur yields; `show_home`'s guard cuts the
+    spring (`reason=view`) before `DESKTOP view switch=home`; no spring frame is drawn after the hold; the bloom
+    never completes. The hold is frozen, so Esc arrives while the spring is mid-flight. Today the yield would wait
+    out the bloom's remaining frames inside `play`.
+  - **Bounded completion: each spring motion rested within 60 frames** (1 s). A spring that rests later, or only
     by I4a's 600-frame guard, or never logs its rest before the session ends, fails the scenario. Frames, not wall
-    time, are the bound: under TCG the WM goes unscheduled for about 0.5 s at a time (relay 889). The wall time to
-    rest is reported. The number comes from `BLOOM`'s integer steps (the oracle's arithmetic):
-    - a bloom from closed to open rests in 38 frames;
-    - a close started after 1 to 39 frames of bloom rests in at most 39.
-
-    60 is about 1.5 times the worst case and a tenth of the guard. If J.c. retunes `BLOOM`, the bound is recomputed
-    with it and stated again.
+    time, are the bound: under TCG the WM goes unscheduled for about 0.5 s at a time (relay 889). The number comes
+    from `BLOOM`'s integer steps: a bloom from closed rests in 38 frames, and a close started after 1 to 39 frames of
+    bloom rests in at most 39. 60 is about 1.5 times the worst case and a tenth of the guard. If J.c. retunes
+    `BLOOM`, the bound is recomputed with it.
 - **`desktop_spring_rm_boot`** (§4).
 - **Tier:** userland plus scenario rows in `tools/xtask/src/main.rs`, so `gate-plan` decides (likely full-alone
   because of xtask, as I3b's).
 
 ## 6a. The SAK leg: what the scenario asserts
 
-The design is §3.5. The scenario leg holds the bloom at spring frame 4 as before, then the harness sends Super+L
-instead of Esc, and asserts:
+The design is §3.5. The scenario leg holds the bloom at spring frame 4 as before, then the harness sends Super+L, and
+asserts:
 - **cut before any frame:** after the hold line, the next `DESKTOP spring` line is `DESKTOP spring cut reason=lock`.
   No `DESKTOP spring frame` line appears between the hold line and `LOCK locked`, nor while locked. Test builds log
   one `DESKTOP spring frame n= scale=` line per spring frame, which is what makes this checkable;
