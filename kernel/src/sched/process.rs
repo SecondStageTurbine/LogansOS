@@ -4624,6 +4624,17 @@ const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 // original IPC/VFS smoke programs.
 const USER_STACK_SIZE: usize = 64 * 1024;
 
+// B-22: the loader's image limit is the heap window's base, and the main
+// stack with the guard page below it lies above the heap window, so one
+// "below IMAGE_LIMIT" rule keeps a segment out of all three.
+const _: () = {
+    use crate::loader::elf_range::{IMAGE_LIMIT, USER_HALF_LIMIT};
+    use crate::mm::pmap::{USER_HEAP_BASE, USER_HEAP_LIMIT};
+    assert!(IMAGE_LIMIT == USER_HEAP_BASE);
+    assert!(USER_STACK_TOP - USER_STACK_SIZE as u64 - 0x1000 >= USER_HEAP_LIMIT);
+    assert!(USER_STACK_TOP < USER_HALF_LIMIT);
+};
+
 /// Errors propagated out of `spawn_user`.
 #[derive(Debug)]
 pub enum SpawnError {

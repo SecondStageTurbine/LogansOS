@@ -10,3 +10,4 @@
 //! Phase 5 may also add `loader/common.rs` for shared validation helpers.
 
 pub mod elf;
+pub mod elf_range;

@@ -2552,6 +2552,11 @@ neo-test-log-sink-target-nvme = []
 # (ChaCha20 RFC 8439 + SHA-256 NIST + golden composition) at boot and emits
 # NEO_TEST/1 event=PASS when all three pass. Requires RDRAND passthrough in QEMU.
 neo-test-kernel-rng-selftest = ["neo-test", "kernel-rng"]
+# B-22: the loader refuses a PT_LOAD in the heap window or above it (the gap,
+# the main stack and its guards), before mapping anything; and its control,
+# which skips the check so the crafted image loads where it mustn't.
+neo-test-elf-reserved-range = ["neo-test"]
+neo-test-elf-reserved-range-control = ["neo-test-elf-reserved-range"]
 # OT-123: the device-isolation state from the firmware tables (no IOMMU, a DMAR,
 # an IVRS), and the notice exactly once wherever the arena alone is allowed
 # (no IOMMU, or one this kernel does not drive: J.c., 2026-12-05). All three
