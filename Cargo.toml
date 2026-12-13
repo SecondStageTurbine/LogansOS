@@ -283,6 +283,14 @@ opt-level = 3
 # carries; no other image links it.
 [profile.dev.package.signed-manifest-core]
 opt-level = 3
+# OT-129 rung 2b.3 (relay 984, choice b): the installer hashes every file an
+# install medium carries with SHA-512 on the caller's 32 KiB kernel stack,
+# a 485 MB model among them. Unoptimized, SHA-512's block function keeps a
+# 13.9 KiB frame and runs about forty times slower under emulation (CP-74,
+# as for blake3 above). sha2 is also linked by userland TLS, the kernel's
+# Wi-Fi and RNG features and host tools: their dev code changes with this.
+[profile.dev.package.sha2]
+opt-level = 3
 [profile.dev.package.core]
 opt-level = 3
 [profile.dev.package.alloc]
