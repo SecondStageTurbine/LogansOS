@@ -1434,6 +1434,19 @@ fn coverage_gaps() -> Vec<u16> {
         gaps
     })
     .unwrap_or_default();
+    // Gate seam (usb_ehci_vtd_five, relay 843 R4-1): the last EHCI's scope
+    // is dropped from its unit, so its stored blocked entry is not in force.
+    #[cfg(feature = "neo-test-usb-ehci-vtd-five")]
+    let gaps = {
+        let mut gaps = gaps;
+        if let Some(dev) = devices
+            .iter()
+            .rfind(|d| d.class_code == 0x0c && d.subclass == 0x03 && d.prog_if == 0x20)
+        {
+            gaps.push(logic::source_id(dev.bus, dev.device, dev.function));
+        }
+        gaps
+    };
     // Gate seam (vtd_uncovered): the xHCI's scope is dropped from its unit.
     #[cfg(feature = "neo-test-vtd-uncovered")]
     let gaps = {
@@ -1949,7 +1962,7 @@ pub fn census() {
     // Relay 724 F9: enumerate and size the rows before the lock, print after
     // it; under the lock only the context entries are read.
     let devices = pci::enumerate_all();
-    let mut rows: Vec<(Option<u16>, bool)> = Vec::with_capacity(devices.len());
+    let mut rows: Vec<(Option<u16>, bool, bool)> = Vec::with_capacity(devices.len());
     {
         let guard = lock_state();
         let Some(state) = guard.as_ref() else {
@@ -1968,11 +1981,22 @@ pub fn census() {
                 (read_slot(ctx, devfn * 2) & logic::CTX_PRESENT != 0)
                     .then(|| ((read_slot(ctx, devfn * 2 + 1) >> 8) & 0xffff) as u16)
             };
-            rows.push((did, state.unconfirmed.contains(sid)));
+            rows.push((
+                did,
+                state.unconfirmed.contains(sid),
+                state.uncovered.contains(&sid),
+            ));
         }
     }
     crate::serial_println!("[ kernel ] vtd: census functions={}", devices.len());
-    for (dev, &(did, unconfirmed)) in devices.iter().zip(rows.iter()) {
+    for (dev, &(did, unconfirmed, uncovered)) in devices.iter().zip(rows.iter()) {
+        // Relay 843 R4-1: a stored blocked entry is in force only for a
+        // covered, confirmed requester; otherwise the policy reads it as
+        // "other" (the domain field still prints what is stored).
+        let seen_did = match did {
+            Some(DID_BLOCKED) if unconfirmed || uncovered => Some(u16::MAX),
+            _ => did,
+        };
         let domain = match did {
             None => "none",
             Some(DID_IDENTITY) if dev.vendor_id == 0x1af4 => "identity (paravirtual)",
@@ -1984,7 +2008,7 @@ pub fn census() {
         };
         let command = pci::command(*dev);
         crate::serial_println!(
-            "[ kernel ] vtd: census {:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}{:02x}{:02x} domain={} bme={} policy={}{}",
+            "[ kernel ] vtd: census {:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}{:02x}{:02x} domain={} bme={} policy={}{}{}",
             dev.bus,
             dev.device,
             dev.function,
@@ -1995,8 +2019,9 @@ pub fn census() {
             dev.prog_if,
             domain,
             command & 0x4 != 0,
-            policy(dev, seen_of(did), command & 0x4 != 0),
-            if unconfirmed { " vtd-unconfirmed" } else { "" }
+            policy(dev, seen_of(seen_did), command & 0x4 != 0),
+            if unconfirmed { " vtd-unconfirmed" } else { "" },
+            if uncovered { " vtd-uncovered" } else { "" }
         );
     }
 }
@@ -2322,8 +2347,7 @@ fn ehci_eecp(dev: pci::Device) -> Option<u8> {
 /// COMMAND dword with a zero STATUS half (trap R14), and read back, all
 /// before VT-d's first write. Nothing in its operational registers is
 /// touched. It doesn't depend on the EHCI driver being built. The EHCI driver
-/// then doesn't bind ([`ehci_withheld`]) unless the boot ends without
-/// translation ([`withheld_after_init`]).
+/// then doesn't bind on this boot, on any outcome ([`ehci_withheld`]).
 pub fn withhold_ehci() {
     #[cfg(feature = "dma-isolation")]
     let attempting = crate::drivers::dma_isolation::state()
@@ -2375,36 +2399,53 @@ pub fn withhold_ehci() {
             take,
             off_early: now != 0xffff && now & 0x4 == 0,
             before_vtd,
-            released: false,
         });
     }
 }
 
-/// After `iommu::init`. On a boot that ended without translation where the
-/// §6 table runs a bound USB controller in the arena (`NoIommu`,
-/// `NotDriven`), each withheld EHCI is released to its driver, which takes
-/// it as E1 does (design §4.1: the boot then matches an image without VT-d);
-/// the companions stay withheld (no driver here binds UHCI or OHCI). Every
-/// other function reads COMMAND again (the second read: firmware may have
-/// set bus mastering after the first), is checked in the blocked domain the
-/// first table placed it in (where translation is on), and gets one line;
-/// then one line counts them.
+/// Whether the blocked domain is in force for `sid` (relay 843 R4-1), from
+/// the live VT-d state: translation on, the entry the hardware walks reads
+/// back `DID_BLOCKED`, a unit covers it, and no update for it is
+/// unconfirmed. Nothing is allocated under the lock.
+pub fn blocking(sid: u16) -> fw::Blocking {
+    let guard = lock_state();
+    let Some(state) = guard.as_ref() else {
+        return fw::Blocking::NONE;
+    };
+    let bus = logic::source_id_bus(sid);
+    let root_low = read_slot(state.root_table_phys, (bus as usize) * 2);
+    let entry_blocked = root_low & logic::ROOT_PRESENT != 0 && {
+        let ctx = root_low & logic::ADDR_4K_MASK;
+        let devfn = logic::source_id_devfn(sid) as usize;
+        read_slot(ctx, devfn * 2) & logic::CTX_PRESENT != 0
+            && ((read_slot(ctx, devfn * 2 + 1) >> 8) & 0xffff) as u16 == DID_BLOCKED
+    };
+    fw::Blocking {
+        translating: true,
+        entry_blocked,
+        covered: !state.uncovered.contains(&sid),
+        confirmed: !state.unconfirmed.contains(sid),
+    }
+}
+
+/// After `iommu::init`: every withheld function reads COMMAND again (the
+/// second sample: firmware may have set bus mastering after the first), its
+/// blocked domain is checked from the live state ([`blocking`]), and it gets
+/// one line; then one line counts them. Nothing is released to a driver on
+/// any outcome (relay 843 R4-2: E1's bring-up would grant bus mastering
+/// before halting a controller firmware may have left running).
 pub fn withheld_after_init() {
     #[cfg(feature = "dma-isolation")]
-    let (state_name, release, remapping) = {
+    let (state_name, remapping) = {
         use crate::drivers::vtd_policy_logic::{Action, Class, action};
         let s = crate::drivers::dma_isolation::state();
-        (
-            s.name(),
-            action(s, Class::UsbBound) == Action::ArenaOnly,
-            action(s, Class::UsbWithheld) == Action::Blocked,
-        )
+        (s.name(), action(s, Class::UsbWithheld) == Action::Blocked)
     };
     #[cfg(not(feature = "dma-isolation"))]
-    let (state_name, release, remapping) = ("-", false, enabled());
+    let (state_name, remapping) = ("-", enabled());
     // Gate seam (relay 788 F6): firmware sets one function's bus mastering
-    // again after the first read, as an SMI handler that ignores the take
-    // would; the second read must report it UNCONTAINED.
+    // again after the first sample, as an SMI handler that ignores the take
+    // would; the second sample must report it UNCONTAINED.
     #[cfg(any(
         feature = "neo-test-usb-ehci-vtd",
         feature = "neo-test-usb-ehci-vtd-fallback"
@@ -2419,31 +2460,25 @@ pub fn withheld_after_init() {
             pci::write_command_dword(d, pci::command(d) | 0x4);
         }
     }
-    if release {
-        let mut list = WITHHELD.lock();
-        for w in list.iter_mut().filter(|w| w.kind == fw::Kind::Ehci) {
-            w.released = true;
-        }
-        EHCI_WITHHELD.store(false, Ordering::Release);
-    }
     let list: Vec<fw::Withheld> = WITHHELD.lock().clone();
-    let mut counts = [0usize; 5];
+    let mut counts = [0usize; 4];
     for w in &list {
         let (b, d, f) = w.bdf;
         let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
-        let mut did = context_domain(sid);
-        if remapping && !w.released && did != Some(DID_BLOCKED) {
+        if remapping && context_domain(sid) != Some(DID_BLOCKED) {
             // A backstop: the first table placed it there; re-point it if
-            // that didn't hold.
+            // that didn't hold (the checked re-point refuses an uncovered
+            // requester).
             block_source_id(sid);
-            did = context_domain(sid);
         }
+        let did = context_domain(sid);
+        let blk = blocking(sid);
         let command = pci_command_bdf(w.bdf);
         let bme_now = command == 0xffff || command & 0x4 != 0;
-        let v = fw::verdict(*w, bme_now, remapping && did == Some(DID_BLOCKED));
+        let v = fw::verdict(*w, bme_now, blk);
         counts[v as usize] += 1;
         crate::serial_println!(
-            "[ kernel ] usb: {:02x}:{:02x}.{} {} withheld (VT-d attempted at boot; isolation={}): {} bme_early={} bme_now={} domain={} -> {}",
+            "[ kernel ] usb: {:02x}:{:02x}.{} {} withheld (VT-d attempted at boot; isolation={}): {} bme_early={} bme_now={} domain={}{}{} -> {}",
             b,
             d,
             f,
@@ -2453,24 +2488,33 @@ pub fn withheld_after_init() {
             if w.off_early { "0" } else { "1" },
             if bme_now { "1" } else { "0" },
             domain_name(did),
+            if blk.translating && !blk.covered {
+                " (no unit covers it)"
+            } else {
+                ""
+            },
+            if blk.translating && !blk.confirmed {
+                " vtd-unconfirmed"
+            } else {
+                ""
+            },
             v.name()
         );
     }
     if !list.is_empty() {
         crate::serial_println!(
-            "[ kernel ] usb: withheld {}: contained (blocked domain) {}, UNCONTAINED {}, firmware may still own {}, not driven by this kernel {}, released to the EHCI driver {}",
+            "[ kernel ] usb: withheld {}: contained (blocked domain in force) {}, UNCONTAINED {}, firmware may still own {}, not driven by this kernel {}",
             list.len(),
             counts[fw::Verdict::Contained as usize],
             counts[fw::Verdict::Uncontained as usize],
             counts[fw::Verdict::FirmwareKept as usize],
             counts[fw::Verdict::NotDriven as usize],
-            counts[fw::Verdict::Released as usize]
         );
-        // Relay 788 (c): off the blocked domain nothing contains them; say
-        // so plainly, next to the isolation notice.
+        // Relay 788 (c): nothing contains these; say so plainly, on any
+        // state.
         let off_domain =
             counts[fw::Verdict::NotDriven as usize] + counts[fw::Verdict::FirmwareKept as usize];
-        if off_domain != 0 && !remapping {
+        if off_domain != 0 {
             crate::serial_println!(
                 "[ kernel ] NOTICE: {} USB controller(s) are not driven by this kernel and not contained: firmware may still own them",
                 off_domain
@@ -2484,16 +2528,15 @@ fn pci_command_bdf(bdf: Bdf) -> u16 {
     pci::config_read16_bdf(bdf.0, bdf.1, bdf.2, 0x04)
 }
 
-/// Whether this boot withheld EHCI (VT-d is being enabled, and the boot
-/// didn't end without translation): the EHCI driver never binds.
+/// Whether this boot withheld EHCI (VT-d was attempted): the EHCI driver
+/// never binds, on any outcome.
 pub fn ehci_withheld() -> bool {
     EHCI_WITHHELD.load(Ordering::Acquire)
 }
 
-/// Whether `bdf` is a withheld EHCI/UHCI/OHCI function, not released (the
-/// census).
+/// Whether `bdf` is a withheld EHCI/UHCI/OHCI function (the census).
 pub fn withheld(bdf: Bdf) -> bool {
-    WITHHELD.lock().iter().any(|w| w.bdf == bdf && !w.released)
+    WITHHELD.lock().iter().any(|w| w.bdf == bdf)
 }
 
 /// Whether the withheld function at `bdf` is one firmware may still own (the
@@ -2502,7 +2545,7 @@ pub fn withheld_firmware_kept(bdf: Bdf) -> bool {
     WITHHELD
         .lock()
         .iter()
-        .any(|w| w.bdf == bdf && !w.released && !w.take.taken())
+        .any(|w| w.bdf == bdf && !w.take.taken())
 }
 
 /// Gate read-back: every withheld function.

@@ -51549,22 +51549,24 @@ fn run_usb_ehci_iommu() -> ! {
     debug_exit(EXIT_SUCCESS);
 }
 
-/// Design §4.1 (relays 760/788 F6): on a boot where VT-d is attempted, EHCI
-/// and its UHCI/OHCI companions are taken from firmware in config space and
-/// get bus mastering cleared before VT-d's first write. Each cell's seam
-/// leaves their bus mastering on; every one must have been withheld with bus
-/// mastering read back 0 before VT-d's first write, its take complete (QEMU's
-/// EHCI has a legacy capability firmware doesn't own; its UHCIs' LEGSUP
-/// enables read back 0), still read 0, and (where translation is on) sit in
-/// the blocked domain. The EHCI driver binds nothing, except on a boot that
-/// ended without translation, where each EHCI is released to it.
+/// Design §4.1 (relays 760/788 F6, 843): on a boot where VT-d is attempted,
+/// EHCI and its UHCI/OHCI companions are taken from firmware in config space
+/// and get bus mastering cleared before VT-d's first write, and nothing binds
+/// them on any outcome. Each cell's seam leaves their bus mastering on; every
+/// one must have been withheld with bus mastering read back 0 before VT-d's
+/// first write and its take complete (QEMU's EHCI has a legacy capability
+/// firmware doesn't own; its UHCIs' LEGSUP enables read back 0). The verdict
+/// is computed from the live VT-d state (`iommu::blocking`), never the stored
+/// entry alone.
 /// - `usb_ehci_vtd`: ich9's EHCI and three UHCI companions, a stick on it;
-///   firmware (the seam) sets bus mastering on 1d.2 again after the first
-///   read: it must be reported UNCONTAINED, not withheld.
-/// - `usb_ehci_vtd_five`: five EHCIs (one past the driver's cap).
-/// - `usb_ehci_vtd_fallback`: VT-d attempted but not driven (NotDriven): the
-///   EHCI is released to its driver (bound 1), the UHCIs stay withheld, no
-///   domain claimed; the seam sets bus mastering on 1d.1 again: UNCONTAINED.
+///   all contained (blocked domain in force) except 1d.2, whose bus
+///   mastering the seam sets again after the first sample: UNCONTAINED.
+/// - `usb_ehci_vtd_five`: five EHCIs; the seam leaves the last uncovered by
+///   any unit, so its stored blocked entry is not in force: "not driven by
+///   this kernel", never contained.
+/// - `usb_ehci_vtd_fallback`: VT-d attempted but not driven (NotDriven):
+///   nothing bound, every function "not driven by this kernel" except 1d.1,
+///   re-enabled by the seam: UNCONTAINED.
 /// - `vtd_ehci_no_driver`: an EHCI on a kernel without the EHCI driver.
 #[cfg(any(
     feature = "neo-test-usb-ehci-vtd",
@@ -51573,15 +51575,14 @@ fn run_usb_ehci_iommu() -> ! {
     feature = "neo-test-vtd-ehci-no-driver"
 ))]
 fn run_ehci_withheld() -> ! {
-    use crate::drivers::usb_firmware_logic::{Kind, Verdict, verdict};
+    use crate::drivers::usb_firmware_logic::{Verdict, verdict};
     use crate::drivers::{iommu, pci};
     let fallback = cfg!(feature = "neo-test-usb-ehci-vtd-fallback");
-    // ich9's EHCI and three UHCI companions (usb_ehci_vtd, the fallback),
-    // five plain EHCIs, or one.
+    let five = cfg!(feature = "neo-test-usb-ehci-vtd-five");
     let ich9 = cfg!(feature = "neo-test-usb-ehci-vtd") || fallback;
     let want = if ich9 {
         4
-    } else if cfg!(feature = "neo-test-usb-ehci-vtd-five") {
+    } else if five {
         5
     } else {
         1
@@ -51601,17 +51602,27 @@ fn run_ehci_withheld() -> ! {
             d.class_code == 0x0c && d.subclass == 0x03 && matches!(d.prog_if, 0x00 | 0x10 | 0x20)
         })
         .collect();
+    // The one the five-EHCI seam leaves uncovered: the last EHCI.
+    let uncovered = if five {
+        functions
+            .iter()
+            .rev()
+            .find(|d| d.prog_if == 0x20)
+            .map(|d| d.bdf())
+    } else {
+        None
+    };
     let mut ok = list.len() == want && functions.len() == want;
-    let mut released = 0usize;
     for w in &list {
         let (b, d, f) = w.bdf;
         let dev = functions.iter().find(|x| x.bdf() == w.bdf);
         let bme = dev.is_some_and(|x| pci::command(*x) & 0x4 != 0);
         let sid = ((b as u16) << 8) | ((d as u16) << 3) | f as u16;
         let domain = iommu::context_domain(sid);
-        let v = verdict(*w, bme, domain == Some(4));
+        let blk = iommu::blocking(sid);
+        let v = verdict(*w, bme, blk);
         serial_println!(
-            "USB_EHCI_WITHHELD {:02x}:{:02x}.{} {} take={:?} off_before_vtd={} before={} bme_now={} domain={:?} released={} verdict={}",
+            "USB_EHCI_WITHHELD {:02x}:{:02x}.{} {} take={:?} off_before_vtd={} before={} bme_now={} domain={:?} blocking={:?} verdict={}",
             b,
             d,
             f,
@@ -51621,22 +51632,25 @@ fn run_ehci_withheld() -> ! {
             w.before_vtd,
             bme,
             domain,
-            w.released,
+            blk,
             v.name()
         );
         ok &= w.off_early && w.before_vtd && w.take.taken();
-        if fallback && w.kind == Kind::Ehci {
-            // Released to its driver: E1's path, arena-only, no domain.
-            released += 1;
-            ok &= w.released && domain.is_none() && v == Verdict::Released;
-        } else if Some(w.bdf) == reenabled {
-            ok &= !w.released && bme && v == Verdict::Uncontained;
+        if Some(w.bdf) == reenabled {
+            ok &= bme && v == Verdict::Uncontained;
         } else if fallback {
-            // Relay 788 (c): no blocked domain, so "not driven by this
-            // kernel", never "contained".
-            ok &= !w.released && !bme && domain.is_none() && v == Verdict::NotDriven;
+            // No translation: never "contained".
+            ok &= !bme && domain.is_none() && !blk.translating && v == Verdict::NotDriven;
+        } else if Some(w.bdf) == uncovered {
+            // Stored blocked, but no unit covers it: not in force.
+            ok &= !bme
+                && domain == Some(4)
+                && blk.translating
+                && blk.entry_blocked
+                && !blk.covered
+                && v == Verdict::NotDriven;
         } else {
-            ok &= !w.released && !bme && domain == Some(4) && v == Verdict::Contained;
+            ok &= !bme && domain == Some(4) && blk.in_force() && v == Verdict::Contained;
         }
     }
     #[cfg(feature = "usb-ehci")]
@@ -51654,22 +51668,20 @@ fn run_ehci_withheld() -> ! {
         }
     };
     serial_println!(
-        "USB_EHCI_WITHHELD functions={} withheld={} bound={} released={} state={} fallback={}",
+        "USB_EHCI_WITHHELD functions={} withheld={} bound={} state={} fallback={}",
         functions.len(),
         list.len(),
         bound,
-        released,
         state,
         fallback
     );
-    let want_bound = if fallback { 1 } else { 0 };
-    if !ok || bound != want_bound || iommu::ehci_withheld() == fallback {
+    if !ok || bound != 0 || !iommu::ehci_withheld() {
         fail("reason=ehci_not_withheld");
     }
     if fallback && iommu::enabled() {
         fail("reason=ehci_fallback_translation_on");
     }
-    pass("usb_ehci_withheld=ok taken bme=0 reenable=UNCONTAINED");
+    pass("usb_ehci_withheld=ok taken never_driven verdicts_from_live_state");
 }
 
 /// OT-123: the machine-wide device-isolation state, decided once at boot from

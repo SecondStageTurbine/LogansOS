@@ -200,13 +200,13 @@ impl Take {
                 released: false,
                 smi_off: true,
                 ..
-            } => "firmware=KEPT (no release within 1 s) smi=off",
+            } => "firmware=KEPT (no release within the bound) smi=off",
             Take::Ehci {
                 released: true,
                 smi_off: false,
                 ..
             } => "firmware=released smi=STILL-ON",
-            Take::Ehci { .. } => "firmware=KEPT (no release within 1 s) smi=STILL-ON",
+            Take::Ehci { .. } => "firmware=KEPT (no release within the bound) smi=STILL-ON",
             Take::EhciNoLegacy => "firmware=none (no legacy capability)",
             Take::EhciUnknown => "firmware=UNKNOWN (no readable legacy capability)",
             Take::Uhci { smi_off: true } => "firmware=legsup-off",
@@ -259,44 +259,65 @@ pub struct Withheld {
     pub off_early: bool,
     /// The clear ran before VT-d's first write.
     pub before_vtd: bool,
-    /// Released to its driver on a boot that ended without translation
-    /// (EHCI only; design §4.1).
-    pub released: bool,
+}
+
+/// Whether the blocked domain is in force for one function (relay 843
+/// R4-1): every condition, read from the live VT-d state, not the stored
+/// table entry alone.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Blocking {
+    /// Translation is on (this kernel holds the VT-d state: `Remapping`).
+    pub translating: bool,
+    /// The context entry the hardware walks reads back `DID_BLOCKED`.
+    pub entry_blocked: bool,
+    /// A unit's scope covers the requester (it is not a coverage gap).
+    pub covered: bool,
+    /// No update for it is unconfirmed (`vtd-unconfirmed`).
+    pub confirmed: bool,
+}
+
+impl Blocking {
+    /// None of the four: no blocked domain.
+    pub const NONE: Blocking = Blocking {
+        translating: false,
+        entry_blocked: false,
+        covered: false,
+        confirmed: false,
+    };
+
+    pub const fn in_force(self) -> bool {
+        self.translating && self.entry_blocked && self.covered && self.confirmed
+    }
 }
 
 /// What one withheld function adds up to, for the boot line and the count.
-/// "Contained" only where the blocked domain is in force (translation on and
-/// its entry read back blocked), firmware's ownership was taken and bus
-/// mastering read back off both times (relay 788 (c)). Off the blocked
-/// domain, a function is "not driven by this kernel": firmware that ignores
-/// the take can still use it, and nothing here would stop its DMA.
+/// "Contained" only from exactly: the blocked domain in force
+/// ([`Blocking::in_force`]), the take completed, and bus mastering read back
+/// off at the early clear and now (relay 788 (c), relay 843 R4-1). A
+/// function missing any of them is never counted as contained.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Contained,
-    /// Bus mastering came back on (or never cleared): UNCONTAINED.
+    /// Bus mastering read on at a sample (or never cleared): UNCONTAINED.
     Uncontained,
     /// Bus mastering is off, but the take didn't complete (or can't, OHCI):
     /// firmware may still own it. Not counted as contained.
     FirmwareKept,
-    /// Released to the EHCI driver (a boot that ended without translation).
-    Released,
-    /// Taken and bus mastering off, but no blocked domain is in force (a boot
-    /// without translation, or a block that didn't hold): not driven by this
-    /// kernel, not counted as contained.
+    /// Taken and bus mastering off, but no blocked domain in force (no
+    /// translation, an entry that isn't blocked, no covering unit, or an
+    /// unconfirmed update): not driven by this kernel, not counted as
+    /// contained.
     NotDriven,
 }
 
-pub const fn verdict(w: Withheld, bme_now: bool, blocked_in_force: bool) -> Verdict {
-    if w.released {
-        return Verdict::Released;
-    }
+pub const fn verdict(w: Withheld, bme_now: bool, b: Blocking) -> Verdict {
     if bme_now || !w.off_early {
         return Verdict::Uncontained;
     }
     if !w.take.taken() {
         return Verdict::FirmwareKept;
     }
-    if !blocked_in_force {
+    if !b.in_force() {
         return Verdict::NotDriven;
     }
     Verdict::Contained
@@ -305,12 +326,11 @@ pub const fn verdict(w: Withheld, bme_now: bool, blocked_in_force: bool) -> Verd
 impl Verdict {
     pub const fn name(self) -> &'static str {
         match self {
-            Verdict::Contained => "contained",
+            Verdict::Contained => "contained (blocked domain in force)",
             Verdict::Uncontained => "UNCONTAINED",
-            Verdict::FirmwareKept => "not counted as contained",
-            Verdict::Released => "released to its driver",
+            Verdict::FirmwareKept => "firmware may still own it (not counted as contained)",
             Verdict::NotDriven => {
-                "not driven by this kernel (no blocked domain; not counted as contained)"
+                "not driven by this kernel (no blocked domain in force; not counted as contained)"
             }
         }
     }

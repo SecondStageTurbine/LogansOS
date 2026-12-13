@@ -522,40 +522,88 @@ mod firmware_take {
             take: Take::EhciNoLegacy,
             off_early: true,
             before_vtd: true,
-            released: false,
         };
-        assert_eq!(verdict(w, false, true), Verdict::Contained);
-        // The second read finds bus mastering back on.
-        assert_eq!(verdict(w, true, true), Verdict::Uncontained);
-        // The first clear didn't hold.
-        let stuck = Withheld {
-            off_early: false,
-            ..w
+        let in_force = Blocking {
+            translating: true,
+            entry_blocked: true,
+            covered: true,
+            confirmed: true,
         };
-        assert_eq!(verdict(stuck, false, true), Verdict::Uncontained);
-        // No blocked domain in force (a boot without translation, or a block
-        // that didn't hold): not driven by this kernel, never "contained".
-        assert_eq!(verdict(w, false, false), Verdict::NotDriven);
-        assert!(
-            Verdict::NotDriven
-                .name()
-                .starts_with("not driven by this kernel")
-        );
-        // Firmware kept it.
+        assert!(in_force.in_force());
+        assert_eq!(verdict(w, false, in_force), Verdict::Contained);
+        // Relay 843 R4-1: each condition missing alone, with the take done
+        // and both samples 0, is never "contained".
+        for missing in [
+            Blocking {
+                translating: false,
+                ..in_force
+            },
+            Blocking {
+                entry_blocked: false,
+                ..in_force
+            },
+            // A stored blocked entry for a requester no unit covers.
+            Blocking {
+                covered: false,
+                ..in_force
+            },
+            // An update for it left unconfirmed.
+            Blocking {
+                confirmed: false,
+                ..in_force
+            },
+            Blocking::NONE,
+        ] {
+            assert!(!missing.in_force(), "{missing:?}");
+            assert_eq!(
+                verdict(w, false, missing),
+                Verdict::NotDriven,
+                "{missing:?}"
+            );
+        }
+        // The take not completed, with the blocked domain in force or not.
         let ohci = Withheld {
             kind: Kind::Ohci,
             take: Take::Ohci,
             ..w
         };
-        assert_eq!(verdict(ohci, false, true), Verdict::FirmwareKept);
-        assert_eq!(verdict(ohci, false, false), Verdict::FirmwareKept);
-        let released = Withheld {
-            released: true,
+        assert_eq!(verdict(ohci, false, in_force), Verdict::FirmwareKept);
+        assert_eq!(verdict(ohci, false, Blocking::NONE), Verdict::FirmwareKept);
+        let kept = Withheld {
+            take: Take::Ehci {
+                at: 0x68,
+                bios_before: true,
+                released: false,
+                smi_off: true,
+            },
             ..w
         };
-        assert_eq!(verdict(released, true, false), Verdict::Released);
+        assert_eq!(verdict(kept, false, in_force), Verdict::FirmwareKept);
+        // Bus mastering on at the second sample, or the first clear didn't
+        // hold: UNCONTAINED, whatever else holds.
+        assert_eq!(verdict(w, true, in_force), Verdict::Uncontained);
+        let stuck = Withheld {
+            off_early: false,
+            ..w
+        };
+        assert_eq!(verdict(stuck, false, in_force), Verdict::Uncontained);
+        assert_eq!(verdict(ohci, true, Blocking::NONE), Verdict::Uncontained);
+        assert!(
+            Verdict::NotDriven
+                .name()
+                .starts_with("not driven by this kernel")
+        );
         assert_eq!(Verdict::Uncontained.name(), "UNCONTAINED");
-        assert_eq!(Verdict::FirmwareKept.name(), "not counted as contained");
+        assert!(
+            Verdict::FirmwareKept
+                .name()
+                .contains("not counted as contained")
+        );
+        assert!(
+            Verdict::Contained
+                .name()
+                .contains("blocked domain in force")
+        );
         assert_eq!(
             [Kind::Uhci.name(), Kind::Ohci.name(), Kind::Ehci.name()],
             ["uhci", "ohci", "ehci"]

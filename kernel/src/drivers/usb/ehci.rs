@@ -401,11 +401,11 @@ pub fn init() {
         REFUSED.store(found.len(), Ordering::SeqCst);
         return;
     }
-    // OT-132 §4.1 (relays 760/788 F6): on a boot where VT-d was attempted,
-    // EHCI is not driven unless the boot ended without translation (then
-    // `iommu::withheld_after_init` released it and the §6 table decides:
-    // arena-only runs E1's path). `iommu::withhold_ehci` took it from
-    // firmware and cleared its bus mastering before VT-d's first write.
+    // OT-132 §4.1 (relays 760/788 F6, 843 R4-2): on a boot where VT-d was
+    // attempted, EHCI is not driven, on any outcome; `iommu::withhold_ehci`
+    // took it from firmware and cleared its bus mastering before VT-d's
+    // first write. Otherwise the §6 table decides (arena-only runs E1's
+    // path).
     #[cfg(feature = "vtd")]
     {
         if crate::drivers::iommu::ehci_withheld() {
