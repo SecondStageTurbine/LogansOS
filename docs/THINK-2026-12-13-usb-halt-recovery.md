@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: halted-endpoint recovery for USB interrupt and bulk pipes (B-23)
 
-**Status:** design note, docs only (Seat K, 2026-12-13), **revision 2**. Nothing here is built yet.
+**Status:** design note, docs only (Seat K, 2026-12-13), **revision 3**. Nothing here is built yet.
+**Reviews:** relay 965 on revision 1; relay 975 (`Plans/RETURN-2026-12-13-usb-halt-recovery-note-r2-jarvis.md`) on
+revision 2, which left three points open (R2-1, R2-2, R2-3). §9 says where each is answered.
 **Backlog:** B-23. **Found by:** Seat J; confirmed from source by a cross-family reviewer
 (`Plans/RETURN-2026-12-13-print-sites-followup-atlas.md`, item 4).
 **Review of revision 1:** relay 965, `Plans/RETURN-2026-12-13-usb-halt-recovery-note-jarvis.md` (revise before
@@ -158,6 +160,10 @@ already authorised (H9).
      Endpoint.
    - Stopped: nothing.
    - Disabled or Error: a failed stage.
+   A Stop followed by Set TR Dequeue does not reset the host's toggle, so a **Running or Stopped origin that hasn't
+   had a hard Reset in this attempt series is refused** (a failed stage) rather than taken on to the device clear: v1
+   only continues from a confirmed hard Reset, or from Stopped after one in the same series with no traffic since
+   (relay 975 item 2).
    Every command's completion must be **success**, and the state is read back as Stopped before going on; an
    unconfirmed stop is a failed stage (relay 965 F2c, H3).
 3. **Drain stale events:** with the endpoint confirmed Stopped, discard every completion already routed to this pipe
@@ -210,9 +216,10 @@ STALL; Linux EHCI does not. The difference is a test item (§4).
   - **HID:** an explicit `withdraw()` on the class driver: clear the staged, held and repeat state (synthesising the
     releases for held keys, `hid_keyboard.rs:365`, `:434`) and take the device out of the input route. The class
     `detach` default is a no-op (`mod.rs:158`) and neither HID class overrides it, so this is a new method, not the
-    default.
-  - The pipe's DMA buffers are kept until the slot is torn down by the normal unplug path: a controller may still
-    reference them (`hid_keyboard.rs:165`).
+    default. The mouse's `withdraw()` releases its held buttons too (`hid_mouse.rs:292`).
+  - The pipe's DMA buffers are kept: a controller may still reference them (`hid_keyboard.rs:165`). Today's hotplug
+    keeps a removed device's slot, rings and contexts without Disable Slot (`xhci_hotplug.rs:19`), so nothing frees
+    them on unplug either; withdrawal never frees them.
 - **`Gone`** (admission found the device or its route gone): no reset and no clear. The pipe waits for the hotplug
   removal path, and one line says `device gone - not recovering`.
 - **Success:** `usb: halt driver=<name> ep=<addr> recovered in <ms> ms (try <k>/3)`.
@@ -229,7 +236,28 @@ share events the same way (`:2581`).
   submit-and-wait, with deadline admission: a bounded try with yields between tries, never spinning across a wait.
   Completions are matched by the command TRB's address, as `wait_command` already does (`xhci.rs:1100`). The owner
   makes sure no other waiter consumes them.
-- **EP0:** one lock per device across a control transfer, also taken by enumeration.
+- **EP0, per device:** one lock per device across a control transfer, also taken by enumeration.
+- **EP0 completions across devices (relay 975 R2-1).** Per-device locks do not own the controller-wide event queue:
+  main puts unrouted EP0 Transfer Events into the shared `PENDING` (`xhci.rs:906-910`), and `wait_event_until` takes
+  the first event of the requested type without matching its slot or TRB (`:969-974`). `control_no_data` checks
+  identity only after removing it (`:2581-2603`). So device A's waiter can take device B's status event, find the
+  pointer wrong and discard it, while B takes A's. The build closes it by **routing on identity before
+  consumption**:
+  - an EP0 control wait names its slot id, DCI 1 and the TRB address of its status stage;
+  - the wait removes only an event that matches all three;
+  - every other event stays in `PENDING` for its owner, so nothing is discarded as "someone else's";
+  - commands keep matching by command TRB address under the command owner (above).
+  An event that matches no live waiter is aged out only after its slot's generation changes (the device left), never
+  by a waiter that doesn't own it.
+- **Lock order** (outermost first): the class lock, released before recovery starts (§3.2); then the device's EP0
+  lock; then the controller command owner, held only across one command's submit-and-wait and never while an EP0
+  transfer is in flight. Every acquisition takes the attempt's deadline (bounded tries with yields, §3.6).
+  Enumeration, hub and TT controls, and the existing class control callers (`msc` BOT requests, `cdc-ecm` and HID
+  set-up requests) all go through the same identity-routed wait. With identity routing, the per-device EP0 lock is
+  needed only for one device's own control-transfer sequencing, not for exclusion across devices.
+- **EHCI** has no shared EP0 event queue: each device's control transfers complete in that device's own EP0 queue head
+  (`ehci.rs:929`), so cross-device consumption can't happen there. Its exclusion points are `CMD_LOCK` (schedule
+  pause) and the hub list (§3.6 item 2).
 - **Per pipe:** the `Recovering` state, set under the class lock, admits one recovery (H7).
 
 ### 3.6 The CPU and wait bound (I-14(b)), stated precisely
@@ -252,16 +280,31 @@ and governance threads must keep running.
    its result is published.
 2. **No spin lock held across a wait:** the hub list lock is held only to copy the hub reference out, then released
    before the control request. The class locks and `IrqSafeMutex`es are never held during recovery (§3.2).
-3. **Polling yields:** every wait loop naps a tick (CP-81 `nap_ticks`) between polls instead of spinning.
-4. **A backstop independent of the clock:** every wait loop also has an iteration cap, so a stopped timer can't make
-   it unbounded.
+3. **The recovery's wait primitive does not park on the tick (relay 975 R2-2).** A CP-81 `nap_ticks` parks until
+   `TICKS` advances (`mod.rs:425-437`; `tick_sleep.rs:58`, `:100`, `:116`; `wait_any.rs:296`). If the tick stops, the
+   nap never returns, so a cap checked after it never runs. Recovery therefore uses its own `recovery_wait(done,
+   deadline)`, which:
+   - polls `done()`;
+   - checks the deadline twice, in ticks **and** in TSC cycles counted from the attempt's start against the
+     calibrated TSC rate (two clocks; a stopped tick doesn't stop the TSC);
+   - calls `sched::yield_now()`, which gives the CPU to any runnable thread and returns at once otherwise, never
+     waiting on a timer;
+   - counts iterations, and stops at a fixed cap whatever both clocks say.
+   It ends after at most that cap of iterations even if neither clock moves (an uncalibrated TSC counts as "no second
+   clock", so the cap alone bounds it). The usb-service worker's idle park between halts can stay a CP-81 park,
+   because nothing is in flight then.
+4. **What the cap does and does not bound:** it bounds the number of steps, so recovery can't loop for ever under a
+   frozen clock. It does not bound wall time when other threads run: each `yield_now` can let them run first. So
+   510 ms is a tick-granular target with a healthy clock, not an unconditional wall-clock return guarantee. Under
+   preemption that is the honest claim: bounded steps, and preemptible throughout.
 5. **The entry assertion** (IF=1, preemption-disable depth 0) makes recovery preemptible, so the scheduler's preemption
    (`kernel/src/sched/scheduler.rs:1453`) keeps governance threads running throughout.
 6. **Tolerance:** the deadline is checked in 10 ms ticks (`msc_logic.rs:795`), so an attempt can overrun by up to one
    tick plus the last uninterruptible MMIO access: 510 ms, stated, not 500.
 
-**The resulting bound, per device:** at most 6 attempts × 510 ms = 3.06 s of preemptible, mostly napping recovery
-per 10 s window, then `Dead`. The governance invariants are untouched: no governance lock is taken, and no new DMA
+**The resulting bound, per device:** with a healthy clock, at most 6 attempts × 510 ms = 3.06 s of preemptible
+recovery per 10 s window, then `Dead`. That is 3.06 s of elapsed recovery, not 3.06 s of exclusive CPU. With a frozen
+clock, at most 6 attempts × the iteration cap of steps, then `Dead`. The governance invariants are untouched: no governance lock is taken, and no new DMA
 destination appears. The ring, the EHCI arena and the HID report spans are all already fenced (`host.rs:347`,
 `xhci.rs:2027`, `ehci.rs:189`, `hid_keyboard.rs:500`, `hid_mouse.rs:406`).
 
@@ -301,13 +344,28 @@ feature posts one 4-byte notification transfer; QEMU stalls it and halts the end
 standalone EHCI ports are high-speed only, so `usb-net` can't run there, and our EHCI skips a full-speed root device
 (`ehci.rs:1174-1182`).
 - So B uses QEMU's **`usb-storage`**, which is high-speed and already runs on standalone `usb-ehci` in the
-  `usb_ehci_hs` scenario. A test-only feature makes `msc` send one 30-byte bulk-OUT command block; QEMU stalls it
-  without entering its "needs reset" state.
-- The **generalized** path (the new `usb-service` worker, `requeue_checked`, the deadline-carrying clear) then has
-  to recover it, after which a normal 31-byte command block and a read succeed.
-- This exercises the EHCI hard path on a live bulk pipe of a real high-speed device. The ECM and HID class wiring on
-  EHCI is covered by the host tests and by A's xHCI run, not by a second emulator run.
-- Off control as in A.
+  `usb_ehci_hs` scenario. QEMU stalls a bulk-OUT command block that isn't 31 bytes without entering its "needs reset"
+  state (`dev-storage.c`).
+- **Isolation from storage's own recovery (relay 975 R2-3).** `msc_logic::command` calls `reset_recovery` on any
+  non-full completion (`msc_logic.rs:397-399`), which does the BOT reset and both halt clears through the old
+  helpers (`:339-343`, `msc.rs:265-272`, `host.rs:259`) whether or not `usb-halt-recovery` is on. Sending the bad
+  block through `command` would let the old path recover it in both runs. So the stimulus is a **test-only raw probe
+  outside the BOT command path**:
+  1. after the stick has mounted and been read once, a test hook takes the bulk-OUT pipe from `msc` under its
+     transport lock, marks `msc` "probe in progress" (its command entry returns `EAGAIN` meanwhile), and releases
+     the transport lock (`msc.rs:438`);
+  2. it submits 30 bytes on that pipe directly and waits, bounded, for the completion;
+  3. the STALL completion is recorded as a halt through the new path's record step, the same one ECM and HID use;
+     `msc`'s own error handling never sees it;
+  4. with recovery on, `usb-service` recovers the pipe (halt record, attempt, each checked stage, all on this
+     controller and pipe), then hands it back to `msc`, which then sends a normal command block and reads a block;
+  5. with recovery off (the control), a normal command block is queued on the probed pipe and stays incomplete for a
+     bounded wait; the scenario then ends without restoring it.
+  In both runs, `msc`'s `reset_recovery` and the old `recover` must not run during the probe window. A test-only
+  counter on each proves it, printed before and after; normal storage recovery outside the window is unchanged.
+- This exercises the EHCI hard path on a live bulk pipe of a real high-speed device. It does **not** exercise the ECM
+  and HID class wiring on EHCI. That is covered only by host tests and code review; QEMU A runs it on xHCI. Neither
+  emulator run is runtime evidence of the EHCI class wiring.
 
 **What the emulator cannot show, stated:**
 - **Device-side halt:** QEMU clears it on the next packet, so the device clear can't be shown necessary.
@@ -335,16 +393,19 @@ merge bar):**
 | H1 | Recovery inside a class lock or an interrupts-off closure (HID's drains are IF=0) | Entry assertion: IF=1, preemption-disable depth 0, no `IrqSafeMutex` or governance lock held. The halt line is emitted after the drain's closure ends |
 | H2 | Host and device toggles out of step | v1 never resets one side alone: every recovery is hard plus device clear. The host test checks the sequence for every code. QEMU can't show toggles (§4), so the first-packet check is a hardware acceptance item |
 | H3 | A Stop racing a new halt (Running, then Halted between read and command), or a stop that didn't take | State read, command, state read back as Stopped. A Halted readback after Stop takes Reset Endpoint. Host tests drive Running→Halted and Halted→Stopped races through a fake controller |
-| H4 | Resetting an endpoint of a device that has gone, including a child behind a hub that is still connected | Device generation, then every port on the route connected and link-active, checked at command admission and before each stage. Hotplug removal bumps the generation (`xhci_hotplug.rs:219-248`). A physical unplug after the last check ends as a bounded failed stage |
+| H4 | Resetting an endpoint of a device that has gone, including a child behind a hub that is still connected | Device generation, then every port on the route connected and link-active, checked at command admission and before each stage. The generation counter is **new in this build**: hotplug removal (`xhci_hotplug.rs:219-248`) must bump it. Main has none. A physical unplug after the last check ends as a bounded failed stage |
 | H5 | Buffers lost across the hard path, including the failed one the drain already took | The `held` list plus the ring table are reclaimed on success. A test counts posted RX buffers and the HID report slot before the halt and after recovery |
 | H6 | A recovery loop | The per-pipe and per-device budgets, with success not resetting the window. A host test drives repeated halts past both |
 | H7 | Two recoveries at once: one pipe, two pipes on one device, or recovery against enumeration | The per-pipe `Recovering` state, the per-device EP0 lock and the controller command owner (§3.5). QEMU A's ring cases run alongside a hotplug enumeration |
 | H8 | The wrong TT rule | Per controller and pipe type (§3.3). Host tests of the decision, and the hardware hub test |
 | H9 | The service tick recovering without a record | Only a recorded halt authorises an attempt. The suppressed-record control in QEMU A |
-| H10 | The device clear stalls and leaves EP0 halted | The EP0 repair (§3.3 xHCI step 5). If it fails, `Dead` at once, with no further attempts through a halted EP0 |
+| H10 | The device clear stalls and leaves EP0 halted | The EP0 repair (§3.3 xHCI step 5), with the same stopped-event barrier and identity routing as a data pipe before any retry. If it fails, `Dead` at once, with no further attempts through a halted EP0 |
 | H11 | Split Transaction Error (36) or EHCI data-buffer error (2) left untreated | Both are in the classification table as halting (xHCI's code 2 is not, following Linux). Unknown codes are counted as `unclassified` and printed |
-| H12 | A stale completion from the old ring consumes a new buffer at a reused index | Drain after a confirmed stop, the epoch bump, and zeroing the ring before reuse. The partly full and wrapped ring cases in QEMU A |
+| H12 | A stale completion from the old ring consumes a new buffer at a reused index | The epoch is stamped on each event **when it is routed** to the pipe's queue (a hardware event carries none), and kept in any batch already drained. Old-epoch events are dropped after a confirmed stop, and the ring is zeroed before reuse. The barrier order is checked for both Reset and Stop at build time. The partly full and wrapped ring cases in QEMU A |
 | H13 | Two command waiters consuming each other's completions | The controller command owner. QEMU A with enumeration running at the same time |
+| H15 | Two devices' EP0 waits consuming each other's completions (relay 975 R2-1) | Identity-routed EP0 waits (§3.5): slot, DCI and TRB address matched before removal; unmatched events retained. A test with two devices on one controller (a hub request, an enumeration and a recovery's clear at once) where each request gets its own status |
+| H16 | A recovery wait that never returns because the tick stopped (relay 975 R2-2) | `recovery_wait` (§3.6 item 3): yields, never parks on the tick, two clocks plus a fixed iteration cap. A host test of the real wait adapter with both clocks frozen, in each sleep configuration (`tick-sleep`, `wait-multiplex`, neither), ends at the cap |
+| H17 | A test that passes through the old storage recovery (relay 975 R2-3) | The raw probe outside `msc_logic::command` (§4 QEMU B), and the counters showing `reset_recovery` and the old `recover` did not run during the probe window, in both the on and off runs |
 | H14 | A wait that overruns the attempt deadline (an EHCI control wait without `until`, a lock without admission, a hub spin lock held across a request) | §3.6 items 1-4. A host test with a fake clock that stalls a stage shows the attempt ends by 510 ms |
 
 ## 6. Build order
@@ -392,3 +453,17 @@ merge bar):**
 | 7 F7a EHCI test | §4 QEMU B on `usb-storage` |
 | 7 F7b hardware | §4 hardware acceptance |
 | 8 licences | §2, each from the file's own header |
+
+## 9. Relay 975 (revision 2 review) and where each open point is answered
+
+| Point | Answer |
+|---|---|
+| R2-1, EP0 completions across devices | §3.5: identity-routed EP0 waits, unmatched events retained, the lock order; H15 |
+| R2-2, the nap under a frozen tick | §3.6 items 3 and 4: `recovery_wait` never parks on the tick, two clocks plus an iteration cap; the honest bound; H16 |
+| R2-3, the EHCI test passing through storage's recovery | §4 QEMU B: the raw probe outside the BOT path, counters proving the old path stayed idle in both runs; H17 |
+| Item 2 qualification (non-Halted origin) | §3.3 xHCI step 2: refused unless after a hard Reset in the same series |
+| H4 generation counter | §5 H4: new in this build |
+| H10 EP0 repair discipline, H12 epoch stamping | §5 H10, H12 |
+| Mouse buttons, slot retention wording | §3.4 |
+| EHCI class wiring not exercised at runtime | §4 QEMU B, last item |
+
