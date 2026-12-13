@@ -312,6 +312,32 @@ asserts:
 login image). If it doesn't, this leg runs on the lock image with the Lens and the feature on, as its own scenario.
 Its assertions stay the same.
 
+## 6b. Prior art (checked 2026-12-13)
+
+I4b adds no new math: the spring is I4a's, whose survey (I4a note §5) covers the parameterisation. What I4b adds is
+**interrupting an open or close mid-flight by retargeting the spring from its current value and velocity**, and
+drawing DM-1's iris at a continuous weight. The survey is for the first; the second is our own DM-1 with its weight
+made a parameter, so it has no prior art to borrow.
+
+Each last commit below is the default branch's tip, read with `git clone --depth 1` on 2026-12-13.
+
+| Project | How it interrupts a spring | What we take | License | Last commit |
+|---|---|---|---|---|
+| Flutter, `AnimationController.animateWith(SpringSimulation)` (`packages/flutter/lib/src/animation/animation_controller.dart`, `.../physics/spring_simulation.dart`) | A new simulation starts at the controller's current value with its current velocity | The rule (retarget from value and velocity, never restart from rest), as design; no code (Dart) | BSD-3-Clause | `13b903daf`, 2026-12-13; very active |
+| AndroidX `dynamicanimation` (`SpringAnimation.java`, `SpringForce.java`) | `animateToFinalPosition` moves the target of a running spring; velocity carries over | The same rule, as a cross-check; no code (Java) | Apache-2.0 | `e644fd530`, 2026-12-13; active (monorepo) |
+| react-spring (`pmndrs/react-spring`) | A new target mid-flight keeps the current velocity | Nothing beyond the rule | MIT | `f04909a39`, 2026-12-01; active |
+| Motion (`motiondivision/motion`, formerly Framer Motion) | Interrupting a spring hands its velocity to the next | Nothing beyond the rule | MIT | `e8b778f69`, 2026-12-11; active |
+| niri (`YaLTeR/niri`, `src/animation/spring.rs`), a Rust Wayland compositor with spring window animations | Not read: GPL | Nothing; listed so no seat copies from it | GPL-3.0 | `87b894424`, 2026-12-12; active |
+| SwiftUI `spring(duration:bounce:)` | Retargets by default ("additive" springs) | Nothing beyond I4a's parameterisation | Proprietary | Design only |
+
+**What the survey changes.** All four readable projects agree on one rule: an interruption retargets the running
+spring and keeps its value and velocity, so motion never restarts from rest and never jumps. `Bloom::request` does
+exactly that (`neo-atrium/src/spring.rs`, `Motion::retarget`), and §3.2's request table is that rule applied to
+open, close and a repeat request. No project offers a frame bound for an interrupted spring; ours (§3.2, at most 39
+closing frames after any bloom frame) is our own and is proved by the host test over every interrupt frame.
+**Nothing is vendored**, so no licence obligation arises; the only code-level source remains I4a's port of
+Flutter's closed forms, credited in `spring.rs`.
+
 ## 7. Pitfalls and seams
 
 - **CP-14 (lost wakeup):** the spring's frames depend on the park deadline, exactly as the light's (§3.4). The same
