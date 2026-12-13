@@ -460,6 +460,25 @@ differences says nothing; the sizes are the measure. I have not explained the 16
 shrank or the 8 by which `.bss` grew, beyond that they are the compiler's layout of the same statics after the
 change. The default build has no boot path for NeoFS, so it gains the parser's branch and the pass-through only.
 
+**The guard's lines are out of the landing set (2026-12-13, after relay 892).** Relay 892 failed the guard
+change and found a larger weakness in the guard as it is on `main`
+(`docs/THINK-2026-12-13-write-guard-table-wins.md`, branch `claude/write-guard-table-wins`). So two commits revert
+the guard's part and the two `trust-store` feature declarations it needed in `tools/xtask` and
+`tools/block-guard-logic-tests`: `c80677919` (reverts `71533269d`) and `55b13094d` (reverts `32f2e6e92`). After
+them `write_guard_logic.rs` and the guard's host tests are byte-identical to `main`. What that costs, measured at
+`55b13094d`:
+
+- The guard as on `main` takes type version 1 only, so **a type-2 volume is never armed for writes**. A kernel with
+  `trust-store` mounts it and reads it, and every write is refused. The trust record cannot be written on any real
+  disk until the guard's design is settled and built.
+- `trust_store_private` **fails**: the first write is refused (`block: WRITE REFUSED device=0 ... table=none
+  blocked_by_table=0`, then `reason=trust_store_first_write_failed`). There is no guard-off form of it: the guard's
+  control feature belongs to the guard's own scenario and does not build beside another scenario's feature.
+- `trust_store_power_cut` **passes** (550 s, 730 cuts, 2,150 states, 1,685 old and 465 new): its writes go to the
+  model device, which the guard does not judge.
+- So this rung does not land until the guard does. The paragraphs below describe the reverted commits, kept as the
+  record of what was tried.
+
 **The write guard, in commits of its own.** The block write guard decides which devices the kernel may write,
 and it recognises a NeoFS volume by its superblock, type version included
 (`write_guard_logic::neofs_volume_bytes`). A kernel with `trust-store` must be able to write its own type-2

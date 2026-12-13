@@ -259,6 +259,14 @@ features `.text` grows by 256 bytes and `.rodata` keeps its size; with `boot-neo
 prints the message, `.text` grows by 320 bytes and `.rodata` by 192. `.data` is 16 and 48 bytes smaller and `.bss`
 8 bytes larger; `.rela.dyn`, `.got` and `.dynamic` keep their sizes.
 
+**The guard's lines are reverted at the head (2026-12-13, relay 892 FAIL).** `c80677919` and `55b13094d` take
+out the guard change and the two `trust-store` feature declarations in `tools/xtask` and
+`tools/block-guard-logic-tests`; the guard and its host tests are byte-identical to `main`. Measured there: a type-2
+volume mounts and reads but is never armed for writes; `trust_store_private` fails at its first write (refused by
+the guard) and has no guard-off form; `trust_store_power_cut` passes (550 s, 730 cuts, 2,150 states). The rung
+waits on the guard design, `docs/THINK-2026-12-13-write-guard-table-wins.md`. The guard rows and the
+`--features trust-store` test rows below describe the tree before the reverts.
+
 **The write guard is in commits of its own** (the PM, 2026-12-13: it does not land without J.c.'s word).
 `be469b625` takes it out of the mixed commit, `32f2e6e92` puts it back alone, and `71533269d` rewrites it so the
 function's existing lines are untouched. **A correction to what I said before:** I called the first form "two
