@@ -32,7 +32,7 @@ names its cause on screen):
 | PR | What it gives the first run |
 |---|---|
 | #139 | The seed path. Without it, the product image seeds from RDRAND alone (works on this CPU at cold boot) |
-| #140 | The `cpu:` and `fb:` lines |
+| #140 | The `cpu:` and `fb:` lines (the `build:` line before them comes with the run-image workflow's PR) |
 | #141 | The storage line (names an IDE-mode SATA controller) |
 | #142 | HPET accessed 32 bits at a time |
 | #143 | The touchpad as a mouse |
@@ -67,30 +67,47 @@ Open setup: with the machine **off**, press the **Novo button**, a pinhole on th
 
 **Write down every setting as you found it** before changing it, so it can be undone exactly.
 
-## Preparing the stick (on the PL's PC)
+## Preparing the stick
 
-1. Build the **Lenovo run image** from `main`: the product image (`desktop` and the product extras, the same as
-   the Zenbook's) plus the named extras below. The exact command:
+The image is built by CI, not on the PL's PC. The PM runs the **Lenovo run image** workflow
+(`.github/workflows/lenovo-run-image.yml`, manual dispatch only) on `main` and sends the link to its run.
+
+1. **Download** the run's artifact, `lenovo-run-image-<commit>`, a zip holding three files:
+   - `neoplutarch.iso`, the image;
+   - `RUN-IMAGE.txt`, its record: the `main` commit, the build id, the command, and the ISO's SHA-256;
+   - `MODEL-LICENSE-Apache-2.0.txt`, the model's licence.
+
+   The image is the product image (`desktop` and the product extras, the same as the Zenbook's) plus the extras
+   below, built with exactly:
 
        cargo xtask iso --with-model <neom> --usb-ehci
 
-   This produces `boot/neoplutarch.iso`. `<neom>` is the same model file the Zenbook runs use.
+   `<neom>` is Arthur's pinned model, after `neomc import`, the same as the preview's and the Zenbook runs'. The
+   workflow fetches it, checks its licence and its SHA-256 the way `preview-image.yml` does, and fails on any
+   mismatch.
 
    | Extra | Flag | Why | Without it |
    |---|---|---|---|
    | `usb-ehci` | `--usb-ehci` | The two USB 2.0 sockets, the card reader, the webcam and Bluetooth sit behind EHCI and its rate-matching hub (EHCI THINK, E1–E3) | The image still boots from the USB 3.0 socket; the USB 2.0 sockets stay `present, NOT driven` |
 
    `usb-ehci` stays out of the product default until this machine proves it on silicon (merge bar vs acceptance
-   bar). `dma-isolation` (the notice) is already in `desktop`. The EHCI PRs (#168–#170) are on `main`, so
-   `--usb-ehci` builds; xtask refuses a flag it doesn't know, so a typo fails the build instead of quietly
-   leaving EHCI out.
+   bar). `dma-isolation` (the notice) is already in `desktop`. xtask refuses a flag it doesn't know, so a typo
+   fails the build instead of quietly leaving EHCI out.
+2. **Check the ISO** against `RUN-IMAGE.txt` before writing it:
+   - on Windows, `Get-FileHash neoplutarch.iso -Algorithm SHA256`;
+   - on Linux, `sha256sum neoplutarch.iso`.
 
-   **Write down the image's identity** for the run record: `git rev-parse --short HEAD` (the `main` commit) and
-   `sha256sum boot/neoplutarch.iso` (or `Get-FileHash` on Windows), and which command was used. The kernel's own
-   build id prints before the progress console starts, so it isn't on the screen yet (a one-line follow-up will
-   put it on the `cpu:`/`fb:` lines; #140 has landed, the follow-up hasn't).
-2. Write it to the stick as a raw image: Rufus in **DD image mode**, or `dd if=neoplutarch.iso of=/dev/sdX bs=4M
-   conv=fsync` on Linux. **Check the target is the stick**, by its size, not the PC's own disk.
+   The hash must equal the `ISO SHA-256:` line. If it doesn't, don't use the file; download it again.
+3. **Write it to the stick** as a raw image: Rufus in **DD image mode** (Rufus asks ISO or DD; choose DD). On
+   Linux, `dd if=neoplutarch.iso of=/dev/sdX bs=4M conv=fsync` works too. **Check the target is the stick**, by
+   its size, not the PC's own disk.
+4. **Keep `RUN-IMAGE.txt`** with the photos: its `main commit` and `ISO SHA-256` go in the run row. The screen
+   shows the same commit early on, as `build: id=<commit>` just before the `cpu:` line, so a photo names the exact
+   image.
+
+**Alternative: building it locally** (only if CI can't). From a `main` checkout, with the model imported as above,
+run `cargo xtask iso --with-model <neom> --usb-ehci`. It produces `boot/neoplutarch.iso`. Then record
+`git rev-parse HEAD` and the ISO's SHA-256 yourself, and continue at step 3.
 
 ## Booting the run (the PL, at the laptop)
 
@@ -116,6 +133,7 @@ of the area around the blank row if the text is small.
 1. **Wherever the run stops**, whether at the desktop, a panic screen or a hang. This is the main photo.
 2. **Early-boot identity**, if the run stops before the desktop. These lines come first, and the photo of the
    stop usually still shows them; if they've scrolled off, say so:
+   - `build: id=<the main commit>`: must equal `RUN-IMAGE.txt`'s `main commit`
    - `cpu: vendor=AuthenticAMD family=0x16 model=0x30 stepping=1 … x2apic=0 tsc-deadline=0 rdrand=1 …`
    - `fb: 1366x768 pitch=5632 (1408 px) bpp=32 … layout=xrgb8888` (or `1024x768`, or whatever GOP gave)
    - `rng: cpu=amd family=0x16 rdrand=ok credited=false jitter=ok … attempts=1`
@@ -172,7 +190,7 @@ is the result.
 |---|---|---|---|---|---|
 | 1 | Boot menu | Only if the stick isn't listed | The stick's **EFI** entry is listed | Secure Boot on, legacy mode, or a stick not written as a raw image | T2, T3 |
 | 2 | Limine | Only on a stop | Limine's screen, then text within a few seconds | A hang before the kernel's first line | R1 |
-| 3 | First lines on screen | **Yes, always** (the identity photo) | `fb-progress: on 1366x768 …`, `cpu: vendor=AuthenticAMD family=0x16 model=0x30 …`, `fb: 1366x768 pitch=5632 …` | A blank or garbled screen after Limine: the framebuffer (T4/T6), or a hang before the console started | T4, T6, R1 |
+| 3 | First lines on screen | **Yes, always** (the identity photo) | `fb-progress: on 1366x768 …`, `build: id=<commit>`, `cpu: vendor=AuthenticAMD family=0x16 model=0x30 …`, `fb: 1366x768 pitch=5632 …` | A blank or garbled screen after Limine: the framebuffer (T4/T6), or a hang before the console started | T4, T6, R1 |
 | 4 | Entropy | On a stop | `rng: cpu=amd family=0x16 rdrand=ok credited=false jitter=ok …` | `rng: FAIL-CLOSED at init: … jitter=FAIL <test> count=<n>` and the panic screen. **Correct behaviour, by design**; the two lines are the diagnosis | T5, T16 |
 | 5 | DMA isolation | **Yes** | `dma: isolation=no-iommu dmar=false ivrs=false iommu_pci=false`, then the `NOTICE:` line | Another `isolation=` value: photograph it (see the table above) | — |
 | 6 | Boot CPU and storage | On a stop | `apic: mode=xAPIC …`; `pci: AHCI controller …` or the `IDE (legacy) mode` line | A hang in the APIC or PCI scan | T8, T9 |
@@ -216,6 +234,6 @@ the disk-write tests.
 
 Add a row below in the PR that reads the run's photos.
 
-| Date | Image (main commit) | Stops at | Trap matched | Notes |
+| Date | Image (main commit, ISO SHA-256 from `RUN-IMAGE.txt`) | Stops at | Trap matched | Notes |
 |---|---|---|---|---|
 | | | | | |
