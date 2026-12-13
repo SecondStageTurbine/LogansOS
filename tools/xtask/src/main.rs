@@ -3092,8 +3092,8 @@ const DESKTOP_SPRING_LENS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 ];
 
 /// OT-127 I4b (`desktop_spring_esc_boot`): the same, but Esc at the hold:
-/// Arthur yields to Home, a `view` cut of the spring; then Enter resumes him
-/// and `q` ends him.
+/// Arthur yields to Home (held), a `view` cut of the spring; then an intent
+/// (`hi`) resumes him and `q` ends him.
 const DESKTOP_SPRING_ESC_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -3105,7 +3105,8 @@ const DESKTOP_SPRING_ESC_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOLD_LIST,
     LIST_ENTER,
     step(DESKTOP_SPRING_HOLD_PROMPT, b"\x1b"),
-    step(b"DESKTOP home hold client=arthur", b"\n"),
+    step(b"DESKTOP home hold client=arthur", b"hi"),
+    step(b"DESKTOP home keystroke ascii=105\n", b"\n"),
     step(b"DESKTOP view switch=resume residue_pixels=0", b"q"),
 ];
 
@@ -29617,8 +29618,8 @@ fn check_spring_esc(serial: &str) -> Result<(), String> {
     let hold = find_after(0, "DESKTOP spring hold kind=bloom").ok_or("the bloom never held")?;
     let cut =
         find_after(hold, "DESKTOP spring cut reason=view").ok_or("no view cut after the hold")?;
-    let home =
-        find_after(hold, "DESKTOP view switch=home").ok_or("the view never switched to Home")?;
+    let home = find_after(hold, "DESKTOP view switch=hold")
+        .ok_or("the view never switched to Home (held)")?;
     if cut > home {
         return Err(format!(
             "the cut came after the view switch: {}",
@@ -33249,7 +33250,7 @@ mod tests {
         let esc = "DESKTOP spring hold kind=bloom frame=4 weight=65\n\
                    DESKTOP arthur yield focus=home held=true\n\
                    DESKTOP spring cut reason=view kind=bloom at=65 frames=4\n\
-                   DESKTOP view switch=home stale_pixels=0\n";
+                   DESKTOP view switch=hold stale_pixels=0\n";
         assert_eq!(check_spring_esc(esc), Ok(()));
         let esc_fails =
             |s: String, why: &str| assert!(check_spring_esc(&s).is_err(), "esc: {why} must fail");
@@ -33259,8 +33260,8 @@ mod tests {
         );
         esc_fails(
             esc.replace(
-                "DESKTOP spring cut reason=view kind=bloom at=65 frames=4\nDESKTOP view switch=home stale_pixels=0\n",
-                "DESKTOP view switch=home stale_pixels=0\nDESKTOP spring cut reason=view kind=bloom at=65 frames=4\n",
+                "DESKTOP spring cut reason=view kind=bloom at=65 frames=4\nDESKTOP view switch=hold stale_pixels=0\n",
+                "DESKTOP view switch=hold stale_pixels=0\nDESKTOP spring cut reason=view kind=bloom at=65 frames=4\n",
             ),
             "a cut after the switch",
         );
