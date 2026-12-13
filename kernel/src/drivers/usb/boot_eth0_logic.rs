@@ -100,6 +100,9 @@ pub struct Evidence {
     pub tx_complete: u64,
     /// DMA addresses the fence refused (must be 0).
     pub fence_refusals: u64,
+    /// Error completions on the adapter's pipes (B-23: a halted pipe shows
+    /// here even when its line has scrolled away).
+    pub ep_errors: u64,
 }
 
 impl Evidence {
@@ -112,6 +115,7 @@ impl Evidence {
         acks: 0,
         tx_complete: 0,
         fence_refusals: 0,
+        ep_errors: 0,
     };
 }
 
@@ -225,7 +229,7 @@ impl fmt::Display for Count {
 }
 
 /// `net-summary: eth0 status=… dhcp_attempts=…/… rx_frames=… offers=… acks=…
-/// tx_complete=… fence_refusals=…`
+/// tx_complete=… fence_refusals=… ep_errors=…`
 pub struct StatusLine<'a>(pub &'a Evidence);
 
 impl fmt::Display for StatusLine<'_> {
@@ -233,7 +237,7 @@ impl fmt::Display for StatusLine<'_> {
         let e = self.0;
         write!(
             f,
-            "net-summary: eth0 status={} dhcp_attempts={}/{} rx_frames={} offers={} acks={} tx_complete={} fence_refusals={}",
+            "net-summary: eth0 status={} dhcp_attempts={}/{} rx_frames={} offers={} acks={} tx_complete={} fence_refusals={} ep_errors={}",
             status_word(e.status),
             Count(u64::from(e.attempts)),
             Count(u64::from(e.attempts_max)),
@@ -241,7 +245,8 @@ impl fmt::Display for StatusLine<'_> {
             Count(e.offers),
             Count(e.acks),
             Count(e.tx_complete),
-            Count(e.fence_refusals)
+            Count(e.fence_refusals),
+            Count(e.ep_errors)
         )
     }
 }

@@ -101,6 +101,7 @@ mod tests {
             acks: 0,
             tx_complete: 4,
             fence_refusals: 0,
+            ep_errors: 0,
         }
     }
 
@@ -115,7 +116,7 @@ mod tests {
         assert_eq!(
             lines(&e, &[stick, adapter]),
             vec![
-                "net-summary: eth0 status=lease dhcp_attempts=1/4 rx_frames=12 offers=1 acks=1 tx_complete=4 fence_refusals=0",
+                "net-summary: eth0 status=lease dhcp_attempts=1/4 rx_frames=12 offers=1 acks=1 tx_complete=4 fence_refusals=0 ep_errors=0",
                 "net-summary: adapter host=xhci port=1 route=0x1 speed=high vid=0b95 pid=1790 class=ff claimed=cdc-ecm",
             ]
         );
@@ -155,7 +156,7 @@ mod tests {
         assert_eq!(
             l,
             vec![
-                "net-summary: eth0 status=not-run dhcp_attempts=0/0 rx_frames=0 offers=0 acks=0 tx_complete=0 fence_refusals=0",
+                "net-summary: eth0 status=not-run dhcp_attempts=0/0 rx_frames=0 offers=0 acks=0 tx_complete=0 fence_refusals=0 ep_errors=0",
                 "net-summary: usb 1/2 host=xhci port=1 route=0x1 speed=high vid=0781 pid=5567 class=00 claimed=usb-storage",
                 "net-summary: usb 2/2 host=xhci port=1 route=0x1 speed=high vid=0b95 pid=1790 class=ff claimed=none",
             ]
@@ -241,7 +242,9 @@ mod tests {
         match key {
             "status" => ["lease", "no-lease", "no-link", "no-device", "not-run"].contains(&value),
             "dhcp_attempts" => is_ratio(value),
-            "rx_frames" | "offers" | "acks" | "tx_complete" | "fence_refusals" => is_dec(value),
+            "rx_frames" | "offers" | "acks" | "tx_complete" | "fence_refusals" | "ep_errors" => {
+                is_dec(value)
+            }
             "host" => ["xhci", "ehci"].contains(&value),
             "port" => is_dec(value) && value.parse::<u16>().is_ok_and(|p| p <= 255),
             "route" => value
@@ -361,6 +364,16 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_errors_are_printed() {
+        // B-23: a halted pipe's error completions show on the photo.
+        let mut e = ev(BootEth0Status::NoLease);
+        e.ep_errors = 2;
+        let l = lines(&e, &[]);
+        assert!(l[0].ends_with(" fence_refusals=0 ep_errors=2"), "{}", l[0]);
+        line_is_private(&l[0]).unwrap();
+    }
+
+    #[test]
     fn counts_print_at_most_ten_digits() {
         assert_eq!(Count(0).to_string(), "0");
         assert_eq!(Count(COUNT_MAX).to_string(), "9999999999");
@@ -389,6 +402,7 @@ mod tests {
             acks: u64::MAX,
             tx_complete: u64::MAX,
             fence_refusals: u64::MAX,
+            ep_errors: u64::MAX,
         };
         let mut wide = dev(0xffff, 0xffff, 0xff, Some(CDC_ECM_DRIVER));
         wide.port = u8::MAX;
