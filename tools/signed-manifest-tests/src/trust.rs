@@ -421,6 +421,45 @@ fn a_record_that_breaks_a_rule_is_not_read() {
     );
 }
 
+/// Rule 3's last clause: no stored root names a lower policy epoch than
+/// the root before it (relay 884, item 4). The record: base root 11 at
+/// epoch 2; one rotation, signed by both pairs, to root 12 at epoch **1**;
+/// floor 1; one good slot anchored to and admitted under root 11. Rule 8
+/// holds (the floor is the tip's epoch) and so does the slot's reach, so
+/// only the descending root is left to refuse it.
+#[test]
+fn a_chain_whose_epoch_goes_down_is_not_a_record() {
+    let descending = big(|| {
+        let body = RootMetadata {
+            root_version: LAST,
+            policy_epoch: 1,
+            ..root_v1()
+        }
+        .encode();
+        sign_rotation(&body, &root_a(), &root_a(), st()).expect("rotate")
+    });
+    // Root 11 carries epoch 2 in the fixture chain.
+    const { assert!(LAST > EPOCH_2_FROM) };
+    let base = Record::first(root_object(LAST - 1), A, 5, hash(5), 2).expect("first");
+    let with_rotation = |rotation: &[u8], floor: u32| {
+        let mut bytes = base.encode();
+        bytes.truncate(bytes.len() - 64);
+        bytes.extend_from_slice(rotation);
+        bytes.extend_from_slice(&[0; 64]);
+        bytes[37] = 1; // one rotation on the chain
+        bytes[32..36].copy_from_slice(&floor.to_le_bytes());
+        reseal(bytes)
+    };
+    assert_eq!(
+        Record::decode(&with_rotation(&descending, 1)),
+        Err(Refusal::Inconsistent)
+    );
+    // The same bytes with the fixture's own rotation to root 12, which
+    // keeps epoch 2, are a record: nothing else in them was wrong.
+    let kept = Record::decode(&with_rotation(rot(LAST), 2)).expect("a record");
+    assert_eq!((kept.chain().len(), kept.policy_epoch()), (1, 2));
+}
+
 // ----------------------------------------------------------- the fixtures
 
 #[test]
