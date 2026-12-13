@@ -1,0 +1,678 @@
+// SPDX-License-Identifier: MPL-2.0
+//! `syscall_closure.rs` against small trees with known answers, then over
+//! this repository's own scenario table.
+//!
+//! The fixture is a kernel with four syscalls (A always, B behind `b`, C a
+//! kill-switch that answers ENOSYS without `c`, D behind `d` in a bound
+//! pattern), a library with a wrapper for each, and a program whose source
+//! each test supplies.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::syscall_closure::{
+    Probe, Report, ScenarioBuild, apply_cfg, check, parse_kernel_syscalls, parse_probes,
+    resolve_features,
+};
+
+const KERNEL_MANIFEST: &str = "\
+[features]
+default = []
+neo-test = []
+b = []
+c = []
+d = []
+scen-plain = [\"neo-test\"]
+scen-b = [\"neo-test\", \"b\"]
+scen-c = [\"neo-test\", \"c\"]
+scen-d = [\"neo-test\", \"d\"]
+";
+
+const KERNEL_SYSCALLS: &str = "\
+pub const SYS_A: u64 = 1;
+#[cfg(feature = \"b\")]
+pub const SYS_B: u64 = 2;
+pub const SYS_C: u64 = 3;
+pub const SYS_D: u64 = 0x4;
+const ENOSYS: i64 = -38;
+
+fn syscall_dispatch(num: u64, a0: u64) -> i64 {
+    match num {
+        SYS_A => a(a0),
+        #[cfg(feature = \"b\")]
+        SYS_B => b(a0),
+        #[cfg(not(feature = \"c\"))]
+        SYS_C => ENOSYS,
+        #[cfg(feature = \"c\")]
+        SYS_C => {
+            c(a0)
+        }
+        #[cfg(feature = \"d\")]
+        n @ (SYS_D) => d(n, a0),
+        _ => ENOSYS,
+    }
+}
+";
+
+const LIB: &str = "\
+#![no_std]
+pub const SYS_A: u64 = 1;
+pub const SYS_B: u64 = 2;
+pub const SYS_C: u64 = 3;
+pub const SYS_D: u64 = 4;
+
+pub unsafe fn raw3(num: u64, a0: u64) -> i64 {
+    let _ = (num, a0);
+    0
+}
+pub fn sys_a() -> i64 {
+    unsafe { raw3(SYS_A, 0) }
+}
+pub fn sys_b() -> Result<(), i32> {
+    if unsafe { raw3(SYS_B, 0) } < 0 { Err(1) } else { Ok(()) }
+}
+pub fn sys_c() -> i64 {
+    unsafe { raw3(SYS_C, 0) }
+}
+#[cfg(feature = \"with-d\")]
+pub fn sys_d() -> i64 {
+    unsafe { raw3(SYS_D, 0) }
+}
+
+pub mod extra;
+
+pub struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) {
+        unsafe { raw3(SYS_B, 0) };
+    }
+}
+";
+
+/// A module whose function has a common name: it calls B.
+const LIB_EXTRA: &str = "\
+pub fn lock() -> i64 {
+    unsafe { super::raw3(super::SYS_B, 0) }
+}
+";
+
+const LIB_MANIFEST: &str = "\
+[package]
+name = \"lib\"
+
+[features]
+default = []
+with-d = []
+";
+
+const PROGRAM_MANIFEST: &str = "\
+[package]
+name = \"prog\"
+
+[dependencies]
+lib = { path = \"../lib\" }
+tiny = { version = \"1\", optional = true }
+
+[features]
+default = []
+use-b = []
+use-d = [\"lib/with-d\"]
+other = [\"tiny\"]
+";
+
+/// A fixture tree with `main` as the program's source. Returns its root.
+fn tree(tag: &str, main: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "xtask-syscall-closure-{tag}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    for (path, text) in [
+        ("userland/lib/Cargo.toml", LIB_MANIFEST),
+        ("userland/lib/src/lib.rs", LIB),
+        ("userland/lib/src/extra.rs", LIB_EXTRA),
+        ("userland/prog/Cargo.toml", PROGRAM_MANIFEST),
+        ("userland/prog/src/main.rs", main),
+    ] {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+        fs::write(path, text).expect("write the fixture");
+    }
+    root
+}
+
+fn scenario(root: &Path, name: &str, kernel: &str, program: &[&str]) -> ScenarioBuild {
+    ScenarioBuild {
+        name: name.to_string(),
+        kernel_features: vec!["neo-test".to_string(), kernel.to_string()],
+        programs: vec![(
+            "prog".to_string(),
+            root.join("userland/prog"),
+            program.iter().map(|f| (*f).to_string()).collect(),
+        )],
+    }
+}
+
+/// The check for one program source over (scenario name, kernel feature,
+/// program features), with `probes` as the allow-list's text.
+fn run(tag: &str, main: &str, scenarios: &[(&str, &str, &[&str])], probes: &str) -> Report {
+    let root = tree(tag, main);
+    let scenarios: Vec<ScenarioBuild> = scenarios
+        .iter()
+        .map(|(name, kernel, program)| scenario(&root, name, kernel, program))
+        .collect();
+    let probes = parse_probes(probes).expect("the allow-list parses");
+    let report = check(&root, KERNEL_MANIFEST, KERNEL_SYSCALLS, &scenarios, &probes)
+        .expect("the check runs");
+    let _ = fs::remove_dir_all(&root);
+    report
+}
+
+fn assert_clean(report: &Report) {
+    assert!(report.clean(), "{report:#?}");
+}
+
+/// Exactly one finding, naming `syscall` and `scenario`.
+fn assert_one(report: &Report, syscall: &str, scenario: &str) {
+    assert_eq!(report.findings.len(), 1, "{report:#?}");
+    let finding = &report.findings[0];
+    assert!(finding.starts_with(&format!("{syscall} (")), "{finding}");
+    assert!(finding.contains(scenario), "{finding}");
+    assert!(
+        report.problems.is_empty() && report.traps.is_empty(),
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn a_call_the_kernel_compiles_is_fine() {
+    let main = "fn main() { lib::sys_a(); }";
+    assert_clean(&run("plain", main, &[("s", "scen-plain", &[])], ""));
+}
+
+#[test]
+fn a_call_the_kernel_lacks_is_named_with_its_scenario() {
+    let main = "fn main() { let _ = lib::sys_b(); }";
+    let report = run(
+        "lacks",
+        main,
+        &[("with_b", "scen-b", &[]), ("without_b", "scen-plain", &[])],
+        "",
+    );
+    assert_one(&report, "SYS_B", "without_b");
+    assert!(!report.findings[0].contains("with_b,"), "{report:#?}");
+    assert!(
+        report.findings[0].contains("sys_b"),
+        "the path names the wrapper: {report:#?}"
+    );
+}
+
+/// The call is behind a program feature: the kernel needs the syscall only
+/// in the scenario that builds the program with it. The configured-out
+/// function returns `Result<(), i32>`: its comma is not the item's end.
+#[test]
+fn a_call_behind_a_program_feature_counts_only_with_it() {
+    let main = "\
+#[cfg(feature = \"use-b\")]
+fn poke() -> Result<(), i32> {
+    lib::sys_b()
+}
+fn main() {
+    #[cfg(feature = \"use-b\")]
+    let _ = poke();
+    lib::sys_a();
+}";
+    assert_clean(&run("feature-off", main, &[("s", "scen-plain", &[])], ""));
+    assert_one(
+        &run("feature-on", main, &[("s", "scen-plain", &["use-b"])], ""),
+        "SYS_B",
+        "s",
+    );
+}
+
+/// A feature of the program that turns on a feature of the library.
+#[test]
+fn a_feature_reaches_the_library_through_the_manifest() {
+    let main = "\
+fn main() {
+    #[cfg(feature = \"use-d\")]
+    lib::sys_d();
+}";
+    assert_clean(&run("dep-off", main, &[("s", "scen-plain", &[])], ""));
+    assert_one(
+        &run("dep-on", main, &[("s", "scen-plain", &["use-d"])], ""),
+        "SYS_D",
+        "s",
+    );
+    assert_clean(&run("dep-on-d", main, &[("s", "scen-d", &["use-d"])], ""));
+}
+
+/// `if cfg!(..)` with the feature off: the branch cannot run, and a helper
+/// only it calls is not a caller either.
+#[test]
+fn a_branch_the_build_cannot_take_is_not_a_call() {
+    let main = "\
+fn helper() {
+    let _ = lib::sys_b();
+}
+fn main() {
+    if cfg!(feature = \"use-b\") {
+        helper();
+    } else {
+        lib::sys_a();
+    }
+}";
+    assert_clean(&run("macro-off", main, &[("s", "scen-plain", &[])], ""));
+    assert_one(
+        &run("macro-on", main, &[("s", "scen-plain", &["use-b"])], ""),
+        "SYS_B",
+        "s",
+    );
+}
+
+/// A call behind a runtime condition counts: the check cannot know the
+/// condition is never true.
+#[test]
+fn a_call_behind_a_runtime_condition_counts() {
+    let main = "fn main() { if lib::sys_a() == 7 { let _ = lib::sys_b(); } }";
+    assert_one(
+        &run("runtime", main, &[("s", "scen-plain", &[])], ""),
+        "SYS_B",
+        "s",
+    );
+}
+
+/// `.lock()` on the program's own type is not the library module's `lock`
+/// unless the program has that module in sight.
+#[test]
+fn a_common_method_name_is_not_a_call_into_an_unused_module() {
+    let own = "\
+struct Mine;
+impl Mine {
+    fn lock(&self) {}
+}
+fn main() {
+    Mine.lock();
+}";
+    assert_clean(&run("own-lock", own, &[("s", "scen-plain", &[])], ""));
+    let theirs = "fn main() { lib::extra::lock(); }";
+    assert_one(
+        &run("their-lock", theirs, &[("s", "scen-plain", &[])], ""),
+        "SYS_B",
+        "s",
+    );
+}
+
+/// A trait method runs without being named: using the type is enough.
+#[test]
+fn a_trait_method_is_reached_with_its_type() {
+    let main = "fn main() { let _guard = lib::Guard; }";
+    assert_one(
+        &run("drop", main, &[("s", "scen-plain", &[])], ""),
+        "SYS_B",
+        "s",
+    );
+}
+
+/// A kill-switch arm (`SYS_C => ENOSYS`) is not a handler.
+#[test]
+fn an_arm_that_only_refuses_does_not_compile_the_syscall() {
+    let main = "fn main() { lib::sys_c(); }";
+    assert_one(
+        &run("refuses", main, &[("s", "scen-plain", &[])], ""),
+        "SYS_C",
+        "s",
+    );
+    assert_clean(&run("handles", main, &[("s", "scen-c", &[])], ""));
+}
+
+#[test]
+fn a_raw_call_by_number_is_that_syscall() {
+    let main = "fn main() { unsafe { lib::raw3(2, 0) }; }";
+    let report = run("literal", main, &[("s", "scen-plain", &[])], "");
+    assert_one(&report, "SYS_B", "s");
+    assert!(report.findings[0].contains("by number"), "{report:#?}");
+}
+
+#[test]
+fn a_raw_call_with_an_unreadable_number_is_reported() {
+    let main = "fn main() { let n = 2; unsafe { lib::raw3(n, 0) }; }";
+    let report = run("unreadable", main, &[("s", "scen-plain", &[])], "");
+    assert!(!report.clean(), "{report:#?}");
+    assert_eq!(report.problems.len(), 1, "{report:#?}");
+    assert!(
+        report.problems[0].contains("neither a SYS_* name nor a literal"),
+        "{report:#?}"
+    );
+}
+
+// ── The allow-list ───────────────────────────────────────────────────────────
+
+const REASON: &str = "the program reads ENOSYS as no such thing and carries on";
+
+#[test]
+fn an_allow_list_entry_covers_its_program_and_scenario_only() {
+    let main = "fn main() { let _ = lib::sys_b(); }";
+    let scenarios: &[(&str, &str, &[&str])] =
+        &[("one", "scen-plain", &[]), ("two", "scen-plain", &[])];
+    let both = format!("SYS_B\tprog\t*\t-\t{REASON}\n");
+    let report = run("allow-both", main, scenarios, &both);
+    assert_clean(&report);
+    assert_eq!(report.allowed, 2, "{report:#?}");
+    let one = format!("SYS_B\tprog\tone\t-\t{REASON}\n");
+    assert_one(&run("allow-one", main, scenarios, &one), "SYS_B", "two");
+    let other = format!("SYS_B\tother\t*\t-\t{REASON}\n");
+    let report = run("allow-other", main, scenarios, &other);
+    assert_eq!(report.findings.len(), 1, "{report:#?}");
+    assert_eq!(
+        report.stale_probes.len(),
+        1,
+        "an entry that matches nothing: {report:#?}"
+    );
+}
+
+/// `!feature`: the entry holds only for a build without the feature.
+#[test]
+fn an_entry_can_hold_only_without_a_program_feature() {
+    let main = "fn main() { let _ = lib::sys_b(); }";
+    let entry = format!("SYS_B\tprog\t*\t!use-b\t{REASON}\n");
+    assert_clean(&run(
+        "unless-off",
+        main,
+        &[("s", "scen-plain", &[])],
+        &entry,
+    ));
+    let report = run(
+        "unless-on",
+        main,
+        &[("off", "scen-plain", &[]), ("on", "scen-plain", &["use-b"])],
+        &entry,
+    );
+    assert_one(&report, "SYS_B", "on");
+}
+
+#[test]
+fn a_stale_entry_fails_the_check() {
+    let main = "fn main() { lib::sys_a(); }";
+    let entry = format!("SYS_B\tprog\t*\t-\t{REASON}\n");
+    let report = run("stale", main, &[("s", "scen-plain", &[])], &entry);
+    assert!(!report.clean(), "{report:#?}");
+    assert!(
+        report.findings.is_empty() && report.stale_probes.len() == 1,
+        "{report:#?}"
+    );
+}
+
+#[test]
+fn the_allow_list_refuses_entries_that_say_too_little() {
+    let parse = |line: &str| parse_probes(line).map(|p: Vec<Probe>| p.len());
+    assert_eq!(
+        parse(&format!("# a comment\n\nSYS_B\tprog\t*\t-\t{REASON}\n")),
+        Ok(1)
+    );
+    for (bad, why) in [
+        (
+            format!("SYS_B\tprog\t*\t{REASON}\n"),
+            "five tab-separated fields",
+        ),
+        (format!("B\tprog\t*\t-\t{REASON}\n"), "SYS_* name"),
+        (
+            format!("SYS_B\t*\t*\t-\t{REASON}\n"),
+            "name the program or the scenario",
+        ),
+        (
+            "SYS_B\tprog\t*\t-\tit is fine\n".to_string(),
+            "the reason must say why",
+        ),
+        (
+            format!("SYS_B\tprog\t*\tuse-b\t{REASON}\n"),
+            "the fourth field",
+        ),
+        (
+            format!("SYS_B\t*\tone\t!use-b\t{REASON}\n"),
+            "name the program",
+        ),
+    ] {
+        let err = parse(&bad).expect_err(&bad);
+        assert!(err.contains(why), "{bad:?}: {err}");
+    }
+}
+
+// ── The kernel side ──────────────────────────────────────────────────────────
+
+/// Seat D's trap: the arm is compiled, its constant is not, so the pattern
+/// is a binding that takes every syscall number.
+#[test]
+fn an_arm_whose_constant_is_configured_out_is_a_trap() {
+    let kernel = KERNEL_SYSCALLS.replace(
+        "        #[cfg(feature = \"b\")]\n        SYS_B => b(a0),",
+        "        SYS_B => b(a0),",
+    );
+    assert_ne!(kernel, KERNEL_SYSCALLS, "the fixture has the arm");
+    let root = tree("trap", "fn main() { lib::sys_a(); }");
+    let scenarios = [
+        scenario(&root, "without_b", "scen-plain", &[]),
+        scenario(&root, "with_b", "scen-b", &[]),
+    ];
+    let report = check(&root, KERNEL_MANIFEST, &kernel, &scenarios, &[]).expect("the check runs");
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(
+        report.traps.len(),
+        1,
+        "only the kernel without `b`: {report:#?}"
+    );
+    assert!(report.traps[0].contains("`SYS_B =>`"), "{report:#?}");
+    assert!(report.traps[0].contains("scen-plain"), "{report:#?}");
+    assert!(!report.clean());
+}
+
+#[test]
+fn the_kernel_parser_refuses_arms_it_cannot_read() {
+    let parsed = parse_kernel_syscalls(KERNEL_SYSCALLS).expect("the fixture parses");
+    assert_eq!(parsed.consts.len(), 4);
+    assert_eq!(parsed.consts["SYS_D"].number, 4);
+    assert_eq!(parsed.arms.len(), 5);
+    assert_eq!(parsed.arms.iter().filter(|a| a.refuses).count(), 1);
+    for (from, to, why) in [
+        (
+            "SYS_A => a(a0),",
+            "other => a(a0),",
+            "binds every syscall number",
+        ),
+        (
+            "SYS_A => a(a0),",
+            "SYS_MISSING => a(a0),",
+            "not a constant here",
+        ),
+        ("SYS_A => a(a0),", "1 => a(a0),", "is not `SYS_A | SYS_B`"),
+        ("        _ => ENOSYS,\n", "", "no `_` arm"),
+        (
+            "pub const SYS_A: u64 = 1;",
+            "pub const SYS_A: u64 = 1;\npub const SYS_A: u64 = 9;",
+            "defined twice",
+        ),
+    ] {
+        let kernel = KERNEL_SYSCALLS.replacen(from, to, 1);
+        assert_ne!(kernel, KERNEL_SYSCALLS, "{from}");
+        let err = parse_kernel_syscalls(&kernel)
+            .err()
+            .unwrap_or_else(|| panic!("{to} parsed"));
+        assert!(err.contains(why), "{to}: {err}");
+    }
+}
+
+// ── The pieces ───────────────────────────────────────────────────────────────
+
+/// What survives `#[cfg]`, as the identifiers left.
+fn survivors(src: &str, features: &[&str]) -> Vec<String> {
+    let features: BTreeSet<String> = features.iter().map(|f| (*f).to_string()).collect();
+    let mut problems = Vec::new();
+    let toks = apply_cfg(src, &features, "fixture.rs", &mut problems);
+    assert!(problems.is_empty(), "{problems:?}");
+    toks.iter()
+        .filter_map(|t| t.ident().map(str::to_string))
+        .filter(|i| i.starts_with("keep") || i.starts_with("drop"))
+        .collect()
+}
+
+#[test]
+fn cfg_removes_exactly_the_item_it_is_on() {
+    let src = "\
+#[cfg(feature = \"x\")]
+fn drop_fn() -> Result<(), i32> { drop_body() }
+fn keep_fn() {
+    #[cfg(feature = \"x\")]
+    let drop_let = drop_value(1, 2);
+    #[cfg(not(feature = \"x\"))]
+    keep_stmt(1, 2);
+    let keep_expr = match 1 {
+        #[cfg(feature = \"x\")]
+        1 => drop_arm(),
+        _ => keep_arm(),
+    };
+    keep_call(
+        #[cfg(feature = \"x\")]
+        drop_arg,
+        keep_arg,
+    );
+}
+#[cfg(any(feature = \"x\", all(feature = \"y\", not(feature = \"z\"))))]
+struct KeepOrDrop { keep_field: u8 }
+#[cfg(test)]
+mod drop_tests { fn drop_test() {} }
+";
+    let off = survivors(src, &[]);
+    assert!(off.iter().all(|i| i.starts_with("keep")), "{off:?}");
+    assert_eq!(
+        off,
+        [
+            "keep_fn",
+            "keep_stmt",
+            "keep_expr",
+            "keep_arm",
+            "keep_call",
+            "keep_arg"
+        ]
+    );
+    let on = survivors(src, &["x"]);
+    assert!(
+        on.contains(&"drop_fn".to_string()) && on.contains(&"drop_arg".to_string()),
+        "{on:?}"
+    );
+    assert!(!on.contains(&"keep_stmt".to_string()), "{on:?}");
+    assert!(
+        !on.contains(&"drop_test".to_string()),
+        "cfg(test) is never on: {on:?}"
+    );
+    assert!(survivors(src, &["y"]).contains(&"keep_field".to_string()));
+    assert!(!survivors(src, &["y", "z"]).contains(&"keep_field".to_string()));
+}
+
+#[test]
+fn features_resolve_as_cargo_would() {
+    let root = tree("features", "fn main() {}");
+    let program = root.join("userland/prog");
+    let of = |features: &[&str]| resolve_features(&program, features).expect("resolves");
+    let lib = |features: &[&str]| -> Vec<String> {
+        of(features)
+            .into_iter()
+            .find(|(dir, _)| dir.ends_with("lib"))
+            .map(|(_, f)| f.into_iter().collect())
+            .expect("the library is linked")
+    };
+    assert_eq!(lib(&[]), ["default"]);
+    assert_eq!(lib(&["use-d"]), ["default", "with-d"]);
+    // An optional registry crate is a feature of its own name.
+    assert!(of(&["other"]).values().any(|f| f.contains("tiny")));
+    let err = resolve_features(&program, &["no-such"]).expect_err("an unknown feature");
+    assert!(err.contains("no feature `no-such`"), "{err}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ── This repository ──────────────────────────────────────────────────────────
+
+/// The gate: every scenario's programs call only syscalls its kernel
+/// compiles, or the call is in `tools/xtask/data/syscall-probes.tsv` with
+/// its reason. The same as `cargo xtask syscall-closure`.
+#[test]
+fn every_scenario_kernel_compiles_the_syscalls_its_programs_call() {
+    let report = super::syscall_closure_report().expect("the check runs");
+    let lines: Vec<&String> = report
+        .problems
+        .iter()
+        .chain(&report.traps)
+        .chain(&report.findings)
+        .chain(&report.stale_probes)
+        .collect();
+    assert!(report.clean(), "cargo xtask syscall-closure:\n{lines:#?}");
+    // Not vacuous: the whole table, and more than one build of the programs.
+    assert_eq!(
+        report.scenarios,
+        super::TEST_SCENARIOS.len() - 1,
+        "all but the aarch64 lane"
+    );
+    assert!(report.programs > 4, "{}", report.programs);
+}
+
+/// The check reads real calls out of the real programs: with no allow-list,
+/// the shell's stdio probe (which only a `pipe` kernel answers) is found in
+/// a scenario whose kernel has no `pipe`.
+#[test]
+fn the_real_tree_gives_findings_without_the_allow_list() {
+    let root = super::workspace_root();
+    let read = |rel: &str| fs::read_to_string(root.join(rel)).expect(rel);
+    let scenarios = super::syscall_closure_scenarios().expect("the scenario table");
+    let first: Vec<ScenarioBuild> = scenarios.into_iter().take(1).collect();
+    let report = check(
+        &root,
+        &read("kernel/Cargo.toml"),
+        &read("kernel/src/arch/x86_64/syscall.rs"),
+        &first,
+        &[],
+    )
+    .expect("the check runs");
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.starts_with("SYS_STDIO_INFO (") && f.contains("neo-shell")),
+        "{report:#?}"
+    );
+}
+
+/// The build and the check take a scenario's features from one place.
+#[test]
+fn the_check_uses_the_features_the_build_uses() {
+    let plan = super::user_feature_plan(Some("mount-authority-test")).expect("a plan");
+    let scenarios = super::syscall_closure_scenarios().expect("the scenario table");
+    let s = scenarios
+        .iter()
+        .find(|s| s.name == "mount_authority")
+        .expect("the scenario");
+    let of = |program: &str| {
+        &s.programs
+            .iter()
+            .find(|(name, _, _)| name == program)
+            .expect(program)
+            .2
+    };
+    assert_eq!(of("neo-init"), &plan.init);
+    assert_eq!(of("neo-worker"), &plan.worker);
+    assert_eq!(of("neo-shell"), &plan.shell);
+    assert_eq!(of("neo-arthur"), &plan.arthur);
+    assert!(
+        !plan.init.is_empty(),
+        "the scenario builds neo-init with its test feature"
+    );
+    assert_eq!(
+        s.kernel_features[..2],
+        ["neo-test", "neo-test-mount-authority"]
+    );
+    // The kernel's defaults are part of what it compiles.
+    assert!(
+        s.kernel_features.iter().any(|f| f == "user-copy-fixup"),
+        "{:?}",
+        s.kernel_features
+    );
+}
