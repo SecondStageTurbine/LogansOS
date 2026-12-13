@@ -739,6 +739,79 @@ fn compact_disk(total: u64) -> Sparse {
     img
 }
 
+/// `tools/neofs-inspect.py --verify` on a volume image: what it printed.
+/// `python3 -S` keeps site packages out, so the reader hashes with its own
+/// pure-Python BLAKE3 and not a native library (the report says which, and
+/// `python_reader_verified` requires it).
+fn python_reader(image: &[u8]) -> String {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = scratch_file(&format!("reader-{n}.raw"));
+    std::fs::write(&path, image).unwrap();
+    let output = Command::new("python3")
+        .arg("-S")
+        .arg(workspace().join("tools/neofs-inspect.py"))
+        .arg(&path)
+        .arg("--verify")
+        .output()
+        .expect("run neofs-inspect.py");
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        output.status.success(),
+        "the inspector: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// Did the Python reader verify the hand-laid volume, by its own report?
+/// Every line it must print is required, and nothing that reports a
+/// failure, a skip or an unchecked item may appear.
+fn python_reader_verified(report: &str) -> Result<(), String> {
+    let line = |starts: &str| {
+        report
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with(starts))
+            .ok_or_else(|| format!("the reader printed no `{starts}` line"))
+    };
+    let require = |starts: &str, ends: &str| {
+        let l = line(starts)?;
+        if l.ends_with(ends) {
+            Ok(())
+        } else {
+            Err(format!(
+                "the reader's `{starts}` line is `{l}`, not `... {ends}`"
+            ))
+        }
+    };
+    if !line("blake3:")?.contains("PURE-PYTHON") {
+        return Err("the reader did not use its own BLAKE3".into());
+    }
+    // The one copy slot a 64-block volume has, sealed; the other two lie
+    // past the image's end, and the reader says exactly that.
+    require("@         0", "ok")?;
+    require("@   1048576", "unreadable (device/image too small)")?;
+    require("@  67108864", "unreadable (device/image too small)")?;
+    require("free_map", "= MATCHES (1 blocks @ 1)")?;
+    require("root_inode_hash", "= MATCHES")?;
+    require("/a.txt", "inode ok; CONTENT OK")?;
+    for bad in [
+        "MISMATCH",
+        "ERROR",
+        "content unreadable",
+        "SKIPPED",
+        "not checked",
+        "BAD",
+    ] {
+        if report.contains(bad) {
+            return Err(format!("the reader reported `{bad}`"));
+        }
+    }
+    Ok(())
+}
+
 /// The walk's own byte fixture (the PM's caution, relay 945's dispatch):
 /// the walk reads a volume that neither it nor mkfs produced, and accounts
 /// for exactly its six blocks. A third reader, `tools/neofs-inspect.py`
@@ -754,23 +827,27 @@ fn model_the_walk_reads_a_hand_laid_volume() {
     assert_eq!(witness.blocks, (0..6).collect::<BTreeSet<u64>>());
     assert_eq!(&witness.superblock[..], &bytes[..512]);
 
-    let path = scratch_file("hand-laid.raw");
-    std::fs::write(&path, &bytes).unwrap();
-    let inspector = workspace().join("tools/neofs-inspect.py");
-    let output = Command::new("python3")
-        .arg(&inspector)
-        .arg(&path)
-        .arg("--verify")
-        .output()
-        .expect("run neofs-inspect.py");
-    std::fs::remove_file(&path).unwrap();
-    assert!(
-        output.status.success(),
-        "the inspector: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("a.txt"));
+    // The third reader's own results, not merely that it ran (relay 966):
+    // its report is read line by line.
+    let report = python_reader(&bytes);
+    python_reader_verified(&report).unwrap_or_else(|why| panic!("{why}\n{report}"));
+    // The reader exits 0 and still lists `a.txt` when a hash does not
+    // match, so each of these must be caught by what its report says: a
+    // file byte, a free-map byte and a root-inode byte changed, with every
+    // recorded hash left as it was.
+    for (what, at) in [
+        ("file content", 5 * BLOCK as usize),
+        ("the free map", BLOCK as usize + 9),
+        ("the root inode", 2 * BLOCK as usize + 20),
+    ] {
+        let mut changed = bytes.clone();
+        changed[at] ^= 1;
+        let report = python_reader(&changed);
+        assert!(
+            python_reader_verified(&report).is_err(),
+            "{what}: the reader's report passed\n{report}"
+        );
+    }
 
     // Each field the walk depends on, displaced: a value the layout does
     // not allow, with no re-sealing, so the hash over it is what refuses.
@@ -1589,4 +1666,192 @@ fn model_the_first_reviews_inputs() {
     let (old, new) = both(&img);
     assert!(old.allows(0, 512));
     assert!(new.claims.is_empty());
+}
+
+// ------------------------------------------------- the pointer exception
+
+const BIG_TOTAL: u64 = 64 * 1024 * MIB / BLOCK;
+/// A valid block number on a 64 GiB volume whose little-endian bytes begin
+/// `0c b1 ba 00`: the ZFS uberblock magic the guard probes for.
+const ZFS_BLOCK: u64 = 12_235_020;
+/// The pointer block: byte 0x20000 of the volume, where that probe looks.
+const POINTER_BLOCK: u64 = 32;
+const BIG_MAP_AT: u64 = 1024;
+const BIG_DIRECT: u64 = 40;
+
+/// A 64 GiB volume laid out by hand at `base` (relay 966's case): a root
+/// directory with one file of nine blocks. Eight are direct (blocks 40 to
+/// 47); the ninth is reached through the pointer block at block 32, whose
+/// first slot holds `ninth` and whose second holds `unused` (zero on a
+/// valid volume). The free map (512 blocks from block 1,024) is all zero:
+/// nothing is free. Sealed copies sit at both secondary slots.
+fn lay_large(img: &mut Sparse, base: u64, ninth: u64, unused: u64) {
+    let block = BLOCK as usize;
+    let at = |index: u64| base + index * BLOCK;
+    let inode = |kind: u8, size: u64, count: u64, entries: u32, hash: [u8; 32]| {
+        let mut i = [0u8; 256];
+        i[0..8].copy_from_slice(b"NEOFSINO");
+        i[8] = kind;
+        i[9] = 1;
+        i[12..16].copy_from_slice(&1u32.to_le_bytes());
+        i[16..24].copy_from_slice(&size.to_le_bytes());
+        i[24..32].copy_from_slice(&count.to_le_bytes());
+        i[104..136].copy_from_slice(&hash);
+        i[156..160].copy_from_slice(&entries.to_le_bytes());
+        i
+    };
+    let checksum = |i: &mut [u8; 256]| {
+        let h = seal(&i[..224]);
+        i[224..256].copy_from_slice(&h);
+    };
+    // The file: eight whole blocks and five bytes of a ninth.
+    let size = 8 * BLOCK + 5;
+    let mut content = Vec::new();
+    for n in 0..8u8 {
+        let data = vec![0x61 + n; block];
+        img.put(at(BIG_DIRECT + u64::from(n)), &data);
+        content.extend(data);
+    }
+    content.extend(b"tail!");
+    if ninth < BIG_TOTAL {
+        img.put(at(ninth), b"tail!");
+    }
+    let mut pointers = vec![0u8; block];
+    pointers[..8].copy_from_slice(&ninth.to_le_bytes());
+    pointers[8..16].copy_from_slice(&unused.to_le_bytes());
+    img.put(at(POINTER_BLOCK), &pointers);
+    let mut file = inode(0, size, 9, 0, seal(&content));
+    for n in 0..8u64 {
+        let slot = 32 + n as usize * 8;
+        file[slot..slot + 8].copy_from_slice(&(BIG_DIRECT + n).to_le_bytes());
+    }
+    file[96..104].copy_from_slice(&POINTER_BLOCK.to_le_bytes());
+    checksum(&mut file);
+    img.put(at(4), &file);
+    // The root directory: one entry.
+    let mut entry = [0u8; 64];
+    entry[..7].copy_from_slice(b"big.bin");
+    entry[48..56].copy_from_slice(&4u64.to_le_bytes());
+    img.put(at(3), &entry);
+    let mut root = inode(1, 64, 1, 1, seal(&entry));
+    root[32..40].copy_from_slice(&3u64.to_le_bytes());
+    checksum(&mut root);
+    img.put(at(2), &root);
+    // The superblock, at all three slots.
+    let map_blocks = BIG_TOTAL.div_ceil(32_768);
+    let mut sb = [0u8; 512];
+    sb[0..8].copy_from_slice(b"NEOFSv1\0");
+    sb[8..10].copy_from_slice(&1u16.to_le_bytes());
+    sb[10..12].copy_from_slice(&12u16.to_le_bytes());
+    sb[12] = 1;
+    sb[16..24].copy_from_slice(&BIG_TOTAL.to_le_bytes());
+    sb[24..32].copy_from_slice(&(ZFS_BLOCK + 1).to_le_bytes());
+    sb[32..40].copy_from_slice(&1u64.to_le_bytes());
+    sb[40..48].copy_from_slice(&2u64.to_le_bytes());
+    sb[48..80].copy_from_slice(&seal(&root));
+    sb[80..84].copy_from_slice(&256u32.to_le_bytes());
+    sb[84..88].copy_from_slice(&2u32.to_le_bytes());
+    sb[88..96].copy_from_slice(&BIG_MAP_AT.to_le_bytes());
+    sb[96..104].copy_from_slice(&map_blocks.to_le_bytes());
+    sb[104..136].copy_from_slice(&seal(&vec![0u8; (map_blocks * BLOCK) as usize]));
+    reseal_superblock(&mut sb);
+    for offset in NEOFS_SUPERBLOCK_OFFSETS {
+        img.put(base + offset, &sb);
+    }
+}
+
+/// Relay 966's large-volume case: the pointer exception at work, named.
+///
+/// A used slot of a pointer block is the one place the walk accepts bytes
+/// that no hash covers and that are not zero: it checks what the number
+/// names (in range, not a copy slot, owned once, and the content reached
+/// has the file's hash), not what the eight bytes would mean to another
+/// system. On a large volume a valid block number can spell another
+/// system's signature. Here block 12,235,020 is `0c b1 ba 00 ..`, the ZFS
+/// uberblock magic, in the pointer block at byte 0x20000 of the volume,
+/// which is where the guard looks for it.
+///
+/// In a typed partition `main` does not look inside the partition, so it
+/// arms. The model does look, and with the exception as proposed it arms
+/// too: the pointer block is witnessed, so it is taken away before the
+/// probes. That is the choice put to the project lead (decision 7); this
+/// test records what the proposal does, not that it is right.
+///
+/// The controls: the same disk with the pointer block left out of the
+/// witness is refused (the probe sees the magic), and a pointer block that
+/// breaks any of the three structural rules gives no witness at all.
+#[test]
+fn model_pointer_exception_a_block_number_that_spells_a_signature() {
+    assert_eq!(ZFS_BLOCK.to_le_bytes()[..4], [0x0c, 0xb1, 0xba, 0x00]);
+    assert_eq!(POINTER_BLOCK * BLOCK, 0x2_0000);
+    const { assert!(ZFS_BLOCK < BIG_TOTAL) };
+
+    // A 66 GiB disk; the typed partition holds the 64 GiB volume.
+    let disk = 66 * 1024 * MIB;
+    let l = gpt_layout(512, disk / 512 - 1, DISK_GUID, ESP_GUID, NEOFS_GUID, false).unwrap();
+    let start = partition_start(&l);
+    let len = (l.neofs.1 + 1) * 512 - start;
+    assert!(len >= BIG_TOTAL * BLOCK);
+    let build = |ninth: u64, unused: u64| {
+        let mut img = Sparse::with_layout(disk, &l);
+        lay_large(&mut img, start, ninth, unused);
+        img
+    };
+
+    // The positive: the walk accounts for the pointer block, and the model
+    // arms the partition as `main` does.
+    let img = build(ZFS_BLOCK, 0);
+    let witness = walk(&img, start, len).expect("the large volume verifies");
+    assert!(witness.blocks.contains(&POINTER_BLOCK));
+    assert!(witness.blocks.contains(&ZFS_BLOCK));
+    assert_eq!(get(&img, start + 0x2_0000, 4), [0x0c, 0xb1, 0xba, 0x00]);
+    let old = judge_with_partitions(&img);
+    assert_eq!(old.claims.len(), 1, "main arms: it does not look inside");
+    let mut parts = none();
+    parts.insert(start, witness.clone());
+    let new = model(&img, None, &parts);
+    assert_eq!(new.claims, old.claims, "the exception: the model arms too");
+
+    // Without the exception: the same witness minus the pointer block. The
+    // probe then reads the magic at 0x20000 of the partition and refuses.
+    let mut without = witness.clone();
+    without.blocks.remove(&POINTER_BLOCK);
+    let mut parts = none();
+    parts.insert(start, without);
+    assert!(
+        model(&img, None, &parts).claims.is_empty(),
+        "pointer bytes left visible: an otherwise valid volume is refused"
+    );
+
+    // The structural rules the exception rests on, each broken in turn.
+    // None gives a witness, so none arms.
+    for (what, ninth, unused) in [
+        // The same four low bytes, naming a block past the volume's end.
+        ("a target outside the volume", ZFS_BLOCK + (1 << 32), 0),
+        // A copy slot is never a data block.
+        ("a target that is a copy slot", COPY_2, 0),
+        // The first direct block again: one block, two owners.
+        ("a target owned twice", BIG_DIRECT, 0),
+        // A number in a slot the file does not use.
+        ("bytes in an unused slot", ZFS_BLOCK, ZFS_BLOCK),
+    ] {
+        let img = build(ninth, unused);
+        assert!(walk(&img, start, len).is_none(), "{what}");
+        let (old, new) = judge_partition(&img, &l);
+        assert_eq!(old.claims.len(), 1, "{what}: main");
+        assert!(new.claims.is_empty(), "{what}");
+    }
+
+    // The same volume on a whole disk. `main` arms it too: a superblock at
+    // byte 0 is judged before any foreign signature is looked for. The
+    // model arms with the pointer block witnessed, and refuses without.
+    let mut whole = Sparse::new(BIG_TOTAL * BLOCK, 512);
+    lay_large(&mut whole, 0, ZFS_BLOCK, 0);
+    let witness = walk(&whole, 0, whole.capacity).expect("the whole-disk volume verifies");
+    let (old, new) = both_with(&whole, Some(&witness));
+    assert_eq!(old.claims.len(), 1, "main, on a whole disk");
+    assert_eq!(new.claims, old.claims, "the exception, on a whole disk");
+    let mut without = witness.clone();
+    without.blocks.remove(&POINTER_BLOCK);
+    assert!(both_with(&whole, Some(&without)).1.claims.is_empty());
 }

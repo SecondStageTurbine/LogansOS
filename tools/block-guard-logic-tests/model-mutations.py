@@ -105,6 +105,13 @@ MUTATIONS = [
     ("fields: inode generation zero", "            || inode[12..16] == [0; 4]\n", ""),
     ("fields: entry reserved bytes", "                    || !all_zero(&entry[57..64])\n", ""),
     ("fields: bytes after a name", "                if !all_zero(&entry[end + 1..48])\n                    || ", "                if "),
+    # ---- the pointer exception's structural rules ----------------------
+    ("pointer: an unused slot may hold bytes",
+     "                } else if pointer != 0 {\n                    return None;\n                }\n",
+     "                }\n"),
+    ("pointer: a block may have two owners",
+     "&& self.blocks.insert(index))",
+     "&& (self.blocks.insert(index) || true))"),
     ("fields: legacy volume without a map refused",
      "    let map = if all_zero(&sb[88..480]) {\n        None\n    } else {",
      "    let map = if false {\n        None\n    } else {"),
@@ -115,7 +122,10 @@ MUTATIONS = [
 # here, because removing either changes no verdict: a root block of zero is
 # then refused as a block already accounted for (block 0 is the primary's),
 # and a root block past the end is refused when it is read.
-EQUIVALENT = ["fields: root block zero", "fields: root block in range"]
+# A third: dropping the range check where a block is accounted for changes
+# nothing either, because a block past the end is refused when it is read.
+EQUIVALENT = ["fields: root block zero", "fields: root block in range",
+              "pointer: a target outside the volume"]
 
 
 def main() -> int:
