@@ -91,7 +91,7 @@ One record, **`NEOTRUST1`**. It holds what the verifier takes on trust from its 
 | **The root chain**: one signed root object (the base; "The base rule" below says what it is and when it moves), then every rotation object from it up to the current root, as signed (two envelopes each) | Which root the device has advanced to | **Signatures.** At every boot the kernel finds its compiled anchor on this chain (4.6) and re-verifies every rotation above it with `TrustedRoot::advance_all`. Whoever wrote the bytes, a root the chain doesn't prove is not trusted. |
 | **Pending rotations**: rotation objects that arrived with an update not yet marked good | The root a candidate slot is checked against | Signatures, the same way |
 | `policy_epoch` floor | The highest epoch the device has accepted | **Provenance only** (4.2). It has one signed lower bound: the current root's own `policy_epoch`. |
-| `good_sequence` | The highest release sequence marked good | **Provenance only.** No signed bound. |
+| `good_sequence` | The highest release sequence marked good **under the committed release key version** (the chain tip's). Sequences are ordered within a release key version: section 19 | **Provenance only.** No signed bound. |
 | Per slot: release sequence, manifest SHA-512, the root version it was admitted under, **the version of the root its kernel was built against** ("The anchor version of a slot" below), state (empty, placing, placed, trial, good) | What each slot holds | Provenance for the state; the slot's content is re-checked against its signed manifest (4.4) |
 | Format version, generation, checksum | Which layout, which copy is newer, a torn copy | Not a security boundary |
 
@@ -262,8 +262,8 @@ sequence for being older.
 | Signatures | both | both, re-checked from the signed manifest object kept in the slot (4.4), which must first match the record's hash of it |
 | Root used | the current root advanced by the rotations that came with the update | a `good` slot: the current root. A `placed` or `trial` slot: the current root advanced by the pending rotations |
 | Release key version, epoch | current for that root; epoch at or above the floor | the same |
-| Sequence | strictly above `good_sequence` | **not compared** |
-| `min_installed_sequence` | met by `good_sequence` | **not checked**: it is a rule about the upgrade path, already applied at admission |
+| Sequence | under the committed release key version: strictly above `good_sequence`. Under a higher one (reached by the rotations that came with the update): any sequence from 1. Under a lower one: refused | **not compared** |
+| `min_installed_sequence` | under the committed release key version: met by `good_sequence`. On the release that crosses to a higher key version it **must be 0** (the installed sequence is in the old numbering); within the new version it works as before | **not checked**: it is a rule about the upgrade path, already applied at admission |
 | Product, platform | checked | checked |
 | Expiry | checked when the clock is confirmed | **not checked**: an installed release that has aged must still boot. Expiry is a freshness rule for admitting, not for running |
 | The manifest object itself | the one being admitted; its SHA-512 goes into the record at `placed` | read from the slot; its SHA-512 must equal the record's for that slot (4.4) |
@@ -362,7 +362,8 @@ a device that had a record and lost it; it is not meant to cover this window, an
 have to.
 
 Every record write is: the new record to the copy not holding the current one, sync. A power cut leaves the old
-state or the new one. The floors only rise, so a lost write never loosens the device: it leaves it where it was.
+state or the new one. The floors only rise, with one exception for the sequence floor (section 19: it is replaced when a release under a
+higher release key version is marked good), so a lost write never loosens the device: it leaves it where it was.
 
 ### 4.6 The anchor, a newer kernel, and a missing record
 
@@ -779,13 +780,17 @@ eight rotations is enough.
 `good_sequence` has no recovery from fast-forward: a holder of the release key can raise it so far that no honest
 release is ever newer, and rotating that key out does not lower it. The recommendation there is that `good`
 resets `good_sequence` to the newly good release's sequence when the chain moves to a root with a higher
-`release_key_version`. If accepted, 4.5's "the floors only rise" gains that one exception. It is not in 4.5 yet.
+`release_key_version`. **Closed 2026-12-13:** J.c. accepted it as relay 824 conditioned it, and it is built on
+`claude/ot129-pq-2b-1`. Section 19 is the rule.
 
 
-## 19. A proposal, not a rule: sequence floors per release key (for J.c.'s decision)
+## 19. Sequence floors per release key version (accepted by J.c., 2026-12-13)
 
-*Written 2026-12-13 after relay 824 (Jarvis). Nothing here is built, and section 4 is unchanged until J.c.
-decides. This section is what he would be approving.*
+*Written 2026-12-13 after relay 824 (Jarvis) as a proposal. J.c. accepted it the same day, as the reviewer
+conditioned it. It is built on `claude/ot129-pq-2b-1` (`signed-manifest-core`, `trust.rs` and `verify.rs`), and
+section 4's tables now say the same (4.1's record table, 4.3's admission table, 4.5). The layout note's section
+3a has the table of changes, the worked bytes and the tests. The wording below is the proposal's; read "would"
+as "does".*
 
 **The problem.** `good_sequence` only rises (4.5). A holder of the release key can sign a release with a sequence
 near the top of the 64-bit range. Once a device marks it good, no honest release is ever above the floor, and the
@@ -840,7 +845,7 @@ marked it good, and a legitimate release under key version 2 at epoch 2 was then
 Keeping the epoch floor is right for revocation, so the reset above is not a full recovery: after such an attack
 every later release must carry that maximum epoch and can never raise it. Closing this means either that only
 the root may set the epoch (a manifest's epoch must equal its root's), or a root-authorised recovery of the
-epoch. **That is a second decision, separate from this one.** I recommend the first: the epoch is the revocation
+epoch. **That is a second decision, separate from this one, and it is still open.** I recommend the first: the epoch is the revocation
 counter, and the plan already says revocation is the root's act (4.3). It would change rung 2a's verifier rule
 from "at least the root's" to "equal to the root's".
 
