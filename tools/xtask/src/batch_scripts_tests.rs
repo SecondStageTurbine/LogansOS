@@ -870,6 +870,7 @@ a="$*"
 case "$a" in
   *"/jobs"*) id="${a#*actions/runs/}"; id="${id%%/*}"; n="${a#*/attempts/}"; n="${n%%/*}"
     cat "$FAKE_GH/job-${id}-${n}" 2>/dev/null || echo "$id" ;;
+  *"git/ref/heads/main"*) cat "$FAKE_GH/main-tip" 2>/dev/null || exit 1 ;;
   *"check-runs/"*) id="${a#*check-runs/}"; cat "$FAKE_GH/record-${id%%/*}" 2>/dev/null ;;
   *"actions/runs/"*) id="${a#*actions/runs/}"; cat "$FAKE_GH/run-${id%% *}" 2>/dev/null || exit 1 ;;
 esac
@@ -941,20 +942,31 @@ esac
     }
 
     /// `batch-land-check.sh RUN` with `main` at the given commit.
+    /// The landing folder is at `main`'s tip, as the check requires.
     fn land(&self, id: u32, main: &str) -> (i32, String) {
+        git(&self.repo, &["checkout", "-q", "--detach", main]);
+        self.land_from_here(id, Some(main))
+    }
+
+    /// `batch-land-check.sh RUN` from wherever the folder is now, with
+    /// MAIN_REF set to `main`, or unset (`origin/main`, checked against
+    /// GitHub's main: the stand-in answers from the file `main-tip`).
+    fn land_from_here(&self, id: u32, main: Option<&str>) -> (i32, String) {
         let path = format!(
             "{}:{}",
             self.dir.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let out = Command::new("bash")
+        let mut cmd = Command::new("bash");
+        cmd.env_remove("MAIN_REF");
+        let out = cmd
             .arg(workspace_root().join("scripts/batch-land-check.sh"))
             .arg(id.to_string())
             .current_dir(&self.repo)
             .env("PATH", path)
             .env("FAKE_GH", &self.dir)
             .env("REPO", "owner/name")
-            .env("MAIN_REF", main)
+            .envs(main.map(|m| ("MAIN_REF", m)))
             .env("GIT_COMMITTER_NAME", "seat")
             .env("GIT_COMMITTER_EMAIL", "seat@invalid")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -989,6 +1001,7 @@ const VOID: i32 = 3;
 const NOT_YET: i32 = 4;
 const NOT_GREEN: i32 = 5;
 const NO_RECORD: i32 = 6;
+const STALE: i32 = 8;
 const CONFLICT: i32 = 7;
 
 /// Re-running a batch's failed jobs gives the run a second attempt. Its plan
@@ -1081,6 +1094,69 @@ fn a_run_with_only_its_failed_jobs_re_run_keeps_its_record() {
     stacked(9, "7.2");
     let (code, out) = runs.land(9, &a_commit);
     assert_eq!(code, LAND, "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A stale landing folder is refused before anything is checked (the PM's
+/// folder, 2026-12-13: an old checkout ran old batch scripts and failed to
+/// assemble a batch that merges cleanly). The folder must be at main's tip,
+/// its `origin/main` must be GitHub's main, and its `scripts/` unmodified.
+#[test]
+fn a_stale_landing_folder_is_refused() {
+    let (dir, base) = repo_with_base("stale");
+    let a = commit_on(&dir, &base, "a", "a.rs");
+    let (a_tree, a_commit) = assemble(&dir, &base, &[&a]);
+    let newer = commit_on(&dir, &base, "newer", "docs/note.md");
+    let runs = Runs::new(&dir, &base);
+    runs.run(7, "success", 1, "", "", &base, &format!("1:{a}"), &a_tree);
+    let tip = |sha: &str| fs::write(runs.dir.join("main-tip"), format!("{sha}\n")).unwrap();
+    let origin_main = |sha: &str| git(&dir, &["update-ref", "refs/remotes/origin/main", sha]);
+
+    // At main's tip, and that tip is GitHub's: it lands.
+    origin_main(&base);
+    tip(&base);
+    git(&dir, &["checkout", "-q", "--detach", &base]);
+    let (code, out) = runs.land_from_here(7, None);
+    assert_eq!(code, LAND, "{out}");
+    assert_eq!(value(&out, "commit="), a_commit);
+    assert!(out.contains("running from"), "{out}");
+
+    // The check left the folder at the commit to land, not at main: refused,
+    // and the message says what to run.
+    let (code, out) = runs.land_from_here(7, None);
+    assert_eq!(code, STALE, "{out}");
+    assert!(out.contains("not at origin/main"), "{out}");
+    assert!(out.contains("git checkout --detach origin/main"), "{out}");
+    assert!(!out.contains("commit="), "{out}");
+
+    // The folder's origin/main is behind GitHub's main: refused.
+    git(&dir, &["checkout", "-q", "--detach", &base]);
+    tip(&newer);
+    let (code, out) = runs.land_from_here(7, None);
+    assert_eq!(code, STALE, "{out}");
+    assert!(out.contains("but main on GitHub is"), "{out}");
+    assert!(out.contains("git fetch origin main"), "{out}");
+    // GitHub can't be read: refused, not assumed current.
+    fs::remove_file(runs.dir.join("main-tip")).unwrap();
+    let (code, out) = runs.land_from_here(7, None);
+    assert_eq!(code, STALE, "{out}");
+    assert!(
+        out.contains("Could not read main's tip from GitHub"),
+        "{out}"
+    );
+
+    // With MAIN_REF set, the folder must still be at that ref.
+    git(&dir, &["checkout", "-q", "--detach", &newer]);
+    let (code, out) = runs.land_from_here(7, Some(&base));
+    assert_eq!(code, STALE, "{out}");
+    // And a batch script edited in the folder is not main's script.
+    git(&dir, &["checkout", "-q", "--detach", &base]);
+    fs::create_dir_all(dir.join("scripts")).unwrap();
+    fs::write(dir.join("scripts/batch-x.sh"), "x").unwrap();
+    git(&dir, &["add", "scripts/batch-x.sh"]);
+    let (code, out) = runs.land_from_here(7, Some(&base));
+    assert_eq!(code, STALE, "{out}");
+    assert!(out.contains("scripts/ has uncommitted changes"), "{out}");
     let _ = fs::remove_dir_all(&dir);
 }
 

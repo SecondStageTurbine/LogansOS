@@ -748,6 +748,12 @@ A batch can be gated on that commit while the batches ahead of it are still runn
   4. `main` is the "lands on" commit. **For a stacked run, exactly that commit**: a docs commit in between voids
      it. Only a run that was not stacked may land on its base plus `Plans/`, `docs/` and `*.md` changes (the serial
      rule above), and it is then assembled on that `main`.
+- **The landing folder must be current.** The check refuses, with exit 8 and before reading anything, when the
+  folder it runs in is not at `main`'s tip, when that folder's `origin/main` is not GitHub's `main`, or when its
+  `scripts/` has uncommitted changes. A stale folder runs old batch scripts against an old `main` (2026-12-13: it
+  failed to assemble a batch that merges cleanly). The message gives the command: `git fetch origin main && git
+  checkout --detach origin/main`. The check leaves the folder at the commit to land, so after each landing, fetch
+  and return to `origin/main` before the next check.
 - **Void and re-fire.** The check exits 3 (VOID) when a run in the chain is red, cancelled, missing or was run
   again, even if a retry of that batch later lands the very same commit; and when `main` is not, and will not
   become, the "lands on" commit (a batch ahead came back with a new head, was dropped or reordered, or anything else

@@ -37,6 +37,12 @@
 #   5  this run is not green (red, cancelled, still running)
 #   6  no such run, or it has no batch record
 #   7  the run's own records disagree (scripts/batch-run-record.sh)
+#   8  the checkout is stale: it is not at main's tip, or its origin/main is
+#      not GitHub's main. Nothing was checked. (A landing folder left on an
+#      old commit runs old batch scripts against an old main, and then fails
+#      to assemble a batch that merges cleanly; 2026-12-13.) The message says
+#      what to run. With MAIN_REF set, only the first half applies: the
+#      checkout must be at MAIN_REF.
 
 set -euo pipefail
 
@@ -50,6 +56,36 @@ run="$1"
 main_ref="${MAIN_REF:-origin/main}"
 
 field() { sed -n "s/^$1=//p" <<<"$2"; }
+
+# 0. The checkout this runs in. It must be at main's tip, so that the batch
+# scripts it runs are main's, and its main must be GitHub's main, so that
+# "has main moved?" is asked of the real main. Say which commit it runs from
+# either way.
+if ! main_tip="$(git rev-parse --verify --quiet "${main_ref}^{commit}")"; then
+  echo "batch-land-check: no such ref: ${main_ref} (fetch first)" >&2
+  exit 8
+fi
+head_commit="$(git rev-parse --verify --quiet 'HEAD^{commit}' || true)"
+echo "batch-land-check: running from $(git rev-parse --short "${head_commit:-HEAD}" 2>/dev/null || echo '?') ($(git symbolic-ref --quiet --short HEAD || echo 'detached')); ${main_ref} is $(git rev-parse --short "$main_tip")" >&2
+if [[ -z "${MAIN_REF:-}" ]]; then
+  if ! remote_tip="$(gh api "repos/${REPO}/git/ref/heads/main" --jq .object.sha 2>/dev/null)" \
+      || ! grep -qx '[0-9a-f]\{40\}' <<<"$remote_tip"; then
+    echo "batch-land-check: STALE CHECK FAILED. Could not read main's tip from GitHub, so this checkout's ${main_ref} can't be shown to be current. Nothing was checked." >&2
+    exit 8
+  fi
+  if [[ "$remote_tip" != "$main_tip" ]]; then
+    echo "batch-land-check: STALE. This checkout's ${main_ref} is $(git rev-parse --short "$main_tip"), but main on GitHub is ${remote_tip:0:9}. Nothing was checked. Run: git fetch origin main && git checkout --detach origin/main" >&2
+    exit 8
+  fi
+fi
+if [[ "$head_commit" != "$main_tip" ]]; then
+  echo "batch-land-check: STALE. This checkout is at $(git rev-parse --short "${head_commit:-HEAD}" 2>/dev/null || echo '?'), not at ${main_ref} ($(git rev-parse --short "$main_tip")), so the batch scripts it runs are not main's. Nothing was checked. Run: git checkout --detach ${main_ref}" >&2
+  exit 8
+fi
+if [[ -n "$(git status --porcelain --untracked-files=no -- scripts/ 2>/dev/null)" ]]; then
+  echo "batch-land-check: STALE. scripts/ has uncommitted changes in this checkout, so the batch scripts it runs are not main's. Nothing was checked." >&2
+  exit 8
+fi
 
 status=0
 rec="$("$here/batch-run-record.sh" "$run")" || status=$?
