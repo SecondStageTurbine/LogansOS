@@ -147,6 +147,10 @@ Neither may be delayed or drawn over by a bloom.
   - no `DESKTOP spring` frame line appears while the lock is up;
   - the lock's capture equals `login_lock_*`'s lock view (the lock scenarios' oracle).
 
+  **Open, to settle at build time:** `desktop_lens_boot`'s image may not build the lock (the lock scenarios run on
+  the login image). If it doesn't, this leg runs on the lock image with the Lens and the feature on, as its own
+  scenario. Its assertions stay the same.
+
 ## 7. Pitfalls and seams
 
 - **CP-14 (lost wakeup):** the spring's frames depend on the park deadline, exactly as the light's. The same witness
