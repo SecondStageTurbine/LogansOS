@@ -23,7 +23,12 @@ target/release/neomc import "$model/$MODEL_FILE" \
 echo "== cargo xtask vm-image --with-model (the product image) =="
 # xtask holds the .neom and the vocab to the kernel's own BLAKE3 pins and
 # refuses to write an image the kernel would refuse at boot.
-cargo xtask vm-image --with-model "$model/model-qwen2.5-0.5b.neom" --fresh-data
+# CI=true always (OT-131): this script only builds published preview
+# packages, so xtask's CI guard must be on even when the container's
+# environment didn't forward CI; then no vendor firmware blob found on disk
+# is staged. Only an explicit --wifi-dongle could stage it, and this script
+# never passes it. An xtask host test checks both.
+CI=true cargo xtask vm-image --with-model "$model/model-qwen2.5-0.5b.neom" --fresh-data
 
 echo "== qcow2 =="
 qemu-img convert -f raw -O qcow2 target/vm/boot.raw "$out/boot.qcow2"

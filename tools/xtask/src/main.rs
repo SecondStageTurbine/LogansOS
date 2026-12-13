@@ -32911,6 +32911,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// OT-131 (relay 989): the preview build runs xtask inside a container
+    /// that may not forward `CI`, so the script sets `CI=true` on every xtask
+    /// call itself, and never passes `--wifi-dongle`. Then the guard is on for
+    /// that build however the container was started. The workflow and the
+    /// compose service forward `CI` as well.
+    #[test]
+    fn preview_build_runs_xtask_with_the_ci_guard_on() {
+        let script = include_str!("../../../scripts/preview/build-in-container.sh");
+        let calls: Vec<&str> = script
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#') && !l.starts_with("echo ") && l.contains("cargo xtask"))
+            .collect();
+        assert!(!calls.is_empty(), "the preview script runs no xtask call");
+        for call in &calls {
+            assert!(
+                call.starts_with("CI=true cargo xtask "),
+                "guard off: {call}"
+            );
+            assert!(!call.contains(WIFI_DONGLE_FLAG), "preview opts in: {call}");
+        }
+        assert!(ci_value_means_ci(Some("true")));
+        let workflow = include_str!("../../../.github/workflows/preview-image.yml");
+        assert!(
+            workflow.lines().any(|l| l.trim() == "-e CI \\"),
+            "the preview workflow doesn't forward CI"
+        );
+        let compose = include_str!("../../../docker-compose.yml");
+        assert!(
+            compose.contains("CI: ${CI:-}"),
+            "docker-compose doesn't forward CI"
+        );
+    }
+
     /// OT-131 (relay 979 b): under CI the unflagged path stages nothing, even
     /// with a blob on disk; outside CI it stages exactly the blob, with no
     /// licence module, as before OT-131.

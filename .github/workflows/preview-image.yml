@@ -198,6 +198,7 @@ jobs:
             -e PATH="${CONTAINER_PATH}" \
             -e LIMINE_DIR=/opt/limine \
             -e NEO_SMP=4 \
+            -e CI \
             -e CARGO_HTTP_MULTIPLEXING \
             -e CARGO_NET_RETRY \
             -e MODEL_FILE \
