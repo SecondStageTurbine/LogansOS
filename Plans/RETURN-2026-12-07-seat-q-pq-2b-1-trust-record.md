@@ -201,3 +201,42 @@ with that predicate deleted, as the reviewer found.
 
 **Run:** `cargo test -p signed-manifest-tests`: 59 passed. Clippy and fmt clean. No production code changed in this
 round.
+
+### The policy epoch is the root's (2026-12-13, the PM's ruling on relay 847, item 9)
+
+One commit on top of the cleared floor reset (`033a24000`). The rule as built is the layout note's section 3b.
+**The byte layout is unchanged.**
+
+| Asked for | Test |
+|---|---|
+| A manifest whose epoch is above its root's is refused | `the_policy_epoch_is_the_roots_and_a_release_cannot_move_it`: epochs 2 and 2^32 − 1 under root 1; 3 and 2^32 − 1 under root 2 |
+| Below is refused | the same test: epoch 0 under root 1, epoch 1 under root 2 |
+| Equal is accepted | the same test, under both roots |
+| Mark-good carries the root's value | the same test (root 2's epoch 2; 1, 3 and the largest refused) and `mark_good_carries_the_roots_epoch_and_no_other` (no rotation; and a rotation to a root at epoch 2) |
+
+**Also changed in the code:** `Record::first` requires the root's epoch; rule 8 is equality; rule 3 refuses a
+stored root with a lower epoch than the one before it.
+
+**Tests that changed, and why. None is a weakening, but two assertions could not be kept as they were:**
+- `a_key_change_does_not_lower_the_policy_epoch` showed the limit this commit removes (a release marked good at
+  the largest epoch). It is replaced by the test above, which asserts that such a release is now refused.
+- `check_step_refuses_what_no_change_may_do` asserted that a step whose epoch floor falls is refused, using two
+  records on one root with floors 2 and 1. A record's floor is now its chain tip's epoch, so those are no longer
+  two valid records. The assertion is replaced by three: a record whose floor is below its tip's epoch is not a
+  record, one above is not either, and a step back from a root at epoch 2 to the root before it is refused.
+- `an_old_key_release_is_refused_after_the_change_whatever_its_sequence` used the fixture rotation, which raises
+  the epoch with the key. Under root 1 the old release is then refused for the epoch before its key version is
+  looked at. The test now uses a rotation that changes only the release key (epoch 1 throughout), so the refusal
+  it asserts is still `Rollback`. The key-version part of `check_step_lets_the_floor_fall_...` uses the same
+  rotation for the same reason.
+- Three tests passed an epoch that was not the root's to `first` or `good` (4, 3, 3) as a convenient value; they
+  now pass the root's, and assert the others are refused.
+
+**Run:** `cargo test -p signed-manifest-tests`: 59 passed. `cargo test -p neo-sign`: 9 passed. Clippy
+`-D warnings` on the three crates, all targets, and `cargo fmt --all --check`: clean. Four mutation controls, each
+run and reverted: the verifier taking "at least the root's" (1 test fails), `good` storing the manifest's epoch
+(2), rule 8 as "not below" (1), `first` taking "at least" (1).
+
+**Not tested:** rule 3's new clause (a stored root with a lower epoch than the one before). Making one needs a
+rotation that `advance` refuses to be signed and placed in a record by hand; the verifier's refusal of it is rung
+2a's test. **Not run:** close-gate, QEMU.

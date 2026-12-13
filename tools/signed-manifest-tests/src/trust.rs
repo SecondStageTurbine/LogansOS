@@ -443,9 +443,17 @@ fn the_chain_fixture_verifies_and_a_rotation_starts_with_a_root_object() {
 
 #[test]
 fn the_first_record_is_one_good_slot_on_its_own_root() {
-    let record = Record::first(root_object(3), B, 9, hash(9), 4).expect("first");
+    let record = Record::first(root_object(3), B, 9, hash(9), 1).expect("first");
     assert_eq!(record.generation(), 1);
-    assert_eq!((record.good_sequence(), record.policy_epoch()), (9, 4));
+    assert_eq!((record.good_sequence(), record.policy_epoch()), (9, 1));
+    // The epoch is the root's (1 here): no other value makes a record.
+    for epoch in [0, 2, 4, u32::MAX] {
+        assert_eq!(
+            Record::first(root_object(3), B, 9, hash(9), epoch),
+            Err(Refusal::PolicyEpoch),
+            "epoch {epoch}"
+        );
+    }
     assert_eq!(*record.slot(A), Slot::Empty);
     assert_eq!(
         *record.slot(B),
@@ -725,8 +733,8 @@ fn the_floors_and_the_chain_move_at_good_and_not_before() {
         assert_eq!(record.chain().len(), 0);
     }
     assert_eq!(trial.pending().len(), 2);
-    let good = step(&trial, trial.good(B, 3));
-    assert_eq!((good.good_sequence(), good.policy_epoch()), (9, 3));
+    let good = step(&trial, trial.good(B, 1));
+    assert_eq!((good.good_sequence(), good.policy_epoch()), (9, 1));
     assert_eq!(good.chain().collect::<Vec<_>>(), rots(1, 3));
     assert_eq!(good.pending().len(), 0);
     // The old slot is still good: the fallback.
@@ -734,23 +742,31 @@ fn the_floors_and_the_chain_move_at_good_and_not_before() {
 }
 
 #[test]
-fn good_refuses_an_epoch_below_the_floor_or_below_the_new_root() {
-    let first = Record::first(root_object(1), A, 5, hash(5), 3).expect("first");
+fn mark_good_carries_the_roots_epoch_and_no_other() {
+    // No rotation: the tip is root 1, epoch 1. A manifest epoch above or
+    // below it cannot mark the slot good.
+    let first = Record::first(root_object(1), A, 5, hash(5), 1).expect("first");
     let placing = step(&first, first.placing(B, 1));
     let placed = step(&placing, placing.placed(B, release(1, 1, 6), &[]));
     let trial = step(&placed, placed.trial(B));
-    assert_eq!(trial.good(B, 2), Err(Refusal::PolicyEpoch));
-    assert!(trial.good(B, 3).is_ok());
+    for epoch in [0, 2, u32::MAX] {
+        assert_eq!(trial.good(B, epoch), Err(Refusal::PolicyEpoch), "{epoch}");
+    }
+    assert_eq!(step(&trial, trial.good(B, 1)).policy_epoch(), 1);
 
-    // The pending rotations lead to a root whose own epoch is 2: a
-    // manifest epoch of 1 cannot be what makes it good.
+    // The pending rotation leads to a root whose own epoch is 2. The floor
+    // stays 1 until good, and good takes the new root's 2: not the old 1,
+    // and not a higher number a manifest might carry.
     let first = Record::first(root_object(EPOCH_2_FROM - 1), A, 5, hash(5), 1).expect("first");
     let placing = step(&first, first.placing(B, EPOCH_2_FROM - 1));
     let admitted = release(EPOCH_2_FROM - 1, EPOCH_2_FROM, 6);
     let pending = rots(EPOCH_2_FROM - 1, EPOCH_2_FROM);
     let placed = step(&placing, placing.placed(B, admitted, &pending));
     let trial = step(&placed, placed.trial(B));
-    assert_eq!(trial.good(B, 1), Err(Refusal::PolicyEpoch));
+    assert_eq!(trial.policy_epoch(), 1);
+    for epoch in [1, 3, u32::MAX] {
+        assert_eq!(trial.good(B, epoch), Err(Refusal::PolicyEpoch), "{epoch}");
+    }
     assert_eq!(step(&trial, trial.good(B, 2)).policy_epoch(), 2);
 }
 
@@ -919,17 +935,55 @@ fn a_release_under_a_new_key_version_is_admitted_trialled_and_marked_good() {
     });
 }
 
+/// A rotation to root version 2 that changes the release pair to pair 2 at
+/// key version 2 and nothing else: the root pair and the policy epoch (1)
+/// stay. With it a refusal after a key change cannot be the epoch's.
+fn key_only_rotation() -> Vec<u8> {
+    let body = RootMetadata {
+        root_version: 2,
+        release_key_version: 2,
+        release: release_2().public(),
+        ..root_v1()
+    }
+    .encode();
+    sign_rotation(&body, &root_a(), &root_a(), st()).expect("rotate")
+}
+
+/// `crossed`, with [`key_only_rotation`]: key version 2 good at sequence 1,
+/// policy epoch still 1.
+fn crossed_key_only(rotation: &[u8]) -> Record {
+    let first = key_1();
+    let placing = step(&first, first.placing(B, 1));
+    let placed = step(&placing, placing.placed(B, under_key_2(1), &[rotation]));
+    let trial = step(&placed, placed.trial(B));
+    step(&trial, trial.good(B, 1))
+}
+
 #[test]
 fn an_old_key_release_is_refused_after_the_change_whatever_its_sequence() {
     big(|| {
-        let good = crossed();
+        let rotation = key_only_rotation();
+        let good = crossed_key_only(&rotation);
+        assert_eq!(
+            (
+                good.release_key_version(),
+                good.good_sequence(),
+                good.policy_epoch()
+            ),
+            (2, 1, 1)
+        );
+        let root_2 = || {
+            TrustedRoot::anchor(&oracle::root_v1_object(), st())
+                .expect("root 1")
+                .advance(&rotation, st())
+                .expect("the key-only rotation")
+        };
         // Signed by release pair 1 at key version 1, the largest sequence.
-        // Its policy epoch is the device's, so the epoch is not what
-        // refuses it.
+        // Root 1, root 2 and the device are all at policy epoch 1, and so
+        // is this manifest: the epoch is not what refuses it.
         let mut old = manifest();
         old.sequence = u64::MAX;
         old.min_installed_sequence = 0;
-        old.policy_epoch = 2;
         let old = signed_release(&old, &release_1());
         // Under the device's root (2) the pair is retired.
         assert_eq!(
@@ -1102,33 +1156,69 @@ fn a_committed_key_version_does_not_reset_its_floor_again() {
 }
 
 #[test]
-fn a_key_change_does_not_lower_the_policy_epoch() {
-    // The limit this change does not remove: the release signer can raise
-    // the policy epoch floor, and a new release key does not lower it.
+fn the_policy_epoch_is_the_roots_and_a_release_cannot_move_it() {
     big(|| {
-        let first = key_1();
-        let poisoned = update_at(&first, B, release(1, 1, u64::MAX), &[], u32::MAX);
-        assert_eq!(poisoned.policy_epoch(), u32::MAX);
+        let first = key_1(); // root 1, policy epoch 1
+        let root_1 = TrustedRoot::anchor(&oracle::root_v1_object(), st()).expect("root 1");
+        let key_1_release = |epoch: u32| {
+            let mut manifest = manifest();
+            manifest.policy_epoch = epoch;
+            manifest.sequence = u64::MAX;
+            manifest.min_installed_sequence = 0;
+            signed_release(&manifest, &release_1())
+        };
+        let admit = |root: &TrustedRoot, object: &[u8], record: &Record| {
+            verify_release(root, object, &device_of(record), None, st()).map(|_| ())
+        };
+        // Under root 1 (epoch 1): equal is admitted; above and below are
+        // refused. The release signer cannot raise the epoch.
+        assert_eq!(admit(&root_1, &key_1_release(1), &first), Ok(()));
+        for epoch in [0, 2, u32::MAX] {
+            assert_eq!(
+                admit(&root_1, &key_1_release(epoch), &first),
+                Err(Error::PolicyEpoch),
+                "epoch {epoch}"
+            );
+        }
+        // The same at mark-good: a release placed and trialled cannot be
+        // marked good at the largest epoch, so the floor cannot be poisoned.
+        let placing = step(&first, first.placing(B, 1));
+        let placed = step(&placing, placing.placed(B, release(1, 1, u64::MAX), &[]));
+        let trial = step(&placed, placed.trial(B));
+        assert_eq!(trial.good(B, u32::MAX), Err(Refusal::PolicyEpoch));
+        assert_eq!(step(&trial, trial.good(B, 1)).policy_epoch(), 1);
+
+        // Under root 2 (epoch 2): the same three ways.
+        let key_2 = |epoch: u32| {
+            let mut manifest = manifest();
+            manifest.release_pair_id = release_2().public().pair_id();
+            manifest.release_key_version = 2;
+            manifest.policy_epoch = epoch;
+            manifest.sequence = 1;
+            manifest.min_installed_sequence = 0;
+            signed_release(&manifest, &release_2())
+        };
+        assert_eq!(admit(&root_2(), &key_2(2), &first), Ok(()));
+        for epoch in [1, 3, u32::MAX] {
+            assert_eq!(
+                admit(&root_2(), &key_2(epoch), &first),
+                Err(Error::PolicyEpoch),
+                "epoch {epoch}"
+            );
+        }
+        // Mark-good carries root 2's epoch, 2, and nothing else.
+        let trial = crossing_trial();
+        assert_eq!(trial.policy_epoch(), 1);
+        for epoch in [1, 3, u32::MAX] {
+            assert_eq!(trial.good(B, epoch), Err(Refusal::PolicyEpoch), "{epoch}");
+        }
+        let good = step(&trial, trial.good(B, 2));
+        assert_eq!(good.policy_epoch(), 2);
+        // A device that has reached epoch 2 does not go back under root 1.
         assert_eq!(
-            verify_release(
-                &root_2(),
-                &key_2_release(1, 0),
-                &device_of(&poisoned),
-                None,
-                st()
-            )
-            .map(|_| ()),
+            admit(&root_1, &key_1_release(1), &good),
             Err(Error::PolicyEpoch)
         );
-        let placing = step(&poisoned, poisoned.placing(A, 1));
-        let rotation = oracle::root_v2_rotation();
-        let placed = step(&placing, placing.placed(A, under_key_2(1), &[&rotation]));
-        let trial = step(&placed, placed.trial(A));
-        assert_eq!(trial.good(A, 2), Err(Refusal::PolicyEpoch));
-        // At the poisoned epoch the new key's release is taken, and the
-        // sequence floor is its own.
-        let good = step(&trial, trial.good(A, u32::MAX));
-        assert_eq!((good.release_key_version(), good.good_sequence()), (2, 1));
     });
 }
 
@@ -1201,8 +1291,12 @@ fn check_step_lets_the_floor_fall_only_at_good_under_a_new_key_version() {
     assert_eq!(check_step(&high, &next), Ok(()));
     refused("the floor fell under one key version", &high, &lower);
 
-    // The committed key version never falls: the good record with its
-    // chain cut back to root 1 and slot B emptied is a record of its own.
+    // The committed key version never falls: a good record with its chain
+    // cut back to root 1 and slot B emptied is a record of its own. Made
+    // from a rotation that changes only the release key, so the policy
+    // epoch is 1 on both sides and is not what refuses the step.
+    let rotation = big(key_only_rotation);
+    let good = crossed_key_only(&rotation);
     let mut back = good.encode();
     back.truncate(BASE_OFFSET + ROOT_OBJECT_LEN);
     back.extend_from_slice(&[0; 64]);
@@ -1210,7 +1304,6 @@ fn check_step_lets_the_floor_fall_only_at_good_under_a_new_key_version() {
     back[SLOT_B..SLOT_B + SLOT_LEN].fill(0);
     back[16..24].copy_from_slice(&(good.generation() + 1).to_le_bytes());
     back[24..32].copy_from_slice(&OLD_FLOOR.to_le_bytes());
-    back[32..36].copy_from_slice(&2u32.to_le_bytes());
     let back = Record::decode(&reseal(back)).expect("a record under key version 1");
     assert_eq!(back.release_key_version(), 1);
     refused("the key version fell", &good, &back);
@@ -1259,14 +1352,25 @@ fn check_step_refuses_what_no_change_may_do() {
 
     // The floors and the base, read from records that are each valid.
     let low = Record::decode(&with(&start.encode(), 16, &[1])).expect("generation 1");
-    let floor = |sequence: u64, epoch: u32| {
-        let record = Record::first(root_object(3), B, sequence, hash(1), epoch).expect("first");
+    let floor = |sequence: u64| {
+        let record = Record::first(root_object(3), B, sequence, hash(1), 1).expect("first");
         Record::decode(&with(&record.encode(), 16, &[2])).expect("generation 2")
     };
-    let old = Record::first(root_object(3), B, 4, hash(1), 2).expect("first");
-    assert_eq!(check_step(&old, &floor(4, 2)), Ok(()));
-    assert_eq!(check_step(&old, &floor(3, 2)), Err(Refusal::Inconsistent));
-    assert_eq!(check_step(&old, &floor(4, 1)), Err(Refusal::Inconsistent));
+    let old = Record::first(root_object(3), B, 4, hash(1), 1).expect("first");
+    assert_eq!(check_step(&old, &floor(4)), Ok(()));
+    assert_eq!(check_step(&old, &floor(3)), Err(Refusal::Inconsistent));
+    // The epoch floor: it is now the chain tip's own epoch (rule 8), so two
+    // valid records whose epochs fall are two records whose tips go back,
+    // and that is the base rule's refusal below. A record with a floor
+    // other than its tip's epoch is not a record at all.
+    let epoch_2 = Record::first(root_object(EPOCH_2_FROM), B, 4, hash(1), 2).expect("first");
+    let lowered = with(&with(&epoch_2.encode(), 32, &[1]), 16, &[2]);
+    assert_eq!(Record::decode(&lowered), Err(Refusal::Inconsistent));
+    let raised = with(&with(&epoch_2.encode(), 32, &[3]), 16, &[2]);
+    assert_eq!(Record::decode(&raised), Err(Refusal::Inconsistent));
+    let back = Record::first(root_object(EPOCH_2_FROM - 1), B, 4, hash(1), 1).expect("first");
+    let back = Record::decode(&with(&back.encode(), 16, &[2])).expect("generation 2");
+    assert_eq!(check_step(&epoch_2, &back), Err(Refusal::Inconsistent));
 
     // A base that is neither the old one nor from the old chain: the
     // fixture's root 1 is another root than this chain's root 1... and a

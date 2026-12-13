@@ -108,7 +108,7 @@ generations 1, 2 and 3.
 1. The generation is at least 1.
 2. *c* + *p* is at most 8.
 3. The base is a root object, and each rotation is exactly one version above the root before it and names no
-   lower release key version.
+   lower release key version and no lower policy epoch.
 4. **No slot that is not empty has an anchor version below the base's** (the base rule's invariant, plan 4.1).
 5. A slot holding a release: its anchor is not above the root it was admitted under; that root is on the chain if
    the slot is good, and reached by the chain plus the pending rotations otherwise; its manifest hash is not all
@@ -120,7 +120,8 @@ generations 1, 2 and 3.
      its sequence is above `good_sequence`; if it is higher, any sequence from 1.
 6. At least one slot is good.
 7. Pending rotations exist only while a slot is placed or on trial.
-8. The epoch floor is not below the chain tip's own policy epoch.
+8. The epoch floor **is** the chain tip's own policy epoch (section 3b). Until 2026-12-13 it had only to be at
+   least that.
 
 **Where each rule comes from.** Rules 1 to 5 and 8 are the plan's (section 4). Rules 6 and 7 are this rung's, and
 the PM accepted both on 2026-12-07 after relay 783 (Dexter); the plan now states them (4.1 and 4.5):
@@ -176,10 +177,9 @@ requires `min_installed_sequence` to be 0 (`TooOldToUpgrade` otherwise). The ins
 numbering, so the first release under a new key can't name a release it applies over. Within the new key version
 the field means what it always did.
 
-**What the reset does not recover.** The policy epoch floor never falls, key change or not. A release signer who
-marks good a release at policy epoch 2^32 − 1 leaves the device there: a later release under a new key must carry
-that epoch too. `a_key_change_does_not_lower_the_policy_epoch` shows it. Changing who may raise the epoch is a
-separate decision (plan section 19).
+**The policy epoch needed its own fix.** The reset above is for the sequence floor only. When it was built, a
+release signer could still raise the policy epoch floor to its largest value and no key change lowered it.
+Section 3b closes that: the release signer can no longer move the epoch at all.
 
 **Worked example.** The record of section 2 with three fields changed by hand is the record of a release that
 crosses to key version 2 (root 2 names release pair 2):
@@ -200,6 +200,36 @@ an old-key release refused afterwards at the largest sequence; each of the four 
 version not resetting twice; the step rule; a power cut at every write around the change. Four mutation controls
 were run and each failed the tests it should: `good` never resetting, `placed` taking an old-key release,
 `check_step` letting the floor fall on any key rise, and the verifier comparing across key versions.
+
+## 3b. The policy epoch is the root's
+
+The PM ruled this on 2026-12-13 (relay 847, item 9). **The byte layout did not change.**
+
+**Before.** A manifest's policy epoch had to be at least its root's and at least the device's floor, and marking
+a release good stored the manifest's epoch. So the holder of the release key could sign a release at epoch
+2^32 − 1; once it was marked good, nothing at a lower epoch was ever admitted again.
+
+**Now.** A release manifest's `policy_epoch` must **equal** the `policy_epoch` of the authenticated root it is
+verified under.
+
+| Where | Rule |
+|---|---|
+| `verify_release` | the manifest's epoch equals the root's, and the root's is not below the device's floor (`PolicyEpoch` otherwise) |
+| `Record::first` | the epoch given equals the root's |
+| `Record::good` | the epoch given (the manifest's) equals the new chain tip's own epoch, and that is what is stored |
+| Rule 8 | the floor is the chain tip's epoch |
+| Rule 3 | no stored root names a lower epoch than the root before it (`advance` already refuses that with signatures) |
+
+Only a rotation, signed by both root pairs, raises the epoch. The floor still never falls, because roots' epochs
+never fall along a chain.
+
+**No recovery of an already poisoned floor,** by the same ruling: nothing is installed, so no such device exists.
+
+**Tests:** `the_policy_epoch_is_the_roots_and_a_release_cannot_move_it` (above the root's refused, below
+refused, equal admitted, under root 1 and under root 2; the largest epoch cannot mark a release good; mark-good
+carries root 2's epoch) and `mark_good_carries_the_roots_epoch_and_no_other`. Four mutation controls were run and
+each failed the test it should: the verifier taking "at least the root's", `good` storing the manifest's epoch,
+rule 8 as "not below", and `first` taking "at least".
 
 ## 4. The copies
 

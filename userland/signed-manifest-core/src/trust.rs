@@ -117,7 +117,7 @@ pub enum Refusal {
     /// committed release key version, or the release was admitted under a
     /// release key version below the committed one.
     Rollback,
-    /// The policy epoch is below the floor, or below the root's own.
+    /// The policy epoch offered is not the root's own.
     PolicyEpoch,
     /// A rotation offered without a release. A rotation is accepted only
     /// together with a release admitted under the root it leads to
@@ -301,7 +301,7 @@ impl Record {
             return Err(Refusal::Malformed);
         }
         let root = root_of(root_object)?;
-        if policy_epoch < root.policy_epoch {
+        if policy_epoch != root.policy_epoch {
             return Err(Refusal::PolicyEpoch);
         }
         if sequence == 0 {
@@ -400,17 +400,20 @@ impl Record {
         let mut tip = base.root_version;
         let mut chain_tip = tip;
         let mut chain_tip_epoch = base.policy_epoch;
+        let mut tip_epoch = base.policy_epoch;
         let mut key_versions = [0; MAX_ROTATIONS + 1];
         key_versions[0] = base.release_key_version;
         for (index, rotation) in self.chain.iter().chain(&self.pending).enumerate() {
             let root = rotation_of(rotation)?;
             if tip.checked_add(1) != Some(root.root_version)
                 || root.release_key_version < key_versions[index]
+                || root.policy_epoch < tip_epoch
             {
                 return Err(Refusal::Inconsistent);
             }
             key_versions[index + 1] = root.release_key_version;
             tip = root.root_version;
+            tip_epoch = root.policy_epoch;
             if index < self.chain.len() {
                 chain_tip = tip;
                 chain_tip_epoch = root.policy_epoch;
@@ -431,7 +434,8 @@ impl Record {
     /// 2. The chain and the pending rotations together are at most
     ///    [`MAX_ROTATIONS`].
     /// 3. The base is a root object, and each rotation is one version above
-    ///    the root before it and names no lower release key version.
+    ///    the root before it and names no lower release key version and no
+    ///    lower policy epoch.
     /// 4. **No slot that is not empty has an anchor version below the
     ///    base's** (the base rule's invariant).
     /// 5. A slot with a release in it: its anchor is not above the root it
@@ -448,7 +452,8 @@ impl Record {
     ///      above `good_sequence`; if it is higher, any sequence from 1.
     /// 6. At least one slot is good.
     /// 7. Pending rotations exist only while a slot is `placed` or `trial`.
-    /// 8. The epoch floor is not below the chain tip's own policy epoch.
+    /// 8. The epoch floor is the chain tip's own policy epoch: the root
+    ///    sets it, and nothing else does.
     ///
     /// Rules 1 to 5 and 8 are the plan's (section 4). Rules 6 and 7 are
     /// this rung's, accepted on 2026-12-07 and written into the plan
@@ -499,7 +504,7 @@ impl Record {
         }
         if !self.slots.iter().any(Slot::is_good)
             || (!self.pending.is_empty() && !candidate)
-            || self.policy_epoch < versions.chain_tip_epoch
+            || self.policy_epoch != versions.chain_tip_epoch
         {
             return Err(Refusal::Inconsistent);
         }
@@ -652,7 +657,11 @@ impl Record {
     /// The slot booted and was reported good. In one record: the slot is
     /// good, the floors move, and the pending rotations join the chain.
     ///
-    /// The policy epoch floor only rises. The sequence floor rises within
+    /// The policy epoch floor becomes the new chain tip's own epoch, and
+    /// `policy_epoch`, the slot's manifest's, must be that value: the root
+    /// sets the epoch and a release cannot raise it. Roots' epochs never
+    /// fall along a chain, so the floor only rises. The sequence floor
+    /// rises within
     /// a release key version. **It is replaced, even by a lower number, in
     /// exactly one case:** the pending rotations joining the chain raise
     /// the committed release key version, and then the floor becomes this
@@ -669,21 +678,18 @@ impl Record {
         else {
             return Err(Refusal::SlotState);
         };
-        if policy_epoch < self.policy_epoch {
-            return Err(Refusal::PolicyEpoch);
-        }
         let mut next = self.next()?;
         next.slots[slot.index()] = Slot::Live {
             state: LiveState::Good,
             release,
         };
         let committed = self.versions()?.committed_key();
-        next.policy_epoch = policy_epoch;
         next.chain.append(&mut next.pending);
         let versions = next.versions()?;
-        if next.policy_epoch < versions.chain_tip_epoch {
+        if policy_epoch != versions.chain_tip_epoch {
             return Err(Refusal::PolicyEpoch);
         }
+        next.policy_epoch = versions.chain_tip_epoch;
         next.good_sequence = if versions.committed_key() > committed {
             release.sequence
         } else {
