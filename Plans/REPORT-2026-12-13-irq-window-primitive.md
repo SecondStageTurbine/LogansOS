@@ -31,6 +31,9 @@ scenario, and two bugs those legs found).
   not a ring-3 entry.
 - **Dependency-internal locks.** These are held only inside a dependency's own calls, and no window is opened from a
   dependency, so they need no count. The lint can't see them.
+- **`ParkMutex` (OT-101, on main since #115) is not counted, by design.** A waiter parks instead of spinning, and an
+  interrupt handler may never take one. So a window opened while holding one can't cause the IF=0 spin deadlock the
+  count exists to prevent (CP-2/37). Its internal waiter queue is an `IrqSafeMutex`, which is counted.
 - **A future ready-queue stealer** would break `current_counter`'s unpinned CPU lookup (review note). It isn't
   pinned, because no involuntary migration exists today.
 
