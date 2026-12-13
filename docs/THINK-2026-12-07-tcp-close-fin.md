@@ -117,6 +117,45 @@ data is pending at the close, or arrives after it. "Unread" below means `rx_queu
     today; so the orphan bound is 64 × the largest window a connection reached, not a constant. An orphan's end moves
     it into `TIME_WAITS`, under the cap above.
   - **Together:** at most 64 connections' unacknowledged data, plus at most 128 KiB of TIME-WAIT entries.
+- **Pressure on the table: can a peer fill it? (relay 869 item 2).** Yes, under some conditions; here is which,
+  and what the design does.
+  - **Which closes create entries.** An entry is made only on the side that closes first: our FIN-WAIT-2 or CLOSING
+    reaching TIME-WAIT, or (this fix) an orphan's deadline. A connection the peer closes first goes CLOSE-WAIT,
+    LAST-ACK, CLOSED on our side and makes none. So a peer makes entries only on connections where our side closes
+    first.
+  - **What bounds the rate.** Nothing per peer, and nothing per listener:
+    - *Inbound* (a peer connecting to one of our listeners): the backlog bounds the half-open and queued
+      connections at any one time, not the rate of completed ones. The rate is the listening process's accept and
+      close rate. A server-shaped listener that closes after each reply lets a peer make entries as fast as it
+      connects.
+    - *Outbound* (our dials): the rate is our own dial rate. A remote server can't make us dial, but remote content
+      can: a page can make the browser open and close many connections.
+    - The connection table has no cap, and there is no per-peer limit. So a peer that drives the conditions above can
+      reach 1024 entries in well under the 60 s an entry lives. A peer can also keep one entry alive by resending a
+      FIN within each period (the input rule restarts the timer), but that keeps entries, it doesn't add them.
+  - **What happens at the cap.** Memory stays at most 128 KiB. Every other connection works as before. A connection
+    that closes while the table is full skips TIME-WAIT (counted, `time_wait_overflows`). For that tuple alone the
+    old-duplicate guard is gone, exactly as if TIME-WAIT were 0. A delayed segment for it then:
+    - data or a FIN finds no connection and is answered with a RST, which is harmless;
+    - a SYN opens a new connection only if a listener is on that port. Our dials use ephemeral ports, which no
+      listener holds, so for them it is refused too.
+
+    The one real exposure is a listener's own tuples: an old duplicate could reach a new connection on the same
+    four-tuple. That is the risk RFC 1122's TIME-WAIT exists to remove, and here it applies only past the cap.
+  - **Our own reuse of a tuple in TIME-WAIT (found writing this).** The ephemeral allocator walks 16384 ports in
+    order. A dial can therefore reuse a port, and so a four-tuple, still in TIME-WAIT, which needs 16384 dials to
+    the same peer within 60 s: rare, but possible. With the input rule ahead of the connection lookup, that
+    connection's SYN-ACK would be dropped. So **a new connection supersedes the entry**: the build removes a tuple's
+    TIME-WAIT entry when it inserts a connection on it. A peer's SYN can't do that, since the input rule refuses it
+    before any insert; only our own active open can.
+  - **A per-listener or per-peer share: not now, and when.** Today no remotely reachable listener ships: listening
+    needs the root dial pattern and, with K1, `LISTEN`. Init and the shell hold the root, and no shipped program
+    listens; only init's test fixtures do, on loopback. So the
+    inbound case is a test-only shape. The outbound case is bounded by what our own processes dial, which the broker
+    mediates. A share would only move which tuples lose TIME-WAIT at the cap, not prevent it. **The rule recorded:**
+    before a remotely reachable listener ships, it gets a per-listener share of the table (a quarter of the cap),
+    so one listener's peers can't take every entry. Linux has no per-peer share either; its `tcp_max_tw_buckets` is
+    the same global cap and the same skip.
 - **What changes with it.** `phase4_tcp_connect_stream_close` ticks the clock 10 times and then requires the entry
   gone (`test_harness.rs` 44310-44316). It ticks `TIME_WAIT_TICKS` times instead, a constant exported for the test.
   That follows the value; it doesn't loosen the check (the entry must still be gone after exactly the period). A new
@@ -314,3 +353,5 @@ The build is on `backup/tcp-close-fin-build`, on top of K1 (`claude/k1-dial-sock
   orphan wait (§4) is needed only when the feature joins a set that scenario runs on.
 - **`phase4_tcp_connect_stream_close`** can't be built with `net-tick` (`net/periodic.rs`'s `compile_error!`), so the
   change to tick `TIME_WAIT_TICKS` there is inert today; it keeps the leg right if that changes.
+- **A new connection supersedes a TIME-WAIT entry** (§2's pressure analysis): `insert_connection` removes the tuple's
+  entry. Leg C12 reopens C11's tuple while it is in TIME-WAIT and requires the entry gone and the handshake done.

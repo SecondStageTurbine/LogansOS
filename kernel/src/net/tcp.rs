@@ -1253,6 +1253,14 @@ pub fn insert_connection(socket: Arc<TcpSocket>) -> Result<(), TcpError> {
         return Err(TcpError::Busy);
     }
     table.insert(tuple, socket);
+    drop(table);
+    // tcp-close-fin (relay 869 item 2): a new connection on a tuple still in
+    // TIME-WAIT supersedes the entry, or the input rule would drop its
+    // handshake. A peer's SYN can't get here for such a tuple (the rule
+    // refuses it first); only our own active open, reusing an ephemeral
+    // port, can. `TIME_WAITS` is taken alone, after `CONNECTIONS`.
+    #[cfg(feature = "tcp-close-fin")]
+    TIME_WAITS.lock().remove(&tuple);
     Ok(())
 }
 

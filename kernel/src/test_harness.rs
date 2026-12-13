@@ -51886,6 +51886,18 @@ mod tcp_close_fin {
         let w3 = words(&drain());
         let c11 = format!("{w1}/{w2}/{mid:?}/{w3}/{:?}", c.socket.state());
 
+        // C12 (relay 869 item 2): our own new connection on a tuple still in
+        // TIME-WAIT (C11's) supersedes the entry, and its handshake completes.
+        let before = tw(&c)?;
+        let again = open(41011)?;
+        let c12 = format!("{before}/{}/{:?}", tw(&again)?, again.socket.state());
+        let mut again = again;
+        close(&mut again.table);
+        if let Some(seq) = fin_seq(&drain()) {
+            finish(&again, seq);
+            drain();
+        }
+
         if tcp::connection_count() != conns {
             return Err("reason=connections_left");
         }
@@ -51893,7 +51905,7 @@ mod tcp_close_fin {
             return Err("reason=orphans_left");
         }
         Ok(format!(
-            "c1={c1} c2={c2} c3={c3} c4={c4} c6={c6} c7={c7} c8={c8} c9={c9} c10={c10} c11={c11}"
+            "c1={c1} c2={c2} c3={c3} c4={c4} c6={c6} c7={c7} c8={c8} c9={c9} c10={c10} c11={c11} c12={c12}"
         ))
     }
 }
