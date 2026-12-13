@@ -32,6 +32,8 @@
         feature = "mem-quota-test",
         feature = "kill-ready-in-kernel-test",
         feature = "socket-teardown-test",
+        feature = "netdial-holders-test",
+        feature = "netdial-holders-control",
         feature = "obj-quota-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
@@ -568,6 +570,11 @@ pub extern "C" fn _start() -> ! {
         sys_exit(socket_teardown_worker());
     }
 
+    #[cfg(any(feature = "netdial-holders-test", feature = "netdial-holders-control"))]
+    {
+        sys_exit(netdial_holders_roles::run());
+    }
+
     #[cfg(feature = "obj-quota-test")]
     {
         sys_exit(obj_quota_worker());
@@ -685,6 +692,8 @@ pub extern "C" fn _start() -> ! {
         feature = "mem-quota-test",
         feature = "kill-ready-in-kernel-test",
         feature = "socket-teardown-test",
+        feature = "netdial-holders-test",
+        feature = "netdial-holders-control",
         feature = "obj-quota-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
@@ -3277,5 +3286,127 @@ fn obj_quota_worker() -> i32 {
             i32::from(code)
         }
         _ => 91,
+    }
+}
+
+/// K0's roles (docs/THINK-2026-12-07-netdial-holder-rule.md §5). This build is
+/// staged as the shell, Arthur, the fetch broker and the worker; neo-init's
+/// first message on handle 0 names the role:
+/// - `q`: report whether handle 1 is a dial capability with GRANT, and exit;
+/// - `g`: the receiver, parked in SYS_RECV_GRANT; after each grant it reports
+///   `got:grant`, `got:no_grant` or `err` (a refused grant woke it);
+/// - `d`: a donor holding a dial capability at handle 1: report its GRANT,
+///   then serve `[G|T, channel, source]` (grant `source` over `channel` with
+///   SYS_GRANT or SYS_TRY_GRANT, report the errno) until `x`.
+#[cfg(any(feature = "netdial-holders-test", feature = "netdial-holders-control"))]
+mod netdial_holders_roles {
+    use libneo::handle_info::HandleKind;
+    use libneo::{
+        CapRights, EAGAIN, EBADF, EPERM, FileHandle, Handle, meta_rights, sys_close,
+        sys_handle_info, sys_recv, sys_recv_grant, sys_sched_yield, sys_send, sys_try_grant,
+    };
+
+    const CONTROL: Handle = Handle(0);
+    /// Every right a dial capability can carry.
+    const FULL: CapRights = CapRights::new(
+        meta_rights::USE | meta_rights::DERIVE | meta_rights::GRANT | meta_rights::REVOKE,
+        0xff,
+    );
+
+    pub fn run() -> i32 {
+        let mut role = [0u8; 1];
+        if sys_recv(CONTROL, &mut role) != 1 {
+            return 70;
+        }
+        match role[0] {
+            b'q' => report(grant_word(1)),
+            b'g' => receiver(),
+            b'd' => donor(),
+            _ => 71,
+        }
+    }
+
+    fn report(word: &[u8]) -> i32 {
+        if sys_send(CONTROL, word) == word.len() as i64 {
+            0
+        } else {
+            72
+        }
+    }
+
+    fn grant_word(h: u32) -> &'static [u8] {
+        match sys_handle_info(h) {
+            Ok(info) if info.kind == HandleKind::NetDial => {
+                if info.cap_meta & meta_rights::GRANT != 0 {
+                    b"grant"
+                } else {
+                    b"no_grant"
+                }
+            }
+            _ => b"none",
+        }
+    }
+
+    fn receiver() -> i32 {
+        for _ in 0..64 {
+            let receipt: &[u8] = match sys_recv_grant(CONTROL, FULL) {
+                Ok(h) => {
+                    let w: &[u8] = if grant_word(h.0) == b"grant" {
+                        b"got:grant"
+                    } else if grant_word(h.0) == b"no_grant" {
+                        b"got:no_grant"
+                    } else {
+                        b"got:other"
+                    };
+                    let _ = sys_close(FileHandle(h.0));
+                    w
+                }
+                Err(EBADF) => return 73,
+                Err(_) => b"err",
+            };
+            if report(receipt) != 0 {
+                return 74;
+            }
+        }
+        0
+    }
+
+    fn donor() -> i32 {
+        if report(grant_word(1)) != 0 {
+            return 75;
+        }
+        loop {
+            let mut cmd = [0u8; 3];
+            if sys_recv(CONTROL, &mut cmd) != 3 {
+                return 76;
+            }
+            let (chan, source) = (Handle(u32::from(cmd[1])), Handle(u32::from(cmd[2])));
+            let r = match cmd[0] {
+                b'G' => libneo::sys_grant(chan, source, FULL),
+                b'T' => {
+                    let mut r = EAGAIN;
+                    for _ in 0..4096 {
+                        r = sys_try_grant(chan, source, FULL);
+                        if r != EAGAIN {
+                            break;
+                        }
+                        sys_sched_yield();
+                    }
+                    r
+                }
+                b'x' => return 0,
+                _ => return 77,
+            };
+            let word: &[u8] = match r {
+                0 => b"ok",
+                EPERM => b"EPERM",
+                EBADF => b"EBADF",
+                EAGAIN => b"EAGAIN",
+                _ => b"other",
+            };
+            if report(word) != 0 {
+                return 78;
+            }
+        }
     }
 }

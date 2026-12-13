@@ -927,6 +927,11 @@ neo-test-wait-claim-park-control = ["neo-test-exit-codes-bounded"]
 neo-test-mount-authority = ["neo-test", "mount-authority"]
 # Relay 757: the by-kind refusals, one list for every transfer path. Kernel-only
 # legs, one per kind: the decision and complete_grant, with GRANT-bearing caps.
+# K0 (docs/THINK-2026-12-07-netdial-holder-rule.md §5): neo-init drives the
+# holder legs R1-R4 and X1-X6; the control is the same kernel without the
+# table (plain net-dial-cap).
+neo-test-netdial-holders = ["neo-test", "netdial-holders", "ipc-try-send"]
+neo-test-netdial-holders-off = ["neo-test", "net-dial-cap", "ipc-try-send"]
 neo-test-by-kind-refusals = [
     "neo-test",
     "installer",

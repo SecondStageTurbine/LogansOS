@@ -361,7 +361,11 @@ pub fn find_spawn_module(name: &str) -> Option<SpawnModule> {
 
 /// The path of the Limine module whose data is `bytes` (test-only: the
 /// `spawn_exact_lookup` scenario names which module each lookup found).
-#[cfg(feature = "neo-test-spawn-exact-lookup")]
+#[cfg(any(
+    feature = "neo-test-spawn-exact-lookup",
+    feature = "neo-test-netdial-holders",
+    feature = "neo-test-netdial-holders-off"
+))]
 pub fn module_path_of(bytes: &[u8]) -> Option<&'static str> {
     MODULE_REQUEST
         .response()?

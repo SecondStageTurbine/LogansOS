@@ -538,6 +538,26 @@ pub const SYS_TEST_CAP_GRAPH_RACE: u64 = 0xF08;
 /// only; never ships.
 #[cfg(feature = "neo-test-pipe-stdio")]
 pub const SYS_TEST_PIPE_PARKED: u64 = 0xF0B;
+/// K0 test-only, `netdial_holders` kernels (both) only; never ships
+/// (docs/THINK-2026-12-07-netdial-holder-rule.md §5):
+/// - `(0, proc_h, dial_h)`: install into the process `proc_h` names a
+///   GRANT-bearing child of the caller's dial cap `dial_h`. A kernel
+///   install, not a transfer, so a refusal leg's copy carries GRANT and
+///   only the table can refuse it. Returns the index in the target.
+/// - `(1, ctrl_h, dial_h, chan_h)`: start neo-worker's bytes with
+///   `spawn_user` (raw bytes: `ModuleIdentity::Unknown`, leg X5), inheriting
+///   `[ctrl_h, a GRANT-bearing child of dial_h, chan_h]`. Returns the new
+///   Process handle's index in the caller.
+/// - `(2, proc_h)`: leg X6. Prints the process's `Process::module` and what a
+///   first-suffix lookup of `/neo-shell` finds; 1 if they are the exact
+///   shell and the decoy.
+/// - `(3, chan_h)`: 1 if the other end of `chan_h` is parked in
+///   `SYS_RECV_GRANT`, else 0.
+#[cfg(any(
+    feature = "neo-test-netdial-holders",
+    feature = "neo-test-netdial-holders-off"
+))]
+pub const SYS_TEST_NETDIAL_SEAM: u64 = 0xF0D;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -1503,6 +1523,11 @@ extern "C" fn syscall_dispatch(
         SYS_STDIO_INFO => sys_stdio_info_impl(a0, a1 as usize),
         #[cfg(feature = "pipe")]
         SYS_STDIO_TERM_MAP => sys_stdio_term_map_impl(a0),
+        #[cfg(any(
+            feature = "neo-test-netdial-holders",
+            feature = "neo-test-netdial-holders-off"
+        ))]
+        SYS_TEST_NETDIAL_SEAM => netdial_seam::call(a0, a1 as u32, a2 as u32, a3 as u32),
         #[cfg(feature = "neo-test-pipe-stdio")]
         SYS_TEST_PIPE_PARKED => match pipe_lookup(a0 as u32, None, None) {
             Ok((pipe, _end, _cap)) => {
@@ -2174,7 +2199,15 @@ fn sys_spawn_impl(
                             cfg!(feature = "neo-test"),
                         ) {
                             Decision::Allow { keep_grant } => keep_grant,
-                            Decision::Refuse => return Err(EPERM),
+                            Decision::Refuse => {
+                                #[cfg(feature = "neo-test-netdial-holders")]
+                                serial_println!(
+                                    "[ kernel ] netdial_holders refused spawn donor={} recipient={}",
+                                    caller.module.path().unwrap_or("unknown"),
+                                    child_module.unwrap_or("none")
+                                );
+                                return Err(EPERM);
+                            }
                         };
                         let rights = h.rights();
                         if !rights.has_meta(meta_rights::GRANT) {
@@ -10376,6 +10409,11 @@ fn grant_source_check(source: &Handle, donor: process::ModuleIdentity) -> Result
             cfg!(feature = "neo-test"),
         )
     {
+        #[cfg(feature = "neo-test-netdial-holders")]
+        serial_println!(
+            "[ kernel ] netdial_holders refused grant donor={}",
+            donor.path().unwrap_or("unknown")
+        );
         return Err(EPERM);
     }
     let _ = donor;
@@ -10771,3 +10809,102 @@ fn sak_op(op: u64, h: u32) -> i64 {
 /// A lock op's success (`sak_op`): above every latch value (a `u8`).
 #[cfg(feature = "sak-lock-route")]
 const SAK_LOCK_OK: i64 = 0x100;
+
+/// K0's test seam (`SYS_TEST_NETDIAL_SEAM`), both `netdial_holders` kernels.
+#[cfg(any(
+    feature = "neo-test-netdial-holders",
+    feature = "neo-test-netdial-holders-off"
+))]
+mod netdial_seam {
+    use super::*;
+    use crate::errno::ESRCH;
+
+    pub(super) fn call(op: u64, a: u32, b: u32, c: u32) -> i64 {
+        let r = match op {
+            0 => give(a, b),
+            1 => spawn_unknown(a, b, c),
+            2 => module_line(a),
+            3 => parked(a),
+            _ => Err(EINVAL),
+        };
+        r.unwrap_or_else(|e| e)
+    }
+
+    /// A child of the caller's handle `h` with the same rights (a dial cap
+    /// must be a `NetDial`), and its parent's cap id.
+    fn child_of(h: u32, dial: bool) -> Result<InheritedHandle, i64> {
+        crate::arch::x86_64::without_interrupts(|| {
+            let proc = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
+            let handle = proc.handles.lock().get(h).ok_or(EBADF)?;
+            if dial != matches!(handle, Handle::NetDial { .. }) {
+                return Err(EBADF);
+            }
+            if dial && !handle.rights().has_meta(meta_rights::GRANT) {
+                return Err(EPERM);
+            }
+            let parent = handle.cap_id();
+            let rights = handle.rights();
+            Ok(InheritedHandle {
+                handle: handle.with_cap(process::alloc_cap_id(), rights),
+                parent: Some(parent),
+            })
+        })
+    }
+
+    fn give(proc_h: u32, dial_h: u32) -> Result<i64, i64> {
+        let pid = process_handle_lookup(proc_h, 0)?;
+        let target = process::get(pid).ok_or(ESRCH)?;
+        let copy = child_of(dial_h, true)?;
+        process::install_cap(&target, copy.handle, copy.parent)
+            .map(|idx| idx as i64)
+            .map_err(|_| EINVAL)
+    }
+
+    fn spawn_unknown(ctrl_h: u32, dial_h: u32, chan_h: u32) -> Result<i64, i64> {
+        let inherited = [
+            child_of(ctrl_h, false)?,
+            child_of(dial_h, true)?,
+            child_of(chan_h, false)?,
+        ];
+        let bytes = crate::find_spawn_module("worker").ok_or(ENOENT)?.bytes;
+        let pid = process::spawn_user("unknown-holder", bytes, &inherited).map_err(|_| EINVAL)?;
+        let caller = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
+        let installed = process::install_cap(
+            &caller,
+            Handle::Process {
+                target: pid,
+                cap_id: process::alloc_cap_id(),
+                rights: process::full_process_rights(),
+            },
+            None,
+        );
+        // As `sys_spawn`: the handle now carries the claim on the exit code.
+        process::release_spawn_claim(pid);
+        installed.map(|idx| idx as i64).map_err(|_| EINVAL)
+    }
+
+    fn module_line(proc_h: u32) -> Result<i64, i64> {
+        let pid = process_handle_lookup(proc_h, 0)?;
+        let module = process::get(pid).ok_or(ESRCH)?.module;
+        let suffix = crate::find_module_by_path_suffix("/neo-shell")
+            .and_then(crate::module_path_of)
+            .unwrap_or("none");
+        let shown = module.path().unwrap_or("unknown");
+        serial_println!(
+            "[ kernel ] netdial_holders x6 module={} suffix={}",
+            shown,
+            suffix
+        );
+        Ok(i64::from(
+            module == process::ModuleIdentity::Loaded("/modules/neo-shell")
+                && suffix == "/modules/x/neo-shell",
+        ))
+    }
+
+    fn parked(chan_h: u32) -> Result<i64, i64> {
+        let (channel, side) = channel_lookup(chan_h, 0)?;
+        Ok(i64::from(
+            channel.debug_endpoint_is_recv_grant_blocked(side.other()),
+        ))
+    }
+}

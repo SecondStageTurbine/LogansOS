@@ -1141,6 +1141,10 @@ const SCENARIO: &str = "tensor_create_query_drop";
 const SCENARIO: &str = "mount_authority";
 #[cfg(feature = "neo-test-by-kind-refusals")]
 const SCENARIO: &str = "by_kind_refusals";
+#[cfg(feature = "neo-test-netdial-holders")]
+const SCENARIO: &str = "netdial_holders";
+#[cfg(feature = "neo-test-netdial-holders-off")]
+const SCENARIO: &str = "netdial_holders_off";
 #[cfg(feature = "neo-test-arthur-store-gate")]
 const SCENARIO: &str = "arthur_store_gate";
 
@@ -1815,6 +1819,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-mount-authority",
     feature = "neo-test-arthur-store-gate",
     feature = "neo-test-by-kind-refusals",
+    feature = "neo-test-netdial-holders",
+    feature = "neo-test-netdial-holders-off",
     feature = "neo-test-user-copy-fault",
     feature = "neo-test-vault-phase-b",
     feature = "neo-test-arthur-grant-revoke",
@@ -4715,6 +4721,26 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             after
         );
         debug_exit(EXIT_FAILURE);
+    }
+
+    // K0: neo-init drives every leg and checks its own summary line against
+    // the kernel's (xtask requires the line exactly). The kernel requires a
+    // clean exit.
+    #[cfg(any(
+        feature = "neo-test-netdial-holders",
+        feature = "neo-test-netdial-holders-off"
+    ))]
+    {
+        let exit_code = _ipc_smoke();
+        if exit_code != 0 {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=netdial_holders code={}",
+                SCENARIO,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+        pass("netdial_holders=ran");
     }
 
     // Socket teardown: neo-init's legs (exit, kill, revoke) each retake the

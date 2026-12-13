@@ -45,6 +45,8 @@
         feature = "pipe-stdio-test",
         feature = "user-copy-bounds-test",
         feature = "socket-teardown-test",
+        feature = "netdial-holders-test",
+        feature = "netdial-holders-control",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
         feature = "arthur-store-test",
@@ -250,6 +252,11 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "socket-teardown-test")]
 fn run_selected_scenario() -> i32 {
     socket_teardown_tests::run()
+}
+
+#[cfg(any(feature = "netdial-holders-test", feature = "netdial-holders-control"))]
+fn run_selected_scenario() -> i32 {
+    netdial_holders_tests::run()
 }
 
 #[cfg(feature = "exit-codes-test")]
@@ -2184,6 +2191,8 @@ mod gpu_glass_slice6_tests {
     feature = "pipe-stdio-test",
     feature = "user-copy-bounds-test",
     feature = "socket-teardown-test",
+    feature = "netdial-holders-test",
+    feature = "netdial-holders-control",
     feature = "exit-codes-test",
     feature = "mount-authority-test",
     feature = "arthur-store-test",
@@ -11302,5 +11311,207 @@ mod socket_teardown_tests {
         say(b"[ socket-teardown ] revoke: a copy's revoke keeps it, the original's frees it\n");
         say(b"[ socket-teardown ] PASS\n");
         0
+    }
+}
+
+/// K0, the holder rule (docs/THINK-2026-12-07-netdial-holder-rule.md §5).
+/// One worker build is staged as `/modules/neo-shell`, `neo-arthur`,
+/// `neo-fetch-broker` and `neo-worker` (and a decoy `/modules/x/neo-shell`
+/// listed first), so each leg runs a known role under the module identity
+/// the table names. Every refusal leg's copy carries GRANT (the kernel's test
+/// seam installs one where the table gives none), so on the control kernel
+/// (`netdial-holders-control`, no table) every leg succeeds, and a refusal on
+/// the table kernel can only be the table's. One summary line; xtask
+/// requires it exactly.
+#[cfg(any(feature = "netdial-holders-test", feature = "netdial-holders-control"))]
+mod netdial_holders_tests {
+    use alloc::string::String;
+    use libneo::{
+        EAGAIN, EBADF, EPERM, Handle, ProcessHandle, sys_chan_create, sys_kill, sys_recv,
+        sys_sched_yield, sys_send, sys_spawn, sys_wait, sys_write,
+    };
+
+    /// init's root dial capability.
+    const ROOT: Handle = Handle(0);
+    /// `SYS_TEST_NETDIAL_SEAM` (0xF0D, both `netdial_holders` kernels).
+    const SEAM: u64 = 0xF0D;
+    const TABLE: bool = cfg!(feature = "netdial-holders-test");
+
+    /// The table kernel's summary. xtask requires the same line.
+    const WANT_ON: &str = "r1=grant r2=ok/got:no_grant r3=no_grant r4=no_grant x1=EPERM x2=EPERM/err x3=EPERM/err x4=EPERM/err x5=EPERM/err x6=exact";
+    /// The control's: every transfer succeeds, every copy keeps GRANT.
+    const WANT_OFF: &str = "r1=grant r2=ok/got:grant r3=grant r4=grant x1=ok/grant x2=ok/got:grant x3=ok/got:grant x4=ok/got:grant x5=ok/got:grant x6=exact";
+
+    struct Child {
+        ctrl: Handle,
+        proc: ProcessHandle,
+    }
+
+    pub fn run() -> i32 {
+        match legs() {
+            Ok(()) => 0,
+            Err(code) => code,
+        }
+    }
+
+    fn seam(op: u64, a: u32, b: u32, c: u32) -> i64 {
+        // SAFETY: a test syscall taking four integers.
+        unsafe { libneo::raw4(SEAM, op, u64::from(a), u64::from(b), u64::from(c)) }
+    }
+
+    /// Spawn `name` with `[control, extra..]` and tell it its role.
+    fn spawn_role(name: &str, role: u8, extra: &[Handle]) -> Result<Child, i64> {
+        let (local, remote) = sys_chan_create()?;
+        let mut handles = alloc::vec![remote];
+        handles.extend_from_slice(extra);
+        let (_pid, proc) = sys_spawn(name, &handles)?;
+        if sys_send(local, &[role]) != 1 {
+            return Err(EBADF);
+        }
+        Ok(Child { ctrl: local, proc })
+    }
+
+    fn word(ctrl: Handle) -> Result<String, i32> {
+        let mut buf = [0u8; 32];
+        let n = sys_recv(ctrl, &mut buf);
+        if n <= 0 {
+            return Err(60);
+        }
+        String::from_utf8(buf[..n as usize].to_vec()).map_err(|_| 61)
+    }
+
+    fn wait_parked(recv: Handle) -> Result<(), i32> {
+        for _ in 0..1_000_000 {
+            if seam(3, recv.0, 0, 0) == 1 {
+                return Ok(());
+            }
+            sys_sched_yield();
+        }
+        Err(62)
+    }
+
+    /// Tell `donor` to give its handle `src` over its channel `chan` (`G`
+    /// SYS_GRANT, `T` SYS_TRY_GRANT) once the receiver behind `recv` is
+    /// parked. `<donor's errno>/<receiver's receipt>`.
+    fn offer(donor: &Child, how: u8, chan: u8, src: u8, recv: Handle) -> Result<String, i32> {
+        wait_parked(recv)?;
+        if sys_send(donor.ctrl, &[how, chan, src]) != 3 {
+            return Err(63);
+        }
+        let given = word(donor.ctrl)?;
+        let receipt = word(recv)?;
+        Ok(alloc::format!("{given}/{receipt}"))
+    }
+
+    fn finish(child: &Child, kill: bool) -> Result<(), i32> {
+        if kill {
+            let _ = sys_kill(child.proc);
+            let _ = sys_wait(child.proc, 0);
+            return Ok(());
+        }
+        if sys_send(child.ctrl, b"x\0\0") != 3 {
+            return Err(64);
+        }
+        if sys_wait(child.proc, 0) != Ok(0) {
+            return Err(65);
+        }
+        Ok(())
+    }
+
+    fn errno_word(e: i64) -> &'static str {
+        match e {
+            EPERM => "EPERM",
+            EBADF => "EBADF",
+            EAGAIN => "EAGAIN",
+            _ => "other",
+        }
+    }
+
+    fn legs() -> Result<(), i32> {
+        // The receivers: Arthur (row 2's recipient) and a worker (the
+        // disallowed recipient), each parked in SYS_RECV_GRANT on its
+        // control channel and reporting what each grant brought.
+        let arthur = spawn_role("arthur", b'g', &[]).map_err(|_| 1)?;
+        let receiver = spawn_role("worker", b'g', &[]).map_err(|_| 2)?;
+
+        // R1: init spawns the shell with its root (row 1, keeps GRANT). The
+        // shell is a donor: handle 1 its dial cap, 2 Arthur's channel, 3 the
+        // worker's.
+        let shell =
+            spawn_role("shell", b'd', &[ROOT, arthur.ctrl, receiver.ctrl]).map_err(|_| 3)?;
+        let r1 = word(shell.ctrl)?;
+        // X6: the decoy /modules/x/neo-shell is listed first; the shell is
+        // still /modules/neo-shell, and the kernel prints both.
+        let x6 = if seam(2, shell.proc.0, 0, 0) == 1 {
+            "exact"
+        } else {
+            "other"
+        };
+        // R2 (row 2): the shell grants its GRANT-bearing cap to Arthur.
+        let r2 = offer(&shell, b'G', 2, 1, arthur.ctrl)?;
+        // X4: the same donor to a disallowed recipient; only complete_grant
+        // sees the pair.
+        let x4 = offer(&shell, b'G', 3, 1, receiver.ctrl)?;
+
+        // R3 (row 3): the broker, spawned with the root, without GRANT.
+        let broker = spawn_role("fetch-broker", b'd', &[ROOT, receiver.ctrl]).map_err(|_| 4)?;
+        let r3 = word(broker.ctrl)?;
+        // X2, X3: the seam gives the broker a GRANT-bearing copy; the broker
+        // is no Grant row's donor.
+        let seamed = seam(0, broker.proc.0, ROOT.0, 0);
+        if seamed < 0 {
+            return Err(5);
+        }
+        let x2 = offer(&broker, b'G', 2, seamed as u8, receiver.ctrl)?;
+        let x3 = offer(&broker, b'T', 2, seamed as u8, receiver.ctrl)?;
+
+        // R4 (row 4, test-only): a worker spawned with the root.
+        let fixture = spawn_role("worker", b'q', &[ROOT]).map_err(|_| 6)?;
+        let r4 = word(fixture.ctrl)?;
+        finish(&fixture, false).map_err(|_| 7)?;
+
+        // X1: init spawns Arthur with the root (no Spawn row names Arthur).
+        let x1 = match spawn_role("arthur", b'q', &[ROOT]) {
+            Ok(child) => {
+                let w = word(child.ctrl)?;
+                finish(&child, false).map_err(|_| 8)?;
+                alloc::format!("ok/{w}")
+            }
+            Err(e) => String::from(errno_word(e)),
+        };
+
+        // X5: a raw-bytes process (Unknown identity) holding a GRANT-bearing
+        // copy grants it to the worker.
+        let (local, remote) = sys_chan_create().map_err(|_| 9)?;
+        let idx = seam(1, remote.0, ROOT.0, receiver.ctrl.0);
+        if idx < 0 {
+            return Err(10);
+        }
+        let unknown = Child {
+            ctrl: local,
+            proc: ProcessHandle(idx as u32),
+        };
+        if sys_send(local, b"d") != 1 {
+            return Err(11);
+        }
+        let _ = word(unknown.ctrl)?;
+        let x5 = offer(&unknown, b'G', 2, 1, receiver.ctrl)?;
+
+        let got = alloc::format!(
+            "r1={r1} r2={r2} r3={r3} r4={r4} x1={x1} x2={x2} x3={x3} x4={x4} x5={x5} x6={x6}"
+        );
+        let line = alloc::format!("[ neo-init ] netdial_holders {got}\n");
+        let _ = sys_write(1, line.as_ptr(), line.len());
+
+        finish(&shell, false).map_err(|_| 12)?;
+        finish(&broker, false).map_err(|_| 13)?;
+        finish(&unknown, false).map_err(|_| 14)?;
+        finish(&arthur, true)?;
+        finish(&receiver, true)?;
+
+        if got != if TABLE { WANT_ON } else { WANT_OFF } {
+            return Err(42);
+        }
+        Ok(())
     }
 }

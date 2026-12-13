@@ -4338,7 +4338,15 @@ pub fn complete_grant(
                 recipient.module.path(),
                 cfg!(feature = "neo-test"),
             ) {
-                Decision::Refuse => return Err(GrantInstallError::GrantorMissingGrant),
+                Decision::Refuse => {
+                    #[cfg(feature = "neo-test-netdial-holders")]
+                    crate::serial_println!(
+                        "[ kernel ] netdial_holders refused complete_grant donor={} recipient={}",
+                        grantor.module.path().unwrap_or("unknown"),
+                        recipient.module.path().unwrap_or("unknown")
+                    );
+                    return Err(GrantInstallError::GrantorMissingGrant);
+                }
                 Decision::Allow { keep_grant: true } => {}
                 Decision::Allow { keep_grant: false } => {
                     actual = CapRights::new(actual.meta & !meta_rights::GRANT, actual.semantic);

@@ -32,6 +32,12 @@ mod tzdata;
 #[allow(dead_code)]
 mod write_guard_logic;
 
+/// K0: the holder table, one source of truth with the kernel (the image
+/// check names every row's modules).
+#[path = "../../../kernel/src/sched/netdial_holders_logic.rs"]
+#[allow(dead_code)]
+mod netdial_holders_logic;
+
 /// B1c (F8): the kernel's boot-model pins, one source of truth.
 #[path = "../../../kernel/src/boot_model_logic.rs"]
 #[allow(dead_code)]
@@ -6620,6 +6626,26 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // K0, the holder rule (docs/THINK-2026-12-07-netdial-holder-rule.md
+        // §5): legs R1-R4 (each row) and X1-X6 (each refusal, and the decoy
+        // /modules/x/neo-shell listed first). The worker build is staged as
+        // the shell, Arthur and the broker.
+        name: NETDIAL_HOLDERS_SCENARIO,
+        feature: "neo-test-netdial-holders",
+        user_feature: Some("netdial-holders-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // K0's control: the same legs on plain net-dial-cap (no table), where
+        // every transfer succeeds with GRANT.
+        name: NETDIAL_HOLDERS_OFF_SCENARIO,
+        feature: "neo-test-netdial-holders-off",
+        user_feature: Some("netdial-holders-control"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "buddy_max_order",
         feature: "neo-test-buddy-max-order",
         user_feature: None,
@@ -10260,6 +10286,9 @@ fn spawn_module_extras(scenario: Option<&str>) -> Vec<String> {
     if fault_probe_for(name).is_some() {
         bins.extend(["fault-probe", "fault-probe-ok"]);
     }
+    if is_netdial_holders(Some(name)) {
+        bins.push("fetch-broker");
+    }
     bins.iter()
         .map(|bin| format!("{SPAWN_MODULE_PREFIX}{bin}"))
         .collect()
@@ -10386,8 +10415,55 @@ fn check_entry_spawn_modules(
 const SPAWN_EXACT_LOOKUP_SCENARIO: &str = "spawn_exact_lookup";
 const SPAWN_DECOY_PATH: &str = "/modules/x/neo-worker";
 
+/// K0's scenario and its control (leg X6 has its own decoy, for the shell,
+/// row 1's recipient).
+const NETDIAL_HOLDERS_SCENARIO: &str = "netdial_holders";
+const NETDIAL_HOLDERS_OFF_SCENARIO: &str = "netdial_holders_off";
+const NETDIAL_HOLDERS_DECOY_PATH: &str = "/modules/x/neo-shell";
+
+fn is_netdial_holders(scenario: Option<&str>) -> bool {
+    matches!(
+        scenario,
+        Some(NETDIAL_HOLDERS_SCENARIO | NETDIAL_HOLDERS_OFF_SCENARIO)
+    )
+}
+
+/// The modules K0's scenarios stage as copies of the worker build, so each
+/// leg's role runs under the identity its row names.
+const NETDIAL_HOLDERS_ROLE_MODULES: [&str; 3] = ["neo-shell", "neo-arthur", "neo-fetch-broker"];
+
 fn spawn_module_decoy(scenario: Option<&str>) -> Option<&'static str> {
-    (scenario == Some(SPAWN_EXACT_LOOKUP_SCENARIO)).then_some(SPAWN_DECOY_PATH)
+    if scenario == Some(SPAWN_EXACT_LOOKUP_SCENARIO) {
+        Some(SPAWN_DECOY_PATH)
+    } else if is_netdial_holders(scenario) {
+        Some(NETDIAL_HOLDERS_DECOY_PATH)
+    } else {
+        None
+    }
+}
+
+/// K0 (THINK §5): on the image of a kernel with the holder table, every
+/// row's donor and recipient is a module the image stages, in every boot
+/// entry. (The table kernel is only in K0's scenario today; a product image
+/// that compiles it must stage every row's modules too.)
+fn check_holder_rows(conf: &str, scenario: Option<&str>) -> Result<(), String> {
+    if scenario != Some(NETDIAL_HOLDERS_SCENARIO) {
+        return Ok(());
+    }
+    for entry in boot_entries(conf) {
+        let paths = module_paths_in(entry);
+        for row in netdial_holders_logic::rows(true) {
+            for module in [row.donor, row.recipient] {
+                if !paths.iter().any(|p| p == module) {
+                    return Err(format!(
+                        "holder table: row {:?} {} -> {} names {module}, which the image doesn't stage",
+                        row.path, row.donor, row.recipient
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Add the scenario's extra spawnable module lines to `conf` (and, for
@@ -13735,12 +13811,23 @@ fn assemble_iso_with_limine_kaslr(kaslr_override: Option<bool>) -> Result<(), St
         let path = staging_modules.join("login-cut");
         fs::write(&path, LOGIN_CUT_MODULE).map_err(|e| format!("write {}: {e}", path.display()))?;
     }
-    // `spawn_exact_lookup`'s decoy (a copy of neo-worker at
-    // /modules/x/neo-worker; write_limine_conf lists it first).
-    if spawn_module_decoy(staged_scenario()).is_some() {
-        let dir = staging_modules.join("x");
-        fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        copy_user_elf_into(&worker_path(), &dir.join("neo-worker"))?;
+    // A scenario's decoy (a copy of neo-worker at /modules/x/neo-<name>;
+    // write_limine_conf lists it first): `spawn_exact_lookup`'s and K0's.
+    if let Some(decoy) = spawn_module_decoy(staged_scenario()) {
+        let rel = decoy.strip_prefix("/modules/").unwrap_or(decoy);
+        let dst = staging_modules.join(rel);
+        if let Some(dir) = dst.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+        }
+        copy_user_elf_into(&worker_path(), &dst)?;
+    }
+    // K0: the worker build, with its holder roles, stands in for the shell,
+    // Arthur and the broker (their module lines are the base conf's and the
+    // scenario's extras).
+    if is_netdial_holders(staged_scenario()) {
+        for module in NETDIAL_HOLDERS_ROLE_MODULES {
+            copy_user_elf_into(&worker_path(), &staging_modules.join(module))?;
+        }
     }
     // OT-83: stage the scenario's ring-3 fault probe and the second-process probe
     // (their module lines are injected by write_limine_conf under the same stage).
@@ -26470,6 +26557,44 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     // The exact spawn lookup: on an image whose decoy comes first, the old
     // suffix lookup takes the decoy and the spawn lookup takes the real
     // module (relay 837 item 3: the leg must tell the two apart).
+    if is_netdial_holders(Some(scenario.name)) {
+        let on = scenario.name == NETDIAL_HOLDERS_SCENARIO;
+        let (line, why) = if on {
+            (
+                NETDIAL_HOLDERS_ON,
+                "with the table, each row's transfer completes with its GRANT choice, and every other transfer is refused",
+            )
+        } else {
+            (
+                NETDIAL_HOLDERS_OFF,
+                "without the table every transfer succeeds with GRANT (the control)",
+            )
+        };
+        require_serial_line(scenario, observed, line, why)?;
+        require_serial_line(
+            scenario,
+            observed,
+            NETDIAL_HOLDERS_X6,
+            "the spawn must load the exact /modules/neo-shell while a suffix lookup finds the decoy",
+        )?;
+        if on {
+            for refusal in NETDIAL_HOLDERS_REFUSALS {
+                require_serial_line(
+                    scenario,
+                    observed,
+                    refusal,
+                    "each refusal leg must be refused by the table, at the check it names",
+                )?;
+            }
+        } else {
+            require_serial_absent(
+                scenario,
+                observed,
+                "netdial_holders refused",
+                "the control kernel has no table to refuse with",
+            )?;
+        }
+    }
     if scenario.name == "spawn_exact_lookup" {
         require_serial_contains(
             scenario,
@@ -27645,6 +27770,45 @@ fn require_observed_terminal_pass(
             observed.serial_log.display()
         )),
     }
+}
+
+/// K0's required lines (`neo-init`'s `WANT_ON`/`WANT_OFF`, and the kernel's).
+const NETDIAL_HOLDERS_ON: &str = "[ neo-init ] netdial_holders r1=grant r2=ok/got:no_grant r3=no_grant r4=no_grant x1=EPERM x2=EPERM/err x3=EPERM/err x4=EPERM/err x5=EPERM/err x6=exact";
+const NETDIAL_HOLDERS_OFF: &str = "[ neo-init ] netdial_holders r1=grant r2=ok/got:grant r3=grant r4=grant x1=ok/grant x2=ok/got:grant x3=ok/got:grant x4=ok/got:grant x5=ok/got:grant x6=exact";
+const NETDIAL_HOLDERS_X6: &str =
+    "[ kernel ] netdial_holders x6 module=/modules/neo-shell suffix=/modules/x/neo-shell";
+/// One line per refusal leg's check: X1 at spawn, X2/X3 and X5 at the grant
+/// syscalls' donor check, X4 in `complete_grant`.
+const NETDIAL_HOLDERS_REFUSALS: [&str; 4] = [
+    "[ kernel ] netdial_holders refused spawn donor=/modules/neo-init recipient=/modules/neo-arthur",
+    "[ kernel ] netdial_holders refused grant donor=/modules/neo-fetch-broker",
+    "[ kernel ] netdial_holders refused grant donor=unknown",
+    "[ kernel ] netdial_holders refused complete_grant donor=/modules/neo-shell recipient=/modules/neo-worker",
+];
+
+/// `line` must be one whole line of the serial log (trailing whitespace and a
+/// `\r` ignored), not a substring of a longer one.
+fn require_serial_line(
+    scenario: TestScenario,
+    observed: &ObservedTest,
+    line: &str,
+    detail: &str,
+) -> Result<(), String> {
+    let serial = fs::read_to_string(&observed.serial_log)
+        .map_err(|e| format!("read serial log {}: {e}", observed.serial_log.display()))?;
+    if serial_has_line(&serial, line) {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{}` serial has no line equal to `{line}` ({detail}); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ))
+    }
+}
+
+fn serial_has_line(serial: &str, line: &str) -> bool {
+    serial.lines().any(|l| l.trim_end() == line)
 }
 
 fn require_serial_contains(
@@ -30435,6 +30599,7 @@ fn render_limine_conf(base: &str, inputs: &LimineInputs) -> Result<String, Strin
     let conf = render_limine_conf_unchecked(base, inputs)?;
     check_boot_module_count(first_entry(&conf))?;
     check_spawn_modules(&conf, base, inputs.scenario)?;
+    check_holder_rows(&conf, inputs.scenario)?;
     Ok(conf)
 }
 
@@ -34651,7 +34816,8 @@ mod tests {
         // check itself must return on `refused_by_kind`. A call whose result
         // is ignored doesn't match.
         let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
-        let guarded = "if let Err(e) = grant_source_check(&source) { \
+        // K0 passes the donor's module too (THINK §2).
+        let guarded = "if let Err(e) = grant_source_check(&source, donor_module) { \
                        channel.fail_recv_grant(side); return e; }";
         for name in ["sys_grant_impl", "sys_try_grant_impl"] {
             let text = &paths.iter().find(|(n, _)| *n == name).expect(name).1;
@@ -35003,5 +35169,75 @@ PROBEAPP idling before exit ms=2000
             "docs/SDK-ABI.md rows name syscall(s) the kernel does not define: {}",
             stale.join(", ")
         );
+    }
+}
+
+#[cfg(test)]
+mod netdial_holders_image_tests {
+    use super::*;
+
+    /// xtask's required lines are neo-init's own expected lines.
+    #[test]
+    fn netdial_holders_lines_match_neo_init() {
+        let init = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../userland/neo-init/src/main.rs"
+        ))
+        .expect("neo-init source");
+        for (line, name) in [
+            (NETDIAL_HOLDERS_ON, "WANT_ON"),
+            (NETDIAL_HOLDERS_OFF, "WANT_OFF"),
+        ] {
+            let body = line
+                .strip_prefix("[ neo-init ] netdial_holders ")
+                .expect("prefix");
+            let want = format!("const {name}: &str = \"{body}\";");
+            assert!(
+                init.contains(&want),
+                "neo-init's {name} differs from xtask's line"
+            );
+        }
+    }
+
+    /// K0's image: the decoy first, the role modules and the broker staged,
+    /// every row's modules present; the control's image is the same.
+    #[test]
+    fn netdial_holders_image_stages_every_row() {
+        let base = fs::read_to_string(workspace_root().join("boot/limine.conf")).expect("conf");
+        for scenario in [NETDIAL_HOLDERS_SCENARIO, NETDIAL_HOLDERS_OFF_SCENARIO] {
+            let inputs = LimineInputs {
+                scenario: Some(scenario),
+                ..LimineInputs::default()
+            };
+            let conf = render_limine_conf(&base, &inputs).expect("render");
+            let paths = module_paths_in(first_entry(&conf));
+            assert_eq!(
+                paths.first().map(String::as_str),
+                Some(NETDIAL_HOLDERS_DECOY_PATH)
+            );
+            for row in netdial_holders_logic::rows(true) {
+                assert!(paths.iter().any(|p| p == row.donor), "{}", row.donor);
+                assert!(
+                    paths.iter().any(|p| p == row.recipient),
+                    "{}",
+                    row.recipient
+                );
+            }
+        }
+    }
+
+    /// The row check refuses an image missing a row's module.
+    #[test]
+    fn check_holder_rows_refuses_a_missing_module() {
+        let conf = "/Entry\n    module_path: boot():/modules/neo-init\n    module_path: boot():/modules/neo-shell\n";
+        assert!(check_holder_rows(conf, Some(NETDIAL_HOLDERS_SCENARIO)).is_err());
+        assert!(check_holder_rows(conf, None).is_ok());
+    }
+
+    #[test]
+    fn the_summary_must_be_a_whole_line() {
+        let line = NETDIAL_HOLDERS_ON;
+        assert!(serial_has_line(&format!("x\n{line}\r\ny\n"), line));
+        assert!(!serial_has_line(&format!("{line} trailing\n"), line));
     }
 }

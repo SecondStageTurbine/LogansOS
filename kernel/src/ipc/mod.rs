@@ -675,7 +675,11 @@ impl Channel {
         matches!(guard[side.idx()], EndpointState::GrantBlocked { .. })
     }
 
-    #[cfg(feature = "neo-test-ipc-try-send")]
+    #[cfg(any(
+        feature = "neo-test-ipc-try-send",
+        feature = "neo-test-netdial-holders",
+        feature = "neo-test-netdial-holders-off"
+    ))]
     pub fn debug_endpoint_is_recv_grant_blocked(&self, side: EndpointSide) -> bool {
         let guard = self.state.lock();
         matches!(guard[side.idx()], EndpointState::RecvGrantBlocked { .. })
