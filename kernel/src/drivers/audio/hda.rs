@@ -1334,11 +1334,49 @@ pub fn start_service() {
         return;
     }
     crate::sched::spawn("hda-service", service_thread);
+    // The microphone strip follows the state on its own thread: drawing it
+    // waits for the framebuffer lock, which another writer can hold for
+    // 80-130 ms on QEMU, and the service thread must never wait on that
+    // (it starved capture into a lost lap; OT-126 capture cell).
+    #[cfg(feature = "audio-capture")]
+    crate::sched::spawn("hda-mic-strip", mic_strip_thread);
+}
+
+/// Mirror the indicator's state onto the screen, every tick, outside the
+/// driver lock. Exits with the service thread's rule.
+#[cfg(feature = "audio-capture")]
+extern "C" fn mic_strip_thread() -> ! {
+    loop {
+        nap(SERVICE_TICKS);
+        let _ = super::indicator::sync();
+        if matches!(state(), State::Quarantined | State::Stopped) {
+            crate::sched::exit();
+        }
+    }
+}
+
+/// neo-test only: how long the last service loop's parts took, in TSC
+/// cycles (nap, lock wait, pass, the rest of the loop), printed when a lap
+/// is lost, so a late pass names what made it late.
+#[cfg(feature = "neo-test")]
+pub(crate) static LOOP_TSC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(feature = "neo-test")]
+fn tsc() -> u64 {
+    // SAFETY: RDTSC has no side effects.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+#[cfg(feature = "neo-test")]
+pub(crate) fn loop_timing() -> [u64; 4] {
+    core::array::from_fn(|i| LOOP_TSC[i].load(Ordering::Relaxed))
 }
 
 extern "C" fn service_thread() -> ! {
     loop {
+        #[cfg(feature = "neo-test")]
+        let t0 = tsc();
         nap(SERVICE_TICKS);
+        #[cfg(feature = "neo-test")]
+        let t1 = tsc();
         // The recovery cell's missed-service injection: one long nap, as a
         // starved service thread would take.
         #[cfg(any(
@@ -1361,15 +1399,23 @@ extern "C" fn service_thread() -> ! {
             continue;
         }
         let mut guard = CTRL.lock();
+        #[cfg(feature = "neo-test")]
+        let t2 = tsc();
         if let Some(ctrl) = guard.as_mut()
             && state() == State::Running
         {
             service_pass(ctrl);
         }
         drop(guard);
-        // The microphone strip follows the state, outside the driver lock.
-        #[cfg(feature = "audio-capture")]
-        let _ = super::indicator::sync();
+        #[cfg(feature = "neo-test")]
+        let t3 = tsc();
+        #[cfg(feature = "neo-test")]
+        {
+            let t4 = tsc();
+            for (i, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].into_iter().enumerate() {
+                LOOP_TSC[i].store(d, Ordering::Relaxed);
+            }
+        }
         if matches!(state(), State::Quarantined | State::Stopped) {
             crate::sched::exit();
         }
@@ -1467,10 +1513,7 @@ static PLAY_XRUNS: AtomicU64 = AtomicU64::new(0);
 static DEBUG_LOSE_LAPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 #[cfg(feature = "neo-test")]
 static DEBUG_LAST_LOST_GEN: AtomicU64 = AtomicU64::new(0);
-/// Test-only, the retry's second control: the injected loss drops the ring
-/// without the lap-lost branch (a different XRUN that also loses frames).
-#[cfg(feature = "neo-test")]
-static DEBUG_UNMARKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 static READBACK_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static EAPD_UNCONFIRMED: AtomicU64 = AtomicU64::new(0);
 
@@ -2120,14 +2163,6 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
     }
     #[cfg(not(feature = "neo-test"))]
     let forced = false;
-    #[cfg(feature = "neo-test")]
-    if forced && DEBUG_UNMARKED.load(Ordering::Acquire) {
-        serial_println!("audio-hda: playback ring dropped (injected; not the lap-lost branch)");
-        slot.queue.lap_lost();
-        PLAY_XRUNS.fetch_add(1, Ordering::Relaxed);
-        stop_or_quarantine(ctrl, play);
-        return true;
-    }
     if elapsed >= LAP_TICKS || forced {
         // PM ruling on the capture cell: the case names itself.
         serial_println!(
@@ -2175,14 +2210,6 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
 #[allow(dead_code)]
 pub fn debug_lose_laps(n: u32) {
     DEBUG_LOSE_LAPS.store(n, Ordering::Release);
-}
-
-/// neo-test only: the losses `debug_lose_laps` injects drop the ring
-/// without the lap-lost branch.
-#[cfg(feature = "neo-test")]
-#[allow(dead_code)]
-pub fn debug_unmarked_losses() {
-    DEBUG_UNMARKED.store(true, Ordering::Release);
 }
 
 /// Why a stream call failed, before it becomes an errno.

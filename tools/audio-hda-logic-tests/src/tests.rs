@@ -1566,15 +1566,13 @@ fn the_bring_up_step_is_the_only_thing_its_image_runs() {
     };
     let before_probe = code(&after_loop[..probe]);
     assert!(!before_probe.contains("return") && !before_probe.contains('?'));
-    // The repeats loop breaks, never returns, on failure; a repeat that
-    // lost audio is played again at most once (PM ruling on the capture
-    // cell).
+    // The repeats loop breaks, never returns, on failure, and a repeat that
+    // lost audio is not played again (PM, 2026-12-13: the retry came out).
     let repeats = &inner
-        [inner.find("while repeat < REPEATS {").unwrap()..inner.find("RESTARTS.store(").unwrap()];
+        [inner.find("for _ in 0..REPEATS {").unwrap()..inner.find("RESTARTS.store(").unwrap()];
     let repeats = code(repeats);
     assert!(!repeats.contains("return") && !repeats.contains('?'));
-    assert!(repeats.contains("Err(LOST_AUDIO) if !retried => {"));
-    assert!(repeats.contains("retried = true;"));
+    assert!(!repeats.contains("LOST_AUDIO") && !repeats.contains("continue"));
     // A repeat counts only when every frame completed.
     let play = &module[module.find("fn play_once(cap: u32)").unwrap()..];
     assert!(play.contains("if done >= fixture::FRAMES as i64 {\n                break;"));

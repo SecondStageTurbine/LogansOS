@@ -1118,13 +1118,12 @@ neo-test-audio-hda-bringup-capture = ["neo-test", "audio-bringup-capture", "vtd"
 # PM ruling on the capture cell: the controls (lost laps injected into the
 # playback bring-up; a period lost unaccounted, a phantom overrun counted).
 neo-test-audio-hda-bringup-laps1 = ["neo-test", "audio-bringup", "vtd"]
-neo-test-audio-hda-bringup-laps2 = ["neo-test", "audio-bringup", "vtd"]
 neo-test-audio-hda-bringup-capture-lose = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-phantom = ["neo-test", "audio-bringup-capture", "vtd"]
-# Relay 856: a ring dropped without the lap-lost branch (the retry must not
-# be accepted); capture restarts over the bound; a canary left in a staged
+# Relay 856 and the tightened cell: one capture lap lost (handled, and the
+# cell fails it); capture restarts over the bound; a canary left in a staged
 # period; an indicator/DMA ordering violation.
-neo-test-audio-hda-bringup-unmarked = ["neo-test", "audio-bringup", "vtd"]
+neo-test-audio-hda-bringup-capture-lap = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-overbound = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-canary = ["neo-test", "audio-bringup-capture", "vtd"]
 neo-test-audio-hda-bringup-capture-order = ["neo-test", "audio-bringup-capture", "vtd"]

@@ -460,11 +460,15 @@ fn the_framebuffer_lock_is_never_taken_under_the_driver_lock() {
     assert!(control.contains("with_interrupts_enabled(indicator::show)"));
     assert!(control.contains("with_interrupts_enabled(indicator::sync)"));
     assert!(!control.contains("CTRL.lock()"));
-    // The service thread syncs after dropping the guard.
+    // The strip has its own thread, which takes no driver lock; the service
+    // thread never draws it (a framebuffer wait there starved capture into
+    // a lost lap: the capture cell, 2026-12-13).
     let service = code(body(HDA_RS, "extern \"C\" fn service_thread()"));
-    let dropped = service.find("drop(guard);").expect("drop");
-    let synced = service.find("indicator::sync()").expect("sync");
-    assert!(dropped < synced);
+    assert!(!service.contains("indicator::sync"));
+    let strip = code(body(HDA_RS, "extern \"C\" fn mic_strip_thread()"));
+    assert!(strip.contains("super::indicator::sync()"));
+    assert!(!strip.contains("CTRL.lock()"));
+    assert!(code(HDA_RS).contains("crate::sched::spawn(\"hda-mic-strip\", mic_strip_thread);"));
 }
 
 #[test]

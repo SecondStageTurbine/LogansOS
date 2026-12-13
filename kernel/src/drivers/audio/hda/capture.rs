@@ -119,9 +119,6 @@ static LEDGER_COMPLETED: AtomicU64 = AtomicU64::new(0);
 static LEDGER_READ: AtomicU64 = AtomicU64::new(0);
 static LEDGER_DISCARDED: AtomicU64 = AtomicU64::new(0);
 static LEDGER_OVERRUNS: AtomicU64 = AtomicU64::new(0);
-/// Test-only faults, the controls of the capture cell's accounting: lose
-/// one staged period unaccounted; count one overrun that never happened.
-#[cfg(feature = "neo-test")]
 /// Lost laps that found nothing staged: the only way an overrun can leave
 /// the reader nothing to drain (relay 845 ruling on R3's step 55).
 static EMPTY_LAPS_LOST: AtomicU64 = AtomicU64::new(0);
@@ -142,6 +139,9 @@ static DEBUG_CANARY_PERIOD: core::sync::atomic::AtomicBool =
 #[cfg(feature = "neo-test")]
 static DEBUG_DOUBLE_RUN: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+/// Test-only faults, the controls of the capture cell's accounting: lose
+/// one staged period unaccounted; count one overrun that never happened.
+#[cfg(feature = "neo-test")]
 static DEBUG_LOSE_PERIOD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "neo-test")]
@@ -440,8 +440,8 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
         teardown(ctrl, cap);
         return true;
     }
-    // While on, the service thread redraws the indicator after every pass
-    // (`indicator::sync`, outside this lock).
+    // While on, the strip thread (`hda-mic-strip`) redraws the indicator
+    // every tick (`indicator::sync`, outside this lock).
     let sdsts = ctrl.regs.r8(cap.sd + reg::SD_STS);
     if sdsts & bit::SD_STS_DESE != 0 {
         if let Some(slot) = cap.slot.as_mut() {
@@ -462,10 +462,13 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
     let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
     let elapsed = now.wrapping_sub(slot.last_tick);
     slot.last_tick = now;
+    // The injected laps fire only while no playback stream is open (the
+    // bring-up's quiet leg), so the controls test capture's handling alone.
     #[cfg(feature = "neo-test")]
-    let forced = DEBUG_CAPTURE_LOSE_LAPS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-        .is_ok();
+    let forced = ctrl.play.as_ref().is_none_or(|p| p.slot.is_none())
+        && DEBUG_CAPTURE_LOSE_LAPS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok();
     #[cfg(not(feature = "neo-test"))]
     let forced = false;
     if elapsed >= LAP_TICKS || forced {
@@ -475,6 +478,17 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
             elapsed,
             if forced { ", injected" } else { "" }
         );
+        #[cfg(feature = "neo-test")]
+        {
+            let [nap, wait, pass, sync] = super::loop_timing();
+            serial_println!(
+                "audio-hda: last service loop (TSC cycles; nap is one tick): nap={} lock_wait={} pass={} rest={}",
+                nap,
+                wait,
+                pass,
+                sync
+            );
+        }
         if slot.staging.is_empty() {
             EMPTY_LAPS_LOST.fetch_add(1, Ordering::Relaxed);
         }

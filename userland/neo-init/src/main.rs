@@ -12329,7 +12329,6 @@ mod audio_bringup {
     static VERDICT: AtomicI32 = AtomicI32::new(-1);
     static RESTARTS: AtomicI32 = AtomicI32::new(0);
     static ROOT_GONE: AtomicBool = AtomicBool::new(false);
-    static RETRIED: AtomicBool = AtomicBool::new(false);
 
     fn say(line: &str) {
         sys_write(1, line.as_ptr(), line.len());
@@ -12488,24 +12487,19 @@ mod audio_bringup {
         let cap = find_cap().ok_or(1)?;
         let mut played = Ok(());
         let mut restarts = 0;
-        let mut retried = false;
-        let mut repeat = 0;
-        while repeat < REPEATS {
+        // No retry (PM, 2026-12-13): the lost laps the cell used to see were
+        // the driver's own (the lap clock started before RUN; the strip was
+        // drawn on the service thread). A repeat that loses audio fails the
+        // step (23).
+        for _ in 0..REPEATS {
             match play_once(cap) {
                 Ok(r) => restarts += r,
-                Err(LOST_AUDIO) if !retried => {
-                    retried = true;
-                    say("audio-bringup: a repeat lost audio (a ring lap); playing it once more\n");
-                    continue;
-                }
                 Err(e) => {
                     played = Err(e);
                     break;
                 }
             }
-            repeat += 1;
         }
-        RETRIED.store(retried, Ordering::SeqCst);
         RESTARTS.store(restarts as i32, Ordering::SeqCst);
         // Rung 3 (`audio-bringup-capture`): the microphone legs, then the
         // capture root closed first (the probe below must find no audio cap
@@ -12755,9 +12749,6 @@ mod audio_bringup {
         };
         VERDICT.store(code, Ordering::SeqCst);
         let restarts = RESTARTS.load(Ordering::SeqCst);
-        if RETRIED.load(Ordering::SeqCst) {
-            say("audio-bringup: retried=1 (one repeat lost a ring lap)\n");
-        }
         if code == 0 && restarts == 0 {
             say("audio-bringup: played=3 root=closed\n");
         } else if code == 0 {
