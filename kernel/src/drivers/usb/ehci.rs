@@ -398,6 +398,9 @@ pub fn init() {
             why
         );
         REFUSED.store(found.len(), Ordering::SeqCst);
+        for dev in &found {
+            not_driven(*dev, why);
+        }
         return;
     }
     crate::serial_println!(
@@ -407,6 +410,9 @@ pub fn init() {
     let _ = dma_arena::init(ARENA_PAGES);
     let Some((base, len)) = dma_arena::bounds() else {
         crate::serial_println!("ehci: dma arena unavailable - refusing unfenced bring-up");
+        for dev in &found {
+            not_driven(*dev, "dma arena unavailable");
+        }
         return;
     };
     for dev in found {
@@ -415,10 +421,33 @@ pub fn init() {
             Ok(index) => port_scan(index),
             Err(reason) => {
                 crate::serial_println!("ehci: {:02x}:{:02x}.{} not driven: {}", b, d, f, reason);
+                not_driven(dev, reason);
             }
         }
         crate::log::flush();
     }
+}
+
+/// Controllers found at boot and not brought up, with why, by bus position:
+/// the USB summary reads it, so the photo says what the ehci: lines said.
+/// A controller's bus position and why it was not brought up.
+type Refusal = ((u8, u8, u8), &'static str);
+static NOT_DRIVEN: Mutex<Vec<Refusal>> = Mutex::new(Vec::new());
+
+fn not_driven(dev: PciDeviceId, why: &'static str) {
+    NOT_DRIVEN.lock().push((dev.bdf(), why));
+}
+
+/// Why the EHCI controller at `bdf` was not brought up, or `None` if it was
+/// (or was never seen). A controller stopped later after a failure says so
+/// in its own `ehci: controller N stopped` line.
+#[cfg_attr(not(feature = "xhci-silicon"), allow(dead_code))]
+pub fn not_driven_reason(bdf: (u8, u8, u8)) -> Option<&'static str> {
+    NOT_DRIVEN
+        .lock()
+        .iter()
+        .find(|(at, _)| *at == bdf)
+        .map(|(_, why)| *why)
 }
 
 /// Controllers found but refused by the isolation state.
