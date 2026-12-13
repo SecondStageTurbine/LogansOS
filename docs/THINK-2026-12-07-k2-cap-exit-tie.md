@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: K2, a capability tied to a process's life (`SYS_CAP_TIE`)
 
-Status: design note, r2, nothing built. By Seat D.
+Status: design note, r3, nothing built. By Seat D.
 
 **The PM's decision (2026-12-07):**
 - N2 runs on L1 (the WM polls and revokes);
@@ -17,6 +17,16 @@ Status: design note, r2, nothing built. By Seat D.
   - **item 5** (the teardown traversal): §4.2;
   - **item 6** (in-flight use): §5;
   - **item 7** (legs, control, host tests, pitfall rows): §7 and §8.
+- Relay 814 (Chad's narrow re-read of r2) closed items 1, 5 and 6, and kept 790's passes on items 2-4.
+- Item 7 stayed open for two proof gaps. r3 (this one) answers them:
+  - **7a, identity:** a PID-only mutation passes E10. E10 is now cleanup and pid-reuse coverage only. The identity
+    proof is a new fixture, E10i, plus a strengthened host case (§7.2, §7.3).
+  - **7b, tensor witnesses:** there was no fixture. A named tensor leg now exists for each removal path: target reap,
+    target kill, tied close, holder death and immediate `ESRCH` (§7.3, legs Et).
+- r3 also takes 814's three wording notes:
+  - the allocator can spin, not park (§3);
+  - a RST is queued by waitability, not received (§5);
+  - host tests don't prove integration (§7.2).
 
 Source references are to `origin/main` @ `158d2e3a6`. `process.rs` is `kernel/src/sched/process.rs`. This is
 concurrency-core work (process teardown and the capability graph), so §8 is the pitfall-bank consultation.
@@ -98,7 +108,8 @@ allocation-free. It isn't, and neither is main's revoke or teardown:
 - 790 §1 lists `revoked.insert`, the `Detached` vectors, the pinned snapshot and `remove_cap_ids`.
 - The kernel heap is one fixed region mapped at boot, behind its own leaf spinlock (`kernel/src/mm/heap.rs` 125).
   It never grows, takes no other lock, and issues no shootdown.
-- So an allocation under `CAP_GRAPH` can't join a lock cycle, and can't wait on another CPU.
+- So an allocation under `CAP_GRAPH` can't join a lock cycle and never parks. It can spin briefly behind another CPU's
+  heap critical section, which is a leaf (814 §1).
 - Its one failure is heap exhaustion. That is the same panic as every other kernel allocation. It is not a new mode,
   and K2 doesn't try to survive it.
 
@@ -261,8 +272,9 @@ neither K2 nor any revoke reaches it. K1 changes that, and K2 relies on it:
 - **The completion barrier is `tx` plus the close check,** not a lock held across network work. Nothing blocks under
   `CAP_GRAPH`.
 
-So N2's switched C3 (§7.4) is: "once the browser is waitable, no socket in `B` descending from `D` is usable, and the
-peer of every such connection has seen its data, then a RST". That claim needs K1 and K2 both. K2 alone gives only the
+So N2's switched C3 (§7.4) is: "once the browser is waitable, no socket in `B` descending from `D` is usable, and a
+RST is queued for every such connection, after its data". The peer's seeing that RST is an eventual observation, not
+a claim about the instant of waitability (814 §6). That claim needs K1 and K2 both. K2 alone gives only the
 handle guarantee above.
 
 ## 6. The spawn-to-tie race (Atlas, relay 772; 790 §4 passed)
@@ -295,8 +307,9 @@ Feature `cap-exit-tie`. Off:
 The tests live in `tools/cap-graph-logic-tests`, over the same `cap_graph_logic` functions the kernel calls.
 - **The model:** a graph of processes with edge maps, and a registry. The model's `teardown` and `close` call
   `revoke_closure` and then `reparent`, in the kernel's order.
-- **Each test asserts on the graph and the registry after the operation,** not on a decision enum. A kernel that
-  computed the right decision and ignored it couldn't pass, because the kernel's steps 3-6 are these calls.
+- **Each test asserts on the graph and the registry after the operation,** not on a decision enum.
+- **Host tests prove the functions, not their use** (814 §7). A kernel call site could still ignore a correct
+  helper's result. Integration is proved by the scenario legs (§7.3), together with review of each call site.
 
 The cases:
 - **790's adjacent case:** `R -> D -> X` in dying holder `M`, `Y -> X` in live `B`, `R` in live `A`. After `M`'s
@@ -312,8 +325,15 @@ The cases:
 - **Both serialized orders of tie and teardown:**
   - tie first gives one firing;
   - teardown first means no entry and an immediate revoke.
-- **A stale `Weak`:** an entry whose process has dropped its last `Arc` is never matched by a new process allocated
-  after it. The model holds the `Weak`, and uses a fresh `Arc` that can't share its address while the `Weak` lives.
+- **Identity through the production selector (814 7a).** The registry's lookup is one function, used by the kernel
+  and the model alike: `ties_for(registry, target: &Weak<Process>) -> Vec<CapId>`, which compares with
+  `Weak::ptr_eq`.
+  - The host case builds two distinct process allocations **with the same pid**.
+  - It registers a tie against the first, then tears down the second.
+  - It requires that the second's teardown selects nothing and leaves the first's entry in place. Then it tears down
+    the first, and requires exactly the first's tie to fire.
+  - A PID-keyed selector fails at the second teardown, because it selects the first's tie.
+  - The stale-`Weak` case stays: an expired entry's allocation can't be reused while the entry exists.
 
 ### 7.3 Scenario `cap_exit_tie` (feature `neo-test-cap-exit-tie`: `cap-exit-tie`, `net-socket-lineage`, `ipc-try-send`)
 
@@ -332,6 +352,7 @@ The cases:
 - op 1: the fired count (a counter of seeds fired);
 - op 2: arm the E9 seam;
 - op 3: set the next pid, for E10's reuse;
+- op 5: the tensor fixture's state: whether a fixture tensor's object is freed, and its release count (the Et legs).
 - op 4: arm the E12 dial seam.
 
 | Leg | What | On | Off |
@@ -350,9 +371,11 @@ The cases:
 | E8 untied (compatibility guard, not a discriminator) | E6 and E7 without a tie | Children usable, re-parented (Q4) | the same |
 | E9a exit first | Seam: `P`'s reap pauses after its Release store, before `CAP_GRAPH`. Init ties | `ESRCH`; `D` and `B`'s child gone at once; registry 0 then and after the reap; fired 0 from the teardown | — |
 | E9b tie first | Init ties (`0`, registry 1), then arms the seam, then `P` exits | One firing (fired +1), registry 0, gone after wait | — |
-| E10 reuse | Tie `D` to `P`; `P` exits; wait. Op 3 makes the next spawn reuse `P`'s pid as `P'`. Canary `C` usable. Tie `D2` to `P'`; `P'` exits | After `P`: registry 0, fired +1. At `P'`'s spawn: nothing fires. After `P'`: `D2` gone, fired +1 exactly, `C` usable | — |
+| E10 reuse (cleanup and pid reuse; **not** an identity discriminator, 814 7a) | Tie `D` to `P`; `P` exits; wait. Op 3 makes the next spawn reuse `P`'s pid as `P'`. Canary `C` usable. Tie `D2` to `P'`; `P'` exits | After `P`: registry 0, fired +1. At `P'`'s spawn: nothing fires. After `P'`: `D2` gone, fired +1 exactly, `C` usable | — |
+| E10i identity (814 7a; a kernel-harness leg) | The harness builds two process allocations, `Pa` and `Pb`, with the **same** pid (a test-only constructor; neither is scheduled). It ties `Da` to `Pa`, then runs the production teardown selector on `Pb`, then on `Pa` | `Pb`'s teardown selects nothing: `Da` live, registry 1, fired unchanged. Then `Pa`'s fires `Da` once: registry 0, fired +1 | — |
 | E11 parked receive (the §5 contract) | `B` parks in `recv` on a tied channel descendant. `P` exits; wait. Init sends on the peer end | `B`'s receive returns the bytes; its next `recv` on the handle is `EBADF` | — |
 | E12 dial admitted before firing (needs K1) | `B` dials with a tied descendant; the seam parks the dial after its scope check until the fired count moves. `P` exits | The dial returns `EACCES`; the peer sees a RST; fired +1 | — |
+| Et tensor fixtures (814 7b) | In each subleg, a **tensor** `T` is the tied cap, `B` holds a GRANT-less child of it, and no other handle to the object exists outside `T`'s lineage. So the revoke's sink holds the object's last handle. Sublegs:<br>**Et1** target reap (as E1);<br>**Et2** target kill (as E2);<br>**Et3** tied close (as E6);<br>**Et4** holder death: `M` holds `T` and dies (as E7);<br>**Et5** immediate `ESRCH` (as E4) | Per subleg: `B`'s child is gone; op 5 says the object is freed with its release count +1. No `cap_graph_held_here` witness fires: a release under the lock panics the neo-test kernel, so a run that reaches the summary line proves every sink dropped after the guard | Et1–Et3: tie `ENOSYS`; `B`'s child usable; the object live |
 | E12s socket already dialled | `B` holds a socket dialled from a tied descendant; the peer has sent a byte. `P` exits; wait | `B`'s socket gone; the peer sees a RST | `B`'s socket usable |
 
 **Why each leg can fail** (790 §7):
@@ -361,10 +384,14 @@ The cases:
 - **A registration on an ending target:** E9a fails (registry 1, not `ESRCH`).
 - **Always revoking at once:** E9b fails (registry 0 at once, and the tie returns `ESRCH`, not `0`).
 - **A no-op tie:** E1 and E10 fail (fired unchanged).
-- **Pid-keyed matching:** E10 fails (`P'`'s spawn fires, or `D2` fires twice).
+- **Pid-keyed matching:** E10i fails (`Pb`'s teardown selects `Da`), and so does the host identity case. E10 doesn't
+  catch it, and makes no such claim.
 - **Remote handles through `close_channel_peers`:** E6 and E11 fail (`R`'s channel closed).
-- **A sink dropped under the lock:** the `cap_graph_held_here` witnesses on tensor release, and `release_net`'s
-  `!cap_graph_held_here()` assertion, fire in E1 and E12s.
+- **A sink dropped under the lock, on any one path:**
+  - the tensor witness fires in the matching Et subleg: Et1 for reap, Et2 for kill, Et3 for close, Et4 for holder
+    death, Et5 for `ESRCH`;
+  - `release_net`'s `!cap_graph_held_here()` assertion fires in E12s;
+  - a sink that is never dropped fails the subleg's "freed" check instead.
 
 **The control, `cap_exit_tie_off`, has its own expected results, not the same legs.**
 - Only E1, E2, E3, E6, E7, E8 and E12s run.
@@ -382,7 +409,7 @@ checks E12/E12s's observations on the real broker.
 | Class | K2 | Discriminator |
 |---|---|---|
 | CP-1, lock order | Guards it: no new lock. The order stays `Channel.state -> CAP_GRAPH -> PROCESSES -> handles -> derivations` (3150). The closure releases each process's handles and derivations before the next process, as `revoke_handle` does (3866-3889). No handles or derivations guard is held while recursing, and public `revoke_handle` is never called inside `CAP_GRAPH` | Review against 3150. Every caller's lock lifetime is in §4.1 and §4.3 |
-| CP-12, identity reuse | Touches it: the registry's process side | `Weak::ptr_eq`, never pid. Host stale-`Weak` case; E10 |
+| CP-12, identity reuse | Touches it: the registry's process side | `Weak::ptr_eq`, never pid, through the one selector `ties_for`. The host same-pid case and E10i; the stale-`Weak` case. E10 is cleanup coverage only |
 | CP-53, one-shot acquisition with no reclaim after the holder restarts | N-A. The class is a one-shot resource whose holder restarts and can't reacquire (bank 2744). K2 is authority revocation; no holder reacquires anything | — |
 | CP-54, unbounded work under a lock | Touches it | The closure is O(depth × all edges in live maps + taken edges), once per teardown for all seeds together, not once per tie. Seeds ≤ 16 per target (§2) plus the dying holder's tied caps. The registry scan is O(live ties) |
 | CP-61, a waiter on a revoked handle | Touches it: slot removal | `wait_any_core`'s revoke/rebind tests are kept, and E11 pins the parked-syscall contract |
@@ -390,7 +417,7 @@ checks E12/E12s's observations on the real broker.
 | CP-87, revoke walk vs install | Touches it: the tie's revoke is a walk under the section an install needs | E5a, E5b, E12. `cap_graph_revoke`'s held-walk/install and two-CPU grant legs are kept |
 | CP-88, laundering by close or exit | Changes it for tied caps only | E6, E7, E7k, E7n; E8 for untied; the host adjacent cases |
 | CP-91, a last `Process` `Arc` dropped under the lock | Touches it | Every process `Arc` comes from `g.snapshot()` (pinned, deferred drop, 3304). The F1 witnesses are kept |
-| CP-92, a tensor release parking under the lock | Touches it: remote removals | `RevokeSink` drops after the guard on every path (§4.3). The `cap_graph_held_here` witness runs on E1 and E6 |
+| CP-92, a tensor release parking under the lock | Touches it: remote removals | `RevokeSink` drops after the guard on every path (§4.3). The `cap_graph_held_here` witness runs on a tensor fixture on each path: Et1–Et5 |
 | CP-95, the force-kill of a Ready-in-syscall thread | N-A: K2 adds no thread-state transition. This doesn't cancel `B`'s admitted syscalls (§5) | `kill_ready_in_kernel` and the last-thread wait guards are kept. E11 and E12 cover the in-flight contract |
 | CP-111, an object drop doing work under a lock | Touches it: socket and TLS drops | Sockets are released by `release_net` outside the lock, and reset through K1's `ResetOnDrop`. E12s |
 
