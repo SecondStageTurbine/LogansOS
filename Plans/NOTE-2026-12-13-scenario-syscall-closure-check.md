@@ -149,3 +149,46 @@ it does not, that is a finding about the design, and I will report it instead of
 3. The cfg scanner and the feature resolver, with tests.
 4. The user side, the allow-list, the grouped report.
 5. Run over `main`; report every hit as a real defect or an allow-list entry with its reason.
+
+## As built (2026-12-13): what changed from the design above
+
+The check is `cargo xtask syscall-closure` (`tools/xtask/src/syscall_closure.rs`), and the host test
+`every_scenario_kernel_compiles_the_syscalls_its_programs_call` runs the same thing in `cargo test`. Running it over
+`main` changed six points of the design. Where this section and the text above disagree, this section is right.
+
+1. **The allow-list has a fifth field, `when`.** It is `-` or `!feature[,!feature]`: the entry holds only for a build
+   of the program with none of those features. It exists for calls that are compiled in every build but can only run
+   with a feature (the WM's `SYS_TRY_*` calls run only on a `Link` whose constructors need `atrium-apps` or
+   `arthur-contained`). Without `when`, such an entry would also hide the real miss: a build with the feature on a
+   kernel without the syscall.
+2. **`if cfg!(..)` is read.** `if cfg!(p) { A } else { B }`, `if !cfg!(p)`, and a false `cfg!(p) && ..` drop the
+   branch the build cannot take. Any other use of `cfg!` leaves the code live.
+3. **A free function of the program that nothing names is dropped**, repeatedly, so a helper whose only caller was
+   configured out does not count. Methods, `main`, and exported or handler functions always stay.
+4. **A trait method is reached with its type**, when its module is in sight: `Drop` and `Display` run without being
+   named. **A library's item-level macro calls are roots** (`register_custom_getrandom!(neo_getrandom)`).
+5. **A kernel arm whose whole body is `ENOSYS` is not a handler** (`#[cfg(not(feature = "net-info"))]
+   SYS_NET_IF_STATUS => ENOSYS`): the number counts as not compiled. A bound pattern, `n @ (SYS_A | SYS_B)`, is read.
+6. **Raw calls.** The entry points are libneo's `rawN` and the PAL's `syscallN`. A literal number is a call of that
+   number, reported under the constant with that number (or `SYS_0x..` when this build has none). A number that is
+   neither a `SYS_*` name nor a literal is a problem and fails the check. An `asm!` with a `syscall` instruction
+   must name a `SYS_*` constant inside it.
+
+A reason that starts `KNOWN DEFECT` marks an entry that is not a probe: the scenario is wrong, the entry keeps the
+check green meanwhile, and it must go when the scenario is fixed (a stale entry fails the check).
+
+**Limits that remain.**
+- Method calls are matched by name. The module-in-sight rule keeps `x.lock()` on one type from counting as another
+  module's `lock`; the cost is that a method of a library module the program never names, reached only through a
+  value handed to it, is missed.
+- A function pointer stored in a library `static` and called through it is not followed.
+- Registry crates are taken to make no syscalls.
+- Only the four programs every scenario builds are checked (neo-init, neo-worker, neo-shell, neo-arthur), with the
+  features `user_feature_plan` gives them. A program built some other way is not.
+- `phase3_aarch64_virtio_barrier_lane` is skipped: it builds neither this kernel nor these programs.
+- `NEO_TEST_EXTRA_FEATURES` and the bare-metal extras are not modelled: the check is of the gate's builds.
+
+**Known answer.** On `claude/k1-dial-socket-lineage` before its fix (`1240b32ca`) the check, with this allow-list
+and no other change, reports five findings: `SYS_HANDLE_INFO` and `SYS_SCHED_YIELD` in neo-init and neo-worker and
+`SYS_TRY_RECV` in neo-worker, each for `net_socket_lineage`, `net_socket_lineage_up` and `net_socket_lineage_off`.
+Those are the three syscalls of #235's hang. On the fix (`d124e2ce3`) it reports none.
