@@ -89,8 +89,9 @@ frame audit's panic, because neo-init left without draining; the leg is the resu
    directory chain refuse by kind too.
 2. **The frame audit after neo-init exits found one or two frames still in use** in three runs, when the callers
    exited straight after their file operations. With a drain (`sys_fsync`) before neo-init exits it finds none
-   (five runs). A drain can't return leaked frames, so they were held by writes not yet on the disk. **I have not
-   traced which frames.** If you want that run down, it is a question about the audit and pending writeback, not
+   (five runs). A drain can't return leaked frames, so they were held by writes not yet on the disk. **Traced since**
+   (`Plans/NOTE-2026-12-13-frame-audit-and-writeback.md`): they are virtio-blk's DMA buffers for writeback
+   requests still in flight, one to three frames, returned when the request ends. Not a leak. If you want that run down, it is a question about the audit and pending writeback, not
    about this rung; `mount_authority` and `arthur_store_gate` don't see it.
 
 ## Limits, stated
