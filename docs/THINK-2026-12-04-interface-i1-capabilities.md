@@ -166,6 +166,22 @@ Arthur holds. Security review goes to Muse, as for Claude-authored authority-adj
 J.c. is away. The code review goes to Jarvis, the standing reviewer, on GPT-6-Luna, high. I1c's confirm gets a
 second, outside reviewer, because it is the last thing between Arthur and a payment.
 
+## 6a. The grants view's acceptance list (PM ruling on relay 1011, 2026-12-13)
+
+The WM's grants view (Super+G opens *What Arthur holds*) was taken out of the combined interface PR: with its list
+stubbed empty it tells the owner Arthur holds nothing when he may hold grants, which is false, so it must not land
+even behind its feature. It lands only when all four of these hold:
+
+1. **Real data.** The view reads the real grants list and calls the real revoke (Seat L's A0b-2). Order: the combined
+   interface PR lands, then Seat L's revoke, then this view.
+2. **The secure-attention escape.** While the view is open, the SAK escape (Super+Escape) takes effect exactly as it
+   does in the session loop; a plain Escape still only closes the view.
+3. **Scenarios** cover: a non-empty list; each of the three revoke results (revoked, already gone, failed closed),
+   including a revoke the kernel refuses; stale input queued before the view opens, which must not act in it; and the
+   escape chord.
+4. **The combined-feature scenario with the spring** (`login_spring_grants`): the view opened over a held Lens bloom
+   cuts the spring before it is drawn. Built and passing on `claude/ot127-grants-view` at `53aedbe36`.
+
 ## 7. Prior art
 
 The interface THINK's §5.4 survey covers it: the CapDesk powerbox, Qubes' trust frames and Genode's visible
