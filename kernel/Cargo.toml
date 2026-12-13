@@ -244,6 +244,13 @@ serial-timing = []
 # holds it). Off (the default): the panic path never waits
 # (`docs/THINK-2026-12-13-serial-phase-b0.md`).
 serial-panic-blocking = []
+# Print sites follow-up (`docs/THINK-2026-12-13-print-sites-followup.md`).
+# A: the admission traces of `complete` and `cancel_pid` print after `QUEUES`
+# drops, each with a trace number taken under it. Off: today's code.
+print-after-lock = []
+# B: per-site completion-error lines throttled (a new code always prints;
+# repeats print 8, then one suppression line). Off: every line prints.
+print-throttle = []
 # L7.1: the boot-time numbers. The kernel stamps the TSC at entry and at
 # desktop start, reads the firmware's boot timestamps (FPDT/FBPT), prints
 # one `[ boot ] time:` line as the boot console's last, and serves them
@@ -1120,6 +1127,31 @@ neo-test-serial-probe-sink-failed = ["neo-test", "neo-test-serial-probe-hooks"]
 # without `fb-progress-console`. Each panics on purpose; the verdict runs from
 # the panic handler. Control for `panic_holding_serial` and
 # `panic_serial_wedged_other`: add `serial-panic-blocking`, which must hang.
+# Print sites follow-up A.3: the admission trace scenarios.
+neo-test-admission-traces-hooks = ["neo-test", "print-after-lock"]
+# The recorder's exits, failed wakes, the ninth event and many, at SMP=1.
+neo-test-admission-traces = ["neo-test-admission-traces-hooks"]
+# Control: print each event when it is recorded, under `QUEUES`: must FAIL.
+neo-test-admission-traces-control = ["neo-test-admission-traces"]
+# Two threads chaining admissions on one device; the trace numbers' order.
+neo-test-admission-traces-seq = ["neo-test-admission-traces-hooks"]
+# Print sites follow-up B.3: decode injection (per-site code lists).
+neo-test-inject-completion-codes = []
+neo-test-print-throttle-hooks = ["neo-test", "print-throttle", "neo-test-inject-completion-codes"]
+# USB legs: errors injected under real traffic, then fresh traffic delivered.
+neo-test-completion-errors-kbd = ["neo-test-print-throttle-hooks", "usb-hid"]
+neo-test-completion-errors-mouse = ["neo-test-print-throttle-hooks", "usb-hid-mouse"]
+neo-test-completion-errors-rx = ["neo-test-print-throttle-hooks", "usb-host"]
+neo-test-completion-errors-tx = ["neo-test-print-throttle-hooks", "usb-host"]
+# Accelerator legs (CI: the test device): after 12 successes, a shape
+# mismatch, a malformed completion, or two unknown statuses.
+neo-test-virtio-accel-completion-lines-shape = ["neo-test-print-throttle-hooks", "virtio-accel"]
+neo-test-virtio-accel-completion-lines-malformed = ["neo-test-print-throttle-hooks", "virtio-accel"]
+neo-test-virtio-accel-completion-lines-unknown = ["neo-test-print-throttle-hooks", "virtio-accel"]
+# Controls: every line prints; the new-class rule off. Each must FAIL xtask's
+# line counts.
+neo-test-print-throttle-control = []
+neo-test-print-throttle-no-new-rule = []
 neo-test-serial-b0 = ["neo-test"]
 # This CPU holds `SERIAL` and panics.
 neo-test-serial-b0-holding = ["neo-test-serial-b0"]

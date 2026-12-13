@@ -986,6 +986,24 @@ const SCENARIO: &str = "serial_probe_absent";
 const SCENARIO: &str = "serial_probe_present";
 #[cfg(feature = "neo-test-serial-probe-sink-failed")]
 const SCENARIO: &str = "serial_probe_sink_failed";
+#[cfg(feature = "neo-test-admission-traces")]
+const SCENARIO: &str = "admission_traces_after_lock";
+#[cfg(feature = "neo-test-admission-traces-seq")]
+const SCENARIO: &str = "admission_traces_seq";
+#[cfg(feature = "neo-test-completion-errors-kbd")]
+const SCENARIO: &str = "hid_keyboard_completion_errors";
+#[cfg(feature = "neo-test-completion-errors-mouse")]
+const SCENARIO: &str = "hid_mouse_completion_errors";
+#[cfg(feature = "neo-test-completion-errors-rx")]
+const SCENARIO: &str = "cdc_completion_errors_rx";
+#[cfg(feature = "neo-test-completion-errors-tx")]
+const SCENARIO: &str = "cdc_completion_errors_tx";
+#[cfg(feature = "neo-test-virtio-accel-completion-lines-shape")]
+const SCENARIO: &str = "virtio_accel_completion_lines_shape";
+#[cfg(feature = "neo-test-virtio-accel-completion-lines-malformed")]
+const SCENARIO: &str = "virtio_accel_completion_lines_malformed";
+#[cfg(feature = "neo-test-virtio-accel-completion-lines-unknown")]
+const SCENARIO: &str = "virtio_accel_completion_lines_unknown";
 #[cfg(feature = "neo-test-serial-b0-holding")]
 const SCENARIO: &str = "panic_holding_serial";
 #[cfg(feature = "neo-test-serial-b0-holding-audio")]
@@ -1859,6 +1877,15 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-serial-probe-absent",
     feature = "neo-test-serial-probe-present",
     feature = "neo-test-serial-probe-sink-failed",
+    feature = "neo-test-admission-traces",
+    feature = "neo-test-admission-traces-seq",
+    feature = "neo-test-completion-errors-kbd",
+    feature = "neo-test-completion-errors-mouse",
+    feature = "neo-test-completion-errors-rx",
+    feature = "neo-test-completion-errors-tx",
+    feature = "neo-test-virtio-accel-completion-lines-shape",
+    feature = "neo-test-virtio-accel-completion-lines-malformed",
+    feature = "neo-test-virtio-accel-completion-lines-unknown",
     feature = "neo-test-serial-b0-holding",
     feature = "neo-test-serial-b0-holding-audio",
     feature = "neo-test-serial-b0-early",
@@ -2289,6 +2316,15 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-serial-probe-absent",
         feature = "neo-test-serial-probe-present",
         feature = "neo-test-serial-probe-sink-failed",
+        feature = "neo-test-admission-traces",
+        feature = "neo-test-admission-traces-seq",
+        feature = "neo-test-completion-errors-kbd",
+        feature = "neo-test-completion-errors-mouse",
+        feature = "neo-test-completion-errors-rx",
+        feature = "neo-test-completion-errors-tx",
+        feature = "neo-test-virtio-accel-completion-lines-shape",
+        feature = "neo-test-virtio-accel-completion-lines-malformed",
+        feature = "neo-test-virtio-accel-completion-lines-unknown",
         feature = "neo-test-serial-b0-holding",
         feature = "neo-test-serial-b0-holding-audio",
         feature = "neo-test-serial-b0-early",
@@ -6069,6 +6105,23 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_serial_probe();
     #[cfg(feature = "neo-test-serial-b0")]
     run_serial_b0();
+    #[cfg(feature = "neo-test-admission-traces")]
+    run_admission_traces();
+    #[cfg(feature = "neo-test-admission-traces-seq")]
+    run_admission_traces_seq();
+    #[cfg(any(
+        feature = "neo-test-completion-errors-kbd",
+        feature = "neo-test-completion-errors-mouse",
+        feature = "neo-test-completion-errors-rx",
+        feature = "neo-test-completion-errors-tx"
+    ))]
+    run_completion_errors();
+    #[cfg(any(
+        feature = "neo-test-virtio-accel-completion-lines-shape",
+        feature = "neo-test-virtio-accel-completion-lines-malformed",
+        feature = "neo-test-virtio-accel-completion-lines-unknown"
+    ))]
+    run_virtio_accel_completion_lines();
 
     #[cfg(feature = "neo-test-input-queue-flood")]
     run_input_queue_flood();
@@ -20965,7 +21018,9 @@ fn run_dhcp_rx_real_lease() -> ! {
 /// OFFER-refused are distinct verdicts in the stats line.
 #[cfg(any(
     feature = "neo-test-usb-ethernet",
-    feature = "neo-test-usb-ethernet-baremetal"
+    feature = "neo-test-usb-ethernet-baremetal",
+    feature = "neo-test-completion-errors-rx",
+    feature = "neo-test-completion-errors-tx"
 ))]
 mod usb_eth {
     use alloc::sync::Arc;
@@ -23263,6 +23318,497 @@ extern "C" fn fb_panic_ap_drawer() -> ! {
             core::hint::spin_loop();
         }
     }
+}
+
+/// Print sites follow-up B.3 (`docs/THINK-2026-12-13-print-sites-followup.md`):
+/// the decode injection. Each site's next decoded completion codes are
+/// rewritten from a per-scenario list, then pass through untouched; the
+/// moment a list is used up, a barrier line says so. The list makes no
+/// completion: real traffic does.
+#[cfg(feature = "neo-test-inject-completion-codes")]
+pub mod completion_inject {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    pub enum Site {
+        Keyboard = 0,
+        Mouse = 1,
+        EcmIn = 2,
+        EcmOut = 3,
+    }
+
+    const NAMES: [&str; 4] = [
+        "hid-keyboard",
+        "hid-mouse",
+        "cdc-ecm bulk-in",
+        "cdc-ecm bulk-out",
+    ];
+
+    /// 4x10, 6, 4x21 (32 errors).
+    const HID: [u32; 32] = [
+        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 6, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+        4, 4,
+    ];
+    /// 4x8, 6, 4x7 (16 errors).
+    const RX: [u32; 16] = [4, 4, 4, 4, 4, 4, 4, 4, 6, 4, 4, 4, 4, 4, 4, 4];
+    /// 4x8, 6 (9 errors).
+    const TX: [u32; 9] = [4, 4, 4, 4, 4, 4, 4, 4, 6];
+
+    fn list(site: Site) -> &'static [u32] {
+        match site {
+            Site::Keyboard if cfg!(feature = "neo-test-completion-errors-kbd") => &HID,
+            Site::Mouse if cfg!(feature = "neo-test-completion-errors-mouse") => &HID,
+            Site::EcmIn if cfg!(feature = "neo-test-completion-errors-rx") => &RX,
+            Site::EcmOut if cfg!(feature = "neo-test-completion-errors-tx") => &TX,
+            _ => &[],
+        }
+    }
+
+    static NEXT: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+    /// The code the driver's branch sees for this completion.
+    pub fn usb(site: Site, real: u32) -> u32 {
+        let list = list(site);
+        let i = NEXT[site as usize].fetch_add(1, Ordering::AcqRel);
+        if i >= list.len() {
+            return real;
+        }
+        if i + 1 == list.len() {
+            crate::serial_println!("inject: {} list empty", NAMES[site as usize]);
+        }
+        list[i]
+    }
+
+    /// Whether `site`'s list is used up.
+    pub fn consumed(site: Site) -> bool {
+        NEXT[site as usize].load(Ordering::Acquire) >= list(site).len()
+    }
+
+    static ACCEL_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    /// The accelerator's status word and reported output length: the first
+    /// 12 completions pass through; then each leg's injection.
+    pub fn accel(status: u32, output_len: u64) -> (u32, u64) {
+        let n = ACCEL_SEEN.fetch_add(1, Ordering::AcqRel);
+        if n < 12 {
+            return (status, output_len);
+        }
+        if cfg!(feature = "neo-test-virtio-accel-completion-lines-shape") && n == 12 {
+            return (4, output_len); // STATUS_SHAPE_MISMATCH
+        }
+        if cfg!(feature = "neo-test-virtio-accel-completion-lines-malformed") && n == 12 {
+            return (0, output_len + 1); // STATUS_OK, a wrong length
+        }
+        if cfg!(feature = "neo-test-virtio-accel-completion-lines-unknown") && (n == 12 || n == 13)
+        {
+            return (256 + (n as u32 - 12), output_len);
+        }
+        (status, output_len)
+    }
+}
+
+/// Print sites follow-up B.3, USB legs: drive real traffic while the site's
+/// list is injected, until the barrier; then fresh traffic, which must be
+/// delivered (the driver's error branch reposted or recycled). xtask counts
+/// the lines.
+#[cfg(any(
+    feature = "neo-test-completion-errors-kbd",
+    feature = "neo-test-completion-errors-mouse",
+    feature = "neo-test-completion-errors-rx",
+    feature = "neo-test-completion-errors-tx"
+))]
+fn run_completion_errors() -> ! {
+    use completion_inject::{Site, consumed};
+    let ticks = || crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    let deadline = |s: u64| ticks() + s * 100;
+
+    #[cfg(feature = "neo-test-completion-errors-kbd")]
+    {
+        use crate::drivers::usb::hid_keyboard;
+        if !hid_keyboard::is_bound() {
+            fail("reason=keyboard_not_bound");
+        }
+        while hid_keyboard::try_read_byte().is_some() {}
+        let (_, _, errors0) = hid_keyboard::debug_counters();
+        serial_println!("COMPERR ready");
+        let end = deadline(60);
+        while !consumed(Site::Keyboard) {
+            let _ = hid_keyboard::try_read_byte();
+            if ticks() > end {
+                fail("reason=list_never_consumed");
+            }
+            crate::sched::yield_now();
+        }
+        // After the barrier: the five fresh keys (xtask types `vwxyz`).
+        let want = b"vwxyz";
+        let mut got = 0;
+        let end = deadline(60);
+        while got < want.len() {
+            if let Some(b) = hid_keyboard::try_read_byte()
+                && b == want[got]
+            {
+                got += 1;
+            }
+            if ticks() > end {
+                serial_println!("completion_errors: fresh keys {}/5", got);
+                fail("reason=keys_not_delivered_after_errors");
+            }
+            crate::sched::yield_now();
+        }
+        let (_, _, errors1) = hid_keyboard::debug_counters();
+        serial_println!(
+            "completion_errors: ep_errors_delta={} fresh=5",
+            errors1 - errors0
+        );
+        if errors1 - errors0 != 32 {
+            fail("reason=ep_errors_delta");
+        }
+        pass("recovered=keys");
+    }
+
+    #[cfg(feature = "neo-test-completion-errors-mouse")]
+    {
+        use crate::drivers::usb::hid_mouse;
+        if !hid_mouse::is_bound() {
+            fail("reason=mouse_not_bound");
+        }
+        while hid_mouse::try_read_pointer_event().is_some() {}
+        let (_, _, errors0, _) = hid_mouse::debug_counters();
+        serial_println!("COMPERR ready");
+        let end = deadline(60);
+        while !consumed(Site::Mouse) {
+            let _ = hid_mouse::try_read_pointer_event();
+            if ticks() > end {
+                fail("reason=list_never_consumed");
+            }
+            crate::sched::yield_now();
+        }
+        // After the barrier: xtask sends one large move up-left; earlier
+        // moves were small and down-right, so this event is the fresh one.
+        let end = deadline(60);
+        loop {
+            if let Some(event) = hid_mouse::try_read_pointer_event()
+                && event.dx < -100
+                && event.dy < -100
+            {
+                break;
+            }
+            if ticks() > end {
+                fail("reason=pointer_not_delivered_after_errors");
+            }
+            crate::sched::yield_now();
+        }
+        let (_, _, errors1, _) = hid_mouse::debug_counters();
+        serial_println!(
+            "completion_errors: ep_errors_delta={} fresh=1",
+            errors1 - errors0
+        );
+        if errors1 - errors0 != 32 {
+            fail("reason=ep_errors_delta");
+        }
+        pass("recovered=pointer");
+    }
+
+    #[cfg(any(
+        feature = "neo-test-completion-errors-rx",
+        feature = "neo-test-completion-errors-tx"
+    ))]
+    {
+        use crate::drivers::usb::cdc_ecm;
+        let Some(device) = cdc_ecm::debug_primary_device() else {
+            fail("reason=usb_eth_not_bound");
+        };
+        let site = if cfg!(feature = "neo-test-completion-errors-rx") {
+            Site::EcmIn
+        } else {
+            Site::EcmOut
+        };
+        let want_errors: u64 = if cfg!(feature = "neo-test-completion-errors-rx") {
+            16
+        } else {
+            9
+        };
+        let (_, _, _, _, errors0) = cdc_ecm::debug_counters();
+        // Frames are taken, handed to ARP/DHCP and recycled, as in `usb_ethernet`.
+        let mut stats = usb_eth::PumpStats::default();
+        // Injection: DISCOVERs out (TX) and slirp's OFFERs back (RX).
+        let end = deadline(120);
+        let mut spins = 0u64;
+        while !consumed(site) {
+            if spins.is_multiple_of(200) {
+                let _ = crate::net::dhcpv4::start_discover();
+            }
+            spins += 1;
+            let _ = usb_eth::pump_once(&device, 40000, &mut stats);
+            if ticks() > end {
+                fail("reason=list_never_consumed");
+            }
+            crate::sched::yield_now();
+        }
+        let (_, tx_done0, _, _, _) = cdc_ecm::debug_counters();
+        // After the barrier: a whole DORA, which needs both pipes.
+        let _ = crate::net::dhcpv4::start_discover();
+        let end = deadline(120);
+        let mut spins = 0u64;
+        loop {
+            let _ = usb_eth::pump_once(&device, 40000, &mut stats);
+            if crate::net::dhcpv4::snapshot().state == crate::net::dhcpv4::DhcpState::Bound {
+                break;
+            }
+            spins += 1;
+            if spins.is_multiple_of(2000) {
+                let _ = crate::net::dhcpv4::start_discover();
+            }
+            if ticks() > end {
+                fail("reason=no_lease_after_errors");
+            }
+            crate::sched::yield_now();
+        }
+        let (_, tx_done1, _, _, errors1) = cdc_ecm::debug_counters();
+        serial_println!(
+            "completion_errors: ep_errors_delta={} tx_after_barrier={}",
+            errors1 - errors0,
+            tx_done1 - tx_done0
+        );
+        if errors1 - errors0 != want_errors {
+            fail("reason=ep_errors_delta");
+        }
+        if tx_done1 <= tx_done0 {
+            fail("reason=no_tx_after_errors");
+        }
+        pass("recovered=lease");
+    }
+}
+
+/// Print sites follow-up B.3, the accelerator legs (CI only: the test
+/// device): 12 good identity dispatches, then the injected one or two.
+#[cfg(any(
+    feature = "neo-test-virtio-accel-completion-lines-shape",
+    feature = "neo-test-virtio-accel-completion-lines-malformed",
+    feature = "neo-test-virtio-accel-completion-lines-unknown"
+))]
+fn run_virtio_accel_completion_lines() -> ! {
+    use core::time::Duration;
+
+    use crate::ai::ops::{OpKind, TensorView};
+    use crate::ai::tensor::{Dtype, Shape};
+    use crate::drivers::accel::{self, DispatchStatus, OpBatch};
+
+    let Some((_, driver)) = accel::find_device_by_driver("virtio_accel") else {
+        fail("reason=virtio_accel_missing");
+    };
+    let mut dims = [0u64; crate::ai::tensor::MAX_RANK];
+    dims[0] = 2;
+    let Ok(shape) = Shape::new(1, dims) else {
+        fail("reason=virtio_accel_shape_create_failed");
+    };
+    let total = if cfg!(feature = "neo-test-virtio-accel-completion-lines-unknown") {
+        14
+    } else {
+        13
+    };
+    let before = crate::drivers::accel::virtio_accel::debug_completion_count();
+    for i in 0..total {
+        let mut input = [0u8; 8];
+        let mut out = [0u8; 8];
+        write_test_u32(&mut input, 0, 0x3f80_0000);
+        write_test_u32(&mut input, 1, 0x4000_0000);
+        let views = [TensorView {
+            dtype: Dtype::F32,
+            shape: &shape,
+            bytes: &input,
+        }];
+        let mut batch = OpBatch {
+            op: OpKind::Identity,
+            inputs: &views,
+            output_shape: &shape,
+            output: &mut out,
+        };
+        let Ok(token) = driver.dispatch(&mut batch) else {
+            fail("reason=virtio_accel_dispatch_failed");
+        };
+        let _ = driver.wait(token, Some(Duration::from_secs(3)));
+        let status = driver.poll(token);
+        let want_ok = i < 12;
+        match (want_ok, status) {
+            (true, DispatchStatus::Complete) | (false, DispatchStatus::Failed(_)) => {}
+            _ => {
+                serial_println!("completion_lines: dispatch {} status {:?}", i, status);
+                fail("reason=virtio_accel_unexpected_status");
+            }
+        }
+    }
+    let delta = crate::drivers::accel::virtio_accel::debug_completion_count() - before;
+    serial_println!("completion_lines: completions_delta={}", delta);
+    if delta != total as u64 {
+        fail("reason=completions_delta");
+    }
+    pass("completion_lines=done");
+}
+
+/// Print sites follow-up A.3 (`docs/THINK-2026-12-13-print-sites-followup.md`):
+/// the admission traces print after `QUEUES` drops. SMP=1 and a quiescent
+/// fixture (a private device, no user process, no other admission thread),
+/// so `QUEUES`'s raw bit set means this thread holds it. Each leg prints its
+/// expected trace numbers; xtask checks them against the trace lines.
+#[cfg(feature = "neo-test-admission-traces")]
+fn run_admission_traces() -> ! {
+    use crate::ai::admission::{self, traces_test};
+    use crate::ai::tensor::Device;
+    use crate::sched::process::ProcessId;
+    let dev = Device::Accel(7);
+    let leg = |name: &str, first: u64| {
+        serial_println!(
+            "admission_traces: leg={} seq={}..{}",
+            name,
+            first,
+            traces_test::next_seq() - 1
+        );
+    };
+    // exits: P901 admitted, P902 deferred; completing 901 admits 902 (after
+    // the unlock); completing 902 finds the queue empty (the `?` exit).
+    let first = traces_test::next_seq();
+    let _ = admission::submit(dev, ProcessId(901), 0, false);
+    let _ = admission::submit(dev, ProcessId(902), 0, false);
+    if admission::complete(dev, ProcessId(901)) != Some(ProcessId(902)) {
+        fail("reason=exits_not_admitted");
+    }
+    let _ = admission::complete(dev, ProcessId(902));
+    leg("exits", first);
+    // failed wakes: four principals whose threads are gone: each wake fails,
+    // two events each (ADMITTED, WITHDRAWN), then `choose_next` ends with `?`.
+    for (holder, gone) in [(910u32, 4u32), (920, 5)] {
+        let first = traces_test::next_seq();
+        let _ = admission::submit(dev, ProcessId(holder), 0, false);
+        for k in 1..=gone {
+            traces_test::push_gone(dev, ProcessId(holder + k));
+        }
+        if admission::complete(dev, ProcessId(holder)).is_some() {
+            fail("reason=failed_wakes_admitted_a_gone_principal");
+        }
+        leg(
+            if gone == 4 {
+                "failed_wakes_8"
+            } else {
+                "failed_wakes_10"
+            },
+            first,
+        );
+    }
+    // ninth event and many: N withdrawals in one `cancel_pid`.
+    for (holder, n) in [(930u32, 9u32), (940, 40)] {
+        let _ = admission::submit(dev, ProcessId(holder), 0, false);
+        let first = traces_test::next_seq();
+        for _ in 0..n {
+            let _ = admission::submit(dev, ProcessId(holder + 1), 0, false);
+        }
+        let withdraw_first = traces_test::next_seq();
+        let _ = admission::cancel_pid(ProcessId(holder + 1));
+        serial_println!(
+            "admission_traces: leg={} seq={}..{} withdraw={}..{}",
+            if n == 9 { "ninth" } else { "many" },
+            first,
+            traces_test::next_seq() - 1,
+            withdraw_first,
+            traces_test::next_seq() - 1
+        );
+        let first = traces_test::next_seq();
+        let _ = admission::complete(dev, ProcessId(holder));
+        leg("clear", first);
+    }
+    let (lines, under, _, _) = traces_test::counts();
+    serial_println!(
+        "admission_traces: lines={} under_lock={} next_seq={}",
+        lines,
+        under,
+        traces_test::next_seq()
+    );
+    if under != 0 {
+        fail("reason=traced_under_lock");
+    }
+    pass("traces=after_lock");
+}
+
+/// Print sites follow-up A.3: two threads chain admissions on one device
+/// (CPU 0 admits CPU 1's request; CPU 1 completes and is admitted again),
+/// with CPU 0 paused after its unlock and before its replay. The trace
+/// numbers are the decision order even when the wire order differs; the
+/// inversion must actually happen.
+#[cfg(feature = "neo-test-admission-traces-seq")]
+static TRACES_SEQ_B_DONE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "neo-test-admission-traces-seq")]
+const TRACES_SEQ_ROUNDS: u32 = 200;
+
+#[cfg(feature = "neo-test-admission-traces-seq")]
+fn traces_seq_round(principal: u32) {
+    use crate::ai::admission::{self, traces_test};
+    use crate::ai::tensor::Device;
+    use crate::sched::process::ProcessId;
+    let dev = Device::Accel(7);
+    let pid = ProcessId(principal);
+    if let crate::ai::admission::Decision::Defer(_) = admission::submit(dev, pid, 0, false) {
+        let mut spins = 0u64;
+        while traces_test::running(dev) != Some(pid) {
+            spins += 1;
+            if spins > 50_000_000 {
+                fail("reason=traces_seq_never_admitted");
+            }
+            core::hint::spin_loop();
+        }
+    }
+    let _ = admission::complete(dev, pid);
+}
+
+#[cfg(feature = "neo-test-admission-traces-seq")]
+extern "C" fn traces_seq_b() -> ! {
+    for _ in 0..TRACES_SEQ_ROUNDS {
+        traces_seq_round(952);
+    }
+    TRACES_SEQ_B_DONE.store(true, Ordering::Release);
+    loop {
+        crate::sched::yield_now();
+    }
+}
+
+#[cfg(feature = "neo-test-admission-traces-seq")]
+fn run_admission_traces_seq() -> ! {
+    use crate::ai::admission::traces_test;
+    if !crate::sched::scheduler::cpu_scheduler_ready(1) {
+        fail("reason=cpu1_scheduler_not_ready (needs NEO_SMP>=2)");
+    }
+    let first = traces_test::next_seq();
+    traces_test::PAUSE_ARMED.store(true, Ordering::Release);
+    let b = crate::sched::thread::Thread::new("traces-seq-b", traces_seq_b);
+    if crate::sched::scheduler::place_thread_on_cpu(b, 1).is_err() {
+        fail("reason=traces_seq_b_not_placed");
+    }
+    for _ in 0..TRACES_SEQ_ROUNDS {
+        traces_seq_round(951);
+    }
+    let mut spins = 0u64;
+    while !TRACES_SEQ_B_DONE.load(Ordering::Acquire) {
+        spins += 1;
+        if spins > 100_000_000 {
+            fail("reason=traces_seq_b_never_done");
+        }
+        crate::sched::yield_now();
+    }
+    traces_test::PAUSE_ARMED.store(false, Ordering::Release);
+    let (lines, _, pauses, inversions) = traces_test::counts();
+    serial_println!(
+        "admission_traces_seq: seq={}..{} lines={} pauses={} inversions={}",
+        first,
+        traces_test::next_seq() - 1,
+        lines,
+        pauses,
+        inversions
+    );
+    if inversions == 0 {
+        fail("reason=no_inversion_observed");
+    }
+    pass("traces=decision_order");
 }
 
 /// Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`): set just
@@ -28057,7 +28603,10 @@ fn accel_test_shape2(rows: u64, cols: u64) -> crate::ai::tensor::Shape {
     feature = "neo-test-virtio-accel-identity-roundtrip",
     feature = "neo-test-virtio-accel-forward-equiv",
     feature = "neo-test-virtio-accel-migrate-roundtrip",
-    feature = "neo-test-accel-intel-add-bringup"
+    feature = "neo-test-accel-intel-add-bringup",
+    feature = "neo-test-virtio-accel-completion-lines-shape",
+    feature = "neo-test-virtio-accel-completion-lines-malformed",
+    feature = "neo-test-virtio-accel-completion-lines-unknown"
 ))]
 fn write_test_u32(bytes: &mut [u8], idx: usize, value: u32) {
     let off = idx * 4;

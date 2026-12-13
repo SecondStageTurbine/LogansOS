@@ -1114,6 +1114,45 @@ pub mod timing {
     }
 }
 
+/// Print sites follow-up B (`docs/THINK-2026-12-13-print-sites-followup.md`
+/// section B.2): one completion line through its site's throttle. `class`
+/// `Some`: the first of each class always prints, then the shared repeat
+/// budget; `None`: the budget only. The suppression line is printed once,
+/// in place of the repeat that exhausts the budget. Only the print is
+/// gated; the caller's counters and repost run regardless.
+#[cfg(feature = "print-throttle")]
+pub fn throttled(
+    throttle: &super::serial_logic::CompletionThrottle,
+    class: Option<u8>,
+    line: fmt::Arguments,
+    suppression: fmt::Arguments,
+) {
+    use super::serial_logic::LineVerdict;
+    // Controls: every line prints; or the new-class rule off.
+    if cfg!(feature = "neo-test-print-throttle-control") {
+        crate::serial_println!("{}", line);
+        return;
+    }
+    #[cfg(feature = "neo-test-print-throttle-no-new-rule")]
+    let class: Option<u8> = {
+        let _ = class;
+        None
+    };
+    let verdict = match class {
+        Some(class) => throttle.check(class),
+        None => throttle.repeat(),
+    };
+    match verdict {
+        LineVerdict::New | LineVerdict::Repeat => {
+            crate::serial_println!("{}", line);
+        }
+        LineVerdict::Suppress => {
+            crate::serial_println!("{}", suppression);
+        }
+        LineVerdict::Silent => {}
+    }
+}
+
 /// Like `print!` but goes to the serial console.
 #[macro_export]
 macro_rules! serial_print {
