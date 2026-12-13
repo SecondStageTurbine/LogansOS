@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Host KATs for the held-spin-lock count (THINK-2026-12-13-long-if0-syscalls
 //! §5.2, §7): the production bookkeeping, `kernel/src/sync/held.rs` mounted
-//! unchanged. Its kernel side (the per-CPU pointer, the boot counter switch)
-//! is `cfg(target_os = "none")` and not compiled here; the guest scenario
-//! `irq_window_primitive` covers it, with the scheduler's switch paths.
+//! unchanged. Its kernel side (`held_kernel.rs`: the per-CPU pointer, the
+//! boot counter, the unknown-GS gate, the reap quarantine) is not compiled
+//! here; the guest scenario `irq_window_primitive` covers it, with the
+//! scheduler's switch paths.
 //!
 //! Each test drives the same `charge_to` / `discharge_from` / `Charge` a
 //! kernel lock uses, with explicit counters standing for threads.
@@ -13,7 +14,7 @@ pub mod held;
 
 #[cfg(test)]
 mod tests {
-    use super::held::{Charge, LIMIT, charge_to, discharge_from};
+    use super::held::{Charge, LIMIT, POISON, charge_to, discharge_from, is_poisoned};
     use core::sync::atomic::{AtomicU32, Ordering};
 
     fn count(c: &AtomicU32) -> u32 {
@@ -37,9 +38,9 @@ mod tests {
         assert_eq!(count(&thread), 0);
     }
 
-    /// A failed `try_lock` takes no charge (the lock calls `take` only on
-    /// success), so the count is unchanged and a later release of the lock's
-    /// real holder still balances.
+    /// The accounting rule a failed `try_lock` relies on: the lock calls
+    /// `take` only on success, so a thread that tried and failed has nothing
+    /// charged. (No try-lock runs here; the guest scenario runs real ones.)
     #[test]
     fn failed_try_lock_takes_no_charge() {
         let holder = AtomicU32::new(0);
@@ -111,40 +112,79 @@ mod tests {
         assert_eq!(count(&a), 0);
     }
 
-    /// A release with nothing charged is reported (the kernel asserts it in
-    /// debug builds) and leaves the counter at zero, never wrapping.
+    /// A release with nothing charged is reported (the kernel counts it, and
+    /// asserts in debug builds) and **poisons** the counter: it is never zero
+    /// again, so the thread never gets a window (relay 973 F1, fail closed).
     #[test]
-    fn underflow_is_reported_and_does_not_wrap() {
+    fn underflow_poisons_the_counter_for_good() {
         let c = AtomicU32::new(0);
         assert!(!discharge_from(&c));
-        assert_eq!(count(&c), 0);
+        assert!(is_poisoned(count(&c)));
+        assert_ne!(count(&c), 0);
+        // Nothing changes it back.
+        assert!(!charge_to(&c));
+        assert!(discharge_from(&c));
+        assert!(is_poisoned(count(&c)));
     }
 
-    /// A counter at the limit refuses a further charge (a leak), and stays at
-    /// the limit, never wrapping to zero (which would open windows under
-    /// locks).
+    /// A counter at the limit refuses a further charge (a leak) and is
+    /// poisoned, never wrapping and never left at the limit to drain.
     #[test]
-    fn overflow_is_reported_and_does_not_wrap() {
+    fn overflow_poisons_the_counter() {
         let c = AtomicU32::new(LIMIT);
         assert!(!charge_to(&c));
-        assert_eq!(count(&c), LIMIT);
+        assert_eq!(count(&c), LIMIT | POISON);
         let lock = Charge::new();
         assert!(!lock.take(&c));
-        assert_eq!(count(&c), LIMIT);
+        assert!(lock.is_charged(), "the lock still remembers the counter");
+        assert!(lock.release());
+        assert!(is_poisoned(count(&c)));
     }
 
-    /// A thread's counter reused for a new thread (the slab reuses `Thread`
-    /// storage) starts from zero and carries no charge from its last owner:
-    /// a thread is freed only once it holds nothing.
+    /// Relay 973 F1's sequence: one thread takes LIMIT locks, then one more
+    /// (refused), then releases the first LIMIT. Before, the count drained to
+    /// zero while the extra lock was still held, which permits a window. Now
+    /// the counter is poisoned at the refusal and never reaches zero.
     #[test]
-    fn a_reused_counter_starts_clean() {
+    fn draining_after_an_overflow_never_reaches_zero() {
+        let thread = AtomicU32::new(0);
+        let locks: Vec<Charge> = (0..LIMIT).map(|_| Charge::new()).collect();
+        for l in &locks {
+            assert!(l.take(&thread));
+        }
+        let extra = Charge::new();
+        assert!(!extra.take(&thread));
+        for l in &locks {
+            l.release();
+            assert_ne!(count(&thread), 0, "zero while the extra lock is held");
+        }
+        extra.release();
+        assert_ne!(count(&thread), 0);
+        assert!(is_poisoned(count(&thread)));
+    }
+
+    /// The limit is exact: a counter one below it takes the last charge
+    /// normally; only the one past it poisons.
+    #[test]
+    fn the_limit_is_exact() {
+        let c = AtomicU32::new(LIMIT - 1);
+        assert!(charge_to(&c));
+        assert_eq!(count(&c), LIMIT);
+        assert!(discharge_from(&c));
+        assert_eq!(count(&c), LIMIT - 1);
+    }
+
+    /// A counter is reused only at zero: the reaper keeps (quarantines) a
+    /// thread's storage whose counter isn't zero (`sync::held::reap_may_free`,
+    /// relay 973 F2). This is the rule for the zero case: a counter back at
+    /// zero carries nothing from its last holder.
+    #[test]
+    fn a_counter_at_zero_carries_nothing() {
         let slot = AtomicU32::new(0);
         let lock = Charge::new();
         assert!(lock.take(&slot));
         assert!(lock.release());
-        // The thread exits; its storage is reused, its counter set to zero
-        // by the constructor (`held_spin: AtomicU32::new(0)`).
-        slot.store(0, Ordering::Relaxed);
+        assert_eq!(count(&slot), 0);
         assert!(lock.take(&slot));
         assert_eq!(count(&slot), 1);
         assert!(lock.release());
@@ -154,12 +194,25 @@ mod tests {
 
 /// The lint (THINK long-IF=0 §5.1): kernel code uses only the counted spin
 /// primitives in `kernel/src/sync/`, never the `spin` crate's types directly,
-/// so every spin lock a thread holds is one the held-spin count can see. Any
-/// reference to the `spin` crate outside `sync/` fails, aliased imports
-/// included (`use spin::Mutex as M`, `use spin::{..}`, `::spin::`, `extern
-/// crate spin`). The one exception is the heap's allocator lock
-/// (`mm/heap.rs`), taken only inside `without_interrupts` and never held
-/// across a call out of the allocator, so no window can run under it.
+/// so every spin lock a thread holds is one the held-spin count can see.
+///
+/// **What it is, and isn't (relay 973 F3).** It reads each file whole, with
+/// comments and string literals removed and whitespace ignored, so an alias
+/// (`use spin as raw;`), a split import (`use spin` then `::Mutex` on the
+/// next line), braces and absolute paths are all caught. It is still a
+/// source check, not type resolution. Three further checks close the gaps a
+/// spelling check leaves:
+/// - `sync/` may name the crate only in `sync/spin.rs`, privately: no
+///   `pub use` or `pub type` of a `spin` item anywhere in `sync/`;
+/// - the kernel's direct dependencies are an audited list (below): a new one,
+///   or a dependency renamed to or from `spin`, fails until it is audited;
+/// - lock types other crates export (`LockedHeap`, `spinning_top`, ...) are
+///   refused by name.
+///
+/// A dependency's internal locks are held only inside its own calls, and no
+/// window is ever opened from inside a dependency, so they need no count.
+/// The one allowed raw lock is the heap's (`mm/heap.rs`), taken only inside
+/// `without_interrupts` and never held across a call out of the allocator.
 #[cfg(test)]
 mod lint {
     use std::path::{Path, PathBuf};
@@ -168,6 +221,43 @@ mod lint {
         "mm/heap.rs",
         "the allocator lock: only inside without_interrupts, never held across a call",
     )];
+
+    /// The kernel's direct dependencies, audited: none exports a lock type
+    /// the kernel uses, and none is `spin` under another name. `spin` itself
+    /// is used only by `sync/spin.rs` and the heap.
+    const AUDITED_DEPENDENCIES: &[&str] = &[
+        "limine",
+        "spin",
+        "volatile",
+        "x86_64",
+        "uart_16550",
+        "log",
+        "fatfs",
+        "linked_list_allocator",
+        "blake3",
+        "smoltcp",
+        "chacha20poly1305",
+        "chacha20",
+        "aes",
+        "ccm",
+        "cmac",
+        "sha1",
+        "sha2",
+        "hmac",
+        "pbkdf2",
+        "p256",
+        "hkdf",
+    ];
+
+    /// Lock types other crates export; the kernel must not use any of them.
+    const FOREIGN_LOCKS: &[&str] = &[
+        "LockedHeap",
+        "spinning_top",
+        "lazy_static",
+        "conquer_once",
+        "once_cell",
+        "critical_section",
+    ];
 
     fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("read kernel/src") {
@@ -180,28 +270,124 @@ mod lint {
         }
     }
 
-    /// Whether `line` (comments stripped) names the `spin` crate.
-    fn names_spin_crate(line: &str) -> bool {
-        let code = line.split("//").next().unwrap_or("");
-        let bytes = code.as_bytes();
+    /// `text` with comments and string literals replaced by spaces (line
+    /// breaks kept, so offsets map to lines).
+    fn code_only(text: &str) -> String {
+        let b = text.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
         let mut i = 0;
-        while let Some(off) = code[i..].find("spin") {
-            let at = i + off;
-            let before = if at == 0 { b' ' } else { bytes[at - 1] };
-            let after = &code[at + 4..];
-            let word_start = !(before.is_ascii_alphanumeric() || before == b'_');
-            let path_use = after.starts_with("::");
-            // `crate::sync::spin::` is the counted module, not the crate.
-            let in_sync = code[..at].ends_with("sync::");
-            if word_start && path_use && !in_sync {
-                return true;
+        while i < b.len() {
+            if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+                while i < b.len() && b[i] != b'\n' {
+                    out.push(b' ');
+                    i += 1;
+                }
+            } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                let mut depth = 0;
+                while i < b.len() {
+                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        out.extend_from_slice(b"  ");
+                        i += 2;
+                    } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        out.extend_from_slice(b"  ");
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                        i += 1;
+                    }
+                }
+            } else if b[i] == b'"' {
+                out.push(b' ');
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    if b[i] == b'\\' {
+                        out.push(b' ');
+                        i += 1;
+                    }
+                    if i < b.len() {
+                        out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                        i += 1;
+                    }
+                }
+                out.push(b' ');
+                i += 1;
+            } else {
+                out.push(b[i]);
+                i += 1;
             }
-            if word_start && code.trim_start().starts_with("extern crate spin") {
-                return true;
-            }
-            i = at + 4;
         }
-        false
+        String::from_utf8(out).expect("ascii-preserving")
+    }
+
+    fn is_ident(c: u8) -> bool {
+        c.is_ascii_alphanumeric() || c == b'_'
+    }
+
+    /// The lines (1-based) where `code` names the `spin` crate: the word
+    /// `spin` not reached through a path (`sync::spin`, `self::spin`), a field
+    /// or a method (`.spin`). An absolute `::spin` counts. Whitespace and
+    /// line breaks between path parts are ignored.
+    fn spin_crate_lines(code: &str) -> Vec<usize> {
+        let b = code.as_bytes();
+        let mut lines = Vec::new();
+        let mut at = 0;
+        while let Some(off) = code[at..].find("spin") {
+            let i = at + off;
+            at = i + 4;
+            let word =
+                (i == 0 || !is_ident(b[i - 1])) && b.get(i + 4).is_none_or(|&c| !is_ident(c));
+            if !word {
+                continue;
+            }
+            // What precedes it, skipping whitespace.
+            let mut j = i;
+            while j > 0 && b[j - 1].is_ascii_whitespace() {
+                j -= 1;
+            }
+            if j > 0 && b[j - 1] == b'.' {
+                continue;
+            }
+            let absolute = j >= 2 && &b[j - 2..j] == b"::";
+            if absolute {
+                // `x::spin`: a path tail unless it is absolute (`::spin`).
+                let mut k = j - 2;
+                while k > 0 && b[k - 1].is_ascii_whitespace() {
+                    k -= 1;
+                }
+                if k > 0 && is_ident(b[k - 1]) {
+                    continue;
+                }
+            }
+            // A crate reference: a path root (`spin ::`), or the root of a
+            // `use` / `extern crate` (`use spin as raw;`, `use spin;`).
+            let mut n = i + 4;
+            while n < b.len() && b[n].is_ascii_whitespace() {
+                n += 1;
+            }
+            let path_root = b[n..].starts_with(b"::");
+            let stmt_start = code[..i].rfind([';', '{', '}']).map_or(0, |p| p + 1);
+            let stmt = code[stmt_start..i]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let use_root = stmt == "use"
+                || stmt.ends_with(" use")
+                || stmt == "extern crate"
+                || stmt.ends_with(" extern crate");
+            if absolute || path_root || use_root {
+                lines.push(code[..i].matches('\n').count() + 1);
+            }
+        }
+        lines
+    }
+
+    fn names_spin_crate(src: &str) -> bool {
+        !spin_crate_lines(&code_only(src)).is_empty()
     }
 
     #[test]
@@ -212,13 +398,30 @@ mod lint {
             "static X: ::spin::Once<u8> = ::spin::Once::new();"
         ));
         assert!(names_spin_crate("extern crate spin;"));
+        // Relay 973 F3: an alias, a split import, a brace group.
+        assert!(names_spin_crate(
+            "use spin as raw;\ntype M<T> = raw::Mutex<T>;"
+        ));
+        assert!(names_spin_crate("use spin\n    ::Mutex;"));
+        assert!(names_spin_crate("use {spin::Mutex};"));
+        assert!(names_spin_crate("type M = :: spin :: Mutex<u8>;"));
         assert!(!names_spin_crate("use crate::sync::spin::Mutex;"));
+        assert!(!names_spin_crate("use crate::sync::spin\n    ::Mutex;"));
         assert!(!names_spin_crate("// a comment about spin::Mutex"));
-        assert!(!names_spin_crate("fn spin_loop() {} let x = myspin::y;"));
+        assert!(!names_spin_crate("/* use spin::Mutex; */ let a = 1;"));
+        assert!(!names_spin_crate("let s = \"spin::Mutex\";"));
+        assert!(!names_spin_crate(
+            "fn spin_loop() {} let x = myspin::y; w.spin();"
+        ));
+        // A local named `spin` is not the crate.
+        assert!(!names_spin_crate(
+            "fn spin(n: u64) {} spin(3); let spin = f(); spin.x;"
+        ));
+        assert!(!names_spin_crate("pub mod spin;"));
+        assert!(names_spin_crate("pub use spin;"));
     }
 
-    #[test]
-    fn kernel_uses_only_counted_spin_primitives() {
+    fn kernel_files() -> (PathBuf, Vec<(String, String)>) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernel/src");
         let mut files = Vec::new();
         rust_files(&root, &mut files);
@@ -227,27 +430,118 @@ mod lint {
             "found too few kernel sources: {}",
             files.len()
         );
+        let out = files
+            .into_iter()
+            .map(|path| {
+                let rel = path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let text = std::fs::read_to_string(&path).expect("read source");
+                (rel, text)
+            })
+            .collect();
+        (root, out)
+    }
+
+    #[test]
+    fn kernel_uses_only_counted_spin_primitives() {
+        let (_, files) = kernel_files();
         let mut found = Vec::new();
-        for path in files {
-            let rel = path
-                .strip_prefix(&root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            if rel.starts_with("sync/") || ALLOWED.iter().any(|(f, _)| *f == rel) {
+        for (rel, text) in &files {
+            if rel == "sync/spin.rs" || ALLOWED.iter().any(|(f, _)| f == rel) {
                 continue;
             }
-            let text = std::fs::read_to_string(&path).expect("read source");
-            for (n, line) in text.lines().enumerate() {
-                if names_spin_crate(line) {
-                    found.push(format!("kernel/src/{rel}:{}: {}", n + 1, line.trim()));
-                }
+            for n in spin_crate_lines(&code_only(text)) {
+                found.push(format!(
+                    "kernel/src/{rel}:{n}: {}",
+                    text.lines().nth(n - 1).unwrap_or("").trim()
+                ));
             }
         }
         assert!(
             found.is_empty(),
             "kernel code names the spin crate directly; use crate::sync::spin (counted):\n{}",
             found.join("\n")
+        );
+    }
+
+    /// `sync/` re-exports no `spin` item, so nothing outside can import a raw
+    /// lock through it under another name.
+    #[test]
+    fn sync_exports_no_raw_spin_item() {
+        let (_, files) = kernel_files();
+        for (rel, text) in files.iter().filter(|(r, _)| r.starts_with("sync/")) {
+            let code = code_only(text)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            for stmt in code.split(';') {
+                let s = stmt.trim();
+                let public =
+                    s.contains("pub use") || s.contains("pub type") || s.contains("pub(crate) use");
+                assert!(
+                    !(public && names_spin_crate(s)),
+                    "kernel/src/{rel} re-exports a raw spin item: {s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kernel_uses_no_lock_type_another_crate_exports() {
+        let (_, files) = kernel_files();
+        let mut found = Vec::new();
+        for (rel, text) in &files {
+            let code = code_only(text);
+            for name in FOREIGN_LOCKS {
+                if code.contains(name) {
+                    found.push(format!("kernel/src/{rel}: {name}"));
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "foreign lock types in the kernel:\n{}",
+            found.join("\n")
+        );
+    }
+
+    /// The kernel's direct dependencies are exactly the audited list, and
+    /// none is renamed (`package = ...`), so `spin` can't enter under
+    /// another name.
+    #[test]
+    fn kernel_dependencies_are_audited() {
+        let manifest = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernel/Cargo.toml"),
+        )
+        .expect("read kernel/Cargo.toml");
+        let mut in_deps = false;
+        let mut names = Vec::new();
+        for line in manifest.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                in_deps = t == "[dependencies]" || t.ends_with(".dependencies]");
+                continue;
+            }
+            if !in_deps || t.starts_with('#') || t.is_empty() {
+                continue;
+            }
+            assert!(
+                !t.contains("package"),
+                "a renamed kernel dependency needs an audit: {t}"
+            );
+            if let Some((name, _)) = t.split_once('=') {
+                names.push(name.trim().to_string());
+            }
+        }
+        let mut want: Vec<String> = AUDITED_DEPENDENCIES.iter().map(|s| s.to_string()).collect();
+        names.sort();
+        want.sort();
+        assert_eq!(
+            names, want,
+            "kernel dependencies changed; audit the new ones for lock types"
         );
     }
 }

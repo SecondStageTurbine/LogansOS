@@ -1752,6 +1752,9 @@ pub fn enter_syscall() {
 /// either published `force_killed` before it (seen here) or finds the thread
 /// running and outside the syscall, and its IPI is taken in ring 3.
 pub fn leave_syscall() {
+    // Relay 973 F4: print held-spin totals found on lock-holding paths, here,
+    // where none is held.
+    crate::sync::held::report_if_due();
     // THINK long-IF=0 §5.2: a syscall returns to ring 3 holding no spin lock,
     // so the held-spin count is balanced on every syscall the gate runs.
     #[cfg(debug_assertions)]

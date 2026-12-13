@@ -39,29 +39,60 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 /// A count beyond this is a leak, never a real nesting depth.
 pub const LIMIT: u32 = 1 << 16;
 
-/// The counting rule for one acquisition: add one to `counter`. `false` if it
-/// was already at [`LIMIT`] (a leak), in which case it is left there.
+/// Set, for good, on a counter that overflowed or underflowed (relay 973
+/// F1). A poisoned counter is never zero again and never changes again, so
+/// it refuses every window for its thread: the count fails closed.
+pub const POISON: u32 = 1 << 31;
+
+/// The counting rule for one acquisition: add one to `counter`. `false` if
+/// the counter was poisoned, or was at [`LIMIT`] and is now poisoned (a
+/// leak). A charge that fails still leaves the counter nonzero for good.
 #[inline(always)]
 pub fn charge_to(counter: &AtomicU32) -> bool {
-    let before = counter.fetch_add(1, Ordering::Relaxed);
-    if before >= LIMIT {
-        counter.fetch_sub(1, Ordering::Relaxed);
-        return false;
+    let mut v = counter.load(Ordering::Relaxed);
+    loop {
+        if v & POISON != 0 {
+            return false;
+        }
+        let (new, ok) = if v >= LIMIT {
+            (v | POISON, false)
+        } else {
+            (v + 1, true)
+        };
+        match counter.compare_exchange_weak(v, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return ok,
+            Err(seen) => v = seen,
+        }
     }
-    true
 }
 
 /// The counting rule for one release: subtract one from `counter`. `false`
-/// on an underflow (a release with nothing charged), in which case it is
-/// left at zero.
+/// on an underflow (a release with nothing charged), which poisons the
+/// counter instead of wrapping or repairing it to zero. A poisoned counter
+/// is left as it is.
 #[inline(always)]
 pub fn discharge_from(counter: &AtomicU32) -> bool {
-    let before = counter.fetch_sub(1, Ordering::Relaxed);
-    if before == 0 {
-        counter.fetch_add(1, Ordering::Relaxed);
-        return false;
+    let mut v = counter.load(Ordering::Relaxed);
+    loop {
+        if v & POISON != 0 {
+            return true;
+        }
+        let (new, ok) = if v == 0 {
+            (POISON, false)
+        } else {
+            (v - 1, true)
+        };
+        match counter.compare_exchange_weak(v, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return ok,
+            Err(seen) => v = seen,
+        }
     }
-    true
+}
+
+/// Whether a counter is poisoned.
+#[inline(always)]
+pub fn is_poisoned(value: u32) -> bool {
+    value & POISON != 0
 }
 
 /// One lock's charge: the counter its live holder charged, kept for the
@@ -76,8 +107,9 @@ impl Charge {
         Self(AtomicPtr::new(core::ptr::null_mut()))
     }
 
-    /// Charge `counter` for this acquisition and remember it. `false` if the
-    /// counter was at [`LIMIT`].
+    /// Charge `counter` for this acquisition and remember it, even when the
+    /// charge fails (the counter is then poisoned, and the release leaves it
+    /// so). `false` if the counter was or became poisoned.
     #[inline(always)]
     pub fn take(&self, counter: &AtomicU32) -> bool {
         let ok = charge_to(counter);
@@ -98,8 +130,10 @@ impl Charge {
             return true;
         }
         // SAFETY: `p` was stored by `take` from a counter that outlives every
-        // lock charged to it: a thread's counter lives in its `Thread`, freed
-        // only after the thread holds nothing; the boot counter is static.
+        // lock charged to it: a thread's counter lives in its `Thread`, whose
+        // storage `Thread::free` never returns to the slab while the counter
+        // is nonzero (a thread that exits holding a lock is quarantined:
+        // relay 973 F2); the boot counter is static.
         discharge_from(unsafe { &*p })
     }
 
