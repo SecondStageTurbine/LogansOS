@@ -53,6 +53,8 @@ pub const KIND_ARTHUR_STORE: u32 = 21;
 pub const KIND_AUDIO_PLAYBACK: u32 = 22;
 /// OT-126 rung 1B: an open playback stream.
 pub const KIND_AUDIO_STREAM: u32 = 23;
+/// OT-126 rung 3: a capture (microphone) cap.
+pub const KIND_AUDIO_CAPTURE: u32 = 24;
 
 /// `flags` bit: a `File` handle on the VFS root, a RootDirCap (OT-66 K1a).
 pub const FLAG_ROOT_DIR: u8 = 1 << 0;

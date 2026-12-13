@@ -385,3 +385,25 @@ fn the_byte_ring_wraps_and_never_overfills() {
     assert!(r.is_empty());
     assert_eq!(STAGING_BYTES, 7680);
 }
+
+#[test]
+fn a_scrubbing_read_leaves_no_sample_in_the_ring() {
+    // Depak check 4: what a reader took is erased from the ring at once,
+    // across the wrap; a plain pop leaves it in the storage.
+    let mut r: ByteRing<8> = ByteRing::new();
+    r.push(&[1, 2, 3, 4, 5]);
+    let mut out = [0u8; 3];
+    assert_eq!(r.pop_scrub_into(&mut out), 3);
+    assert_eq!(out, [1, 2, 3]);
+    r.push(&[6, 7, 8, 9, 10, 11]);
+    let mut all = [0u8; 8];
+    assert_eq!(r.pop_scrub_into(&mut all), 8);
+    assert_eq!(all, [4, 5, 6, 7, 8, 9, 10, 11]);
+    assert!(r.storage_is_zero());
+    let mut plain: ByteRing<8> = ByteRing::new();
+    plain.push(&[9; 5]);
+    plain.pop_into(&mut [0u8; 5]);
+    assert!(!plain.storage_is_zero());
+    plain.scrub();
+    assert!(plain.storage_is_zero() && plain.is_empty());
+}
