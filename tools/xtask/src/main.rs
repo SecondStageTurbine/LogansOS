@@ -17684,6 +17684,71 @@ fn check_presence_rate(serial: &str, counter: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// OT-127 I3b-0 (relay 871 note 1, the design's CP-14 bound): while the
+/// light's level moved, no two frames were more than two frame periods
+/// apart (the WM never parked through a decay or a rise). Each rest line
+/// carries the longest gap since the one before.
+const PRESENCE_FRAME_MS: u64 = 1000 / 30;
+
+fn check_presence_frame_pace(serial: &str) -> Result<(), String> {
+    let gaps: Vec<u64> = serial
+        .lines()
+        .filter_map(|l| {
+            let rest = l.split("PRESENCE rest turn=").nth(1)?;
+            rest.split_whitespace()
+                .find_map(|w| w.strip_prefix("max_gap_ms="))?
+                .parse()
+                .ok()
+        })
+        .collect();
+    if gaps.is_empty() {
+        return Err("no rest line carries max_gap_ms".into());
+    }
+    match gaps.iter().find(|&&g| g > 2 * PRESENCE_FRAME_MS) {
+        Some(g) => Err(format!(
+            "a moving light went {g} ms without a frame (bound {} ms); gaps {gaps:?}",
+            2 * PRESENCE_FRAME_MS
+        )),
+        None => Ok(()),
+    }
+}
+
+/// OT-127 I3b-0 (relay 871 note 2): the mid-answer capture shows the light.
+/// The WM logged one point of the room it lights, with its base and lit
+/// values, on the line the capture was taken at; the captured pixel there
+/// is the lit value, not the base.
+fn check_presence_probe(serial: &str, raster: &[u8]) -> Result<(), String> {
+    let line = serial
+        .lines()
+        .find(|l| l.contains(std::str::from_utf8(DESKTOP_PRESENCE_MID_PROMPT).unwrap()))
+        .ok_or("no mid-answer frame line")?;
+    let field =
+        |key: &str| -> Option<&str> { line.split_whitespace().find_map(|w| w.strip_prefix(key)) };
+    let (x, y) = field("probe=")
+        .and_then(|p| p.split_once(','))
+        .and_then(|(x, y)| Some((x.parse::<usize>().ok()?, y.parse::<usize>().ok()?)))
+        .ok_or_else(|| format!("no probe on the mid-answer line: {line}"))?;
+    let base: u32 = field("base=")
+        .and_then(|v| v.parse().ok())
+        .ok_or("no base")?;
+    let lit: u32 = field("lit=").and_then(|v| v.parse().ok()).ok_or("no lit")?;
+    if lit == base {
+        return Err(format!(
+            "the probe ({x},{y}) is unlit: base=lit={base:#08x}"
+        ));
+    }
+    if x >= CAPTURE_W || y >= CAPTURE_H {
+        return Err(format!("the probe ({x},{y}) is off the capture"));
+    }
+    let got = rgb(raster, x, y);
+    if got != lit & 0x00FF_FFFF {
+        return Err(format!(
+            "the capture at ({x},{y}) is {got:#08x}, not the lit {lit:#08x} (base {base:#08x})"
+        ));
+    }
+    Ok(())
+}
+
 /// Two emblems (one per answer), each over a real generation (at least a
 /// second), each presented at no less than half its frame clock: a WM that
 /// froze while Arthur generated presents once, when the emblem appears.
@@ -24654,12 +24719,22 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         let serial = read_serial(observed)?;
         check_presence_light(&serial)
             .map_err(|e| format!("`{}` presence light: {e}", scenario.name))?;
-        // The mid-answer frame was captured, at the output's size.
-        let (capture, _) = load_capture(
+        check_presence_frame_pace(&serial)
+            .map_err(|e| format!("`{}` presence frames: {e}", scenario.name))?;
+        // The mid-answer frame was captured, at the output's size, and shows
+        // the light at the WM's probe point.
+        let (capture, raster) = load_capture(
             scenario,
             DESKTOP_PRESENCE_BOOT_MID_REL,
             ("presence capture", "presence capture", ", not 1920x1080"),
         )?;
+        check_presence_probe(&serial, &raster).map_err(|e| {
+            format!(
+                "`{}` presence capture: {e}; capture={}",
+                scenario.name,
+                capture.display()
+            )
+        })?;
         eprintln!(
             "[xtask] {}: the light at its waiting level, mid-answer: {}",
             scenario.name,
@@ -32809,6 +32884,32 @@ mod tests {
         // Not a real generation, and a missing second answer.
         assert!(check_busy_emblem_pace(&format!("{}{}", line(500, 6), line(2_000, 12))).is_err());
         assert!(check_busy_emblem_pace(&line(30_000, 361)).is_err());
+    }
+
+    /// OT-127 I3b-0 (relay 871): the frame-pace bound and the capture probe.
+    #[test]
+    fn presence_frame_pace_and_probe() {
+        let ok = "PRESENCE rest turn=0 max_gap_ms=40\nPRESENCE rest turn=0 max_gap_ms=33 by=home\n";
+        assert_eq!(check_presence_frame_pace(ok), Ok(()));
+        assert!(check_presence_frame_pace("PRESENCE rest turn=0 max_gap_ms=67\n").is_err());
+        assert!(check_presence_frame_pace("PRESENCE rest turn=0\n").is_err());
+        let mut raster = vec![0u8; CAPTURE_W * CAPTURE_H * 3];
+        let (x, y) = (500, 560);
+        let i = (y * CAPTURE_W + x) * 3;
+        raster[i..i + 3].copy_from_slice(&[0x12, 0x34, 0x99]);
+        let line = |base: u32, lit: u32| {
+            format!(
+                "PRESENCE frame turn=0 working=1 level=63 lit_px=9 probe={x},{y} base={base} lit={lit}\n"
+            )
+        };
+        assert_eq!(
+            check_presence_probe(&line(0x12_3456, 0x12_3499), &raster),
+            Ok(())
+        );
+        // The capture shows the base, not the light.
+        assert!(check_presence_probe(&line(0x12_3499, 0x12_34AA), &raster).is_err());
+        // An unlit probe proves nothing.
+        assert!(check_presence_probe(&line(0x12_3499, 0x12_3499), &raster).is_err());
     }
 
     /// OT-127 I3b-0: the presence check passes a light that follows the

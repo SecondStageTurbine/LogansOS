@@ -57,6 +57,12 @@ pub struct State {
     /// The target the light steps toward, held against a flapping rate
     /// (`presence::hold_target`).
     held: u32,
+    /// The last frame's instant, whether the level was still moving after
+    /// it, and the longest gap between two frames of a moving level since
+    /// the last rest (the boot test's frame-pace witness, CP-14).
+    last_frame_ns: u64,
+    moving: bool,
+    max_gap_ns: u64,
 }
 
 /// OT-127 I3b-1: while Arthur works, the counter is read this often even
@@ -187,6 +193,11 @@ impl Scene {
             return Ok(());
         }
         let turn = self.presence_turn();
+        if self.presence.moving {
+            let gap = now.saturating_sub(self.presence.last_frame_ns);
+            self.presence.max_gap_ns = self.presence.max_gap_ns.max(gap);
+        }
+        self.presence.last_frame_ns = now;
         let before = self.presence.light.level;
         #[cfg(feature = "desktop-presence-rate")]
         let per_s = self.presence_rate(inputs.working, now);
@@ -209,6 +220,7 @@ impl Scene {
         } else {
             goal
         };
+        self.presence.moving = level != goal;
         self.presence.next_ns = if level != goal {
             now.saturating_add(FRAME_NS)
         } else {
@@ -227,6 +239,8 @@ impl Scene {
             Line::new()
                 .s(b"PRESENCE rest turn=")
                 .n(turn)
+                .s(b" max_gap_ms=")
+                .n(core::mem::take(&mut self.presence.max_gap_ns) / 1_000_000)
                 .s(b"\n")
                 .emit();
         } else if level > 0
@@ -249,6 +263,21 @@ impl Scene {
                 .n(self.presence.decoded)
                 .s(b" per_s=")
                 .n(u64::from(per_s));
+            // The pixel witness: one point of the room the light falls on,
+            // its base and its lit value (the boot test reads the same point
+            // of the mid-answer capture).
+            let line = match self.presence_probe() {
+                Some((x, y, base, lit)) => line
+                    .s(b" probe=")
+                    .n(x as u64)
+                    .s(b",")
+                    .n(y as u64)
+                    .s(b" base=")
+                    .n(u64::from(base))
+                    .s(b" lit=")
+                    .n(u64::from(lit)),
+                None => line,
+            };
             line.s(b"\n").emit();
         }
         Ok(())
@@ -262,10 +291,13 @@ impl Scene {
         self.presence.light.level = 0;
         self.presence.next_ns = u64::MAX;
         self.presence.was_working = false;
+        self.presence.moving = false;
         if was_lit {
             Line::new()
                 .s(b"PRESENCE rest turn=")
                 .n(self.presence_turn())
+                .s(b" max_gap_ms=")
+                .n(core::mem::take(&mut self.presence.max_gap_ns) / 1_000_000)
                 .s(b" by=home\n")
                 .emit();
         }
@@ -321,6 +353,26 @@ impl Scene {
         }
         let b = s.bounds;
         Some((b, b.y * self.geo.screen.w + b.x))
+    }
+
+    /// The boot test's pixel witness: a point of the room left of Arthur's
+    /// focus glow (so no other layer covers it), at his window's middle
+    /// height, inside the light's bounds and outside its glass; with its
+    /// base and lit values. `None` at rest or when no such point is on the
+    /// screen.
+    fn presence_probe(&self) -> Option<(usize, usize, u32, u32)> {
+        let s = &self.presence;
+        if s.light.at_rest() || s.lit.is_empty() {
+            return None;
+        }
+        let l = &self.chrome.layout;
+        let x = l.glow.x.checked_sub(16)?;
+        let y = l.frame.y + l.frame.h / 2;
+        if !s.bounds.contains(x, y) || self.presence_glass().iter().any(|g| g.contains(x, y)) {
+            return None;
+        }
+        let i = y * self.geo.screen.w + x;
+        Some((x, y, self.base.slice()[i], s.lit[i]))
     }
 
     /// The boot test's witness that the light is drawn: how many pixels of
