@@ -15,11 +15,11 @@ mod module_reclaim_logic;
 #[path = "../../../kernel/src/boot_model_logic.rs"]
 mod boot_model_logic;
 
-// The kernel picks its layout by a feature this crate does not have; both
-// layouts are tested here by name.
-#[allow(unexpected_cfgs)]
-#[path = "../../../kernel/src/mm/inference_stack_logic.rs"]
-mod inference_stack_logic;
+// The inference stack's logic asks its includer for the unmapped extent
+// below the stack. The kernel has one of two; the file is included here
+// once under each, so the same functions are tested with both.
+mod narrow_stack;
+mod wide_stack;
 
 #[cfg(test)]
 mod tests {
@@ -545,148 +545,141 @@ mod guaranteed_order_tests {
 }
 
 /// B1c (F5): the inference stack's layout, guard classification, canary and
-/// high-water scan.
+/// high-water scan; OT-129 rung 2b.3: under both unmapped extents.
 #[cfg(test)]
-mod inference_stack_tests {
-    use super::inference_stack_logic::*;
+macro_rules! inference_stack_tests {
+    ($name:ident, $logic:path, $low:expr) => {
+        mod $name {
+            use $logic::*;
 
-    const REGION: u64 = 0xffff_ffff_9000_0000;
+            const REGION: u64 = 0xffff_ffff_9000_0000;
+            const LOW: u64 = $low;
 
-    /// The layout from a failed boot: KASLR put the image at
-    /// 0xffffffffec3f0000 (8 MiB + 16 KiB), the 305 MiB heap sat directly
-    /// above it and ran to 0xfffffffffff00000. Neither heap-side slot fits;
-    /// the below-image slot must, clear of the image with a 2 MiB gap.
-    #[test]
-    fn region_candidates_kaslr_ceiling() {
-        let image_lo = 0xffff_ffff_ec3f_0000;
-        let image_hi = image_lo + 0x804_000;
-        let heap_lo = 0xffff_ffff_ece0_0000;
-        let heap_hi = heap_lo + 305 * 1024 * 1024;
-        assert_eq!(heap_hi, 0xffff_ffff_fff0_0000);
-        let [above, below_heap, below_image] = region_candidates(heap_lo, heap_hi, image_lo);
-        assert_eq!(above, None, "above the heap wraps the address space");
-        let b = below_heap.unwrap();
-        assert!(
-            b < image_hi && image_lo < b + REGION_LEN,
-            "below the heap overlaps the image"
-        );
-        let r = below_image.unwrap();
-        assert_eq!(r % ALIGN, 0);
-        assert!(r + REGION_LEN + GAP <= image_lo);
-        assert_eq!(r, 0xffff_ffff_ec00_0000);
-    }
+            #[test]
+            fn the_extent_is_the_includers() {
+                assert_eq!(GUARD_LOW, LOW);
+                assert_eq!(GUARD_LOW_NARROW, 65_536);
+                assert_eq!(GUARD_LOW_WIDE, 1_048_576);
+                // The stack is the same 256 KiB whatever lies below it, and
+                // the region still fits one 2 MiB slot.
+                assert_eq!(SIZE, 262_144);
+                assert!(REGION_LEN < ALIGN);
+            }
 
-    /// The normal layout: the slot above the heap, aligned, with the gap.
-    #[test]
-    fn region_candidates_normal() {
-        let heap_lo = 0xffff_ffff_8100_0000;
-        let heap_hi = heap_lo + 305 * 1024 * 1024;
-        let [above, _, _] = region_candidates(heap_lo, heap_hi, 0xffff_ffff_8000_0000);
-        let a = above.unwrap();
-        assert_eq!(a % ALIGN, 0);
-        assert!(a >= heap_hi + GAP && a < heap_hi + GAP + ALIGN);
-    }
+            /// The layout from a failed boot: KASLR put the image at
+            /// 0xffffffffec3f0000 (8 MiB + 16 KiB), the 305 MiB heap sat
+            /// directly above it and ran to 0xfffffffffff00000. Neither
+            /// heap-side slot fits; the below-image slot must, clear of the
+            /// image with a 2 MiB gap.
+            #[test]
+            fn region_candidates_kaslr_ceiling() {
+                let image_lo = 0xffff_ffff_ec3f_0000;
+                let image_hi = image_lo + 0x804_000;
+                let heap_lo = 0xffff_ffff_ece0_0000;
+                let heap_hi = heap_lo + 305 * 1024 * 1024;
+                assert_eq!(heap_hi, 0xffff_ffff_fff0_0000);
+                let [above, below_heap, below_image] =
+                    region_candidates(heap_lo, heap_hi, image_lo);
+                assert_eq!(above, None, "above the heap wraps the address space");
+                let b = below_heap.unwrap();
+                assert!(
+                    b < image_hi && image_lo < b + REGION_LEN,
+                    "below the heap overlaps the image"
+                );
+                let r = below_image.unwrap();
+                assert_eq!(r % ALIGN, 0);
+                assert!(r + REGION_LEN + GAP <= image_lo);
+                assert_eq!(r, 0xffff_ffff_ec00_0000);
+            }
 
-    #[test]
-    fn layout_and_guards() {
-        assert_eq!(REGION_LEN, 65_536 + 256 * 1024 + 4096);
-        assert_eq!(stack_bottom(REGION), REGION + 65_536);
-        assert_eq!(stack_top(REGION), REGION + 65_536 + 262_144);
-        assert_eq!(stack_top(REGION) % 16, 0);
-        assert_eq!(guard_hit(REGION, REGION), Some(GuardHit::Low));
-        assert_eq!(guard_hit(REGION, REGION + 65_535), Some(GuardHit::Low));
-        assert_eq!(guard_hit(REGION, REGION + 65_536), None);
-        assert_eq!(guard_hit(REGION, stack_top(REGION) - 1), None);
-        assert_eq!(guard_hit(REGION, stack_top(REGION)), Some(GuardHit::High));
-        assert_eq!(
-            guard_hit(REGION, stack_top(REGION) + 4095),
-            Some(GuardHit::High)
-        );
-        assert_eq!(guard_hit(REGION, stack_top(REGION) + 4096), None);
-        assert_eq!(guard_hit(REGION, REGION - 1), None);
-        assert_eq!(guard_hit(0, 0), None, "no stack mapped: nothing is a guard");
-    }
+            /// The normal layout: the slot above the heap, aligned, with the
+            /// gap.
+            #[test]
+            fn region_candidates_normal() {
+                let heap_lo = 0xffff_ffff_8100_0000;
+                let heap_hi = heap_lo + 305 * 1024 * 1024;
+                let [above, _, _] = region_candidates(heap_lo, heap_hi, 0xffff_ffff_8000_0000);
+                let a = above.unwrap();
+                assert_eq!(a % ALIGN, 0);
+                assert!(a >= heap_hi + GAP && a < heap_hi + GAP + ALIGN);
+            }
 
-    /// OT-129 rung 2b.3: both layouts, whichever this crate's kernel
-    /// constants were built with. The wide one keeps 1 MiB unmapped below
-    /// the stack; the stack itself is the same 256 KiB in both.
-    #[test]
-    fn both_layouts_place_and_classify() {
-        assert_eq!(NARROW.guard_low, 65_536);
-        assert_eq!(WIDE.guard_low, 1_048_576);
-        // Host tests are built without the kernel's feature.
-        assert_eq!(LAYOUT, NARROW);
-        for layout in [NARROW, WIDE] {
-            let low = layout.guard_low;
-            assert_eq!(layout.region_len(), low + 262_144 + 4096);
-            assert_eq!(layout.stack_bottom(REGION), REGION + low);
-            assert_eq!(layout.stack_top(REGION), REGION + low + 262_144);
-            assert_eq!(layout.stack_top(REGION) % 16, 0);
-            assert_eq!(layout.stack_top(REGION) - layout.stack_bottom(REGION), SIZE);
-            assert_eq!(layout.guard_hit(REGION, REGION - 1), None);
-            assert_eq!(layout.guard_hit(REGION, REGION), Some(GuardHit::Low));
-            assert_eq!(
-                layout.guard_hit(REGION, REGION + low - 1),
-                Some(GuardHit::Low)
-            );
-            assert_eq!(layout.guard_hit(REGION, REGION + low), None);
-            let top = layout.stack_top(REGION);
-            assert_eq!(layout.guard_hit(REGION, top - 1), None);
-            assert_eq!(layout.guard_hit(REGION, top), Some(GuardHit::High));
-            assert_eq!(layout.guard_hit(REGION, top + 4095), Some(GuardHit::High));
-            assert_eq!(layout.guard_hit(REGION, top + 4096), None);
-            assert_eq!(layout.guard_hit(0, 0), None);
+            /// A heap that ends within a region's length of the top of the
+            /// address space: the slot above it is refused, not wrapped.
+            #[test]
+            fn region_candidates_near_the_top() {
+                let heap_hi = u64::MAX - GAP - REGION_LEN + 1;
+                let heap_lo = heap_hi - 16 * 1024 * 1024;
+                let [above, below_heap, _] =
+                    region_candidates(heap_lo, heap_hi, 0xffff_ffff_8000_0000);
+                assert_eq!(above, None);
+                let b = below_heap.unwrap();
+                assert!(b + REGION_LEN + GAP <= heap_lo);
+                // One aligned slot lower, the region does fit above the heap.
+                let heap_hi = (u64::MAX - GAP - REGION_LEN + 1 - ALIGN) & !(ALIGN - 1);
+                let [above, _, _] =
+                    region_candidates(heap_hi - 4096, heap_hi, 0xffff_ffff_8000_0000);
+                let a = above.unwrap();
+                assert!(a.checked_add(REGION_LEN).is_some());
+                assert!(a >= heap_hi + GAP);
+            }
 
-            // The normal placement: above the heap, aligned, with the gap.
-            let heap_lo = 0xffff_ffff_8100_0000u64;
-            let heap_hi = heap_lo + 305 * 1024 * 1024;
-            let [above, _, _] = layout.region_candidates(heap_lo, heap_hi, 0xffff_ffff_8000_0000);
-            let a = above.unwrap();
-            assert_eq!(a % ALIGN, 0);
-            assert!(a >= heap_hi + GAP && a < heap_hi + GAP + ALIGN);
+            #[test]
+            fn layout_and_guards() {
+                assert_eq!(REGION_LEN, LOW + 256 * 1024 + 4096);
+                assert_eq!(stack_bottom(REGION), REGION + LOW);
+                assert_eq!(stack_top(REGION), REGION + LOW + 262_144);
+                assert_eq!(stack_top(REGION) % 16, 0);
+                assert_eq!(guard_hit(REGION, REGION), Some(GuardHit::Low));
+                assert_eq!(guard_hit(REGION, REGION + LOW - 1), Some(GuardHit::Low));
+                assert_eq!(guard_hit(REGION, REGION + LOW), None);
+                assert_eq!(guard_hit(REGION, stack_top(REGION) - 1), None);
+                assert_eq!(guard_hit(REGION, stack_top(REGION)), Some(GuardHit::High));
+                assert_eq!(
+                    guard_hit(REGION, stack_top(REGION) + 4095),
+                    Some(GuardHit::High)
+                );
+                assert_eq!(guard_hit(REGION, stack_top(REGION) + 4096), None);
+                assert_eq!(guard_hit(REGION, REGION - 1), None);
+                assert_eq!(guard_hit(0, 0), None, "no stack mapped: nothing is a guard");
+            }
 
-            // KASLR at the ceiling (the layout from a failed boot): the heap
-            // runs to the top, so only the slot below the image fits, and
-            // the whole region with its gap stays clear of the image.
-            let image_lo = 0xffff_ffff_ec3f_0000u64;
-            let image_hi = image_lo + 0x804_000;
-            let heap_lo = 0xffff_ffff_ece0_0000u64;
-            let heap_hi = 0xffff_ffff_fff0_0000u64;
-            let [above, below_heap, below_image] =
-                layout.region_candidates(heap_lo, heap_hi, image_lo);
-            assert_eq!(above, None, "above the heap wraps the address space");
-            let b = below_heap.unwrap();
-            assert!(b < image_hi && image_lo < b + layout.region_len());
-            let r = below_image.unwrap();
-            assert_eq!(r % ALIGN, 0);
-            assert!(r + layout.region_len() + GAP <= image_lo);
+            #[test]
+            fn canary_and_depth() {
+                let mut stack = vec![0u8; 4096];
+                prepare(&mut stack);
+                assert!(canary_intact(&stack));
+                assert_eq!(depth_used(&stack), 0);
+                // A call that used the top 100 bytes.
+                for b in &mut stack[4096 - 100..] {
+                    *b = 0;
+                }
+                assert_eq!(depth_used(&stack), 100);
+                assert!(canary_intact(&stack));
+                // A write that reached into the canary.
+                stack[CANARY_LEN - 1] = 0;
+                assert!(!canary_intact(&stack));
+                assert_eq!(depth_used(&stack), 4096 - (CANARY_LEN - 1));
+                // A value equal to the fill byte is not counted (a lower
+                // bound).
+                let mut stack = vec![0u8; 4096];
+                prepare(&mut stack);
+                stack[4095] = FILL_BYTE;
+                assert_eq!(depth_used(&stack), 0);
+            }
         }
-        // The wide region is the narrow one plus 960 KiB of address space,
-        // and still fits one 2 MiB slot.
-        assert_eq!(WIDE.region_len() - NARROW.region_len(), 960 * 1024);
-        assert!(WIDE.region_len() < ALIGN);
-    }
-
-    #[test]
-    fn canary_and_depth() {
-        let mut stack = vec![0u8; 4096];
-        prepare(&mut stack);
-        assert!(canary_intact(&stack));
-        assert_eq!(depth_used(&stack), 0);
-        // A call that used the top 100 bytes.
-        for b in &mut stack[4096 - 100..] {
-            *b = 0;
-        }
-        assert_eq!(depth_used(&stack), 100);
-        assert!(canary_intact(&stack));
-        // A write that reached into the canary.
-        stack[CANARY_LEN - 1] = 0;
-        assert!(!canary_intact(&stack));
-        assert_eq!(depth_used(&stack), 4096 - (CANARY_LEN - 1));
-        // A value equal to the fill byte is not counted (a lower bound).
-        let mut stack = vec![0u8; 4096];
-        prepare(&mut stack);
-        stack[4095] = FILL_BYTE;
-        assert_eq!(depth_used(&stack), 0);
-    }
+    };
 }
+
+#[cfg(test)]
+inference_stack_tests!(
+    inference_stack_narrow,
+    crate::narrow_stack::inference_stack_logic,
+    65_536
+);
+#[cfg(test)]
+inference_stack_tests!(
+    inference_stack_wide,
+    crate::wide_stack::inference_stack_logic,
+    1_048_576
+);

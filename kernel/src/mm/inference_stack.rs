@@ -40,7 +40,7 @@
 //!   interrupts masked; only tests read the owner tid/pid, so no safety
 //!   decision rests on them.
 //! - **Overflow fails closed.** The low guard (64 KiB; 1 MiB with
-//!   `signed-install`, `inference_stack_logic::LAYOUT`) turns an overflow into
+//!   `signed-install`, `inference_stack_logic::GUARD_LOW`) turns an overflow into
 //!   `#DF` (see the module docs of `inference_stack_logic`); the `#DF` handler
 //!   reports `inference stack overflow` and halts. Two cases halt without
 //!   that label (as a plain `#PF`): an underflow into the high guard (its

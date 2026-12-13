@@ -48800,7 +48800,7 @@ fn run_inference_stack_overflow() -> ! {
 
     serial_println!(
         "inference_stack layout guard_low={} bottom={:#x}",
-        logic::LAYOUT.guard_low,
+        logic::GUARD_LOW,
         bottom
     );
 
@@ -48815,7 +48815,7 @@ fn run_inference_stack_overflow() -> ! {
         serial_println!(
             "inference_stack step armed frames=50 then_one_frame={} narrow_guard={}",
             INFERENCE_STACK_STEP_FRAME,
-            logic::NARROW.guard_low
+            logic::GUARD_LOW_NARROW
         );
         let sum =
             stack::run(|| crate::arch::x86_64::without_interrupts(|| inference_stack_step(50)));
@@ -49358,7 +49358,7 @@ pub fn inference_stack_overflow_trap(
     // The wide layout's leg: the fault must be further below the stack
     // than the narrow layout's guard reaches.
     #[cfg(feature = "neo-test-inference-stack-overflow-wide")]
-    if below <= crate::mm::inference_stack_logic::NARROW.guard_low {
+    if below <= crate::mm::inference_stack_logic::GUARD_LOW_NARROW {
         serial_println!(
             "NEO_TEST/1 event=FAIL name={} reason=step_did_not_pass_the_narrow_guard below_bottom={}",
             SCENARIO,

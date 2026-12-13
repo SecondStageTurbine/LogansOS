@@ -44,6 +44,16 @@ mod hhdm_requirements;
 pub mod inference_stack;
 #[cfg(feature = "inference-stack")]
 pub(crate) mod inference_stack_logic;
+/// The unmapped extent below the inference stack in this kernel
+/// (`inference_stack_logic::GUARD_LOW`): 1 MiB with
+/// `inference-stack-wide-guard` (which `signed-install` turns on), otherwise
+/// the 64 KiB every other build has always had.
+#[cfg(feature = "inference-stack")]
+pub(crate) const INFERENCE_STACK_GUARD_LOW: u64 = if cfg!(feature = "inference-stack-wide-guard") {
+    inference_stack_logic::GUARD_LOW_WIDE
+} else {
+    inference_stack_logic::GUARD_LOW_NARROW
+};
 /// OT-61 C2.2 (A2, I-18): memory accounts, the per-content-process quota.
 #[cfg(feature = "mem-quota")]
 pub mod mem_account_logic;

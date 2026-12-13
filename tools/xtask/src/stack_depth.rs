@@ -24,9 +24,12 @@ use std::path::Path;
 use std::process::Command;
 
 /// The stack's own numbers, from the kernel's source of truth.
-#[allow(dead_code, unexpected_cfgs)]
+#[allow(dead_code)]
 #[path = "../../../kernel/src/mm/inference_stack_logic.rs"]
 mod inference_stack_logic;
+/// The layout a `signed-install` kernel has (the included file asks its
+/// includer for it).
+const INFERENCE_STACK_GUARD_LOW: u64 = inference_stack_logic::GUARD_LOW_WIDE;
 
 /// What `mm::inference_stack::call_on_stack` puts on the new stack before
 /// the first frame: the saved `rsp`, the alignment word, the return
@@ -495,7 +498,7 @@ pub fn check(disassembly: &str, sizes: &BTreeMap<u64, u64>) -> Report {
     let mut lines = Vec::new();
     let mut failures = Vec::new();
     let capacity = stack::SIZE - stack::CANARY_LEN as u64;
-    let gap_limit = stack::WIDE.guard_low;
+    let gap_limit = stack::GUARD_LOW;
 
     match Graph::prologue_is_as_accounted(disassembly) {
         Ok(n) => lines.push(format!(

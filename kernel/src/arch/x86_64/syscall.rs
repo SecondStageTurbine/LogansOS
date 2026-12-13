@@ -1510,11 +1510,17 @@ extern "C" fn syscall_dispatch(
             }
             Err(e) => e,
         },
-        #[cfg(feature = "installer")]
+        #[cfg(all(feature = "installer", not(feature = "signed-install")))]
+        SYS_INSTALL_LIST => sys_install_list_impl(a0, a1 as usize),
+        #[cfg(all(feature = "installer", not(feature = "signed-install")))]
+        SYS_INSTALL_RUN => sys_install_run_impl(a0, a1, a2),
+        // OT-129 rung 2b.3: with the signed check, both arms run under the
+        // inference lifecycle marker (`install_syscall`).
+        #[cfg(feature = "signed-install")]
         SYS_INSTALL_LIST => {
             install_syscall(InstallArm::List, || sys_install_list_impl(a0, a1 as usize))
         }
-        #[cfg(feature = "installer")]
+        #[cfg(feature = "signed-install")]
         SYS_INSTALL_RUN => install_syscall(InstallArm::Run, || sys_install_run_impl(a0, a1, a2)),
         SYS_CLOCK_CONFIRM_REALTIME => sys_clock_confirm_realtime_impl(a0 as i64),
         SYS_CLOCK_REALTIME_STATUS => sys_clock_realtime_status_impl(),
@@ -1664,7 +1670,7 @@ pub(crate) fn inference_syscall(arm: impl FnOnce() -> i64) -> i64 {
 }
 
 /// Which install syscall (for the scenario's marker-entry witnesses).
-#[cfg(feature = "installer")]
+#[cfg(feature = "signed-install")]
 #[derive(Clone, Copy)]
 enum InstallArm {
     List,
@@ -1691,15 +1697,10 @@ fn install_syscall(arm: InstallArm, body: impl FnOnce() -> i64) -> i64 {
     inference_syscall(body)
 }
 
-/// Without the signed check the install syscalls are today's. The marker
-/// control builds the signed check without the marker.
-#[cfg(all(
-    feature = "installer",
-    any(
-        not(feature = "signed-install"),
-        feature = "neo-test-signed-install-marker-control"
-    )
-))]
+/// The marker's control: the signed check without the marker. (Without
+/// `signed-install` the dispatcher calls the two arms directly, as it
+/// always has.)
+#[cfg(feature = "neo-test-signed-install-marker-control")]
 fn install_syscall(_arm: InstallArm, body: impl FnOnce() -> i64) -> i64 {
     body()
 }
