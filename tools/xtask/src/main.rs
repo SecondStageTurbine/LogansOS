@@ -34773,108 +34773,111 @@ mod net_socket_lineage_line_tests {
         assert_eq!(callers, ["fn send_stream", "fn shutdown_write"]);
     }
 
-    /// tcp-close-fin §9a (relay 896): with the feature, one function takes a
-    /// connection out of `CONNECTIONS`. Every function that mutates the table
-    /// is `retire` or `insert_connection`, or is compiled only without the
-    /// feature (or without K1, which the feature implies).
+    /// tcp-close-fin §9a (relays 896, 908 item 4): the connections table is
+    /// private to `tcp::connections`, so the module's public operations are
+    /// all that can touch it. They must be exactly `CONNECTIONS_SURFACE`
+    /// (with tcp-close-fin, `insert` and `retire` the only mutators), the
+    /// module may export nothing else, and no other kernel file may name
+    /// the table.
     #[test]
     fn tcp_connections_have_one_remover() {
-        let tcp = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../kernel/src/net/tcp.rs"
-        ))
-        .expect("tcp.rs");
-        assert_eq!(one_remover_violations(&tcp), Vec::<String>::new());
-        // The check itself (the PM's 896 read, item 3): a direct removal added
-        // anywhere else, in either form, is caught.
-        let site = "    fn release_orphan(&self) {\n";
-        let planted = tcp.replacen(
-            site,
-            "    fn release_orphan(&self) {\n        CONNECTIONS.lock().remove(&self.tuple);\n",
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../kernel/src");
+        let module =
+            std::fs::read_to_string(format!("{root}/net/tcp_connections.rs")).expect("module");
+        assert_eq!(
+            connections_surface(&module),
+            CONNECTIONS_SURFACE
+                .iter()
+                .map(|(n, c)| (n.to_string(), c.to_string()))
+                .collect::<Vec<_>>(),
+            "tcp::connections' public operations changed: classify the new one here"
+        );
+        // Nothing public in the module but those functions: no table, no
+        // other item another module could use to reach it.
+        for line in module.lines().map(str::trim_start) {
+            if line.starts_with("pub") {
+                assert!(line.starts_with("pub(super) fn "), "public item: {line}");
+            }
+        }
+        assert_eq!(
+            connections_named_outside(std::path::Path::new(root)),
+            Vec::<String>::new(),
+            "`CONNECTIONS` named outside tcp_connections.rs"
+        );
+        // The check itself: a new public operation, a removal compiled
+        // with tcp-close-fin under a mixed predicate, and a public static
+        // are each caught.
+        let added = module.replace(
+            "pub(super) fn len() -> usize {",
+            "pub(super) fn clear() {\n    *CONNECTIONS.lock() = BTreeMap::new();\n}\n\npub(super) fn len() -> usize {",
+        );
+        assert_ne!(connections_surface(&added), connections_surface(&module));
+        let mixed = module.replacen(
+            "#[cfg(not(feature = \"tcp-close-fin\"))]\npub(super) fn remove(",
+            "#[cfg(any(feature = \"tcp-close-fin\", not(feature = \"net-socket-lineage\")))]\npub(super) fn remove(",
             1,
         );
-        assert_ne!(planted, tcp, "plant site");
-        assert_eq!(one_remover_violations(&planted), ["release_orphan"]);
-        let split = tcp.replacen(
-            site,
-            "    fn release_orphan(&self) {\n        let _gone = CONNECTIONS\n            .lock()\n            .remove(&self.tuple);\n",
-            1,
-        );
-        assert_eq!(one_remover_violations(&split), ["release_orphan"]);
+        assert_ne!(mixed, module, "mixed-cfg plant site");
+        assert_ne!(connections_surface(&mixed), connections_surface(&module));
     }
 
-    /// Functions compiled with tcp-close-fin, other than `retire` and
-    /// `insert_connection`, with a statement that mutates `CONNECTIONS`: a
-    /// mutable binding of its guard, or a mutating call on it.
-    fn one_remover_violations(tcp: &str) -> Vec<String> {
-        let code = match tcp.find("#[cfg(test)]\nmod tests") {
-            Some(end) => &tcp[..end],
-            None => tcp,
-        };
-        let lines: Vec<&str> = code.lines().collect();
-        let line_of = |at: usize| code[..at].matches('\n').count();
-        let mutating = [
-            ".remove(",
-            ".insert(",
-            ".retain(",
-            ".clear(",
-            ".entry(",
-            ".get_mut(",
-            ".extend(",
-            ".append(",
-            ".pop_first(",
-            ".pop_last(",
-            ".split_off(",
-            ".values_mut(",
-            ".iter_mut(",
-        ];
-        let mut found: Vec<String> = Vec::new();
-        for (at, _) in code.match_indices("CONNECTIONS") {
-            let line = lines[line_of(at)].trim_start();
-            if line.starts_with("//") || line.contains("static CONNECTIONS") {
+    /// tcp::connections' public operations, each with the `cfg` it is
+    /// compiled under (§9a). With tcp-close-fin the only mutators are
+    /// `insert` and `retire`; `remove` and `remove_this` exist only without
+    /// it; the rest copy out.
+    const CONNECTIONS_SURFACE: &[(&str, &str)] = &[
+        ("insert", ""),
+        ("retire", "#[cfg(feature = \"tcp-close-fin\")]"),
+        ("remove", "#[cfg(not(feature = \"tcp-close-fin\"))]"),
+        ("remove_this", "#[cfg(not(feature = \"tcp-close-fin\"))]"),
+        ("get", ""),
+        ("len", ""),
+        ("snapshot", "#[cfg(not(feature = \"net-tick\"))]"),
+        ("round_snapshot", "#[cfg(feature = \"net-tick\")]"),
+    ];
+
+    /// Each `pub(super) fn` in the module, with the `#[cfg(...)]` attribute
+    /// right above it (doc comments skipped), or "" for none.
+    fn connections_surface(module: &str) -> Vec<(String, String)> {
+        let lines: Vec<&str> = module.lines().collect();
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            let Some(rest) = line.strip_prefix("pub(super) fn ") else {
                 continue;
-            }
-            let start = code[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
-            // The statement ends at its `;`, or where a block opens or
-            // closes first (a tail expression).
-            let end = at + code[at..].find([';', '{', '}']).unwrap_or(code.len() - at);
-            let stmt = &code[start..end];
-            if !(stmt.contains("let mut ") || mutating.iter().any(|m| stmt.contains(m))) {
-                continue;
-            }
-            let f = (0..=line_of(at))
+            };
+            let name = rest.split(['(', '<']).next().expect("name").to_string();
+            let cfg = (0..i)
                 .rev()
-                .find(|&j| {
-                    let t = lines[j].trim_start();
-                    t.starts_with("fn ")
-                        || t.starts_with("pub fn ")
-                        || t.starts_with("pub(crate) fn ")
-                })
-                .expect("enclosing fn");
-            let sig = lines[f].trim_start();
-            let name = sig[sig.find("fn ").expect("fn") + 3..]
-                .split(['(', '<'])
-                .next()
-                .expect("name")
-                .to_string();
-            let attrs: String = (0..f)
-                .rev()
-                .take_while(|&j| {
-                    let t = lines[j].trim_start();
-                    t.starts_with("#[")
-                        || t.starts_with("//")
-                        || t.starts_with("))]")
-                        || t.starts_with("feature")
-                        || t.starts_with("all(")
-                        || t.starts_with("any(")
-                })
-                .map(|j| lines[j])
+                .map(|j| lines[j].trim())
+                .take_while(|l| l.starts_with("#[") || l.starts_with("///"))
+                .filter(|l| l.starts_with("#[cfg"))
                 .collect::<Vec<_>>()
-                .join("\n");
-            let off = attrs.contains("not(feature = \"tcp-close-fin\")")
-                || attrs.contains("not(feature = \"net-socket-lineage\")");
-            if !(name == "retire" || name == "insert_connection" || off || found.contains(&name)) {
-                found.push(name);
+                .join(" ");
+            out.push((name, cfg));
+        }
+        out
+    }
+
+    /// Kernel source files, other than the module, that name `CONNECTIONS`
+    /// outside a comment.
+    fn connections_named_outside(dir: &std::path::Path) -> Vec<String> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(dir).expect("dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                found.extend(connections_named_outside(&path));
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && path.file_name().is_some_and(|n| n != "tcp_connections.rs")
+            {
+                let text = std::fs::read_to_string(&path).expect("read");
+                let named = text.lines().any(|l| {
+                    let code = l.split("//").next().unwrap_or("");
+                    code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .any(|w| w == "CONNECTIONS")
+                });
+                if named {
+                    found.push(path.display().to_string());
+                }
             }
         }
         found

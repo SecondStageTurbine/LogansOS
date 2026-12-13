@@ -435,23 +435,27 @@ of removers stops mattering.
      deadline's after a RST's): that caller took `inner` for its own terminal step, whether its record won or lost.
    - **`retire_for_test`**: test-only, and deliberately unrecorded (C20, below).
 
-   So no caller reaches `retire` without having taken `inner` after the recorder released it. The atomics would
+   So every caller is either the recorder itself (its own program order), C20's deliberate test call, or a path that
+   took `inner` after the recorder released it (relay 908's wording note). The atomics would
    carry it even without that: the record is written once (writers are serialised by `inner`), the numbers before
    the kind, and the kind with `Release`; a reader whose `Acquire` load sees the kind set also sees the numbers. A
    reader that saw nothing recorded would take the unrecorded path below, which is safe.
 4. **Nothing recorded is defined, not asserted (the PM's item 2).** `retire` on a connection whose terminal step
    recorded nothing is a caller's defect. In every build it then **keeps the connection in the table**: its tuple
    stays held, so TIME-WAIT exclusion can't be lost, and a later, recorded retirement removes it. Removing it
-   instead could drop an owed entry, and inserting one would need numbers no one recorded. It is counted
-   (`retire_unrecorded()`) and logged the first time. Host test: `retire_keeps`; leg **C20** retires an unrecorded
+   instead could drop an owed entry, and inserting one would need numbers no one recorded. It is counted per call (`retire_unrecorded()`) and logged the first time. Host test: `retire_keeps`; leg **C20** retires an unrecorded
    connection and requires it kept and counted once, then abandons it properly and requires it gone
-   (`kept/1/gone`).
+   (`kept/1/gone`). Keeping is containment, not cleanup: nothing retries, so a connection kept this way stays until
+   a recorded retirement reaches it (relay 908's note); with `apply_event` gone, no path in the tree leaves one
+   unrecorded.
 5. **RFC 1337 falls out of it.** A RST reaching a connection already in TIME-WAIT (in the gap, before its entry
    exists) can't erase the owed retirement: the entry is still inserted.
 
 ### Who records what
 
-Every terminal transition with the feature on. "Removes" names the call to `retire` and when it runs.
+Every terminal transition with the feature on. "Removes" names the call to `retire` and when it runs. There is no
+other way to set a terminal state: `TcpSocket::apply_event`, a public state-machine setter with no caller that
+would not record, is compiled only without the feature (relay 908 item 3).
 
 | Path | From state | Terminal state, set under | Records (first writer only) | Removes |
 |---|---|---|---|---|
@@ -469,11 +473,24 @@ Every terminal transition with the feature on. "Removes" names the call to `reti
 | TLS seal or open failure (send, receive) | ESTABLISHED | CLOSED, `inner` | `None` | at its close (the socket keeps its handle) |
 | Abandoned before use: a failed active open, an install that failed after creation (the five `remove_connection(tuple)` sites in `syscall.rs` and `happy_eyeballs.rs`) | SYN-SENT, or any, unexchanged | none | `None` | `remove_connection(tuple)` itself, with the feature: it looks the entry up, records `None` on it if unset, and calls `retire` (so the five call sites are unchanged; built this way instead of a new `abandon`) |
 
-Removal from `CONNECTIONS` anywhere else is a defect. The xtask source test `tcp_connections_have_one_remover`
-fails if any function compiled with the feature, other than `retire` and `insert_connection`, has a statement that
-mutates `CONNECTIONS` (a `let mut` binding of its guard, or a mutating call on it, chained or split over lines). The
-old removers are now compiled only without the feature, or without K1. The test plants a direct `remove` in another
-function, in both forms, and requires it caught (the PM's item 3); a real plant in `is_orphan` failed it once.
+**Enforced by structure, not text (relay 908 item 4).** The table is a private static of its own module,
+`kernel/src/net/tcp_connections.rs` (`tcp::connections`), so no other code can name it; the compiler refuses. The
+module's public operations are the whole of what can be done to the table:
+
+| Operation | Compiled | Does |
+|---|---|---|
+| `insert` | always | the one way in (with the feature, the TIME-WAIT check of §2) |
+| `retire` | with the feature | the one way out (this section) |
+| `remove`, `remove_this` | only without the feature | main's and K1's removers |
+| `get`, `len`, `snapshot` / `round_snapshot` | always (the last two by `net-tick`) | copy out; cannot change the table |
+
+xtask's `tcp_connections_have_one_remover` holds the module's public surface to exactly this list, names and `cfg`
+attributes, and fails if the module exports anything else or any other kernel file names `CONNECTIONS`. So a new
+operation, or an old remover compiled with the feature under any predicate other than exactly
+`not(feature = "tcp-close-fin")`, fails it until it is classified there. Two real plants failed it: a public `clear`
+that assigns a new table, and `remove` under `any(feature = "tcp-close-fin", not(feature = "net-socket-lineage"))`.
+What the test does not check is the body of a listed reader; the module is about 100 lines and its readers only
+copy out, which review holds.
 
 **Without the feature** nothing changes: completion inserts the entry under `inner` and the socket stays in the
 table until its close, as on main (K1's close path when K1 is on).
@@ -492,7 +509,9 @@ table until its close, as on main (K1's close path when K1 is on).
 
 Taken alone (nothing held, nothing taken under them): a listener's `accept_queue` and `half_open`; `OUTBOUND`
 (the pump and the TIME-WAIT input path release their table first); `ORPHAN_LEDGER` at release (after `retire`'s
-`CONNECTIONS`); `LAST_WIRE_EGRESS`; the test-only `RACE_CLOSE`. The atomics of the owed retirement are not locks.
+`CONNECTIONS`); `LAST_WIRE_EGRESS`; and the test-only `RACE_CLOSE`, `close_seam::ARMED` and the harness's
+`SEAM_PASSIVE` (relay 908 item 6). `ARMED` is released before its hook runs, and `SEAM_PASSIVE` is taken after
+the passive open returns; neither is held across another lock. The atomics of the owed retirement are not locks.
 `insert_connection` reads the socket's state before `CONNECTIONS`, and `retire` reads the owed retirement from
 atomics, so nothing takes `inner` under a table. Every edge goes from `tx` to `inner` to the tables (`CONNECTIONS`
 or `LISTENERS`, then `TIME_WAITS`), to the leaves (`OUTBOUND`, `ORPHAN_LEDGER`, the cursors): one direction, so

@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::{Lazy, Mutex};
 
 #[cfg(feature = "tcp-close-fin")]
-use crate::net::tcp_close_logic::{Owed, retire_inserts};
+use crate::net::tcp_close_logic::Owed;
 
 use crate::drivers::net;
 use crate::net::arp;
@@ -27,8 +27,11 @@ pub const TCP_HEADER_LEN: usize = 20;
 pub const TCP_MAX_HEADER_LEN: usize = 60;
 pub const TCP_MAX_OPTION_LEN: usize = TCP_MAX_HEADER_LEN - TCP_HEADER_LEN;
 
-static CONNECTIONS: Lazy<Mutex<BTreeMap<FourTuple, Arc<TcpSocket>>>> =
-    Lazy::new(|| Mutex::new(BTreeMap::new()));
+/// The connections table lives in its own module, which alone can name it
+/// (tcp-close-fin §9a, relay 908 item 4).
+#[path = "tcp_connections.rs"]
+mod connections;
+
 static LISTENERS: Lazy<Mutex<BTreeMap<ListenKey, Arc<TcpListener>>>> =
     Lazy::new(|| Mutex::new(BTreeMap::new()));
 /// Chad #189, #241 1c: with `net-tick`, `enqueue` admits a segment only
@@ -499,6 +502,10 @@ impl TcpSocket {
         self.inner.lock().state
     }
 
+    /// Without tcp-close-fin only: with it, every terminal transition records
+    /// what the connection is owed (§9a), and this state-machine setter, which
+    /// has no caller, would not (relay 908 item 3).
+    #[cfg(not(feature = "tcp-close-fin"))]
     pub fn apply_event(&self, event: TcpEvent) -> Result<TcpState, TcpError> {
         let mut inner = self.inner.lock();
         let next = transition(inner.state, event).ok_or(TcpError::Invalid)?;
@@ -648,7 +655,7 @@ impl TcpSocket {
                 close_seam::at(close_seam::Gap::Deadline, self);
             }
             let _ = time_wait;
-            retire(self);
+            connections::retire(self);
         }
         #[cfg(not(feature = "tcp-close-fin"))]
         {
@@ -747,7 +754,7 @@ impl TcpSocket {
         {
             return;
         }
-        retire(self);
+        connections::retire(self);
     }
 
     /// tcp-close-fin §9a: record the retirement this connection is owed.
@@ -1094,42 +1101,16 @@ struct OrphanDrops {
     _tls: Option<TlsSocketState>,
 }
 
-/// tcp-close-fin §9a: the one function that takes a connection out of
-/// `CONNECTIONS`. Under `CONNECTIONS`: remove the entry for its tuple if it is
-/// this socket, and if this call removed it and it is owed TIME-WAIT, insert
-/// the entry in the same step (`CONNECTIONS`, then `TIME_WAITS`). A second
-/// call finds it gone and does nothing. The caller that removed it releases
-/// its orphan slot, after `CONNECTIONS`. Every caller has recorded what the
-/// connection is owed under `inner` first, and released `inner`.
+/// tcp-close-fin §9a point 4: a `retire` that found nothing recorded,
+/// counted, and logged the first time (`connections::retire` keeps the
+/// connection).
 #[cfg(feature = "tcp-close-fin")]
-fn retire(socket: &TcpSocket) {
-    let owed = socket.owed();
-    // §9a (the PM's 896 read, item 2): unrecorded is a caller's defect; in
-    // every build it keeps the connection (the tuple stays held), counted,
-    // and logged the first time.
-    if crate::net::tcp_close_logic::retire_keeps(owed) {
-        if RETIRE_UNRECORDED.fetch_add(1, Ordering::AcqRel) == 0 {
-            crate::serial_println!(
-                "[tcp] retire: a connection with no recorded retirement stays in the table (counted)"
-            );
-        }
-        return;
+fn note_unrecorded_retire() {
+    if RETIRE_UNRECORDED.fetch_add(1, Ordering::AcqRel) == 0 {
+        crate::serial_println!(
+            "[tcp] retire: a connection with no recorded retirement stays in the table (counted)"
+        );
     }
-    let removed = {
-        let mut table = CONNECTIONS.lock();
-        let removed = match table.get(&socket.tuple) {
-            Some(entry) if core::ptr::eq(Arc::as_ptr(entry), socket) => table.remove(&socket.tuple),
-            _ => None,
-        };
-        if let Some((seq, ack)) = retire_inserts(removed.is_some(), owed) {
-            insert_time_wait(socket.tuple, socket.owner, seq, ack);
-        }
-        removed
-    };
-    if removed.is_some() {
-        socket.release_orphan();
-    }
-    drop(removed);
 }
 
 /// tcp-close-fin §9a: `retire` calls on a connection whose terminal step
@@ -1147,7 +1128,7 @@ pub fn retire_unrecorded() -> u64 {
 /// that skipped its record would.
 #[cfg(all(feature = "neo-test", feature = "tcp-close-fin"))]
 pub fn retire_for_test(socket: &TcpSocket) {
-    retire(socket);
+    connections::retire(socket);
 }
 
 /// tcp-close-fin's seams (test-only, §9a): a hook armed for one local port
@@ -1384,14 +1365,7 @@ impl Drop for TxGuard<'_> {
 /// `retire` (§9a) is the only remover instead.
 #[cfg(all(feature = "net-socket-lineage", not(feature = "tcp-close-fin")))]
 fn remove_this_connection(socket: &TcpSocket) {
-    let removed = {
-        let mut table = CONNECTIONS.lock();
-        match table.get(&socket.tuple) {
-            Some(entry) if core::ptr::eq(Arc::as_ptr(entry), socket) => table.remove(&socket.tuple),
-            _ => None,
-        }
-    };
-    drop(removed);
+    drop(connections::remove_this(socket));
 }
 
 /// What a K1 close takes out of a socket, dropped by the caller after its locks.
@@ -1469,53 +1443,28 @@ pub fn listener_count() -> usize {
 }
 
 pub fn insert_connection(socket: Arc<TcpSocket>) -> Result<(), TcpError> {
-    let tuple = socket.tuple();
-    // Read before `CONNECTIONS`, so no lock order `CONNECTIONS` -> `inner`.
-    #[cfg(feature = "tcp-close-fin")]
-    let active_open = socket.state() == TcpState::SynSent;
-    let mut table = CONNECTIONS.lock();
-    if table.contains_key(&tuple) {
-        return Err(TcpError::Busy);
-    }
-    // tcp-close-fin (relays 869 item 2, 874 item 4): a tuple in TIME-WAIT,
-    // checked under `CONNECTIONS` (then `TIME_WAITS`), the same lock a
-    // retirement to TIME-WAIT holds. Our own active open (SYN-SENT, reusing
-    // an ephemeral port) supersedes the entry; a passive open is refused, so
-    // a peer can't take the tuple even if its SYN passed the input rule just
-    // before the entry went in.
-    #[cfg(feature = "tcp-close-fin")]
-    {
-        let mut waits = TIME_WAITS.lock();
-        if waits.contains_key(&tuple) {
-            if !active_open {
-                return Err(TcpError::Busy);
-            }
-            waits.remove(&tuple);
-        }
-    }
-    table.insert(tuple, socket);
-    Ok(())
+    connections::insert(socket)
 }
 
 pub fn lookup_connection(tuple: FourTuple) -> Option<Arc<TcpSocket>> {
-    CONNECTIONS.lock().get(&tuple).cloned()
+    connections::get(tuple)
 }
 
 #[cfg(not(feature = "tcp-close-fin"))]
 pub fn remove_connection(tuple: FourTuple) -> Option<Arc<TcpSocket>> {
-    CONNECTIONS.lock().remove(&tuple)
+    connections::remove(tuple)
 }
 
 /// tcp-close-fin §9a: a connection abandoned before use (a failed active
 /// open, a refused install) leaves through the one remover, owed nothing.
 #[cfg(feature = "tcp-close-fin")]
 pub fn remove_connection(tuple: FourTuple) -> Option<Arc<TcpSocket>> {
-    let socket = CONNECTIONS.lock().get(&tuple).cloned()?;
+    let socket = connections::get(tuple)?;
     {
         let inner = socket.inner.lock();
         socket.record_owed(&inner, Owed::Nothing);
     }
-    retire(&socket);
+    connections::retire(&socket);
     Some(socket)
 }
 
@@ -1535,14 +1484,7 @@ pub fn close_connection(socket: &Arc<TcpSocket>) {
 #[cfg(not(feature = "net-socket-lineage"))]
 fn close_connection_now(socket: &Arc<TcpSocket>) {
     socket.close();
-    let removed = {
-        let mut table = CONNECTIONS.lock();
-        match table.get(&socket.tuple) {
-            Some(entry) if Arc::ptr_eq(entry, socket) => table.remove(&socket.tuple),
-            _ => None,
-        }
-    };
-    drop(removed);
+    drop(connections::remove_this(socket));
 }
 
 /// Close `listener`: take it out of `LISTENERS` (only if the entry is still
@@ -1592,7 +1534,7 @@ pub fn close_listener(listener: &Arc<TcpListener>) {
 }
 
 pub fn connection_count() -> usize {
-    CONNECTIONS.lock().len()
+    connections::len()
 }
 
 pub fn time_wait_count() -> usize {
@@ -1874,9 +1816,9 @@ pub fn tick() {
         reap_half_open(&listener, ticks);
     }
     #[cfg(not(feature = "net-tick"))]
-    let sockets: Vec<Arc<TcpSocket>> = CONNECTIONS.lock().values().cloned().collect();
+    let sockets: Vec<Arc<TcpSocket>> = connections::snapshot();
     #[cfg(feature = "net-tick")]
-    let sockets = round(&CONNECTIONS.lock(), &CONNECTION_CURSOR, |_, s| s.clone());
+    let sockets = connections::round_snapshot();
     for socket in sockets {
         // K1 r5 (842 F4): a retransmission is copied and queued under `tx`,
         // so a reset can't fall between the copy and the queue (a reset takes
@@ -1927,8 +1869,6 @@ pub const PUMP_BUDGET: usize = 128;
 static TIME_WAIT_CURSOR: Mutex<Option<FourTuple>> = Mutex::new(None);
 #[cfg(feature = "net-tick")]
 static LISTENER_CURSOR: Mutex<Option<ListenKey>> = Mutex::new(None);
-#[cfg(feature = "net-tick")]
-static CONNECTION_CURSOR: Mutex<Option<FourTuple>> = Mutex::new(None);
 
 /// #175 item 4: one tick's round over `map` (`egress_logic::round`).
 #[cfg(feature = "net-tick")]
@@ -2213,7 +2153,7 @@ impl TcpSocket {
         if retire {
             #[cfg(feature = "neo-test-tcp-close-fin")]
             close_seam::at(close_seam::Gap::Completion, self);
-            self::retire(self);
+            connections::retire(self);
         }
         if let Some((seq, ack)) = ack_to_send {
             enqueue_tcp_segment(self.tuple, TcpFlags::ACK, seq, ack, &[])?;
