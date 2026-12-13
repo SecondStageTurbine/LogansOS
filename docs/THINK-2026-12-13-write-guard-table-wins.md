@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: the block write guard — looking like our format is not permission to write (r5)
+# THINK: the block write guard — looking like our format is not permission to write (r6)
 
-**Date:** 2026-12-13. **Seat:** Q. **Status:** design only, **revision 5**. No guard code is changed on this branch.
+**Date:** 2026-12-13. **Seat:** Q. **Status:** design only, **revision 6**. No guard code is changed on this branch.
 **r1** (`ab8c9db84`) was failed by relay 900 (`Plans/RETURN-2026-12-13-write-guard-think-jarvis.md`) and **r2**
 (`352aca03d`) by relay 923 (`Plans/RETURN-2026-12-13-write-guard-r2-jarvis.md`); section 2 says what was wrong
 with each. r2's shape stands (relay 923 passed the filter's containment, the two-step arming, rules S, P and M,
@@ -13,6 +13,9 @@ the copy-slot hole is closed and the mutation count reproduced (37 of 37); three
 r5 is those three: the pointer exception is put as the project lead's choice and not as established ownership,
 with a named test; the third reader's results are required by the test, not only that it ran; and the free-map
 claim is qualified for the legacy format. Section 11 is rewritten in plain words for the lead.
+**r5** (`ae5dd0143`) was read by relay 983 (`Plans/RETURN-2026-12-13-write-guard-r5-jarvis.md`): relay 966's three
+items are closed and the mutation count reproduced (39 of 39). **r6 changes section 11 only**, adding that
+review's qualifications to decisions 2, 3, 4, 5, 6, 7a, 7b and 7c so the section can be decided from alone.
 **Why:** relay 892 (`Plans/RETURN-2026-12-13-write-guard-type2-jarvis.md`) failed the type-2 guard change and found
 that the guard on `main` can be armed by less evidence than it should need.
 **Rule this is under:** the guard keeps the kernel off a disk that is not ours (I-17). No guard change of any kind
@@ -560,35 +563,49 @@ which disks LogansOS may write to. Today a disk can talk it into writing with a 
 format. These seven decisions say what it must see instead. Nothing here is adopted until you say so, and no
 guard code exists on this branch. Each has the options, what each costs, and my recommendation.
 
-**1. A damaged volume is not repaired automatically.**
-If the main copy of a volume's header is damaged, the volume can still be read, but the system will not write
-to it. Repair becomes a separate tool that you run on purpose, on a disk you name.
-- *Option A (recommended): read-only until you repair it.* Cost: a volume with a damaged header no longer fixes
-  itself; you run the repair.
+Two limits apply to all of them, so they are said once. **"Looking for someone else's data" means looking at a
+fixed list of places for a fixed list of known signatures** (partition tables, other filesystems); it is not a
+read of every byte, and data in a format we do not know, or in a place we do not look, is not found. And
+**"verified as ours" means the bytes pass our own checksums, or are zero where they must be zero, or fall under
+the one exception in 7b.** It never means we have proved nobody else's data is on the disk.
+
+**1. A volume whose main header copy is damaged is not repaired automatically.**
+If the main copy of a volume's header is damaged, the system will not write to the volume. Where the rest of
+the volume is intact it can still be read; that is not a promise of recovery. Repair becomes a separate tool
+that you run on purpose, on a disk you name. That tool does not exist yet and would have to be built.
+- *Option A (recommended): read-only until you repair it.* Cost: a volume with a damaged main header no longer
+  fixes itself; you run the repair, once there is one.
 - *Option B: let the system repair it when the backup copies look right.* Cost: the system writes to a disk on
   the strength of leftover bytes, which is the weakness this change exists to close.
 
 **2. Always look for someone else's data, and excuse only what we have verified as ours.**
-Before writing, the system looks over the disk for signs of another system: a partition table, another
-filesystem. It disregards such a sign only where it has checked, byte by byte, that those bytes belong to our own
-files or bookkeeping.
-- *Option A (recommended): as described.* Cost: a volume becomes writable a moment later than today, after it has
-  been opened read-only and checked; and it needs decision 7.
+Before writing, the system looks at the listed places for the listed signs of another system. It disregards a
+sign only where the bytes are verified as ours, in the sense above.
+- *Option A (recommended): as described.* Cost: a volume becomes writable only after it has been opened
+  read-only and verified, and that can be a substantial read: for a volume holding a multi-gigabyte model, up to
+  the whole model (see 7c). How long that takes has not been measured. It also needs decision 7.
 - *Option B: reserve areas of the disk that we never use, and look only there.* Cost: a change to our disk
   format, and a stored disk image could still collide with the rest.
 
-**3. Two matching header copies.**
-A volume keeps up to three copies of its header. At least two must be intact and agree. If two intact copies
-disagree, nothing is written. (This protects against damage. It is not proof the disk is ours.)
-- *Option A (recommended): two that agree.* Cost: a volume that has lost two of its three copies is read-only
-  until repaired.
-- *Option B: one is enough, as today.* Cost: one stray sector can pass for a volume.
-- *Option C: all three.* Cost: one damaged copy stops all writing.
+**3. Two header copies of the same volume.**
+A volume keeps up to three copies of its header. At least two intact copies are required, and every intact copy
+must describe a volume of the same size in a version this system supports. They need not be identical: one may
+be older than another, and the system uses the newest whose contents check out. If two intact copies give
+different sizes, nothing is written. A very small disk has room for only one copy, and there one is enough.
+(This protects against damage. It is not proof the disk is ours.)
+- *Option A (recommended): two of the same size.* Cost: a volume that has lost two of its three copies is
+  read-only until repaired. And a power cut while a volume is being enlarged can leave copies of two sizes with
+  nothing damaged; it stays read-only until the installer finishes the enlargement.
+- *Option B: one intact copy is enough.* Cost: less protection against a damaged or stale header. (The rest of
+  the proposal would still require the volume's contents to verify, so this is not today's weakness, where one
+  stray sector passes for a volume.)
+- *Option C: every copy the disk has room for.* Cost: one damaged copy stops all writing. On a disk with room for
+  fewer than three, it would mean all that fit. The main copy would still have to be intact, as in decision 1.
 
 **4. A damaged partition table still counts as someone's.**
-If the remains of a partition table, even a broken one, sit in space our volume does not account for, we do not
-write. The same bytes inside something of ours that we have verified (a stored file, for instance) are just our
-data.
+If recognisable remains of a partition table, even a broken one, are found at the places we check, in space our
+volume does not account for, we do not write. The same bytes inside something of ours that we have verified (a
+stored file, for instance) are just our data.
 - *Option A (recommended): refuse.* Cost: a disk that had a partition table before our volume was put on it
   needs the old table removed on purpose when the disk is prepared.
 - *Option B: ignore a table that does not validate.* Cost: we could write over a disk whose table was only
@@ -598,49 +615,66 @@ data.
 No check of a disk by itself can tell a current LogansOS volume from an old one that someone has since reused,
 if the new owner wrote only where we do not look. The answer is to ask the owner the first time ("use this
 disk?"), and to have an installed system look only at the partition its installer made.
-- *Option A (recommended): build it as the next step after this change.* Cost: until then the gap stays, as
-  section 6 states it. Today nothing of ours is on any disk you own, so nothing is exposed.
-- *Option B: build it into this change.* Cost: a larger change, and the fix above waits for it.
+- *Option A (recommended): build it as the next step after this change.* Cost: until then the gap stays. You
+  have told us that nothing of ours is on any disk you own; on that statement, which this work has not checked
+  for itself, nothing is exposed today. The step has costs of its own when built: a question put to the user,
+  and a record of "seen before" that must be kept somewhere other than the disk being asked about. Looking only
+  at the installer's partition narrows the exposure; it is not the owner's approval, because a partition's
+  identifier can be copied.
+- *Option B: build it into this change.* Cost: the same, plus a larger change, and the fix above waits for it.
 - *Option C: never.* Cost: the gap is permanent.
 
 **6. The "scratch disk" label in shipped images.**
 Test images mark a disk as scratch with a one-sector label. There is nothing behind the label to verify. The
-proposal honours it only when nothing else on the disk looks like a volume, ours or anyone's.
+proposal honours it only when nothing at the places we check looks like a volume, ours or anyone's.
 - *Option A (recommended): keep it under that rule for now, and decide separately whether a shipped image should
-  honour it at all.* Cost: one question left open.
+  honour it at all.* Cost: **a labelled disk may still be written anywhere on it.** If it also holds data in a
+  format we do not know, or in a place we do not look, that data is not protected. And the shipping question
+  stays open.
 - *Option B: remove it from shipped images now.* Cost: I have not established which shipped paths rely on it, so
   something could break.
 
 **7. What "verified as ours" means. Three linked choices.**
 
 *7a. Unused room must be zero.* Where a block of ours has room left after its real contents, that room must be
-zero. A volume that breaks this is read-only until it is rewritten.
-- *Adopt (recommended).* Cost: a new rule about our format. I read every writer we have and each already follows
-  it (a reading, not yet a test), except the leftover room beside the header copies, which the guard checks for
-  itself instead of trusting. Without the rule, a hole found in review stays open: someone else's data hidden
-  just past the end of a small file.
+zero. What happens when it is not depends on where:
+- in a file's, a folder's or the bookkeeping's blocks, and in the block holding the main header copy, the
+  volume is read-only until it is rewritten;
+- beside one of the two backup header copies, only that copy stops counting. The volume can still be written if
+  enough copies remain and nothing recognisable is found in that leftover room.
+
+- *Adopt (recommended).* Cost: a new rule about our format. I read every writer on the main branch and each
+  already follows it, except the leftover room beside the header copies, which the guard checks for itself
+  instead of trusting. That is a reading of the code, not a test: tests that write and read back are still owed,
+  the disk drivers underneath were not read, and one writer that exists only on an unmerged branch was not
+  covered. Without the rule, a hole found in review stays open: someone else's data hidden just past the end of
+  a small file.
 - *Do not adopt.* Cost: that hole.
 
 *7b. Block numbers in a large file's index.* A large file keeps a list of the block numbers that hold its data.
-No checksum covers that list. We check each number instead: it must point inside the volume, at a block used
-once, whose data matches the file's checksum. On a large disk (over about 46 GiB) such a number can happen to
-read like another system's signature; the worked example is block 12,235,020, which reads like the start of a
-ZFS label.
+No checksum covers that list. We check each number instead: it must point inside the volume, not at a place
+reserved for a header copy, at a block used only once, whose data matches the file's checksum; and the unused
+entries of the list must be zero. On a large disk (over about 46 GiB) such a number can happen to read like
+another system's signature; the worked example is block 12,235,020, which reads like the start of a ZFS label.
+That it can happen is shown; how often it would is not measured.
 - *Option A (recommended for this change): accept a number that passes those checks.* Cost: if bytes that pass
   as our list were in fact another system's, in the middle of a volume of ours that verifies in full around
   them, we would not notice. That is a narrow case, and it is not proof.
 - *Option B: do not accept; let the look-for-others check see these bytes.* Cost: a healthy large volume can
   become read-only because one of its own block numbers looks like a signature. Nothing is wrong with the disk
-  and nothing the owner did caused it; it gets more likely as disks get larger.
+  and nothing the owner did caused it.
 - *Option C (my recommendation for later, not this change): put the list under a checksum in a future version of
-  the format.* Then nothing needs excusing. Cost: a format change and a way to bring old volumes forward.
+  the format.* Then nothing needs excusing. Cost: a format change and a way to bring old volumes forward. It
+  would still not prove the disk is ours or current.
 - A test shows A and B side by side on a 64 GiB volume.
 
 *7c. Check every file before the first write, or only when it matters.*
 - *Option A (recommended): check a file's contents only when the look-for-others check finds something inside
-  it.* Cost: more parts, and tests still owed.
+  it.* Cost: when that happens the whole file is still read, however large. A damaged file that no check
+  touches is not noticed before writing starts. And this form is not in the tested model: it still has to be
+  designed and tested.
 - *Option B: read and check every file at every start before any write.* Cost: every start reads the whole used
-  volume, including a multi-gigabyte model.
+  volume, including a multi-gigabyte model. This is the form the tested model implements.
 
 ## 12. Build order, once approved
 
