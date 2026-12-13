@@ -217,7 +217,13 @@ impl Scene {
                 .n(self.presence_lit_px());
             // The pixel witness: one point of the room the light falls on,
             // its base and its lit value (the boot test reads the same point
-            // of the mid-answer capture).
+            // of the mid-answer capture). A frame line carries it only when
+            // that point exists: the light lit, and the point (16 px left of
+            // Arthur's focus glow, at his window's middle height) on the
+            // screen, inside the light's bounds and outside its glass. With
+            // Arthur's window near the screen's left edge a line has none;
+            // `desktop_presence_boot`'s layout always has one, and its check
+            // requires it on every lit line.
             let line = match self.presence_probe() {
                 Some((x, y, base, lit)) => line
                     .s(b" probe=")
