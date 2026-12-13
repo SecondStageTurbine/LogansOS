@@ -30,11 +30,12 @@ fn beacon_wpa2_parses_field_by_field() {
     assert_eq!(
         b.rsn,
         Some(Rsn {
-            group: Some(CIPHER_CCMP),
-            pairwise: 1 << CIPHER_CCMP,
-            akm: 1 << AKM_PSK,
-            other_suites: 0,
-            caps: 0,
+            group: Some(Suite::ieee(CIPHER_CCMP)),
+            pairwise: Some(SuiteSet::only(CIPHER_CCMP)),
+            akm: Some(SuiteSet::only(AKM_PSK)),
+            caps: Some(0),
+            pmkid_count: None,
+            group_mgmt: None,
         })
     );
     assert!(!b.ht_capable);
@@ -56,8 +57,11 @@ fn probe_response_transition_mode_ht_primary() {
     );
     assert!(b.ht_capable);
     let r = b.rsn.unwrap();
-    assert!(r.has_akm(AKM_PSK) && r.has_akm(AKM_SAE));
-    assert_eq!(r.caps, RSN_CAP_MFPC);
+    assert!(r.effective_akm().has(AKM_PSK) && r.effective_akm().has(AKM_SAE));
+    assert_eq!(r.caps, Some(RSN_CAP_MFPC));
+    // The group management cipher is left out: BIP-CMAC-128 by default.
+    assert_eq!(r.group_mgmt, None);
+    assert!(r.effective_group_mgmt().is(CIPHER_BIP_CMAC_128));
     // WPA3 transition mode: either target may join it.
     assert!(compatible(&b, Security::Wpa2Psk));
     assert!(compatible(&b, Security::Wpa3Sae));
@@ -110,33 +114,134 @@ fn ds_wins_over_ht_primary_whatever_the_order() {
     }
 }
 
+/// The RSN element's legal truncations (relay 886 item 1): the body may end
+/// after the version or after any whole field, and each field left out takes
+/// the standard's default, applied by the `effective_*` methods.
 #[test]
-fn rsn_variants() {
-    // Version only, then version and group: both well formed.
-    assert_eq!(parse_rsn(&[1, 0]), Ok(Rsn::default()));
-    let r = parse_rsn(&[1, 0, 0x00, 0x0f, 0xac, 0x04]).unwrap();
-    assert_eq!((r.group, r.pairwise, r.akm), (Some(CIPHER_CCMP), 0, 0));
-    // A vendor suite is counted, not mapped.
-    let r = parse_rsn(&[1, 0, 0x00, 0x50, 0xf2, 0x04, 1, 0, 0x00, 0x50, 0xf2, 0x04]).unwrap();
-    assert_eq!((r.group, r.pairwise, r.other_suites), (None, 0, 2));
-    // A PMKID list after the capabilities is accepted unread.
-    let mut d = vec![
-        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0xc0, 0,
+fn rsn_truncations_at_field_boundaries_take_the_defaults() {
+    // Version only: every default.
+    let r = parse_rsn(&[1, 0]).unwrap();
+    assert_eq!(r, Rsn::default());
+    assert!(r.effective_group().is(CIPHER_CCMP));
+    assert_eq!(r.effective_pairwise(), SuiteSet::only(CIPHER_CCMP));
+    assert_eq!(r.effective_akm(), SuiteSet::only(AKM_8021X));
+    assert_eq!(r.effective_caps(), 0);
+    assert!(r.effective_group_mgmt().is(CIPHER_BIP_CMAC_128));
+    // Each boundary in turn: the fields up to it present, the rest absent.
+    let full: &[u8] = &[
+        1, 0, // version
+        0, 0x0f, 0xac, 4, // group CCMP
+        1, 0, 0, 0x0f, 0xac, 4, // pairwise CCMP
+        1, 0, 0, 0x0f, 0xac, 2, // AKM PSK
+        0x80, 0, // caps MFPC
+        1, 0, // PMKID count 1
+        0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab, 0xab,
+        0xab, // the PMKID
+        0, 0x0f, 0xac, 6, // group management BIP-CMAC-128
     ];
-    d.extend_from_slice(&[1, 0]);
-    d.extend_from_slice(&[0xab; 16]);
-    let r = parse_rsn(&d).unwrap();
-    assert_eq!(r.caps, RSN_CAP_MFPR | RSN_CAP_MFPC);
-    // SAE without MFP capable is not WPA3.
-    let f = with(
-        BEACON_PREFIX_PRIVACY,
-        &[
-            0x00, 0x01, b'x', 0x30, 0x14, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0,
-            0x0f, 0xac, 8, 0, 0,
-        ],
+    let boundaries = [2usize, 6, 12, 18, 20, 38, 42];
+    for (k, &end) in boundaries.iter().enumerate() {
+        let r = parse_rsn(&full[..end]).unwrap_or_else(|e| panic!("end {end}: {e:?}"));
+        assert_eq!(r.group.is_some(), k >= 1, "end {end}");
+        assert_eq!(r.pairwise.is_some(), k >= 2, "end {end}");
+        assert_eq!(r.akm.is_some(), k >= 3, "end {end}");
+        assert_eq!(r.caps.is_some(), k >= 4, "end {end}");
+        assert_eq!(r.pmkid_count.is_some(), k >= 5, "end {end}");
+        assert_eq!(r.group_mgmt.is_some(), k >= 6, "end {end}");
+    }
+    // Every other length ends inside a field: refused.
+    for end in 0..=full.len() {
+        if !boundaries.contains(&end) {
+            assert_eq!(
+                parse_rsn(&full[..end]),
+                Err(ParseError::BadRsn),
+                "end {end}"
+            );
+        }
+    }
+    // A byte after the group management cipher: refused.
+    let mut longer = full.to_vec();
+    longer.push(0);
+    assert_eq!(parse_rsn(&longer), Err(ParseError::BadRsn));
+    // A suite under another OUI is counted, not mapped.
+    let r = parse_rsn(&[1, 0, 0x00, 0x50, 0xf2, 0x04, 1, 0, 0x00, 0x50, 0xf2, 0x04]).unwrap();
+    assert_eq!(
+        r.group,
+        Some(Suite {
+            oui: [0x00, 0x50, 0xf2],
+            kind: 4
+        })
     );
-    let b = parse_bss(&f, 1, None).unwrap();
-    assert!(!compatible(&b, Security::Wpa3Sae));
+    assert_eq!(r.pairwise, Some(SuiteSet { ieee: 0, other: 1 }));
+}
+
+/// `compatible` with the defaults applied (relay 886 items 1 and 2).
+#[test]
+fn compatible_applies_the_defaults_and_the_cipher_policy() {
+    let frame = |rsn: &[u8]| {
+        let mut e = vec![0x00, 0x01, b'x', 0x30, rsn.len() as u8];
+        e.extend_from_slice(rsn);
+        parse_bss(&with(BEACON_PREFIX_PRIVACY, &e), 1, None).unwrap()
+    };
+    // Version only: the AKM defaults to 802.1X, which neither target is.
+    let b = frame(&[1, 0]);
+    assert!(!compatible(&b, Security::Wpa2Psk) && !compatible(&b, Security::Wpa3Sae));
+    // Group, pairwise and AKM PSK, nothing after: WPA2-PSK with the default
+    // capabilities (no MFP).
+    let b = frame(&[
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2,
+    ]);
+    assert!(compatible(&b, Security::Wpa2Psk));
+    // The reviewer's example: group TKIP, pairwise CCMP, AKM PSK. Mixed mode
+    // is refused (the PM's ruling).
+    let tkip_group = [
+        1, 0, 0, 0x0f, 0xac, 2, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
+    ];
+    assert!(!compatible(&frame(&tkip_group), Security::Wpa2Psk));
+    // Pairwise TKIP offered beside CCMP is fine.
+    let both = [
+        1, 0, 0, 0x0f, 0xac, 4, 2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2,
+        0, 0,
+    ];
+    assert!(compatible(&frame(&both), Security::Wpa2Psk));
+    // Pairwise TKIP only: refused.
+    let tkip_only = [
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 1, 0, 0, 0x0f, 0xac, 2, 0, 0,
+    ];
+    assert!(!compatible(&frame(&tkip_only), Security::Wpa2Psk));
+    // PSK-SHA256 alone: refused (no SHA-256 key derivation yet).
+    let sha256 = [
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 6, 0, 0,
+    ];
+    assert!(!compatible(&frame(&sha256), Security::Wpa2Psk));
+    // SAE without MFP Capable is not WPA3.
+    let sae_nomfp = [
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0, 0,
+    ];
+    assert!(!compatible(&frame(&sae_nomfp), Security::Wpa3Sae));
+    // SAE with MFPC and the group management cipher left out (BIP by
+    // default): WPA3.
+    let sae = [
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0x80, 0,
+    ];
+    assert!(compatible(&frame(&sae), Security::Wpa3Sae));
+    // SAE with MFPC but BIP-GMAC-256 (type 12) named: refused.
+    let gmac = [
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0x80, 0, 0, 0, 0,
+        0x0f, 0xac, 12,
+    ];
+    assert!(!compatible(&frame(&gmac), Security::Wpa3Sae));
+    // WPA2-PSK with MFP Required needs BIP-CMAC-128 too.
+    let psk_mfpr = [
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0xc0, 0, 0, 0, 0,
+        0x0f, 0xac, 12,
+    ];
+    assert!(!compatible(&frame(&psk_mfpr), Security::Wpa2Psk));
+    let psk_mfpr_bip = [
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0xc0, 0, 0, 0, 0,
+        0x0f, 0xac, 6,
+    ];
+    assert!(compatible(&frame(&psk_mfpr_bip), Security::Wpa2Psk));
 }
 
 // --- Malformed shapes: one test each, each rejected without a panic -----------
@@ -279,8 +384,22 @@ fn rsn_elements_that_do_not_parse() {
     assert_eq!(parse_rsn(&[]), Err(ParseError::BadRsn));
     assert_eq!(parse_rsn(&[1]), Err(ParseError::BadRsn));
     assert_eq!(parse_rsn(&[2, 0]), Err(ParseError::BadRsn));
-    // A group suite cut short.
-    assert_eq!(parse_rsn(&[1, 0, 0, 0x0f, 0xac]), Err(ParseError::BadRsn));
+    // A group suite cut short (1 to 3 bytes).
+    for n in 3..=5 {
+        let d = [1, 0, 0, 0x0f, 0xac];
+        assert_eq!(parse_rsn(&d[..n]), Err(ParseError::BadRsn), "{n}");
+    }
+    // A PMKID count of 2 with one PMKID behind it.
+    let mut d = vec![
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0, 2, 0,
+    ];
+    d.extend_from_slice(&[0xab; 16]);
+    assert_eq!(parse_rsn(&d), Err(ParseError::BadRsn));
+    // The group management cipher cut to 2 bytes.
+    let d = [
+        1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0, 0, 0, 0, 0x0f,
+    ];
+    assert_eq!(parse_rsn(&d), Err(ParseError::BadRsn));
     // A pairwise count of 3 with one suite behind it.
     assert_eq!(
         parse_rsn(&[1, 0, 0, 0x0f, 0xac, 4, 3, 0, 0, 0x0f, 0xac, 4]),
@@ -434,6 +553,75 @@ fn the_full_policy_is_counted() {
         Insert::Full
     );
     assert_eq!((z.len(), z.dropped()), (0, 1));
+}
+
+/// Relay 886 item 5: a flood of other networks can't keep the wanted one out.
+#[test]
+fn a_flood_does_not_hide_the_wanted_network() {
+    let other = |last: u8, pass: u32| {
+        let mut b = bss(last, 1, ChannelSource::Ds, None);
+        b.ssid[..4].copy_from_slice(b"spam");
+        (b, pass)
+    };
+    let mut t: BssTable<4> = BssTable::new();
+    t.set_wanted(b"home");
+    // Ten unwanted networks over passes 0..10: four kept, six dropped.
+    for k in 0..10u8 {
+        let (b, p) = other(100 + k, k as u32);
+        t.insert(b, p);
+    }
+    assert_eq!((t.len(), t.dropped(), t.evicted()), (4, 6, 0));
+    // The first two are heard again in a later pass, so the oldest unwanted is
+    // now the third (102, last heard in pass 2).
+    t.insert(other(100, 20).0, 20);
+    t.insert(other(101, 21).0, 21);
+    // The wanted network arrives: it evicts 102, and is a candidate.
+    assert_eq!(
+        t.insert(bss(1, 6, ChannelSource::Ds, Some(-50)), 22),
+        Insert::Evicted
+    );
+    assert_eq!((t.len(), t.dropped(), t.evicted()), (4, 6, 1));
+    let kept: Vec<u8> = t.iter().map(|e| e.info.bssid[5]).collect();
+    assert_eq!(kept, [100, 101, 103, 1]);
+    let target = Target {
+        ssid: b"home",
+        security: Security::Wpa2Psk,
+        channel: 0,
+    };
+    let mut out = [([0u8; 6], 0u8); 4];
+    assert_eq!(candidates(&t, &target, Order::ByChannel, &mut out), 1);
+    // More unwanted networks: still dropped, never evicting.
+    assert_eq!(t.insert(other(200, 30).0, 30), Insert::Full);
+    assert_eq!(t.dropped(), 7);
+    // A second wanted BSS (a mesh node) evicts the next oldest unwanted.
+    assert_eq!(
+        t.insert(bss(2, 11, ChannelSource::Ds, None), 31),
+        Insert::Evicted
+    );
+    // A table of wanted networks only keeps them: a further wanted one drops.
+    let mut w: BssTable<2> = BssTable::new();
+    w.set_wanted(b"home");
+    w.insert(bss(1, 1, ChannelSource::Ds, None), 0);
+    w.insert(bss(2, 6, ChannelSource::Ds, None), 0);
+    assert_eq!(
+        w.insert(bss(3, 11, ChannelSource::Ds, None), 1),
+        Insert::Full
+    );
+    assert_eq!((w.dropped(), w.evicted()), (1, 0));
+    // A hidden network is never wanted, so it never evicts.
+    let mut h = bss(4, 1, ChannelSource::Ds, None);
+    h.hidden = true;
+    assert!(!t.is_wanted(&h));
+    // No wanted SSID set: a full table drops everything new, as before.
+    let mut n: BssTable<1> = BssTable::new();
+    n.insert(other(1, 0).0, 0);
+    assert_eq!(
+        n.insert(bss(2, 1, ChannelSource::Ds, None), 0),
+        Insert::Full
+    );
+    // An SSID longer than 32 bytes clears the wanted SSID.
+    t.set_wanted(&[b'a'; 33]);
+    assert!(!t.is_wanted(&bss(1, 6, ChannelSource::Ds, None)));
 }
 
 // --- Candidates ------------------------------------------------------------------

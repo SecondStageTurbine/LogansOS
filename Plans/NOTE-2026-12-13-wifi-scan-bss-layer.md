@@ -79,12 +79,50 @@ kernel's module tree, so no kernel build compiles it yet):
   element, or an RSN element whose version, counts or capabilities don't fit. Each shape has its own test. A
   sweep sets every element byte of each frame to all 256 values, and cuts every prefix; nothing panics, and a
   prefix parses only at an element boundary.
-- **A behaviour change for step 2 to decide.** Today `frame_bssid` records a BSS whatever its elements hold, and
-  `frame_ssid`/`frame_channel` disagree on a malformed element (one gives up, the other keeps what it had). The
-  new parser drops such a frame. Step 2's replay test will show any frame the MT7601U recorded that is now
-  dropped; the PM decides then whether that is acceptable or step 2 keeps a lenient mode.
-- The table's full policy is counted (`BssTable::dropped`) and tested, including that a known network still
-  updates in a full table.
+- **Malformed frames are dropped (the PM's ruling, relay 886 item 8; decided before step 2).**
+  - **The change:** today `frame_bssid` records a BSS whatever its elements hold, and `frame_ssid` and
+    `frame_channel` disagree on a malformed element: one gives up, the other keeps what it had.
+  - **The reviewer's example:** a frame with a good BSSID and SSID followed by a DS Parameter Set cut to
+    `[3, 2, 6]` (length 2, one byte present). Today the MT7601U records that BSS with its tuned channel. The
+    new parser drops the frame.
+  - **The ruling:** the frame is dropped, and **the driver counts the drops and logs the count** (one line per
+    scan, beside the BSS total). There is **no lenient mode**. A network that sends only malformed beacons is
+    not joined.
+  - **Step 2:** its replay test reports how many of the recorded frames are now dropped. That number is
+    evidence, not a reason to reopen the ruling.
+- **The RSN element (relay 886 item 1).** The standard lets every field after the version be left out, but
+  only from the end; each one left out takes a default:
+  - group data cipher: CCMP-128;
+  - pairwise list: {CCMP-128};
+  - AKM list: {802.1X};
+  - capabilities: 0;
+  - group management cipher: BIP-CMAC-128.
+
+  OpenBSD's `ieee80211_parse_rsn_body` (read for principle) applies the same defaults. So the element may end
+  after the version or after any whole field. It is **refused** when it ends inside a field (a 1-3 byte
+  cipher, a 1-byte count, a list shorter than its count, a PMKID list cut short) or carries bytes after the
+  group management cipher. The parser keeps a field left out as `None`, and `compatible` applies the default
+  explicitly (`Rsn::effective_*`). Consequence: a version-only element means AKM 802.1X, which matches neither
+  target.
+- **What each target accepts (relay 886 item 2).**
+  - **Open:** no RSN element and Privacy clear. Privacy without RSN (WEP, WPA1) matches nothing.
+  - **Both secured targets:** the group data cipher must be CCMP-128 and the pairwise list must include it.
+    **A TKIP group cipher is refused** (the PM's ruling): a mixed-mode network sends broadcast and multicast
+    under TKIP, which we don't implement or accept. Pairwise TKIP offered beside CCMP is fine.
+  - **WPA2-PSK:** AKM PSK (type 2). PSK-SHA256 (type 6) alone is refused: `net/wpa/kdf.rs` has only the
+    SHA-1 derivation.
+  - **WPA3-SAE:** AKM SAE (type 8) and MFP Capable.
+  - **Management frame protection** (SAE, or MFP Required on any network): the group management cipher must
+    be BIP-CMAC-128, the one `net/wpa/bip.rs` implements.
+- **The table when full (relay 886 item 5).** `BssTable::set_wanted(ssid)` names the network we're looking for.
+  - A new **wanted** network (that SSID, not hidden) arriving at a full table evicts the unwanted entry heard
+    longest ago: lowest last pass, then earliest in the table. The eviction is counted (`evicted()`), and it
+    costs one pass over at most N entries.
+  - A new unwanted network is dropped and counted (`dropped()`), as is a wanted one when every entry is
+    already wanted.
+  - So a flood of other networks can't hide the wanted one. The test floods a 4-entry table with 10 others
+    and then finds the wanted network among the candidates.
+  - A known network still updates in place when the table is full.
 
 Steps 1 and 2 are one dependency chain. Step 3 can wait until the AR9565 THINK settles how that chip reports
 RX completion (interrupt or polled), so the trait isn't designed around USB polling alone. None of these steps

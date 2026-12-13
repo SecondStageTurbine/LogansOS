@@ -50,10 +50,16 @@ pub const CAP_PRIVACY: u16 = 1 << 4;
 
 /// The IEEE 802.11 suite OUI (00-0F-AC).
 pub const RSN_OUI: [u8; 3] = [0x00, 0x0f, 0xac];
+pub const CIPHER_TKIP: u8 = 2;
 pub const CIPHER_CCMP: u8 = 4;
+/// BIP-CMAC-128, the group management cipher (§9.4.2.24.2, Table 9-149).
+pub const CIPHER_BIP_CMAC_128: u8 = 6;
+pub const AKM_8021X: u8 = 1;
 pub const AKM_PSK: u8 = 2;
 pub const AKM_PSK_SHA256: u8 = 6;
 pub const AKM_SAE: u8 = 8;
+/// A PMKID is 16 bytes (§9.4.2.24.5).
+pub const PMKID_LEN: usize = 16;
 /// RSN Capabilities: management frame protection required / capable.
 pub const RSN_CAP_MFPR: u16 = 1 << 6;
 pub const RSN_CAP_MFPC: u16 = 1 << 7;
@@ -136,23 +142,78 @@ pub enum ChannelSource {
     Tuned,
 }
 
-/// A parsed RSN element: suites under the 00-0F-AC OUI as bit masks (bit n is
-/// suite type n, types 0..=15), plus a count of suites under any other OUI.
+/// A cipher or AKM suite selector: an OUI and a type.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Suite {
+    pub oui: [u8; 3],
+    pub kind: u8,
+}
+
+impl Suite {
+    /// The suite `kind` under the IEEE 802.11 OUI 00-0F-AC.
+    pub const fn ieee(kind: u8) -> Suite {
+        Suite { oui: RSN_OUI, kind }
+    }
+
+    pub fn is(&self, kind: u8) -> bool {
+        self.oui == RSN_OUI && self.kind == kind
+    }
+}
+
+/// A list of suites: the 00-0F-AC types 0..=15 as a bit mask (bit n is type n),
+/// and a count of the suites under any other OUI or above type 15.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub struct SuiteSet {
+    pub ieee: u16,
+    pub other: u8,
+}
+
+impl SuiteSet {
+    pub const fn only(kind: u8) -> SuiteSet {
+        SuiteSet {
+            ieee: 1 << kind,
+            other: 0,
+        }
+    }
+
+    pub const fn has(&self, kind: u8) -> bool {
+        kind < 16 && self.ieee & (1 << kind) != 0
+    }
+}
+
+/// A parsed RSN element (§9.4.2.24.1). Every field after the version may be
+/// left out, but only from the end: a field is present only if every field
+/// before it is. A field left out is `None` here, and the standard's default
+/// for it is applied by the `effective_*` methods, never silently at parse
+/// time. The defaults (also those OpenBSD's `ieee80211_parse_rsn_body`
+/// applies, read for principle): group data cipher CCMP-128, pairwise list
+/// {CCMP-128}, AKM list {802.1X}, capabilities 0, group management cipher
+/// BIP-CMAC-128.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub struct Rsn {
-    pub group: Option<u8>,
-    pub pairwise: u16,
-    pub akm: u16,
-    pub other_suites: u8,
-    pub caps: u16,
+    pub group: Option<Suite>,
+    pub pairwise: Option<SuiteSet>,
+    pub akm: Option<SuiteSet>,
+    pub caps: Option<u16>,
+    pub pmkid_count: Option<u16>,
+    pub group_mgmt: Option<Suite>,
 }
 
 impl Rsn {
-    pub const fn has_akm(&self, t: u8) -> bool {
-        t < 16 && self.akm & (1 << t) != 0
+    pub fn effective_group(&self) -> Suite {
+        self.group.unwrap_or(Suite::ieee(CIPHER_CCMP))
     }
-    pub const fn has_pairwise(&self, t: u8) -> bool {
-        t < 16 && self.pairwise & (1 << t) != 0
+    pub fn effective_pairwise(&self) -> SuiteSet {
+        self.pairwise.unwrap_or(SuiteSet::only(CIPHER_CCMP))
+    }
+    pub fn effective_akm(&self) -> SuiteSet {
+        self.akm.unwrap_or(SuiteSet::only(AKM_8021X))
+    }
+    pub fn effective_caps(&self) -> u16 {
+        self.caps.unwrap_or(0)
+    }
+    pub fn effective_group_mgmt(&self) -> Suite {
+        self.group_mgmt.unwrap_or(Suite::ieee(CIPHER_BIP_CMAC_128))
     }
 }
 
@@ -301,11 +362,16 @@ pub fn parse_bss(frame: &[u8], tuned: u8, rssi: Option<i8>) -> Result<BssInfo, P
     Ok(info)
 }
 
-/// Parse an RSN element body (§9.4.2.24): version 1, then optionally the group
-/// cipher, the pairwise list, the AKM list and the capabilities, each field
-/// present only if every earlier one is. Anything after the capabilities (PMKID
-/// list, group management cipher) is accepted unread. A count that runs past
-/// the element is rejected.
+/// Parse an RSN element body (§9.4.2.24.1). The layout is the version (2
+/// bytes, must be 1), then the group data cipher (4), the pairwise count (2)
+/// and list (4 each), the AKM count (2) and list (4 each), the capabilities
+/// (2), the PMKID count (2) and list (16 each), and the group management
+/// cipher (4).
+///
+/// The element may end after the version or after any whole field, and the
+/// fields left out take their defaults ([`Rsn`]). It is rejected when it ends
+/// inside a field (a cipher of 1-3 bytes, a count of 1 byte, a list shorter
+/// than its count) or has bytes after the group management cipher.
 pub fn parse_rsn(d: &[u8]) -> Result<Rsn, ParseError> {
     let mut r = Rsn::default();
     let Some(ver) = d.get(0..2) else {
@@ -315,53 +381,70 @@ pub fn parse_rsn(d: &[u8]) -> Result<Rsn, ParseError> {
         return Err(ParseError::BadRsn);
     }
     let mut off = 2;
-    if off == d.len() {
-        return Ok(r);
-    }
-    let suite = |s: &[u8]| -> (bool, u8) { (s[..3] == RSN_OUI, s[3]) };
-    let Some(g) = d.get(off..off + 4) else {
-        return Err(ParseError::BadRsn);
-    };
-    let (std, t) = suite(g);
-    if std {
-        r.group = Some(t);
-    } else {
-        r.other_suites = r.other_suites.saturating_add(1);
-    }
-    off += 4;
-    for list in 0..2 {
-        if off == d.len() {
-            return Ok(r);
+    // The next field, or the end. `None`: the element ended cleanly here.
+    let take = |off: &mut usize, n: usize| -> Result<Option<&[u8]>, ParseError> {
+        if *off == d.len() {
+            return Ok(None);
         }
-        let Some(c) = d.get(off..off + 2) else {
-            return Err(ParseError::BadRsn);
+        let f = d.get(*off..*off + n).ok_or(ParseError::BadRsn)?;
+        *off += n;
+        Ok(Some(f))
+    };
+    let suite = |s: &[u8]| Suite {
+        oui: [s[0], s[1], s[2]],
+        kind: s[3],
+    };
+    let list = |off: &mut usize, item: usize| -> Result<Option<(u16, &[u8])>, ParseError> {
+        let Some(c) = take(off, 2)? else {
+            return Ok(None);
         };
-        let count = u16::from_le_bytes([c[0], c[1]]) as usize;
-        off += 2;
-        let Some(bytes) = count.checked_mul(4).and_then(|n| d.get(off..off + n)) else {
-            return Err(ParseError::BadRsn);
-        };
-        for s in bytes.chunks_exact(4) {
-            let (std, t) = suite(s);
-            if std && t < 16 {
-                if list == 0 {
-                    r.pairwise |= 1 << t;
-                } else {
-                    r.akm |= 1 << t;
-                }
+        let count = u16::from_le_bytes([c[0], c[1]]);
+        let n = (count as usize)
+            .checked_mul(item)
+            .ok_or(ParseError::BadRsn)?;
+        let items = d.get(*off..*off + n).ok_or(ParseError::BadRsn)?;
+        *off += n;
+        Ok(Some((count, items)))
+    };
+    let set = |items: &[u8]| {
+        let mut s = SuiteSet::default();
+        for x in items.chunks_exact(4) {
+            let x = suite(x);
+            if x.oui == RSN_OUI && x.kind < 16 {
+                s.ieee |= 1 << x.kind;
             } else {
-                r.other_suites = r.other_suites.saturating_add(1);
+                s.other = s.other.saturating_add(1);
             }
         }
-        off += bytes.len();
-    }
-    if off == d.len() {
-        return Ok(r);
-    }
-    let Some(c) = d.get(off..off + 2) else {
-        return Err(ParseError::BadRsn);
+        s
     };
-    r.caps = u16::from_le_bytes([c[0], c[1]]);
+    let Some(g) = take(&mut off, 4)? else {
+        return Ok(r);
+    };
+    r.group = Some(suite(g));
+    let Some((_, p)) = list(&mut off, 4)? else {
+        return Ok(r);
+    };
+    r.pairwise = Some(set(p));
+    let Some((_, a)) = list(&mut off, 4)? else {
+        return Ok(r);
+    };
+    r.akm = Some(set(a));
+    let Some(c) = take(&mut off, 2)? else {
+        return Ok(r);
+    };
+    r.caps = Some(u16::from_le_bytes([c[0], c[1]]));
+    let Some((n, _)) = list(&mut off, PMKID_LEN)? else {
+        return Ok(r);
+    };
+    r.pmkid_count = Some(n);
+    let Some(m) = take(&mut off, 4)? else {
+        return Ok(r);
+    };
+    r.group_mgmt = Some(suite(m));
+    if off != d.len() {
+        return Err(ParseError::BadRsn);
+    }
     Ok(r)
 }
 
@@ -372,6 +455,9 @@ pub enum Insert {
     Updated,
     /// The table was full and this BSSID wasn't in it: dropped and counted.
     Full,
+    /// The table was full and this network is wanted: the oldest unwanted
+    /// entry was evicted for it, and counted.
+    Evicted,
 }
 
 /// One table entry: the latest information and the scan pass it was last
@@ -391,12 +477,23 @@ pub struct Entry {
 ///   response can reveal a hidden network);
 /// - everything else from the newest sighting.
 ///
-/// An insert of a new BSSID into a full table is dropped and counted in
-/// [`BssTable::dropped`].
+/// A new BSSID inserted into a full table (relay 886 item 5):
+/// - if it is **wanted** (its SSID is the one set with
+///   [`BssTable::set_wanted`], not hidden) and some entry is not, the
+///   unwanted entry heard longest ago (lowest pass, then earliest in the
+///   table) is removed, the new one appended, and the eviction counted in
+///   [`BssTable::evicted`]. One pass over at most `N` entries;
+/// - otherwise it is dropped and counted in [`BssTable::dropped`].
+///
+/// So a flood of other networks can't keep the wanted one out, and a table
+/// full of wanted networks keeps them.
 pub struct BssTable<const N: usize> {
     entries: [Option<Entry>; N],
     len: usize,
     dropped: u32,
+    evicted: u32,
+    wanted: [u8; MAX_SSID],
+    wanted_len: Option<u8>,
 }
 
 impl<const N: usize> Default for BssTable<N> {
@@ -411,7 +508,32 @@ impl<const N: usize> BssTable<N> {
             entries: [None; N],
             len: 0,
             dropped: 0,
+            evicted: 0,
+            wanted: [0; MAX_SSID],
+            wanted_len: None,
         }
+    }
+
+    /// The SSID a full table keeps room for. An SSID longer than 32 bytes
+    /// can't be a network's, so it clears the wanted SSID.
+    pub fn set_wanted(&mut self, ssid: &[u8]) {
+        if ssid.len() > MAX_SSID {
+            self.wanted_len = None;
+            return;
+        }
+        self.wanted[..ssid.len()].copy_from_slice(ssid);
+        self.wanted_len = Some(ssid.len() as u8);
+    }
+
+    /// Whether `info` is a wanted network.
+    pub fn is_wanted(&self, info: &BssInfo) -> bool {
+        self.wanted_len
+            .is_some_and(|n| !info.hidden && info.ssid() == &self.wanted[..n as usize])
+    }
+
+    /// Unwanted entries evicted for wanted ones.
+    pub fn evicted(&self) -> u32 {
+        self.evicted
     }
 
     pub fn len(&self) -> usize {
@@ -462,8 +584,28 @@ impl<const N: usize> BssTable<N> {
             return Insert::Updated;
         }
         if self.len == N {
-            self.dropped = self.dropped.saturating_add(1);
-            return Insert::Full;
+            let victim = if self.is_wanted(&info) {
+                self.entries[..self.len]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| e.as_ref().map(|e| (i, e)))
+                    .filter(|(_, e)| !self.is_wanted(&e.info))
+                    .min_by_key(|&(i, e)| (e.last_pass, i))
+                    .map(|(i, _)| i)
+            } else {
+                None
+            };
+            let Some(v) = victim else {
+                self.dropped = self.dropped.saturating_add(1);
+                return Insert::Full;
+            };
+            self.entries.copy_within(v + 1..self.len, v);
+            self.entries[self.len - 1] = Some(Entry {
+                info,
+                last_pass: pass,
+            });
+            self.evicted = self.evicted.saturating_add(1);
+            return Insert::Evicted;
         }
         self.entries[self.len] = Some(Entry {
             info,
@@ -479,26 +621,47 @@ impl<const N: usize> BssTable<N> {
 pub enum Security {
     /// No RSN element and the Privacy bit clear.
     Open,
-    /// WPA2-PSK: AKM PSK (or PSK-SHA256), pairwise CCMP.
+    /// WPA2-PSK.
     Wpa2Psk,
-    /// WPA3-SAE: AKM SAE, pairwise CCMP, MFP capable.
+    /// WPA3-SAE.
     Wpa3Sae,
 }
 
-/// Whether a network can be joined with `want`. A WPA3 transition-mode network
-/// (PSK and SAE in one RSN element) is compatible with either. A network with
-/// the Privacy bit and no RSN element (WEP or WPA1) is compatible with none.
+/// Whether a network can be joined with `want`, from the RSN element with the
+/// standard's defaults applied ([`Rsn`]). What each target accepts, and why:
+/// - **Open:** no RSN element and the Privacy bit clear. Privacy without RSN
+///   (WEP, WPA1) matches no target.
+/// - **Both secured targets:** the group data cipher must be CCMP-128, and
+///   the pairwise list must include CCMP-128: CCMP is the cipher we have
+///   (`net/wpa/ccmp.rs`). **A TKIP group cipher is refused** (the PM's
+///   ruling, 2026-12-13): a mixed-mode network sends its broadcast and
+///   multicast under TKIP, which we neither implement nor accept. Pairwise
+///   TKIP offered *beside* CCMP is fine; we use CCMP.
+/// - **WPA2-PSK:** the AKM list includes PSK (type 2). PSK-SHA256 (type 6)
+///   alone is refused: its key derivation uses HMAC-SHA256, and `net/wpa/kdf.rs`
+///   has the SHA-1 derivation only.
+/// - **WPA3-SAE:** the AKM list includes SAE (type 8), the capabilities have
+///   MFP Capable (WPA3 requires management frame protection).
+/// - **Management frame protection:** wherever it is in use (MFP Required,
+///   or SAE), the group management cipher must be BIP-CMAC-128, the one
+///   `net/wpa/bip.rs` implements.
+///
+/// A WPA3 transition-mode network (PSK and SAE in one element) is compatible
+/// with either target; the association must then use the AKM asked for.
 pub fn compatible(info: &BssInfo, want: Security) -> bool {
-    match (want, info.rsn) {
-        (Security::Open, None) => info.capability & CAP_PRIVACY == 0,
-        (Security::Open, Some(_)) => false,
-        (_, None) => false,
-        (Security::Wpa2Psk, Some(r)) => {
-            (r.has_akm(AKM_PSK) || r.has_akm(AKM_PSK_SHA256)) && r.has_pairwise(CIPHER_CCMP)
-        }
-        (Security::Wpa3Sae, Some(r)) => {
-            r.has_akm(AKM_SAE) && r.has_pairwise(CIPHER_CCMP) && r.caps & RSN_CAP_MFPC != 0
-        }
+    let r = match (want, info.rsn) {
+        (Security::Open, None) => return info.capability & CAP_PRIVACY == 0,
+        (Security::Open, Some(_)) | (_, None) => return false,
+        (_, Some(r)) => r,
+    };
+    let caps = r.effective_caps();
+    let ciphers = r.effective_group().is(CIPHER_CCMP) && r.effective_pairwise().has(CIPHER_CCMP);
+    let bip = r.effective_group_mgmt().is(CIPHER_BIP_CMAC_128);
+    let akm = r.effective_akm();
+    match want {
+        Security::Open => false,
+        Security::Wpa2Psk => ciphers && akm.has(AKM_PSK) && (caps & RSN_CAP_MFPR == 0 || bip),
+        Security::Wpa3Sae => ciphers && akm.has(AKM_SAE) && caps & RSN_CAP_MFPC != 0 && bip,
     }
 }
 
