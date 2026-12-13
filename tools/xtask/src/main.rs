@@ -19595,7 +19595,7 @@ fn drive_serial_script(plan: SerialScriptPlan) -> Result<(), String> {
     };
     stream
         .set_read_timeout(Some(Duration::from_millis(100)))
-        .map_err(|e| format!("set serial chardev read timeout: {e}"))?;
+        .map_err(|e| neo_test_retry::host_error(format!("set serial chardev read timeout: {e}")))?;
     let _ = stream.set_nodelay(true);
     let mut target = connect_command_target(plan.target, connect_deadline)?;
     HMP_KEYS_SENT.with(|sent| sent.set(0));
@@ -19822,7 +19822,9 @@ fn connect_command_target(
                 })?;
             stream
                 .set_write_timeout(Some(Duration::from_millis(500)))
-                .map_err(|e| format!("set QEMU HMP write timeout: {e}"))?;
+                .map_err(|e| {
+                    neo_test_retry::host_error(format!("set QEMU HMP write timeout: {e}"))
+                })?;
             let _ = drain_monitor(&mut stream, Duration::from_millis(200));
             Ok(CommandTargetState::HmpKeyboard {
                 stream,
@@ -20314,10 +20316,10 @@ fn start_virtio_accel_host(scenario_name: &str) -> Result<VirtioAccelHostProcess
     }
     let _ = child.kill();
     let _ = child.wait();
-    Err(format!(
+    Err(neo_test_retry::host_error(format!(
         "virtio-accel host did not create socket within 5s: {}",
         socket.display()
-    ))
+    )))
 }
 
 fn stop_virtio_accel_host(mut host: VirtioAccelHostProcess) {
