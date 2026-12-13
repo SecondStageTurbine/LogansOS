@@ -593,11 +593,16 @@ pub fn run_xhci(
     match steps.clear_halt(deadline) {
         ClearResult::Ok => {}
         ClearResult::Ep0Stalled => {
-            return if steps.repair_ep0(deadline) {
-                Outcome::Failed(Stage::DeviceClear)
-            } else {
-                Outcome::Dead(Stage::Ep0Repair)
-            };
+            // The device answered CLEAR_FEATURE(ENDPOINT_HALT) with a STALL,
+            // which halts EP0 on the host side: repair EP0 first (H10). A
+            // repaired EP0 then counts the clear as done, as Linux's usbnet
+            // treats -EPIPE from usb_clear_halt (the deferred kevent clears
+            // its halt flag): a device that refuses the request has no halt
+            // it will clear that way, and QEMU's usb-net is one. If the pipe
+            // halts again the budget still ends it. A failed repair is Dead.
+            if !steps.repair_ep0(deadline) {
+                return Outcome::Dead(Stage::Ep0Repair);
+            }
         }
         ClearResult::Failed => return Outcome::Failed(Stage::DeviceClear),
     }
@@ -665,11 +670,12 @@ pub fn run_ehci(steps: &mut impl EhciSteps, deadline: &Deadline, tt: bool) -> Ou
     steps.drain_stale();
     stage!();
     match steps.clear_halt(deadline) {
-        ClearResult::Ok => {}
-        // EHCI's EP0 queue head restarts itself on the next control transfer
-        // (its overlay is rewritten per request), so a stalled clear is an
-        // ordinary failed stage there.
-        ClearResult::Ep0Stalled | ClearResult::Failed => {
+        // A STALL answer is accepted as on xHCI (Linux usbnet's -EPIPE rule).
+        // EHCI's control path already restarted the EP0 queue head after it
+        // (`control_end` resets a halted control queue), so there is no EP0
+        // repair to do here.
+        ClearResult::Ok | ClearResult::Ep0Stalled => {}
+        ClearResult::Failed => {
             return Outcome::Failed(Stage::DeviceClear);
         }
     }

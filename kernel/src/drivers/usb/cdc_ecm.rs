@@ -1200,6 +1200,50 @@ pub fn debug_primary_device() -> Option<Arc<dyn NetDevice>> {
         .map(|device| device.clone() as Arc<dyn NetDevice>)
 }
 
+/// B-23 QEMU A: post one 4-byte IN on the notification pipe (QEMU's
+/// `usb-net` stalls an IN shorter than 8 bytes, and its xHCI halts the
+/// endpoint). It uses spare slot 8 of the notification page, so a recovery
+/// reposts it as an ordinary 64-byte slot. Returns (slot, endpoint address).
+#[allow(dead_code)] // gate seam — feature-gated scenario consumer
+#[cfg(feature = "neo-test")]
+pub fn debug_inject_short_notification() -> Option<(u8, u8)> {
+    const SPARE_SLOT: usize = 8;
+    let primary = PRIMARY.lock();
+    let device = primary.as_ref()?;
+    let mut inner = device.inner.lock();
+    let int_buf = inner.int_buf.clone()?;
+    let addr = fence_sub_span(&int_buf, SPARE_SLOT * INT_SLOT_LEN, 4).ok()?;
+    let slot = inner.claimed.as_ref()?.as_xhci()?.slot_id;
+    let pipe = inner.int_in.as_mut()?;
+    let ep = pipe.xhci_dci()?;
+    let index = pipe.submit(addr, 4);
+    inner.int_table[index] = Some(SPARE_SLOT);
+    Some((slot, ((ep >> 1) & 0xf) | ((ep & 1) << 7)))
+}
+
+/// B-23 H15: one real control transfer (GET_STATUS) on this device's EP0.
+#[allow(dead_code)] // gate seam — feature-gated scenario consumer
+#[cfg(feature = "neo-test")]
+pub fn debug_get_status() -> Result<(), &'static str> {
+    let primary = PRIMARY.lock();
+    let device = primary.as_ref().ok_or("not bound")?;
+    let mut inner = device.inner.lock();
+    let claimed = inner.claimed.as_mut().ok_or("device out for recovery")?;
+    let mut status = [0u8; 2];
+    claimed.control_read(0x80, 0, 0, 0, 2, &mut status)
+}
+
+/// The notification pipe's xHCI endpoint state (B-23 QEMU A's controls).
+#[allow(dead_code)] // gate seam — feature-gated scenario consumer
+#[cfg(feature = "neo-test")]
+pub fn debug_int_ep_state() -> Option<u8> {
+    let primary = PRIMARY.lock();
+    let device = primary.as_ref()?;
+    let inner = device.inner.lock();
+    let dci = inner.int_in.as_ref()?.xhci_dci()?;
+    Some(inner.claimed.as_ref()?.as_xhci()?.debug_ep_state(dci))
+}
+
 /// Whether an ECM device bound this boot (Stage-B conclusiveness: "claimed"
 /// vs "present but not ECM" vs "no controller" are distinct verdicts).
 #[allow(dead_code)] // Stage-B probe consumer
