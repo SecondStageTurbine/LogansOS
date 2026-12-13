@@ -44361,7 +44361,8 @@ fn run_phase4_tcp_connect_stream_close() -> ! {
     {
         fail("reason=tcp_time_wait_bad");
     }
-    for _ in 0..10 {
+    // Exactly the TIME-WAIT period (10 ticks, or 60 with `tcp-close-fin`).
+    for _ in 0..tcp::TIME_WAIT_TICKS {
         tcp::tick();
     }
     if tcp::time_wait_count() != 0 {

@@ -302,6 +302,12 @@ net-dial-public-only = ["net-dial-cap"]
 # SYS_NET_DIAL is a derived child of the dial cap that authorised it, and
 # keeps GRANT only if that cap has it. Off: today's full-rights lineage roots.
 net-socket-lineage = ["net-dial-cap"]
+# docs/THINK-2026-12-07-tcp-close-fin.md: a close tells the peer (FIN, or a
+# RST with unread data), the connection lives on as a bounded orphan until
+# its FIN exchange or a 60 s deadline ends it, and TIME-WAIT is 60 s with a
+# 1024-entry cap and an input rule. Needs K1's `tx` (ordering) and the
+# periodic tick (the deadline). Off is today's silent close.
+tcp-close-fin = ["net-tick", "net-socket-lineage"]
 ai-generate = []
 # OT-40: re-enable interrupts around long in-kernel inference compute windows.
 # OFF restores the previous syscall-body IF=0 behavior for the kill switch.

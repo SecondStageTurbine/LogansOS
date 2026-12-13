@@ -152,6 +152,9 @@ mod net_dial_cap_logic;
 #[path = "../../../kernel/src/sched/gpu_submit_cap_logic.rs"]
 mod gpu_submit_cap_logic;
 
+#[path = "../../../kernel/src/net/tcp_close_logic.rs"]
+mod tcp_close_logic;
+
 #[path = "../../../kernel/src/sched/gpu_compute_cap_logic.rs"]
 mod gpu_compute_cap_logic;
 
@@ -822,5 +825,158 @@ mod tests {
         }
         assert!(!super::net_dial_cap_logic::authority_allows(true, false));
         assert!(super::net_dial_cap_logic::authority_allows(true, true));
+    }
+}
+
+/// docs/THINK-2026-12-07-tcp-close-fin.md §5: the close decision, one case
+/// per row of §2's table, and the orphan reservation.
+#[cfg(test)]
+mod tcp_close_tests {
+    use super::tcp_close_logic::{
+        Action, Send, State, TimeWaitInput, data_after_close_resets, deadline_ends, decide,
+        reserve, time_wait_input, wants_orphan,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn act(send: Send, orphan: bool, next: State) -> Action {
+        Action { send, orphan, next }
+    }
+
+    /// §2's table, row by row (reserved slot where the row wants one).
+    #[test]
+    fn the_close_table() {
+        use Send::*;
+        use State::*;
+        let rows = [
+            (SynSent, false, act(Nothing, false, Closed)),
+            (SynReceived, false, act(Fin, true, FinWait1)),
+            (Established, false, act(Fin, true, FinWait1)),
+            (Established, true, act(Rst, false, Closed)),
+            (CloseWait, false, act(Fin, true, LastAck)),
+            (CloseWait, true, act(Rst, false, Closed)),
+            (FinWait1, false, act(Nothing, true, FinWait1)),
+            (FinWait2, false, act(Nothing, true, FinWait2)),
+            (Closing, false, act(Nothing, true, Closing)),
+            (LastAck, false, act(Nothing, true, LastAck)),
+            (FinWait1, true, act(Rst, false, Closed)),
+            (FinWait2, true, act(Rst, false, Closed)),
+            (Closing, true, act(Rst, false, Closed)),
+            (LastAck, true, act(Rst, false, Closed)),
+            (TimeWait, false, act(Nothing, false, Closed)),
+            (TimeWait, true, act(Nothing, false, Closed)),
+            (Closed, false, act(Nothing, false, Closed)),
+            (Listen, false, act(Nothing, false, Closed)),
+        ];
+        for (state, unread, want) in rows {
+            let reserved = wants_orphan(state, unread);
+            assert_eq!(
+                decide(state, unread, reserved),
+                want,
+                "{state:?} unread={unread}"
+            );
+            assert_eq!(
+                want.orphan, reserved,
+                "{state:?}: orphan iff a slot was wanted"
+            );
+        }
+    }
+
+    /// A failed reservation turns every orphan row into a reset and delete.
+    #[test]
+    fn no_slot_means_reset() {
+        for state in [
+            State::SynReceived,
+            State::Established,
+            State::CloseWait,
+            State::FinWait1,
+            State::FinWait2,
+            State::Closing,
+            State::LastAck,
+        ] {
+            assert!(wants_orphan(state, false));
+            assert_eq!(
+                decide(state, false, false),
+                act(Send::Rst, false, State::Closed),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reservation_stops_at_the_cap() {
+        let count = AtomicUsize::new(62);
+        assert!(reserve(&count, 64));
+        assert!(reserve(&count, 64));
+        assert!(!reserve(&count, 64));
+        assert_eq!(count.load(Ordering::SeqCst), 64);
+    }
+
+    /// Many closes racing for the last slots: exactly the cap is admitted.
+    #[test]
+    fn racing_reservations_admit_exactly_the_cap() {
+        for _ in 0..50 {
+            let count = Arc::new(AtomicUsize::new(60));
+            let admitted = Arc::new(AtomicUsize::new(0));
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let (count, admitted) = (count.clone(), admitted.clone());
+                    std::thread::spawn(move || {
+                        if reserve(&count, 64) {
+                            admitted.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            assert_eq!(admitted.load(Ordering::SeqCst), 4);
+            assert_eq!(count.load(Ordering::SeqCst), 64);
+        }
+    }
+
+    #[test]
+    fn deadline_and_data_after_close() {
+        for state in [
+            State::FinWait1,
+            State::FinWait2,
+            State::Closing,
+            State::LastAck,
+        ] {
+            assert!(deadline_ends(state));
+        }
+        for state in [State::TimeWait, State::Closed, State::Established] {
+            assert!(!deadline_ends(state));
+        }
+        assert!(data_after_close_resets(State::FinWait1, true));
+        assert!(data_after_close_resets(State::FinWait2, true));
+        assert!(!data_after_close_resets(State::FinWait2, false));
+        assert!(!data_after_close_resets(State::LastAck, true));
+    }
+
+    #[test]
+    fn time_wait_input_rule() {
+        // (syn, ack, fin, rst)
+        assert_eq!(
+            time_wait_input(false, true, true, false),
+            TimeWaitInput::AckAndRestart
+        );
+        assert_eq!(
+            time_wait_input(true, false, false, false),
+            TimeWaitInput::RefuseSyn
+        );
+        assert_eq!(
+            time_wait_input(false, true, false, false),
+            TimeWaitInput::Drop
+        );
+        assert_eq!(
+            time_wait_input(false, false, false, true),
+            TimeWaitInput::Drop
+        );
+        assert_eq!(
+            time_wait_input(false, true, true, true),
+            TimeWaitInput::Drop
+        );
     }
 }

@@ -39,6 +39,8 @@ pub mod socket;
 /// no-op without `net-info`).
 pub mod status_gen;
 pub mod tcp;
+#[cfg(feature = "tcp-close-fin")]
+pub mod tcp_close_logic;
 pub mod tls_record;
 /// Phase 7.5 BUILD-W0: the WPA2/3 supplicant crypto library. Compiled only
 /// under the `wifi` feature (the kill-switch); pure host-tested crypto, no glue.
