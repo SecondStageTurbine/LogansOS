@@ -975,6 +975,8 @@ const SCENARIO: &str = "audio_hda_bringup_capture_phantom";
 const SCENARIO: &str = "audio_hda_capture";
 #[cfg(feature = "neo-test-audio-hda-capture-privacy")]
 const SCENARIO: &str = "audio_hda_capture_privacy";
+#[cfg(feature = "neo-test-audio-hda-capture-empty")]
+const SCENARIO: &str = "audio_hda_capture_empty";
 #[cfg(feature = "neo-test-audio-hda-bringup-capture")]
 const SCENARIO: &str = "audio_hda_bringup_capture";
 #[cfg(feature = "neo-test-audio-hda-capture-stopfail")]
@@ -1841,6 +1843,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-bringup",
     feature = "neo-test-audio-hda-capture",
     feature = "neo-test-audio-hda-capture-privacy",
+    feature = "neo-test-audio-hda-capture-empty",
     feature = "neo-test-audio-hda-bringup-capture",
     feature = "neo-test-audio-hda-bringup-laps1",
     feature = "neo-test-audio-hda-bringup-laps2",
@@ -4979,11 +4982,16 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     // and the recorded order of indicator and DMA steps obeys the rule.
     #[cfg(any(
         feature = "neo-test-audio-hda-capture",
-        feature = "neo-test-audio-hda-capture-privacy"
+        feature = "neo-test-audio-hda-capture-privacy",
+        feature = "neo-test-audio-hda-capture-empty"
     ))]
     {
         use crate::drivers::audio::{hda, indicator, indicator_logic};
         hda::debug_canary(true);
+        // The control for R3's raw overrun leg: its overrun leaves nothing
+        // staged with no lap lost.
+        #[cfg(feature = "neo-test-audio-hda-capture-empty")]
+        hda::debug_empty_overrun();
         // The privacy cell's first START finds the indicator not shown.
         #[cfg(feature = "neo-test-audio-hda-capture-privacy")]
         hda::debug_hide_indicator();
@@ -5037,7 +5045,15 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             );
             debug_exit(EXIT_FAILURE);
         };
-        if exit_code != 0 {
+        // The fixture's raw overrun leg may drain nothing only when the
+        // driver lost a lap with nothing staged (relay 845 ruling): exit
+        // EMPTY_DRAIN (200) passes only then.
+        const EMPTY_DRAIN: i32 = 200;
+        #[cfg(not(feature = "neo-test-audio-hda-capture-empty"))]
+        if exit_code == EMPTY_DRAIN && report.empty_laps_lost == 0 {
+            fail("audio_capture_empty_overrun_unexplained");
+        }
+        if exit_code != 0 && exit_code != EMPTY_DRAIN {
             fail("audio_capture_fixture");
         }
         // QEMU's hda-duplex: ADC 0x04 from its input pin 0x05.
@@ -5079,6 +5095,15 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             pass(
                 "audio_capture=ran read=48000 zeros=ok duplex=ok overrun=ok revoke=ok ordering=ok",
             );
+        }
+        // The control: the general check above would refuse this run; here
+        // the refusal is the expected result.
+        #[cfg(feature = "neo-test-audio-hda-capture-empty")]
+        {
+            if exit_code == EMPTY_DRAIN && report.empty_laps_lost == 0 {
+                pass("audio_capture_empty=detected drained=0 empty_laps_lost=0");
+            }
+            fail("audio_capture_empty_not_detected");
         }
         #[cfg(feature = "neo-test-audio-hda-capture-privacy")]
         {

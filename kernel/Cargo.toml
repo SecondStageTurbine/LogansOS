@@ -1128,6 +1128,9 @@ neo-test-audio-hda-bringup-capture-phantom = ["neo-test", "audio-bringup-capture
 neo-test-audio-hda-capture = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "audio-playback-root"]
 # The capture cap alone: START refused while the indicator isn't shown,
 # STOP's discard, and a revoke of the cap above a running stream.
+# OT-126 (relay 845 ruling): R3's raw overrun leg drains nothing with no
+# lap lost; the kernel must refuse that.
+neo-test-audio-hda-capture-empty = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "audio-playback-root"]
 neo-test-audio-hda-capture-privacy = ["neo-test", "audio-hda", "vtd", "audio-capture-root", "ipc-try-send"]
 # OT-126 R3, Janus relay 712: the failure paths, kernel-side through the
 # real cap graph. stopfail (F1, and F2 at quarantine): every capture stop

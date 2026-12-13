@@ -146,9 +146,9 @@ mod capture;
 #[cfg(all(feature = "audio-capture", feature = "neo-test"))]
 #[allow(unused_imports)]
 pub use capture::{
-    CANARY, debug_canary, debug_canary_left, debug_engines_stuck, debug_fill, debug_filled_periods,
-    debug_hide_indicator, debug_lose_period, debug_phantom_overrun, debug_scrub_counts,
-    debug_staging_is_zero, debug_stop_fails, mic_quiet,
+    CANARY, debug_canary, debug_canary_left, debug_empty_overrun, debug_engines_stuck, debug_fill,
+    debug_filled_periods, debug_hide_indicator, debug_lose_period, debug_phantom_overrun,
+    debug_scrub_counts, debug_staging_is_zero, debug_stop_fails, mic_quiet,
 };
 #[cfg(feature = "audio-capture")]
 #[allow(unused_imports)] // gate-consumed
@@ -2299,7 +2299,6 @@ pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
             for r in plan {
                 ctrl.fill_period(slot, r);
             }
-            slot.last_tick = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
             // The descriptor was reset at open or by the last stop.
             if ctrl.program_stream(play, ctrl.bdl_addr).is_err() {
                 if let Some(slot) = play.slot.as_mut() {
@@ -2318,6 +2317,12 @@ pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
                     ctrl.quarantine("stream-start-failed");
                 }
                 return Err(CallError::NoDevice);
+            }
+            // The lap clock starts at RUN (as capture's): programming and the
+            // route's verbs, which wait for their responses, come before it
+            // and can't let the ring lap.
+            if let Some(slot) = play.slot.as_mut() {
+                slot.last_tick = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
             }
         } else {
             slot.queue.stop();

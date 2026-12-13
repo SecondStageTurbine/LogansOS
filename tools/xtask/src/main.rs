@@ -7058,6 +7058,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-126 (relay 845 ruling): the control for R3's raw overrun leg.
+        // Its overrun also discards what was staged, with no lap lost; the
+        // fixture drains nothing and the kernel must call that out.
+        name: "audio_hda_capture_empty",
+        feature: "neo-test-audio-hda-capture-empty",
+        user_feature: Some("audio-capture-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-126 rung 3: the capture cap alone; START refused while the
         // indicator isn't shown, STOP's discard, revoke of the cap above a
         // running stream.
@@ -21357,6 +21367,7 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_bringup"
             | "audio_hda_capture"
             | "audio_hda_capture_privacy"
+            | "audio_hda_capture_empty"
             | "audio_hda_bringup_capture"
             | "audio_hda_bringup_laps1"
             | "audio_hda_bringup_laps2"

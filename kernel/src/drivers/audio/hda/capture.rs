@@ -122,6 +122,14 @@ static LEDGER_OVERRUNS: AtomicU64 = AtomicU64::new(0);
 /// Test-only faults, the controls of the capture cell's accounting: lose
 /// one staged period unaccounted; count one overrun that never happened.
 #[cfg(feature = "neo-test")]
+/// Lost laps that found nothing staged: the only way an overrun can leave
+/// the reader nothing to drain (relay 845 ruling on R3's step 55).
+static EMPTY_LAPS_LOST: AtomicU64 = AtomicU64::new(0);
+/// neo-test only: the next staging-full overrun also discards what was
+/// staged, so the reader drains nothing without a lap lost (the control).
+#[cfg(feature = "neo-test")]
+static DEBUG_EMPTY_OVERRUN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 static DEBUG_LOSE_PERIOD: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "neo-test")]
@@ -448,6 +456,9 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
             "audio-hda: capture lap lost (service {} ticks late); stopped as an overrun",
             elapsed
         );
+        if slot.staging.is_empty() {
+            EMPTY_LAPS_LOST.fetch_add(1, Ordering::Relaxed);
+        }
         slot.queue.lap_lost();
         if !hw_stop_keep_staging(ctrl, cap) {
             ctrl.quarantine("capture-stop-timeout");
@@ -481,6 +492,11 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
                 staged = true;
             }
             Some(abi::CaptureStep::StopOverrun) => {
+                #[cfg(feature = "neo-test")]
+                if DEBUG_EMPTY_OVERRUN.swap(false, Ordering::AcqRel) {
+                    slot.queue.discard_staged();
+                    slot.staging.clear();
+                }
                 if !hw_stop_keep_staging(ctrl, cap) {
                     ctrl.quarantine("capture-stop-timeout");
                 }
@@ -708,7 +724,6 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
                 return Err(CallError::NoDevice);
             }
             slot.queue.start().map_err(CallError::Abi)?;
-            slot.last_tick = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
             if program(ctrl, cap.sd).is_err() {
                 if let Some(slot) = cap.slot.as_mut() {
                     slot.queue.fail();
@@ -743,6 +758,13 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
             indicator::note(event::RUN);
             mark_live();
             regs.w8(cap.sd + reg::SD_CTL0, bit::SD_CTL_RUN | bit::SD_CTL_DEIE);
+            // The lap clock starts at RUN: the ring can't lap before it, and
+            // the setup above (programming, codec verbs that wait for their
+            // responses) took long enough on QEMU that a clock started
+            // before it made the first pass look like a lost lap.
+            if let Some(slot) = cap.slot.as_mut() {
+                slot.last_tick = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+            }
             CAPTURE_STARTS.fetch_add(1, Ordering::Relaxed);
             serial_println!("audio-hda: capture gen={} running", slot_generation(cap));
         } else {
@@ -775,6 +797,8 @@ pub struct CaptureReport {
     /// discarded, still staged; and overruns.
     pub ledger: (u64, u64, u64, u64),
     pub overruns: u64,
+    /// Lost laps that found nothing staged.
+    pub empty_laps_lost: u64,
     pub route: Option<(u8, u8)>,
     pub open: bool,
     pub running: bool,
@@ -802,6 +826,7 @@ pub fn report() -> CaptureReport {
             0,
         ),
         overruns: LEDGER_OVERRUNS.load(Ordering::Relaxed),
+        empty_laps_lost: EMPTY_LAPS_LOST.load(Ordering::Relaxed),
         starts: CAPTURE_STARTS.load(Ordering::Relaxed),
         periods: CAPTURE_PERIODS.load(Ordering::Relaxed),
         teardowns: CAPTURE_TEARDOWNS.load(Ordering::Relaxed),
@@ -839,6 +864,14 @@ pub fn report() -> CaptureReport {
         });
     }
     r
+}
+
+/// R3's raw-overrun control: the next staging-full overrun also discards
+/// what was staged, so the reader drains nothing with no lap lost.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_empty_overrun() {
+    DEBUG_EMPTY_OVERRUN.store(true, Ordering::Release);
 }
 
 /// The capture cell's controls: lose the next staged period unaccounted;

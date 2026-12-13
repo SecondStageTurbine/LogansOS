@@ -11772,6 +11772,11 @@ mod audio_capture_tests {
         sys_audio_query(s, abi::QUERY_STATE)
     }
 
+    /// The fixture's exit when every leg passed but the raw overrun leg
+    /// drained nothing (the kernel decides whether a lost lap explains it).
+    pub const EMPTY_DRAIN: i32 = 200;
+    static EMPTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
     /// Spin until the 16 kHz client's stream is in XRUN.
     fn wait_xrun(mic: &libneo::Capture16k, code: i32) -> Result<(), i32> {
         let mut spins = 0u64;
@@ -11952,8 +11957,15 @@ mod audio_capture_tests {
         }
         expect(53, state(s), abi::State::Xrun as i64)?;
         check(54, sys_audio_query(s, abi::QUERY_OVERRUNS) >= 1)?;
-        // What was staged stays readable, then nothing.
-        check(55, drain(s, 56)? > 0)?;
+        // What was staged stays readable, then nothing. Nothing at all is
+        // allowed only when the overrun was a lap lost before anything was
+        // staged: this leg then ends with EMPTY_DRAIN instead of 0, and the
+        // kernel passes that only if its driver counted such a lap (relay
+        // 845 ruling).
+        if drain(s, 56)? == 0 {
+            say("audio-capture-fixture: overrun left nothing staged\n");
+            EMPTY.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         expect(57, sys_audio_read(s, &mut buf), EAGAIN)?;
         expect(59, sys_audio_control(s, abi::ACTION_STOP), 0)?;
 
@@ -12132,7 +12144,11 @@ mod audio_capture_tests {
                 } else {
                     "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok client16k=8000 client_overrun=reported client_overruns=each epipe_first=ok\n"
                 });
-                0
+                if EMPTY.load(core::sync::atomic::Ordering::Relaxed) {
+                    EMPTY_DRAIN
+                } else {
+                    0
+                }
             }
             Err(code) => code,
         }
