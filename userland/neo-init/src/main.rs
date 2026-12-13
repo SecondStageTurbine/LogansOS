@@ -11350,7 +11350,19 @@ mod netdial_holders_tests {
     pub fn run() -> i32 {
         match legs() {
             Ok(()) => 0,
-            Err(code) => code,
+            Err(code) => {
+                let msg = alloc::format!("[ neo-init ] netdial_holders FAILED code={code}\n");
+                let _ = sys_write(1, msg.as_ptr(), msg.len());
+                code
+            }
+        }
+    }
+
+    /// Where the legs are, one line each, so a stall names its leg (K1's
+    /// first boot stalled with nothing printed): `... at=<leg>`.
+    fn mark(leg: &[u8]) {
+        for part in [b"[ neo-init ] netdial_holders at=".as_slice(), leg, b"\n"] {
+            let _ = sys_write(1, part.as_ptr(), part.len());
         }
     }
 
@@ -11442,18 +11454,21 @@ mod netdial_holders_tests {
     }
 
     fn legs() -> Result<(), i32> {
+        mark(b"start");
         // The receivers: Arthur (row 2's recipient) and a worker (the
         // disallowed recipient), each parked in SYS_RECV_GRANT on its
         // control channel and reporting what each grant brought.
         let arthur = spawn_role("arthur", b'g', &[]).map_err(|_| 1)?;
         let receiver = spawn_role("worker", b'g', &[]).map_err(|_| 2)?;
 
+        mark(b"R1");
         // R1: init spawns the shell with its root (row 1, keeps GRANT). The
         // shell is a donor: handle 1 its dial cap, 2 Arthur's channel, 3 the
         // worker's.
         let shell =
             spawn_role("shell", b'd', &[ROOT, arthur.ctrl, receiver.ctrl]).map_err(|_| 3)?;
         let r1 = word(shell.ctrl)?;
+        mark(b"X6");
         // X6: the decoy /modules/x/neo-shell is listed first; the shell is
         // still /modules/neo-shell, and the kernel prints both.
         let x6 = if seam(2, shell.proc.0, 0, 0) == 1 {
@@ -11461,15 +11476,19 @@ mod netdial_holders_tests {
         } else {
             "other"
         };
+        mark(b"R2");
         // R2 (row 2): the shell grants its GRANT-bearing cap to Arthur.
         let r2 = offer(&shell, b'G', 2, 1, arthur.ctrl)?;
+        mark(b"X4");
         // X4: the same donor to a disallowed recipient; only complete_grant
         // sees the pair.
         let x4 = offer(&shell, b'G', 3, 1, receiver.ctrl)?;
 
+        mark(b"R3");
         // R3 (row 3): the broker, spawned with the root, without GRANT.
         let broker = spawn_role("fetch-broker", b'd', &[ROOT, receiver.ctrl]).map_err(|_| 4)?;
         let r3 = word(broker.ctrl)?;
+        mark(b"X2, X3");
         // X2, X3: the seam gives the broker a GRANT-bearing copy; the broker
         // is no Grant row's donor.
         let seamed = seam(0, broker.proc.0, ROOT.0, 0);
@@ -11479,11 +11498,13 @@ mod netdial_holders_tests {
         let x2 = offer(&broker, b'G', 2, seamed as u8, receiver.ctrl)?;
         let x3 = offer(&broker, b'T', 2, seamed as u8, receiver.ctrl)?;
 
+        mark(b"R4");
         // R4 (row 4, test-only): a worker spawned with the root.
         let fixture = spawn_role("worker", b'q', &[ROOT]).map_err(|_| 6)?;
         let r4 = word(fixture.ctrl)?;
         finish(&fixture, End::Exits).map_err(|_| 7)?;
 
+        mark(b"X1");
         // X1: init spawns Arthur with the root (no Spawn row names Arthur).
         let x1 = match spawn_role("arthur", b'q', &[ROOT]) {
             Ok(child) => {
@@ -11494,6 +11515,7 @@ mod netdial_holders_tests {
             Err(e) => String::from(errno_word(e)),
         };
 
+        mark(b"X5");
         // X5: a raw-bytes process (Unknown identity) holding a GRANT-bearing
         // copy grants it to the worker.
         let (local, remote) = sys_chan_create().map_err(|_| 9)?;

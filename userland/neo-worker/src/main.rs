@@ -3304,7 +3304,12 @@ mod netdial_holders_roles {
     use libneo::{
         CapRights, EAGAIN, EBADF, EPERM, FileHandle, Handle, meta_rights, sys_close,
         sys_handle_info, sys_recv, sys_recv_grant, sys_sched_yield, sys_send, sys_try_grant,
+        sys_write,
     };
+
+    fn say(msg: &[u8]) {
+        let _ = sys_write(1, msg.as_ptr(), msg.len());
+    }
 
     const CONTROL: Handle = Handle(0);
     /// Every right a dial capability can carry.
@@ -3316,8 +3321,12 @@ mod netdial_holders_roles {
     pub fn run() -> i32 {
         let mut role = [0u8; 1];
         if sys_recv(CONTROL, &mut role) != 1 {
+            say(b"[ neo-worker ] netdial_holders FAILED role recv\n");
             return 70;
         }
+        let mut line = *b"[ neo-worker ] netdial_holders role=?\n";
+        line[36] = role[0];
+        say(&line);
         match role[0] {
             b'q' => report(grant_word(1)),
             b'g' => receiver(),
