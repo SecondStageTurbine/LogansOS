@@ -139,7 +139,7 @@ fn algorithms_are_named_and_sized() {
 }
 
 /// The kill-switch: the host signer and this test crate link the contract;
-/// the kernel links it only behind `verify-stack` (rung 2b.3), which no
+/// the kernel links it only behind `signed-install` (rung 2b.3), which no
 /// default build turns on, and never with signing. Signing is behind a
 /// feature that is off by default.
 #[test]
@@ -191,7 +191,7 @@ fn nothing_else_depends_on_the_contract() {
         lines_with("signed-manifest-core"),
         [
             r#"signed-manifest-core = { path = "../userland/signed-manifest-core", optional = true }"#,
-            r#"verify-stack = ["dep:signed-manifest-core"]"#,
+            r#"signed-install = ["installer", "inference-stack", "dep:signed-manifest-core"]"#,
         ]
     );
     // Nothing a default build has turns that feature on.
@@ -213,7 +213,7 @@ fn nothing_else_depends_on_the_contract() {
         next += 1;
     }
     assert!(
-        !reached.contains(&"verify-stack") && !reached.contains(&"dep:signed-manifest-core"),
+        !reached.contains(&"signed-install") && !reached.contains(&"dep:signed-manifest-core"),
         "a default kernel build must not link the verifier: {reached:?}"
     );
 

@@ -61,6 +61,9 @@ fn refusal_code(refused: &Refused) -> u8 {
         // added to the ABI for a state that will not ship.
         #[cfg(feature = "signed-install")]
         Refused::VerifyOnly => refusal::OTHER,
+        // The caller is being torn down and exits when its syscall returns.
+        #[cfg(feature = "signed-install")]
+        Refused::Cancelled => refusal::OTHER,
         Refused::Claim(why) => match why {
             claim_logic::Refusal::BootDisk => refusal::BOOT_DISK,
             claim_logic::Refusal::Protected => refusal::PROTECTED,

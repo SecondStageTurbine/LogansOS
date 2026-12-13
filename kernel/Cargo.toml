@@ -70,7 +70,7 @@ cmac = { version = "0.7", default-features = false, optional = true }
 sha1 = { version = "0.10", default-features = false, optional = true }
 sha2 = { version = "0.10", default-features = false, optional = true }
 # OT-129 rung 2b.3: the signed-manifest verifier (Ed25519 and ML-DSA-87,
-# both required). Only `verify-stack` links it.
+# both required). Only `signed-install` links it.
 signed-manifest-core = { path = "../userland/signed-manifest-core", optional = true }
 hmac = { version = "0.12", default-features = false, optional = true }
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"], optional = true }
@@ -1763,20 +1763,15 @@ neofs-cache-index = []
 # executable-file request. It needs the partition view and 4096-byte virtio
 # disks. Off: all of it is compiled out.
 installer = ["neofs-partition", "virtio-blk-size", "model-boot-module", "neofs-large-write"]
-# OT-129 rung 2b.3 (first half): the signature-verification stack. One
-# 192 KiB stack with 1 MiB unmapped below it, mapped at boot, on which one
-# dual-signature check at a time runs with interrupts off
-# (mm/verify_stack.rs). With it, machine check runs on the double-fault
-# stack. Off: the verifier is not linked, nothing is mapped, and the
-# exception table is today's.
-verify-stack = ["dep:signed-manifest-core"]
 # OT-129 rung 2b.3 (first half): the installer holds its medium to a signed
 # release manifest (`/install/manifest`) before any write: both signatures
 # under the trust anchor xtask names (LOGANSOS_TRUST_ANCHOR), and the
-# inventory in both directions. This half verifies and CANNOT install: the
-# preflight refuses every medium, a valid one included. Off: the installer
-# is today's, bit for bit.
-signed-install = ["installer", "verify-stack"]
+# inventory in both directions. Each signature check borrows the inference
+# stack (interrupts on, the yielding lock), and both install syscalls take
+# the inference lifecycle marker. This half verifies and CANNOT install: the
+# preflight refuses every medium, a valid one included. Off: the verifier is
+# not linked and the installer is today's, bit for bit.
+signed-install = ["installer", "inference-stack", "dep:signed-manifest-core"]
 # OT-87 R4.3: virtio-blk negotiates VIRTIO_BLK_F_BLK_SIZE and reports a
 # 4096-byte logical sector when the device has one (virtio 1.2 §5.2.4). Off:
 # the driver is bit-for-bit today's (512-byte geometry).
@@ -1812,17 +1807,19 @@ neo-test-boot-model-load-stack = ["neo-test", "inference-stack", "real-lm"]
 # tlb_shootdown_timeout.
 neo-test-inference-shootdown = ["neo-test", "inference-stack", "neo-test-instrumentation"]
 neo-test-inference-shootdown-control = ["neo-test-inference-shootdown"]
-# OT-129 rung 2b.3: the signature-verification stack. The fixture's root and
-# release objects verified on it, alone and under contention from two and
-# four CPUs with shootdowns from another; the longest masked section against
-# the 10 ms budget. Needs NEO_SMP>=2 (the gate runs 4).
-neo-test-verify-stack = ["neo-test", "verify-stack", "neo-test-instrumentation"]
 # OT-129 rung 2b.3: `install_verify_only` and `install_unsigned`: a valid
 # signed medium is verified and still refused before any write; altered
 # manifests, signatures and files are each refused. The control skips the
 # check, so the scenario must fail.
 neo-test-signed-install = ["neo-test-install", "signed-install"]
 neo-test-signed-install-control = ["neo-test-signed-install"]
+# The hashing window removed: through SYS_INSTALL_LIST the inventory is then
+# hashed with interrupts off, and the scenario must fail.
+neo-test-signed-install-window-control = ["neo-test-signed-install"]
+# The lifecycle marker removed from the install syscalls: the marker-only
+# park (`installer::test_park_with_claim`) is then taken raw by a kill and
+# the claim is never released.
+neo-test-signed-install-marker-control = ["neo-test-signed-install"]
 # B1c AAG J3/J4 (CP-65): force-kill of inference participants. Holder A parks
 # on the inference stack (BSP, preemptible); waiter B yields for the stack;
 # CPU 1 terminates B, then A, each while it sits Ready. Both must cancel

@@ -1511,9 +1511,11 @@ extern "C" fn syscall_dispatch(
             Err(e) => e,
         },
         #[cfg(feature = "installer")]
-        SYS_INSTALL_LIST => sys_install_list_impl(a0, a1 as usize),
+        SYS_INSTALL_LIST => {
+            install_syscall(InstallArm::List, || sys_install_list_impl(a0, a1 as usize))
+        }
         #[cfg(feature = "installer")]
-        SYS_INSTALL_RUN => sys_install_run_impl(a0, a1, a2),
+        SYS_INSTALL_RUN => install_syscall(InstallArm::Run, || sys_install_run_impl(a0, a1, a2)),
         SYS_CLOCK_CONFIRM_REALTIME => sys_clock_confirm_realtime_impl(a0 as i64),
         SYS_CLOCK_REALTIME_STATUS => sys_clock_realtime_status_impl(),
         #[cfg(any(feature = "neo-test-desktop-idle", feature = "neo-test-login-cut"))]
@@ -1660,6 +1662,55 @@ pub(crate) fn inference_syscall(arm: impl FnOnce() -> i64) -> i64 {
         arm()
     }
 }
+
+/// Which install syscall (for the scenario's marker-entry witnesses).
+#[cfg(feature = "installer")]
+#[derive(Clone, Copy)]
+enum InstallArm {
+    List,
+    Run,
+}
+
+/// OT-129 rung 2b.3: both install syscalls can reach the inference stack
+/// (the signed check), so both are inference-lifecycle participants for
+/// their whole length, as B1c's closing condition requires of every
+/// killable caller of that stack. A force-kill never takes the thread raw;
+/// it exits after its arm returns, provided its device waits complete.
+#[cfg(all(
+    feature = "signed-install",
+    not(feature = "neo-test-signed-install-marker-control")
+))]
+fn install_syscall(arm: InstallArm, body: impl FnOnce() -> i64) -> i64 {
+    #[cfg(feature = "neo-test-signed-install")]
+    match arm {
+        InstallArm::List => INSTALL_LIST_MARKED.fetch_add(1, Ordering::AcqRel),
+        InstallArm::Run => INSTALL_RUN_MARKED.fetch_add(1, Ordering::AcqRel),
+    };
+    #[cfg(not(feature = "neo-test-signed-install"))]
+    let _ = arm;
+    inference_syscall(body)
+}
+
+/// Without the signed check the install syscalls are today's. The marker
+/// control builds the signed check without the marker.
+#[cfg(all(
+    feature = "installer",
+    any(
+        not(feature = "signed-install"),
+        feature = "neo-test-signed-install-marker-control"
+    )
+))]
+fn install_syscall(_arm: InstallArm, body: impl FnOnce() -> i64) -> i64 {
+    body()
+}
+
+/// Install syscalls that entered marked, by arm.
+#[cfg(feature = "neo-test-signed-install")]
+pub(crate) static INSTALL_LIST_MARKED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "neo-test-signed-install")]
+pub(crate) static INSTALL_RUN_MARKED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
 /// Inference syscalls that took the lifecycle marker (the graph route of
 /// `SYS_INFER_RUN` must not: re-check #2, PM ruling).

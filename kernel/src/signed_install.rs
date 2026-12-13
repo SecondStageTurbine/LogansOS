@@ -16,8 +16,19 @@
 //!    installer would install is in the manifest with its length and
 //!    SHA-512, and the manifest names nothing else.
 //!
-//! Steps 1 and 2 are one signature check each, on the verification stack
-//! (`mm::verify_stack`). Step 3 hashes on the caller's own stack.
+//! Steps 1 and 2 are one signature check each. Each borrows the inference
+//! stack through its own entry (`mm::inference_stack::try_run`): interrupts
+//! on, the yielding lock, held for that one check. Nothing but the verifier
+//! runs there, and no lock of the installer's is held across it. A caller
+//! whose process was torn down while it waited gets `Cancelled`, which is
+//! about the caller and is never cached.
+//!
+//! Step 3 hashes every file on the caller's own stack, inside an explicit
+//! interrupts-on window: `SYS_INSTALL_LIST` reaches here with interrupts
+//! off, and a model is hundreds of megabytes (CP-64, CP-74). The window
+//! covers pure hashing over resident boot modules; no lock, claim or
+//! user-access window is held across it. (`SYS_INSTALL_RUN` already runs
+//! inside a window of its own; there this one changes nothing.)
 //!
 //! **This half verifies and cannot install.** With the feature on, the
 //! installer's preflight refuses every medium before the first write, a
@@ -39,9 +50,10 @@ use signed_manifest_core::fresh::{
 use signed_manifest_core::verify::TrustedRoot;
 
 use crate::install_manifest_logic as logic;
-use crate::mm::verify_stack;
+use crate::mm::inference_stack;
 use crate::serial_println;
 use crate::sync::SwitchMutex;
+use signed_manifest_core::StackBounds;
 
 /// The trust anchor: the root metadata object this kernel was built
 /// against. xtask names the file (`LOGANSOS_TRUST_ANCHOR`); gate images use
@@ -77,6 +89,9 @@ pub enum Unverified {
     Manifest(NotAdmitted),
     /// What would be installed is not exactly what the manifest names.
     Inventory(InventoryError),
+    /// The caller's process was torn down while it waited for the stack or
+    /// during a check. A statement about the caller, not the medium.
+    Cancelled,
 }
 
 /// A verified release, in the few facts the installer reports.
@@ -90,8 +105,15 @@ pub struct Verified {
 /// everything that would be installed.
 #[cfg(not(feature = "neo-test-signed-install-control"))]
 pub fn check(anchor: &[u8], manifest: &[u8], items: &[Item<'_>]) -> Result<Verified, Unverified> {
-    let root = verify_stack::run_one(|stack| TrustedRoot::anchor(anchor, stack))
+    let stack = StackBounds::from_lowest_address(inference_stack::lowest_usable());
+    let root = inference_stack::try_run(|| TrustedRoot::anchor(anchor, stack))
+        .ok_or(Unverified::Cancelled)?
         .map_err(Unverified::Anchor)?;
+    // A holder finishes its check; teardown is looked at again before the
+    // next one (relay 984).
+    if inference_stack::cancel_requested() {
+        return Err(Unverified::Cancelled);
+    }
     let fresh = Fresh {
         anchor,
         manifest,
@@ -99,15 +121,39 @@ pub fn check(anchor: &[u8], manifest: &[u8], items: &[Item<'_>]) -> Result<Verif
         platform: &PLATFORM,
         now: None,
     };
-    let admitted = verify_stack::run_one(|stack| admit_fresh_under(&root, &fresh, stack))
+    let admitted = inference_stack::try_run(|| admit_fresh_under(&root, &fresh, stack))
+        .ok_or(Unverified::Cancelled)?
         .map_err(Unverified::Manifest)?;
-    check_inventory(&admitted.release, items).map_err(Unverified::Inventory)?;
+    if inference_stack::cancel_requested() {
+        return Err(Unverified::Cancelled);
+    }
+    hashing_window(|| check_inventory(&admitted.release, items)).map_err(Unverified::Inventory)?;
     let manifest = admitted.release.manifest();
     Ok(Verified {
         sequence: manifest.sequence,
         artifacts: manifest.artifacts.len(),
     })
 }
+
+/// The inventory's hashing, with interrupts on (see the module docs).
+#[cfg(not(feature = "neo-test-signed-install-window-control"))]
+fn hashing_window<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "neo-test-signed-install")]
+    HASHED_WITH_INTERRUPTS.store(true, core::sync::atomic::Ordering::Release);
+    crate::arch::x86_64::with_interrupts_enabled(f)
+}
+
+/// The control: the window removed. Through `SYS_INSTALL_LIST` the hashing
+/// then runs with interrupts off, and the scenario must fail.
+#[cfg(feature = "neo-test-signed-install-window-control")]
+fn hashing_window<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
+/// Whether the hashing last ran inside its window (the scenario's witness).
+#[cfg(feature = "neo-test-signed-install")]
+pub static HASHED_WITH_INTERRUPTS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// The scenario's control: no check at all. Every refusal the scenario
 /// expects must then be missing, and it must fail.
@@ -181,6 +227,9 @@ pub fn check_medium(items: &[Item<'_>]) -> Result<Verified, Unverified> {
             );
         }
     }
-    *VERDICT.lock() = Some((key, verdict));
+    // A cancellation says nothing about the medium: it is not remembered.
+    if verdict != Err(Unverified::Cancelled) {
+        *VERDICT.lock() = Some((key, verdict));
+    }
     verdict
 }

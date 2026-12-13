@@ -160,12 +160,15 @@ pub fn guard_hit(addr: u64) -> Option<logic::GuardHit> {
     logic::guard_hit(REGION.load(Ordering::Acquire), addr)
 }
 
-/// The whole reserved span (guards included), once mapped: the
-/// verification stack is placed clear of it.
-#[cfg(feature = "verify-stack")]
-pub fn region_span() -> Option<(u64, u64)> {
-    let region = REGION.load(Ordering::Acquire);
-    (region != 0).then_some((region, region + logic::REGION_LEN))
+/// OT-129 rung 2b.3: the lowest address a caller on the stack may use (just
+/// above the canary), for a callee that checks its remaining stack before
+/// it starts (the signature verifier). 0 before `init`.
+#[cfg(feature = "signed-install")]
+pub fn lowest_usable() -> usize {
+    match REGION.load(Ordering::Acquire) {
+        0 => 0,
+        region => logic::stack_bottom(region) as usize + logic::CANARY_LEN,
+    }
 }
 
 /// The deepest use of the inference stack so far, in bytes.

@@ -92,6 +92,10 @@ pub enum Refused {
     /// claim is released.
     #[cfg(feature = "signed-install")]
     VerifyOnly,
+    /// OT-129 rung 2b.3: the caller's process was torn down during the
+    /// signed check. Nothing was claimed or written.
+    #[cfg(feature = "signed-install")]
+    Cancelled,
 }
 
 /// The bundle, checked against the pin and its manifest.
@@ -268,9 +272,11 @@ fn check_signed(
     let items =
         crate::install_manifest_logic::items(bundle.bytes, &bundle.parts, &deployment, &pinned)
             .map_err(|e| Refused::Unsigned(Unverified::Medium(e)))?;
-    signed_install::check_medium(&items)
-        .map(|_| ())
-        .map_err(Refused::Unsigned)
+    match signed_install::check_medium(&items) {
+        Ok(_) => Ok(()),
+        Err(Unverified::Cancelled) => Err(Refused::Cancelled),
+        Err(why) => Err(Refused::Unsigned(why)),
+    }
 }
 
 /// The booted medium's manifest module and items, for the scenario that

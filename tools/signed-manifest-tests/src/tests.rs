@@ -245,7 +245,7 @@ fn hand_laid_objects_match_the_signer_byte_for_byte() {
     });
 }
 
-/// The two objects stored for the kernel's `verify_stack` scenario are the
+/// The two objects stored for the kernel's signed-install scenarios are the
 /// oracle's, byte for byte (regenerate with `examples/dump-fixture.rs`).
 #[test]
 fn the_stored_fixture_objects_are_the_oracles() {
