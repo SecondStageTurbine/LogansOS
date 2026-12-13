@@ -8775,12 +8775,12 @@ mod grants_request {
     }
 }
 
-/// L1.3a: Arthur's actions behind the WM's permission prompt.
-#[cfg(feature = "arthur-actions")]
-mod permission;
 /// OT-127 I1a: *What Arthur holds*, opened by Super+G.
 #[cfg(feature = "desktop-caps")]
 mod grants_view;
+/// L1.3a: Arthur's actions behind the WM's permission prompt.
+#[cfg(feature = "arthur-actions")]
+mod permission;
 /// OT-88 S1: the settings store, the WM its only writer.
 #[cfg(feature = "atrium-settings-store")]
 mod settings;
