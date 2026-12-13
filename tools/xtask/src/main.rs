@@ -6869,6 +6869,20 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        name: "audio_hda_log_order",
+        feature: "neo-test-audio-hda-log-order",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "audio_hda_log_panic",
+        feature: "neo-test-audio-hda-log-panic",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "audio_hda_no_iommu",
         feature: "neo-test-audio-hda-no-iommu",
         user_feature: None,
@@ -21390,6 +21404,8 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
     matches!(
         scenario_name,
         "audio_hda_codec_identity"
+            | "audio_hda_log_order"
+            | "audio_hda_log_panic"
             | "audio_hda_playback"
             | "audio_hda_recovery"
             | "audio_hda_revoke"

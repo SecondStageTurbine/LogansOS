@@ -12334,6 +12334,60 @@ mod audio_bringup {
         sys_write(1, line.as_ptr(), line.len());
     }
 
+    /// The driver's evidence for one stream, read from its report (PM,
+    /// 2026-12-13): its laps lost, restarts and xruns, the controller's
+    /// state and quarantine reason, and the driver log lines dropped. The
+    /// driver's own lines go to serial and the log sink only, so this is
+    /// what the screen shows. Read after the stream's STOP, before its
+    /// close; a failed query prints its errno.
+    fn evidence(s: u32, dir: &str) -> alloc::string::String {
+        let q = |sel| sys_audio_query(s, sel);
+        let ctl = q(abi::QUERY_CONTROLLER);
+        let (state, reason) = if ctl < 0 {
+            (alloc::format!("err{ctl}"), alloc::string::String::from("-"))
+        } else {
+            let state = match ctl & 0xff {
+                0 => "absent",
+                1 => "unsupported",
+                2 => "refused",
+                3 => "failed",
+                4 => "running",
+                5 => "quarantined",
+                6 => "stopped",
+                _ => "unknown",
+            };
+            let code = ((ctl >> 8) & 0xff) as usize;
+            let reason = match code {
+                0 => "none",
+                c if c <= abi::QUARANTINE_REASONS.len() => abi::QUARANTINE_REASONS[c - 1],
+                _ => "unknown",
+            };
+            (
+                alloc::string::String::from(state),
+                alloc::format!("{reason}({code})"),
+            )
+        };
+        alloc::format!(
+            "{dir}[laps_lost={} restarts={} overruns={} underruns={}] controller={state} quarantine={reason} log_dropped={}",
+            q(abi::QUERY_LAPS_LOST),
+            q(abi::QUERY_RESTARTS),
+            q(abi::QUERY_OVERRUNS),
+            q(abi::QUERY_UNDERRUNS),
+            q(abi::QUERY_LOG_DROPPED)
+        )
+    }
+
+    /// One leg's verdict line, on screen and serial.
+    fn leg_line(leg: &str, r: &Result<(), i32>, evidence: &str) {
+        let verdict = match r {
+            Ok(()) => alloc::string::String::from("ok"),
+            Err(code) => alloc::format!("FAIL({code})"),
+        };
+        say(&alloc::format!(
+            "audio-bringup: leg {leg} verdict={verdict} driver: {evidence}\n"
+        ));
+    }
+
     fn config() -> [u8; abi::CONFIG_V1_SIZE] {
         abi::encode_config(
             abi::DIRECTION_PLAYBACK,
@@ -12367,12 +12421,31 @@ mod audio_bringup {
     /// (XRUN: the service fell behind, which a loaded machine can do) is
     /// started again, at most `RESTARTS_MAX` times; the gap is audible, and
     /// the count is printed.
-    fn play_once(cap: u32) -> Result<u32, i32> {
+    fn play_once(cap: u32, n: u32) -> Result<u32, i32> {
+        let leg = alloc::format!("play{n}");
         let s = sys_audio_open(cap, &config());
         if s < 0 {
+            leg_line(&leg, &Err(10), "no stream");
             return Err(10);
         }
         let s = s as u32;
+        let r = play_inner(s);
+        let stopped = sys_audio_control(s, abi::ACTION_STOP) == 0;
+        let ev = evidence(s, "playback");
+        let closed = sys_close(FileHandle(s)) == 0;
+        // A cleanup failure is the verdict only when the leg itself passed
+        // (its own code says more otherwise).
+        let r = match r {
+            Ok(_) if !stopped => Err(22),
+            Ok(_) if !closed => Err(15),
+            r => r,
+        };
+        leg_line(&leg, &r.as_ref().map(|_| ()).map_err(|e| *e), &ev);
+        r
+    }
+
+    /// One repeat on an open stream. The caller stops and closes it.
+    fn play_inner(s: u32) -> Result<u32, i32> {
         let mut buf = [0u8; 1920];
         let mut next: u32 = 0;
         let mut started = false;
@@ -12388,12 +12461,10 @@ mod audio_bringup {
                 continue;
             }
             if r != EAGAIN {
-                let _ = sys_close(FileHandle(s));
                 return Err(11);
             }
             if !started {
                 if sys_audio_control(s, abi::ACTION_START) != 0 {
-                    let _ = sys_close(FileHandle(s));
                     return Err(12);
                 }
                 started = true;
@@ -12404,19 +12475,16 @@ mod audio_bringup {
                 x if x == abi::State::Xrun as i64 && restarts < RESTARTS_MAX => {
                     restarts += 1;
                     if sys_audio_control(s, abi::ACTION_START) != 0 {
-                        let _ = sys_close(FileHandle(s));
                         return Err(16);
                     }
                     continue;
                 }
                 _ => {
-                    let _ = sys_close(FileHandle(s));
                     return Err(17);
                 }
             }
             spins += 1;
             if spins > 50_000_000 {
-                let _ = sys_close(FileHandle(s));
                 return Err(13);
             }
             libneo::sys_sched_yield();
@@ -12430,7 +12498,6 @@ mod audio_bringup {
         loop {
             let done = sys_audio_query(s, abi::QUERY_COMPLETED_FRAMES);
             if done < 0 {
-                let _ = sys_close(FileHandle(s));
                 return Err(18);
             }
             if done >= fixture::FRAMES as i64 {
@@ -12448,35 +12515,24 @@ mod audio_bringup {
                     }
                     restarts += 1;
                     if restarts > RESTARTS_MAX {
-                        let _ = sys_close(FileHandle(s));
                         return Err(19);
                     }
                     if sys_audio_control(s, abi::ACTION_START) != 0 {
                         // Refused with frames still missing: a lost lap
                         // dropped the ring and too little is staged to start
                         // (correct; PM ruling). This repeat lost audio.
-                        let _ = sys_close(FileHandle(s));
                         return Err(LOST_AUDIO);
                     }
                 }
                 _ => {
-                    let _ = sys_close(FileHandle(s));
                     return Err(14);
                 }
             }
             spins += 1;
             if spins > 50_000_000 {
-                let _ = sys_close(FileHandle(s));
                 return Err(13);
             }
             libneo::sys_sched_yield();
-        }
-        if sys_audio_control(s, abi::ACTION_STOP) != 0 {
-            let _ = sys_close(FileHandle(s));
-            return Err(22);
-        }
-        if sys_close(FileHandle(s)) != 0 {
-            return Err(15);
         }
         Ok(restarts)
     }
@@ -12490,8 +12546,8 @@ mod audio_bringup {
         // the driver's own (the lap clock started before RUN; the strip was
         // drawn on the service thread). A repeat that loses audio fails the
         // step (23).
-        for _ in 0..REPEATS {
-            match play_once(cap) {
+        for n in 1..=REPEATS {
+            match play_once(cap, n) {
                 Ok(r) => restarts += r,
                 Err(e) => {
                     played = Err(e);
@@ -12586,9 +12642,11 @@ mod audio_bringup {
 
         /// One leg: capture `FRAMES` frames, playing 1 kHz on `tone` if
         /// given. Restarts after an XRUN are bounded and counted.
-        fn leg(mic: u32, tone: Option<u32>) -> Result<(Summary, u32), i32> {
+        fn leg(what: &str, mic: u32, tone: Option<u32>) -> Result<(Summary, u32), i32> {
+            let name = alloc::format!("capture-{what}");
             let s = sys_audio_open(mic, &capture_config());
             if s < 0 {
+                leg_line(&name, &Err(32), "no stream");
                 return Err(32);
             }
             let s = s as u32;
@@ -12596,8 +12654,12 @@ mod audio_bringup {
                 Some(play) => {
                     let p = sys_audio_open(play, &config());
                     if p < 0 {
-                        let _ = sys_close(FileHandle(s));
-                        return Err(33);
+                        let stopped = sys_audio_control(s, abi::ACTION_STOP) == 0;
+                        let ev = evidence(s, "capture");
+                        let closed = sys_close(FileHandle(s)) == 0;
+                        let code = if stopped && closed { 33 } else { 34 };
+                        leg_line(&name, &Err(code), &ev);
+                        return Err(code);
                     }
                     Some(p as u32)
                 }
@@ -12605,15 +12667,22 @@ mod audio_bringup {
             };
             let r = leg_inner(s, p);
             let stopped = sys_audio_control(s, abi::ACTION_STOP) == 0;
+            let p_stopped = p.is_none_or(|p| sys_audio_control(p, abi::ACTION_STOP) == 0);
+            let mut ev = evidence(s, "capture");
+            if let Some(p) = p {
+                ev.push(' ');
+                ev.push_str(&evidence(p, "playback"));
+            }
             let closed = sys_close(FileHandle(s)) == 0;
-            let p_closed = p.is_none_or(|p| {
-                sys_audio_control(p, abi::ACTION_STOP) == 0 && sys_close(FileHandle(p)) == 0
-            });
+            let p_closed = p.is_none_or(|p| sys_close(FileHandle(p)) == 0);
             // Cleanup is checked before the leg's own verdict is returned
             // (relay 880 item 4): a cleanup failure can't hide behind it.
-            if !stopped || !closed || !p_closed {
-                return Err(34);
-            }
+            let r = if !stopped || !p_stopped || !closed || !p_closed {
+                Err(34)
+            } else {
+                r
+            };
+            leg_line(&name, &r.as_ref().map(|_| ()).map_err(|e| *e), &ev);
             r
         }
 
@@ -12729,9 +12798,9 @@ mod audio_bringup {
         }
 
         pub fn run(play: u32, mic: u32) -> Result<(), i32> {
-            let (tone, r1) = leg(mic, Some(play))?;
+            let (tone, r1) = leg("tone", mic, Some(play))?;
             print("tone", tone, r1);
-            let (quiet, r2) = leg(mic, None)?;
+            let (quiet, r2) = leg("quiet", mic, None)?;
             print("quiet", quiet, r2);
             say(if audio_measure::content_pass(tone, quiet) {
                 "audio-bringup: capture content=PASS (1 kHz heard: >= 8x quiet, >= 4x 1.5 kHz)\n"

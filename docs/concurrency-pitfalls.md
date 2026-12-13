@@ -4989,3 +4989,51 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   waits out, without taking a lock the revoke's context can't safely spin on.
 - **Source.** Ours (design §3.3 asked for the linearization; the shape is the classic TOCTOU between capability check
   and use).
+
+### CP-118 — A serial print under a driver lock
+
+- **Shape.** A driver logs while it holds its own lock, often an interrupt-safe one (IF=0). The print looks free but
+  takes the serial lock and writes COM1 a byte at a time. With the framebuffer progress console built in, it also
+  draws the line under the framebuffer lock. Every other path that needs the driver lock waits that long, interrupts
+  off: the device's other stream, its service thread, and the syscalls into it. A print that costs microseconds on
+  one build costs a whole tick on another.
+- **Where it bit.** OT-126 rung 3, the capture START lock (2026-12-13), QEMU, SMP 4, about 21 M TSC cycles per tick.
+  - A capture START held the HD Audio driver lock for **16–51 M cycles**. Programming the stream took 0.3–0.4 M and
+    the route's verbs 0.5–1.0 M; **one `serial_println!` took 17–19 M**, 99% of the hold.
+  - A service pass that handled a capture lap loss held it for **72–82 M**: two log lines and the stop.
+  - The playback stream sharing the lock lost laps. The cause was the framebuffer progress console (`audio-bringup`
+    pulls it in): each line is drawn on screen under the framebuffer lock, which `indicator::show()` also needs at
+    every capture START.
+  - Moving the print, without removing it, failed three ways:
+    - on the service thread, the next pass ran late;
+    - on the syscall's way out, the caller missed its own deadline (neo-init underran, code 38);
+    - on a log thread that also drew to the screen, `show()` waited 280–570 M.
+- **Guard (HD Audio).** `drivers/audio/deferred_log.rs` and `hda_log!`:
+  - Once the `hda-log` thread runs, a line is formatted into a stack buffer and copied into a fixed slot (64 slots of
+    160 bytes, nothing allocated). The queue's lock is a lockdep leaf (`AUDIO_LOG`, 30) above the driver lock
+    (`AUDIO_DRIVER`, 29).
+  - The thread prints the slots every tick, one at a time outside the queue lock, to serial and the log sink only,
+    never the screen. A stream's STOP and the panic handler (never waiting for the queue lock) flush too.
+  - When the queue is full, lines are dropped and counted. The count is in the driver's report (`QUERY_LOG_DROPPED`)
+    and on neo-init's per-leg verdict line, beside the counters a verdict needs (laps lost, restarts, overruns, the
+    quarantine reason).
+  - After the fix, a START holds the lock about 1.5 M cycles, and `show()` takes 5.5–26 M.
+- **Discriminator.**
+  - `audio_hda_bringup_capture_churn`: four capture restarts under a playing stream. It passes only if playback loses
+    no lap and never restarts, and a START holds the driver lock for under half a tick (the tick measured by the
+    harness over four timer ticks). With the print under the lock, 2 of 3 runs failed; after the fix, 5 of 5 passed.
+  - `audio_hda_log_order`: taking the driver lock with the queue's lock held must panic in lockdep.
+  - `audio_hda_log_panic`: a line queued with every other flush held must be printed by the panic handler's flush.
+- **Finding other drivers that do it (not fixed here).**
+  - By reading: for each driver lock (`rg -n "IrqSafeMutex|SwitchMutex" kernel/src/drivers`), list the prints between
+    the guard's `lock()` and its drop (`rg -n "serial_println!|println!|log::" <file>`), including prints in functions
+    called with the guard held (a `&mut Controller` argument is the tell).
+  - By measuring: time the guard's hold in a neo-test build (TSC at lock and at drop, as the HD Audio START-parts
+    diagnostic does), and run the build with `fb-progress-console`. A hold that jumps by about 20 M cycles per line on
+    QEMU is a print.
+  - A debug check that could catch them all: `_print` asserting that the current thread holds no lockdep level at or
+    above the driver band (29). It is not built yet.
+- **The general rule.** Nothing that can wait goes under a driver lock, and a print can wait. Format and queue under
+  the lock; print outside it, off the paths with deadlines, and never to a sink that takes another driver's lock.
+- **Source.** Ours. Linux's `printk` defers console output for the same reason (`printk_deferred`, and the console
+  lock taken outside the caller's context); read for the principle only.

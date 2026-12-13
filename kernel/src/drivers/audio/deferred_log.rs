@@ -153,9 +153,24 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static DROPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
 /// The `hda-log` thread is running.
 static LOGGER: AtomicBool = AtomicBool::new(false);
+/// neo-test only: flushes other than the panic handler's print nothing
+/// (`audio_hda_log_panic` must see its line printed by the panic flush).
+#[cfg(feature = "neo-test")]
+static HOLD: AtomicBool = AtomicBool::new(false);
+/// neo-test only: the panic flush printed the cell's marker line.
+#[cfg(feature = "neo-test")]
+static PANIC_MARKER: AtomicBool = AtomicBool::new(false);
+/// neo-test only: the marker `audio_hda_log_panic` queues.
+#[cfg(feature = "neo-test")]
+pub const PANIC_MARKER_LINE: &str = "audio-hda: log-panic cell marker (printed by the panic flush)";
 
-/// The `hda-log` thread started: from now on lines are queued.
+/// The `hda-log` thread started: from now on lines are queued. Says so
+/// first, printed as before (so it reaches the screen too): an operator
+/// reading a screen-only machine sees where the driver's lines stop.
 pub fn start() {
+    crate::serial_println!(
+        "audio-hda: further driver lines go to serial and the log sink only (not the screen); each audio leg's verdict line carries the driver's counters"
+    );
     LOGGER.store(true, Ordering::Release);
 }
 
@@ -192,9 +207,44 @@ pub fn push(args: fmt::Arguments) {
 /// before it reads the driver's state. Never call it with the driver lock
 /// held: printing is what that lock must not wait on.
 pub fn flush() {
+    #[cfg(feature = "neo-test")]
+    if HOLD.load(Ordering::Acquire) {
+        return;
+    }
     let mut line = LineBuf::new();
     loop {
         let got = QUEUE.lock().pop(&mut line);
+        if !got {
+            break;
+        }
+        out(format_args!("{}\n", line.as_str()));
+    }
+    let dropped = DROPPED.swap(0, Ordering::Relaxed);
+    if dropped != 0 {
+        out(format_args!(
+            "audio-hda: {} log line(s) dropped (queue full; {} since boot)\n",
+            dropped,
+            dropped_total()
+        ));
+    }
+}
+
+/// A flush that never waits for the queue lock: the test harness's exit,
+/// which can run on the panic path of a thread that holds it (the
+/// `audio_hda_log_order` cell). A held lock leaves the lines queued.
+#[allow(dead_code)] // gate-consumed
+pub fn flush_if_free() {
+    #[cfg(feature = "neo-test")]
+    if HOLD.load(Ordering::Acquire) {
+        return;
+    }
+    let mut line = LineBuf::new();
+    loop {
+        let Some(mut q) = QUEUE.try_lock() else {
+            return;
+        };
+        let got = q.pop(&mut line);
+        drop(q);
         if !got {
             break;
         }
@@ -220,6 +270,10 @@ pub fn panic_flush() {
     let mut line = LineBuf::new();
     while q.pop(&mut line) {
         crate::serial_println!("{}", line.as_str());
+        #[cfg(feature = "neo-test")]
+        if line.as_str() == PANIC_MARKER_LINE {
+            PANIC_MARKER.store(true, Ordering::Release);
+        }
     }
     drop(q);
     let dropped = DROPPED.swap(0, Ordering::Relaxed);
@@ -230,6 +284,26 @@ pub fn panic_flush() {
             dropped_total()
         );
     }
+}
+
+/// The `hda-log` thread is running (lines are queued, not printed).
+#[allow(dead_code)] // gate-consumed
+pub fn logger_running() -> bool {
+    LOGGER.load(Ordering::Acquire)
+}
+
+/// neo-test only: hold every flush but the panic handler's.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's seam
+pub fn debug_hold() {
+    HOLD.store(true, Ordering::Release);
+}
+
+/// neo-test only: the panic flush printed [`PANIC_MARKER_LINE`].
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's seam
+pub fn panic_marker_printed() -> bool {
+    PANIC_MARKER.load(Ordering::Acquire)
 }
 
 /// neo-test only: take the queue lock, then call `f` with it held. The

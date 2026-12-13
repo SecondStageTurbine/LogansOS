@@ -2443,6 +2443,22 @@ fn playback_control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
 }
 
 /// `audio_query`.
+/// neo-test only: take and drop the driver lock (`audio_hda_log_order`
+/// calls it with the log queue's lock held, which the lockdep must refuse).
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's seam
+pub fn debug_lock_driver() {
+    drop(CTRL.lock());
+}
+
+/// neo-test only: the right order, a line queued under the driver lock.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)] // one cell's seam
+pub fn debug_log_under_driver_lock() {
+    let _guard = CTRL.lock();
+    crate::hda_log!("audio-hda: log-order cell: a line queued under the driver lock");
+}
+
 pub fn query(obj: &AudioStream, selector: u64) -> Result<u64, CallError> {
     // The controller's own counters, answered for any live stream handle:
     // the stream's STATE query checks the handle first.

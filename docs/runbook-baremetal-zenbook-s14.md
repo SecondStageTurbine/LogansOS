@@ -70,6 +70,13 @@ There is no serial port, so **the screen is the log**. Both images build with `f
 - the text wraps to the top instead of scrolling, so **the newest line is the one directly above the
   blank row**;
 - the mirror stops once anything else draws (the desktop compositor, a splash, a panic screen).
+- **except the audio driver's lines once its service runs** (2026-12-13, CP-118). A line drawn on screen costs about
+  20 ms, which the driver must not spend holding its lock, so from then on its lines go to serial and the NVMe log
+  sink only. This machine has neither, so they aren't visible here. The screen shows the probe's `audio-hda:` lines,
+  then `audio-hda: further driver lines go to serial and the log sink only (not the screen); ...`. After that, the
+  evidence is each audio leg's `audio-bringup: leg ... verdict=` line, which carries the driver's counters (laps lost,
+  restarts, overruns, underruns, the controller's state and quarantine reason, and driver lines dropped). The Lenovo
+  runbook (`docs/runbook-baremetal-lenovo-80e3.md`, "The audio run") says how to read it.
 
 What to photograph:
 1. **The screen when the run stops**, whether it passes, fails or hangs. Take a sharp, straight-on photo
