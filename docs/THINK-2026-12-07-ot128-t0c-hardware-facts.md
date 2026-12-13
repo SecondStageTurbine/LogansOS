@@ -97,8 +97,34 @@ freeze come up afterwards and take work, which no feature check could cover. Rev
   intersection of the BSP's and every admitted AP's recorded features. They are the features of every CPU that can
   run anything this boot, with no exceptions.
 - **An admitted AP that is still initializing at the freeze** is in B and in the intersection, and may become ready
-  later. That's safe: its features are in the set. If it hangs in init, B over-counts a CPU that never works, which
-  costs speed and never correctness.
+  later. Its *instructions* are safe: its features are in the set. **That is the whole claim** (relay 852 item 1b):
+  - Admission says only which CPUs may ever run work, and so which features every one of them has.
+  - It does not make AP initialization recoverable. An AP that wedges inside per-CPU init while holding a shared
+    resource is the existing CP-29 failure: the global allocator lock is the documented case (`smp.rs`'s
+    serialized-bring-up comment, `docs/concurrency-pitfalls.md` CP-29). Another CPU that then allocates waits on that
+    lock. Admission neither causes this nor recovers it.
+  - The existing guards stay exactly as they are: serialized bring-up, and the ready and shootdown-ready masks, which
+    stay the conditions for scheduling and shootdown targets (CP-27). B is admission, not readiness, and replaces
+    neither.
+  - An admitted AP that merely runs late, holding nothing, costs only speed: B counts it before it does any work.
+- **A late AP's registration is removed at the freeze** (relay 852 item 1a). Before launching an AP, the bring-up loop
+  registers its LAPIC ID (`apic::register_lapic_id`, `smp.rs`). It unregisters it only for a CPU that bring-up itself
+  saw rejected (`APS_REJECTED`). A late AP halts after that loop has returned. Left registered, `cpu_stop::stop_others`
+  (which targets every registered CPU) would wait for its acknowledgment and then send it an NMI. With no kernel IDT,
+  that is CP-108's third trap. So:
+  - **The freeze unregisters every launched AP outside the admitted set:** for each AP the loop registered, if its bit
+    isn't in the word `fetch_or(CLOSED)` returned, `apic::unregister_lapic_id`, with a log line ("left offline: not
+    admitted by the freeze"). This is the same step the loop takes for a rejected AP, done by the BSP at the one point
+    where the admitted set is final.
+  - **That covers both cases.** An AP that resumes later and halts, and an AP that never resumes, are both outside the
+    set at the freeze, so both are unregistered, whether or not they ever run again.
+  - **After the freeze nothing targets them.** They were never ready, so they are never shootdown targets. They are no
+    longer registered, so `stop_others` doesn't target them. Nothing re-sends INIT or SIPI.
+    - The build checks, by a grep listed in its pitfall table, that no IPI path uses the "all excluding self"
+      shorthand, which would reach a halted CPU whether it is registered or not.
+    - The window between the bring-up loop returning and the freeze is the same as today's for an AP the loop already
+      calls degraded. The freeze runs immediately after the loop, in the same function sequence in `main.rs`, so T0c
+      doesn't widen it.
 - **XCR0 at the record point:** `enable_sse` applies the BSP's XSAVE policy (#52), and an AP that can't take it is
   rejected there, so XGETBV after it reads the XCR0 the AP will run with. The build checks that this holds; if any of
   that setup moves later in `ap_entry`, the record and the CAS move with it, still before shared state.
@@ -184,20 +210,35 @@ with the same A, and "degraded at b" when it is below it.
 
 | # | State | Event | Next state | Written (one record) | Owner sees |
 |---|---|---|---|---|---|
-| 1 | `Normal` | complete boot | `Normal` | nothing for `CoreRun`; facts per §3.4 if another fact changed | nothing |
+| 1 | `Normal` | complete boot | `Normal` | no `CoreRun` write; the ordinary comparison's writes if an identity fact changed (facts, speed = 0, the pending notice; §3.4) | the ordinary hardware-change notice, if any; nothing about cores |
 | 2 | `Normal` | refined boot | `Normal` | max = B, frozen features, speed = 0 | nothing (not a hardware change) |
 | 3 | `Normal` | degraded at *b* | `Counting(b, 1)` | `CoreRun` | the health line (§3.3) |
 | 4 | `Counting(b, n)`, n + 1 < 3 | degraded at *b* | `Counting(b, n + 1)` | `CoreRun` | the health line |
 | 5 | `Counting(b, 2)` | degraded at *b* | `Asked(b)` | `CoreRun` | the question, pending (§3.4) |
 | 6 | `Counting(b, n)` | degraded at *b′* ≠ *b* | `Counting(b′, 1)` | `CoreRun` | the health line |
-| 7 | `Counting(b, n)` | complete or refined boot | `Normal` | `CoreRun` (plus row 2's keys if refined) | nothing |
+| 7 | `Counting(b, n)` | complete or refined boot | `Normal` | `CoreRun` = `Normal`, **plus** row 2's keys if refined, **plus** row 1's ordinary comparison writes if an identity fact changed. All in the same record. | the ordinary hardware-change notice, if any |
 | 8 | `Asked(b)` | degraded at *b*, including a reboot with no answer | `Asked(b)` | nothing | the question again, once this boot |
 | 9 | `Asked(b)` | degraded at *b′* ≠ *b* | `Counting(b′, 1)` | `CoreRun` | the question is withdrawn; the health line |
-| 10 | `Asked(b)` | complete or refined boot | `Normal` | `CoreRun` (plus row 2's keys if refined) | the question is withdrawn |
+| 10 | `Asked(b)` | complete or refined boot | `Normal` | `CoreRun` = `Normal`, **plus** row 2's keys if refined, **plus** row 1's ordinary comparison writes if an identity fact changed. All in the same record. | the question is withdrawn; the ordinary hardware-change notice, if any |
 | 11 | `Asked(b)` | owner accepts, this boot's B = *b* | `Normal` | max = *b*, frozen features, speed = 0, `CoreRun` = `Normal` | "14 cores is now this machine's normal count." This boot is now complete. |
 | 12 | `Asked(b)` | owner accepts, this boot's B ≠ *b* | `Asked(b)` | nothing | "The core count changed since you were asked; nothing was changed." Unreachable by rows 9 and 10, which withdraw the question at boot before it can be shown; kept as a guard. |
 | 13 | `Asked(b)` | owner declines | `Counting(b, 0)` | `CoreRun` | nothing more; asked again after 3 more degraded boots at *b* (rows 4 and 5 from n = 0) |
 | 14 | any | A changed | `Normal` | facts per §3.4 (a hardware change), max = B, `CoreRun` = `Normal` | the hardware-change notice |
+
+**How the core question and the ordinary comparison compose** (relay 852 item 2a). At boot classification the
+picker computes one transaction:
+- the core question's transition from this table;
+- on a complete or refined boot, the ordinary identity comparison of §2.4 (A, the frozen features, GPU), with its
+  writes (facts, speed = 0, the pending notice) as §3.4 defines them.
+
+Both go into **one** settings-record write. So a boot that ends a run (rows 7 and 10) and also finds the frozen
+features changed writes the reset, the new features, the discarded speed and the pending notice together. Rows 1, 7
+and 10 differ only in their `CoreRun` write.
+
+**Answers with no matching question are ignored.** An owner answer changes anything only in `Asked(b)` on a boot
+whose B is *b* (rows 11 and 13). In any other state, `Normal` or `Counting`, an answer writes nothing: a duplicate
+accept after row 11, a decline after a withdrawal, or a reply that arrives after rows 9 or 10 withdrew the question.
+Row 12 is the in-state guard. These are not rows of their own, because they write nothing.
 
 **What the table settles:**
 - **A reboot with no answer** keeps the question (row 8). Revision 3 lost it until boot 6.
@@ -390,8 +431,20 @@ nothing. **Revision 2 separates the facts from the notice:**
     - **a decline:** `Counting(14, 0)`, and the question returns after exactly 3 more degraded boots at 14 (row 13);
     - **the resets:** a complete boot (rows 7 and 10), a different count (rows 6 and 9), an A change (row 14);
     - **accept, then the core returns:** row 11, then row 2 restores the higher count;
-  - **cut safety:** each transition's keys are in one encoded record; a KAT encodes the before and after records and
-    checks that no intermediate record exists for the transition (one `encode` per transition);
+  - **composition** (relay 852 item 2a): `Counting(14, 1)`, then a complete boot whose frozen features differ from the
+    stored ones, gives one record with `CoreRun` = `Normal`, the new features, speed 0 and the pending notice. The
+    same from `Asked(14)`, and from a refined boot;
+  - **answers with no question:** an accept in `Normal`, a duplicate accept after row 11, and a decline in
+    `Counting` each write nothing;
+  - **cut safety, with a real torn write** (relay 852 item 3). This reuses `settings-core`'s torn-write model
+    (`tests.rs`, `every_cut_leaves_the_old_record_or_the_new`), not just one `encode`.
+    - Start with `Asked(14)`, max 16 and a non-zero speed, and apply row 11.
+    - Cut the write of the inactive copy at every prefix, and at every mix of old and new bytes the model produces.
+    - Recover both copies through `select`.
+    - Require either the whole old tuple (`Asked(14)`, 16, the old features, the old speed) or the whole new one
+      (`Normal`, 14, the frozen features, 0).
+    - Repeat for row 5 (the threshold), row 13 (decline), rows 7 and 10 (the resets, with the composed fact change)
+      and row 14;
   - **refined:** same A, B above the stored maximum: committed quietly, speed discarded;
   - **RAM:** usable RAM down 1.5 GiB with the choice still fitting gives no notice; the same with the choice no longer
     fitting falls back with the "usable memory" notice (relay 823 item 4's case).
@@ -415,12 +468,24 @@ nothing. **Revision 2 separates the facts from the notice:**
   - This is item 5's failure, made a test.
 - **QEMU, B below A:** a test-only feature that leaves one AP out of the freeze (as C0's `neo-test-perf-probe-sparse` does, on its branch). B < A,
   the fingerprint facts are unchanged, and the scenario sees the "didn't start" state.
-- **QEMU, a late AP never runs** (relay 838 item 1): a test-only feature holds one AP before its admission CAS until
-  after the freeze, then releases it.
+- **QEMU, a late AP never runs** (relay 838 item 1, relay 852 item 1a): a test-only feature holds one AP before its
+  admission CAS until after the freeze, then releases it.
   - The AP must halt: `APS_LATE` = 1, its ready bit never set, no work ever runs on it.
   - B and the frozen features exclude it.
+  - **Its LAPIC ID is unregistered** at the freeze (`apic` reports it invalid), so `stop_others`'s target set excludes
+    it. The scenario reads the target set rather than sending the NMI.
   - A fork-join job over every reported CPU must complete without that CPU (its slot stolen, or never published).
-  - With admission left open (the control), the late AP becomes ready, and the scenario FAILs on its ready bit.
+  - **Controls:**
+    - admission left open: the late AP becomes ready, and the scenario FAILs on its ready bit;
+    - the unregister step skipped: the scenario FAILs on the target set.
+- **QEMU, an admitted AP delayed after its CAS** (relay 852 item 3): a test-only feature delays one AP after its
+  successful admission CAS, before its per-CPU init, until after the freeze.
+  - It is in B and in the frozen features, and still registered.
+  - Until it marks itself ready, it is in neither the ready mask nor the shootdown-ready mask, and a shootdown issued
+    meanwhile neither targets it nor waits for it.
+  - Once released, it initializes, becomes ready, and runs a fork-join unit.
+  - It holds nothing shared while delayed: the delay is before per-CPU init, so this tests late readiness, not the
+    wedged-initializer case, which 1b leaves to CP-29's existing guards.
 - **The kill-switch:** with `tier-picker` off, the boot model is today's fixed choice, and the product kernel is
   byte-identical (the T0b method: build ID fixed, `-Zlocation-detail=none`, paths remapped).
 
@@ -485,3 +550,13 @@ to take the recommendation (CLAUDE.md, "Decisions the PM takes on the recommenda
 | 2, the owner question's durable state | OPEN | §2.5: one `CoreRun` key (state, *n*, *b*) and the state table, 14 rows: what is stored on reaching the threshold, a reboot with no answer (the question stays), an answer after the count changed (withdrawn first, guarded anyway), a decline. Every transition is one settings-record write, so a cut applies it fully or not at all. |
 | 3, keys and tests | OPEN | §4: `CoreRun` replaces `DegradedRun`. §5: one KAT per table row, the four named cases called out, plus cut safety and the late-AP QEMU test. |
 | 4, relay 830 closures | CLOSED | No change. |
+
+## Relay 852, answered (revision 5)
+
+| Item | Verdict | What changed |
+|---|---|---|
+| 1a, state already published for a late AP | OPEN | §2.3: the freeze unregisters every launched AP outside the admitted set (`apic::unregister_lapic_id`, as the loop does for a rejected AP). This covers an AP that resumes and halts and one that never resumes. Nothing targets them afterwards; the window before the freeze is today's. §5: the late-AP test asserts the unregistration, with a control. |
+| 1b, an AP that hangs in init | OPEN | §2.3: the claim is narrowed to instruction safety. A wedged initializer holding the allocator lock is CP-29's existing failure, which admission neither causes nor recovers; serialized bring-up and the ready masks stay as they are. |
+| 2a, rows 7 and 10 with a fact change | OPEN | §2.5: one transaction per boot, the core transition plus the ordinary comparison's writes, in one record. Rows 1, 7 and 10 state it. Answers with no matching question write nothing. |
+| 3, tests | OPEN | §5: composition KATs, answers with no question, a real torn-write cut test reusing `settings-core`'s model for six transitions, the late-AP test's registry assertion and its control, and a post-CAS delayed-AP test. |
+| Everything else | CLOSED | No change. |
