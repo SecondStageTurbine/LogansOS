@@ -96,6 +96,8 @@ pub(crate) struct AttemptFacts {
     pub last_end: Option<QemuEnd>,
     /// The host failed to start QEMU or attach to it during this attempt.
     pub host_error: bool,
+    /// A build of the scenario's artifacts failed during this attempt.
+    pub build_failed: bool,
     /// The attempt's serial log holds a BEGIN frame.
     pub serial_begin: bool,
     /// The attempt's serial log holds a FAIL frame.
@@ -111,7 +113,9 @@ pub(crate) fn classify(f: AttemptFacts) -> AttemptFailure {
     if f.host_error {
         return AttemptFailure::HostAttach;
     }
-    if f.qemu_runs == 0 {
+    // A build that failed, wherever in the attempt: a second boot's
+    // artifacts can fail to build after a first boot passed.
+    if f.build_failed || f.qemu_runs == 0 {
         return AttemptFailure::Build;
     }
     match f.last_end {
@@ -142,6 +146,8 @@ static LAST_END: AtomicI32 = AtomicI32::new(END_NONE);
 static QEMU_RUN_COUNT: AtomicU32 = AtomicU32::new(0);
 /// The host failed to start QEMU or attach to it.
 static HOST_ERROR: AtomicBool = AtomicBool::new(false);
+/// A build of the scenario's artifacts failed.
+static BUILD_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// A QEMU run ended. Called beside `record_qemu_run`.
 pub(crate) fn record_qemu_end(end: QemuEnd) {
@@ -157,6 +163,45 @@ pub(crate) fn record_qemu_end(end: QemuEnd) {
 /// The host could not start QEMU, poll it, or attach to one of its ports.
 pub(crate) fn record_host_error() {
     HOST_ERROR.store(true, Ordering::Relaxed);
+}
+
+/// Record a host error and pass its message on: for `map_err` at every
+/// place the host fails to start QEMU, a helper process, or a connection to
+/// one of QEMU's ports.
+pub(crate) fn host_error(message: String) -> String {
+    record_host_error();
+    message
+}
+
+/// A build of the scenario's kernel, userland or image failed.
+pub(crate) fn record_build_failure() {
+    BUILD_FAILED.store(true, Ordering::Relaxed);
+}
+
+/// Forget the last attempt's facts. The loop does this before each attempt.
+pub(crate) fn begin_attempt() -> u32 {
+    HOST_ERROR.store(false, Ordering::Relaxed);
+    BUILD_FAILED.store(false, Ordering::Relaxed);
+    LAST_END.store(END_NONE, Ordering::Relaxed);
+    QEMU_RUN_COUNT.load(Ordering::Relaxed)
+}
+
+/// The facts of the attempt that began with `runs_before` QEMU runs made and
+/// has just failed with `err`: what the recorders above saw, and the frames
+/// in the serial log `err` names.
+pub(crate) fn attempt_facts(err: &str, runs_before: u32) -> AttemptFacts {
+    let (serial_begin, serial_fail) = serial_path(err)
+        .and_then(|path| fs::read(path).ok())
+        .map(|bytes| serial_frames(&String::from_utf8_lossy(&bytes)))
+        .unwrap_or((false, false));
+    AttemptFacts {
+        qemu_runs: QEMU_RUN_COUNT.load(Ordering::Relaxed) - runs_before,
+        last_end: last_end(),
+        host_error: HOST_ERROR.load(Ordering::Relaxed),
+        build_failed: BUILD_FAILED.load(Ordering::Relaxed),
+        serial_begin,
+        serial_fail,
+    }
 }
 
 fn last_end() -> Option<QemuEnd> {
@@ -232,12 +277,17 @@ pub(crate) struct Wording {
     pub kind: &'static str,
     /// What is said before the next attempt.
     pub retrying: &'static str,
+    /// When every attempt failed, return the last attempt's error as it is,
+    /// without "failed after n attempts; ..; previous error: ..". The
+    /// Arthur-memory loop always did.
+    pub bare_last_error: bool,
 }
 
 impl Wording {
     pub(crate) const QEMU: Self = Self {
         kind: "",
         retrying: "after transient QEMU failure candidate",
+        bare_last_error: false,
     };
 }
 
@@ -295,12 +345,14 @@ pub(crate) fn run_attempts_with(
                     continue;
                 }
                 on_failed(n, &err);
-                result = Err(match previous_error.take() {
-                    Some(previous) => format!(
-                        "`{name}` failed after {n}{kind} attempts; last error: {err}; previous error: {previous}"
-                    ),
-                    None => err,
-                });
+                result = Err(
+                    match previous_error.take().filter(|_| !wording.bare_last_error) {
+                        Some(previous) => format!(
+                            "`{name}` failed after {n}{kind} attempts; last error: {err}; previous error: {previous}"
+                        ),
+                        None => err,
+                    },
+                );
                 break;
             }
         }
@@ -324,23 +376,9 @@ pub(crate) fn run_attempts(
         super::test_scenario_attempts(),
         wording,
         RETRY_ONLY_INFRASTRUCTURE,
-        |err| {
-            let (serial_begin, serial_fail) = serial_path(err)
-                .and_then(|path| fs::read(path).ok())
-                .map(|bytes| serial_frames(&String::from_utf8_lossy(&bytes)))
-                .unwrap_or((false, false));
-            AttemptFacts {
-                qemu_runs: QEMU_RUN_COUNT.load(Ordering::Relaxed) - runs_before.get(),
-                last_end: last_end(),
-                host_error: HOST_ERROR.load(Ordering::Relaxed),
-                serial_begin,
-                serial_fail,
-            }
-        },
+        |err| attempt_facts(err, runs_before.get()),
         |n| {
-            runs_before.set(QEMU_RUN_COUNT.load(Ordering::Relaxed));
-            HOST_ERROR.store(false, Ordering::Relaxed);
-            LAST_END.store(END_NONE, Ordering::Relaxed);
+            runs_before.set(begin_attempt());
             attempt(n)
         },
         on_failed,
