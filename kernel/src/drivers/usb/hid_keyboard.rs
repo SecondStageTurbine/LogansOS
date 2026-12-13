@@ -16,6 +16,10 @@ use crate::drivers::block::DmaBuffer;
 use crate::drivers::dma_arena::{self, FencedDmaAddr};
 use crate::sync::irqsafe_mutex::{IrqSafeGuard, IrqSafeMutex};
 
+#[cfg(feature = "usb-halt-recovery")]
+use super::halt::{DeviceBudget, Disposition, Guard, Staged};
+#[cfg(feature = "usb-halt-recovery")]
+use super::halt_logic::{Admit, Outcome, PipeKind};
 use super::hid_logic::{BOOT_REPORT_LEN, BootKeyboardDecoder};
 #[cfg(feature = "atrium-input-routing")]
 use super::hid_logic::{BootKeyEventDecoder, KeyEvent};
@@ -131,9 +135,19 @@ fn bind_inner(
         Err(reason) => return Err((claimed, reason)),
     }
 
+    #[cfg(feature = "usb-halt-recovery")]
+    let halt = HidHalt {
+        guard: Guard::new("hid-keyboard", &claimed, &int_in, PipeKind::Interrupt),
+        budget: DeviceBudget::default(),
+        held: Vec::new(),
+        staged: Vec::new(),
+        withdrawn: false,
+    };
     let mut inner = Inner {
-        _claimed: claimed,
-        int_in,
+        claimed: Some(claimed),
+        int_in: Some(int_in),
+        #[cfg(feature = "usb-halt-recovery")]
+        halt,
         report_buf: report_buf.clone(),
         report_table: [const { None }; super::host::SLOT_TABLE],
         decoder: BootKeyboardDecoder::new(),
@@ -158,6 +172,9 @@ fn bind_inner(
     let bound = Arc::new(Keyboard {
         inner: IrqSafeMutex::new_ordered(inner, crate::sync::lock_order::USB_DEVICE),
     });
+    // B-23: the usb-service thread recovers this keyboard's halted pipe.
+    #[cfg(feature = "usb-halt-recovery")]
+    super::halt::register(bound.clone());
     // CP-37: `PRIMARY` is only ever held IF=0 (see `primary`).
     #[cfg(not(feature = "usb-hotplug"))]
     crate::arch::x86_64::without_interrupts(|| *primary_slot() = Some(bound));
@@ -254,8 +271,12 @@ impl Keyboard {
 }
 
 struct Inner {
-    _claimed: Claimed,
-    int_in: Pipe,
+    /// The device and its interrupt pipe; out only while the usb-service
+    /// thread recovers the pipe (B-23 §3.2), when a missing pipe is held.
+    claimed: Option<Claimed>,
+    int_in: Option<Pipe>,
+    #[cfg(feature = "usb-halt-recovery")]
+    halt: HidHalt,
     report_buf: Arc<DmaBuffer>,
     report_table: [Option<usize>; super::host::SLOT_TABLE],
     decoder: BootKeyboardDecoder,
@@ -275,8 +296,19 @@ struct Inner {
 
 impl Inner {
     fn post_report(&mut self, slot: usize) -> Result<(), &'static str> {
+        // B-23: a halted, recovering or withdrawn pipe takes no new report;
+        // the slot waits in the held list.
+        #[cfg(feature = "usb-halt-recovery")]
+        if self.halt.guard.held() {
+            self.halt.held.push(slot);
+            return Ok(());
+        }
         let addr = fence_report_slot(&self.report_buf, slot)?;
-        let index = self.int_in.submit(addr, BOOT_REPORT_LEN as u32);
+        let pipe = self
+            .int_in
+            .as_mut()
+            .ok_or("interrupt pipe out for recovery")?;
+        let index = pipe.submit(addr, BOOT_REPORT_LEN as u32);
         self.report_table[index] = Some(slot);
         Ok(())
     }
@@ -286,7 +318,10 @@ impl Inner {
         #[cfg(feature = "key-autorepeat")]
         let now_ns = crate::atrium::key_repeat::now_ns();
         let mut taken = 0;
-        for event in self.int_in.completions() {
+        let Some(events) = self.int_in.as_mut().map(|p| p.completions()) else {
+            return;
+        };
+        for event in events {
             taken += 1;
             let Some(index) = event.index else {
                 continue;
@@ -295,6 +330,16 @@ impl Inner {
                 continue;
             };
             let code = event.code;
+            #[cfg(feature = "usb-halt-recovery")]
+            {
+                let (disposition, line) = self.halt.guard.on_completion(code);
+                self.halt.staged.push(line);
+                if disposition == Disposition::Hold {
+                    EP_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    self.halt.held.push(slot);
+                    continue;
+                }
+            }
             if code == super::host::CC_SUCCESS || code == super::host::CC_SHORT_PACKET {
                 let report = read_report(&self.report_buf, slot);
                 REPORTS.fetch_add(1, Ordering::Relaxed);
@@ -388,6 +433,137 @@ pub fn try_read_byte() -> Option<u8> {
             Some(inner.pending.remove(0))
         }
     })
+}
+
+// --- B-23: halted-endpoint recovery ---------------------------------------------
+
+/// The interrupt pipe's recovery state, the device's budget, the report slots
+/// held while it is halted, and the lines staged under the device lock (which
+/// runs with interrupts off, CP-71).
+#[cfg(feature = "usb-halt-recovery")]
+struct HidHalt {
+    guard: Guard,
+    budget: DeviceBudget,
+    held: Vec<usize>,
+    staged: Vec<Staged>,
+    /// Withdrawn from the input route after a give-up (§3.4).
+    withdrawn: bool,
+}
+
+#[cfg(feature = "usb-halt-recovery")]
+impl Inner {
+    /// Every slot the old ring held, and each the drain kept, is posted again
+    /// on the restarted ring (§3.2 step 4).
+    fn reclaim(&mut self) {
+        let mut back: Vec<usize> = core::mem::take(&mut self.halt.held);
+        back.extend(self.report_table.iter_mut().filter_map(Option::take));
+        for slot in back {
+            let _ = self.post_report(slot);
+        }
+    }
+
+    /// The pipe was given up on (§3.4): release every held key (an all-zero
+    /// report through the same decoders gives the releases), end any repeat,
+    /// drop what is staged, and take the keyboard out of the input route. Its
+    /// DMA buffers are kept: the controller may still reference them.
+    fn withdraw(&mut self) {
+        if self.halt.withdrawn {
+            return;
+        }
+        self.halt.withdrawn = true;
+        let zero = [0u8; BOOT_REPORT_LEN];
+        #[cfg(feature = "atrium-input-routing")]
+        if crate::atrium::input_routing_enabled() {
+            let mut events = [KeyEvent {
+                keycode: 0,
+                modifiers: 0,
+                pressed: false,
+            }; 12];
+            let n = self.event_decoder.decode_report(&zero, &mut events);
+            for event in &events[..n] {
+                let locks = crate::drivers::key_locks::on_key(event.keycode, event.pressed);
+                crate::atrium::focus::stage_event(
+                    &mut self.stage,
+                    crate::atrium::input_logic::InputEventV1::key_locked(
+                        event.keycode,
+                        event.modifiers,
+                        locks,
+                        event.pressed,
+                    ),
+                );
+            }
+            crate::atrium::focus::flush_staged(&mut self.stage);
+        }
+        #[cfg(feature = "key-autorepeat")]
+        {
+            self.repeat = crate::atrium::key_repeat_logic::KeyRepeat::new();
+        }
+        let _ = self.decoder.decode_report(&zero, &mut []);
+        self.pending.clear();
+        // Under the device lock (IF=0): staged, printed later (CP-71).
+        let stage_only = crate::log::enter_stage_only();
+        crate::serial_println!("hid-keyboard: withdrawn from input - replug the keyboard");
+        crate::log::leave_stage_only(stage_only);
+    }
+}
+
+#[cfg(feature = "usb-halt-recovery")]
+impl super::halt::Service for Keyboard {
+    fn service(&self) {
+        // Record any halt waiting in the queue, then take, recover, return
+        // (§3.2). The device lock is IF=0, so nothing is printed under it.
+        let staged = {
+            let mut inner = self.device();
+            inner.drain();
+            core::mem::take(&mut inner.halt.staged)
+        };
+        for line in staged {
+            line.emit();
+        }
+        let (mut claimed, mut pipe, mut plan, k) = {
+            let mut inner = self.device();
+            let now = super::halt::ticks();
+            let mut budget = core::mem::take(&mut inner.halt.budget);
+            let (admit, line) = inner.halt.guard.admit(&mut budget, now);
+            inner.halt.budget = budget;
+            let k = match admit {
+                Admit::Go { k } => k,
+                Admit::GiveUp { .. } => {
+                    inner.withdraw();
+                    drop(inner);
+                    line.emit();
+                    return;
+                }
+                Admit::Wait => return,
+            };
+            let (Some(claimed), Some(pipe)) = (inner.claimed.take(), inner.int_in.take()) else {
+                let line = inner
+                    .halt
+                    .guard
+                    .finish(Outcome::Failed(super::halt_logic::Stage::Admission), k);
+                drop(inner);
+                line.emit();
+                return;
+            };
+            let plan = inner.halt.guard.plan(&claimed, &pipe);
+            (claimed, pipe, plan, k)
+        };
+        let outcome = super::halt::attempt(&mut claimed, &mut pipe, &mut plan);
+        let line = {
+            let mut inner = self.device();
+            inner.claimed = Some(claimed);
+            inner.int_in = Some(pipe);
+            inner.halt.guard.absorb(&plan);
+            let line = inner.halt.guard.finish(outcome, k);
+            if outcome == Outcome::Recovered {
+                inner.reclaim();
+            } else if inner.halt.guard.dead() {
+                inner.withdraw();
+            }
+            line
+        };
+        line.emit();
+    }
 }
 
 /// Record one pump: its gap since the last, and how many completions it took.
