@@ -42,10 +42,17 @@ pub const SECRET_LEAF: PageTableFlags = PageTableFlags::BIT_10;
 
 static BITMAP: spin::Once<Box<[AtomicU64]>> = spin::Once::new();
 
-/// Size the bitmap from the highest usable physical address (`mm::init`).
-/// 32 KiB per GiB.
+static MAX_PHYS_END: AtomicU64 = AtomicU64::new(0);
+
+/// Record the highest usable physical address (`mm::init`, before the heap
+/// exists); [`start`] sizes the bitmap from it. 32 KiB per GiB.
 pub fn init(max_phys_end: u64) {
+    MAX_PHYS_END.store(max_phys_end, Ordering::Release);
+}
+
+fn alloc_bitmap() {
     BITMAP.call_once(|| {
+        let max_phys_end = MAX_PHYS_END.load(Ordering::Acquire);
         let frames = max_phys_end.div_ceil(4096);
         let words = frames.div_ceil(64) as usize;
         (0..words)
@@ -239,6 +246,9 @@ pub fn kick() {
 
 /// Start `secret-zero` (after the scheduler is up).
 pub fn start() {
+    // The bitmap needs the heap, so it is allocated here, before any process
+    // can ask for a secret page.
+    alloc_bitmap();
     let id = kthread::spawn_detached("secret-zero", worker);
     crate::serial_println!(
         "[ kernel ] secret-pages: secret-zero started (slot={})",
@@ -259,20 +269,31 @@ fn worker(_stop: kthread::KthreadStopToken) -> KthreadExitState {
     loop {
         #[cfg(feature = "neo-test-secret-pages")]
         hold_at(&HOLD_WORKER);
-        // 1. Pop one entry under the queue lock, or park.
+        // 1. Pop one entry under the queue lock, or park. The park installs its
+        // token under the same lock `push` and `kick` take, so a racing push
+        // either finds the token or sets `kicked` first (no lost wakeup,
+        // I-11). It parks from an IF-off section, as the guard's context-switch
+        // release requires.
+        let empty = crate::arch::x86_64::without_interrupts(|| {
+            let mut q = QUEUE.lock();
+            if q.len > 0 {
+                return false;
+            }
+            if q.kicked {
+                q.kicked = false;
+                return true;
+            }
+            let _ = block_current_with_token_and_guard(q, |q, token| {
+                debug_assert!(q.waiter.is_none(), "secret-zero double-parked");
+                q.waiter = Some(token);
+            });
+            true
+        });
+        if empty {
+            continue;
+        }
         let entry = {
             let mut q = QUEUE.lock();
-            if q.len == 0 {
-                if q.kicked {
-                    q.kicked = false;
-                    continue;
-                }
-                let _ = block_current_with_token_and_guard(q, |q, token| {
-                    debug_assert!(q.waiter.is_none(), "secret-zero double-parked");
-                    q.waiter = Some(token);
-                });
-                continue;
-            }
             let idx = q.head;
             let e = q.ring[idx].take().expect("secret: empty ring slot");
             q.head = (q.head + 1) % RING;
@@ -467,7 +488,22 @@ pub mod test {
         let p = phys_to_virt(x86_64::PhysAddr::new(pfn * 4096)).as_ptr::<u64>();
         // SAFETY: a quarantined or registered frame, read through the HHDM; the
         // probe returns a classification, never contents.
-        (0..512).all(|i| unsafe { core::ptr::read_volatile(p.add(i)) } == 0)
+        let first = (0..512).find(|&i| unsafe { core::ptr::read_volatile(p.add(i)) } != 0);
+        if let Some(i) = first {
+            // Diagnostic only: where the first non-zero word is and how many
+            // are non-zero (never the contents of a secret).
+            let n = (0..512)
+                .filter(|&i| unsafe { core::ptr::read_volatile(p.add(i)) } != 0)
+                .count();
+            crate::serial_println!(
+                "[ secret-pages ] probe: pfn={:#x} first_nonzero_word={} nonzero_words={} marked={}",
+                pfn,
+                i,
+                n,
+                super::is_marked(PhysFrame::containing_address(x86_64::PhysAddr::new(pfn * 4096)))
+            );
+        }
+        first.is_none()
     }
 
     /// For a PFN in the run's registered set: 1 all zero, 2 canary intact,

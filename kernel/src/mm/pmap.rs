@@ -1573,6 +1573,25 @@ impl Pmap {
 /// OT-131 secret pages (`docs/DESIGN-2026-12-13-secret-pages.md`, §3.1-§3.2).
 #[cfg(feature = "secret-pages")]
 impl Pmap {
+    /// Test only: the flags of the leaf at `va`.
+    #[cfg(feature = "neo-test-secret-pages")]
+    pub fn leaf_flags_for_test(&self, va: VirtAddr) -> Option<PageTableFlags> {
+        let g = self.lock_inner(PmapLockSite::ProtectUser);
+        let indices = page_indices(va);
+        let mut current =
+            unsafe { &*(phys_to_virt(self.pml4_frame.start_address()).as_ptr::<PageTable>()) };
+        for &idx in indices.iter().take(3) {
+            let entry = &current[idx as usize];
+            if entry.is_unused() {
+                return None;
+            }
+            current = unsafe { &*(phys_to_virt(entry.addr()).as_ptr::<PageTable>()) };
+        }
+        let leaf = &current[indices[3] as usize];
+        drop(g);
+        (!leaf.is_unused()).then(|| leaf.flags())
+    }
+
     /// This process's secret-page count.
     pub fn secret_count(&self) -> &alloc::sync::Arc<super::secret::SecretCount> {
         &self.secret_count

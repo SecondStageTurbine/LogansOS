@@ -7460,6 +7460,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-131 secret pages (docs/DESIGN-2026-12-13-secret-pages.md §4): the
+    // kernel-side legs L1-L9 against the real secret-zero thread.
+    TestScenario {
+        name: "secret_pages",
+        feature: "neo-test-secret-pages",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "usb_storage_off",
         feature: "neo-test-usb-storage-off",

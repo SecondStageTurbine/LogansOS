@@ -86,6 +86,7 @@ mod atrium_wm;
 include!("test_harness_latency_oracle.rs");
 // L1a.1 step 2a: the pipe scenarios.
 include!("test_harness_pipe.rs");
+include!("test_harness_secret.rs");
 
 #[cfg(any(
     feature = "neo-test-smep-catch",
@@ -1239,6 +1240,8 @@ const SCENARIO: &str = "usb_storage_read";
 const SCENARIO: &str = "usb_ehci_hs";
 #[cfg(feature = "neo-test-usb-ehci-hid")]
 const SCENARIO: &str = "usb_ehci_hid";
+#[cfg(feature = "neo-test-secret-pages")]
+const SCENARIO: &str = "secret_pages";
 #[cfg(feature = "neo-test-usb-storage-unplug")]
 const SCENARIO: &str = "usb_storage_unplug";
 #[cfg(feature = "neo-test-usb-storage-off")]
@@ -1997,6 +2000,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-storage-read",
     feature = "neo-test-usb-ehci-hs",
     feature = "neo-test-usb-ehci-hid",
+    feature = "neo-test-secret-pages",
     feature = "neo-test-usb-storage-off",
     feature = "neo-test-usb-msc-write",
     feature = "neo-test-usb-persist-two-boot",
@@ -2382,6 +2386,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-usb-storage-read",
         feature = "neo-test-usb-ehci-hs",
         feature = "neo-test-usb-ehci-hid",
+        feature = "neo-test-secret-pages",
         feature = "neo-test-usb-storage-off",
         feature = "neo-test-usb-msc-write",
         feature = "neo-test-usb-persist-two-boot",
@@ -6166,6 +6171,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-ehci-hid")]
     run_usb_ehci_hid();
+
+    #[cfg(feature = "neo-test-secret-pages")]
+    secret_pages_scenario::run();
 
     #[cfg(feature = "neo-test-usb-storage-off")]
     run_usb_storage_off();
