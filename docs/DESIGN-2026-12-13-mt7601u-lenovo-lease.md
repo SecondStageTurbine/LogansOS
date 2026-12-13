@@ -172,8 +172,9 @@ PMK (today `driver:577`, cloned at `:4062` and `:4111`); the association borrows
 ### 2.4 The syscall contract
 
 `SYS_WIFI_JOIN(ssid_ptr, ssid_len, key_ptr, key_len, flags) -> i64` and `SYS_WIFI_STATUS(out_ptr, out_len) -> i64`.
-Numbers come from the block the PM claims (proposed in the secret-page note §8), mirrored in libneo, with feature-off
-`ENOSYS` in both.
+Numbers claimed by the PM in `PM-STATE.md` (2026-12-13): `SYS_WIFI_JOIN = 0x61`, `SYS_WIFI_STATUS = 0x62`
+(`SYS_MAP_SECRET = 0x60`; `0x63`-`0x6F` reserved for the block), mirrored in libneo, with feature-off `ENOSYS` in
+both.
 
 **Synchronous refusals are outside the verdict protocol.** A refused call gets an errno, no generation, no worker
 event and no verdict line. The card shows the refusal. Revision 2's code 40 is removed.
@@ -500,6 +501,5 @@ Design only; no code is taken. Relay 937 re-checked the reachable rows.
 
 1. **J.c.:** MediaTek firmware in CI-built images (§1.2). Asked by the PM; nothing in A goes into a CI image until he
    answers.
-2. **PM:** the syscall numbers. They are proposed in the secret-page note's §8, and none is assumed until claimed.
-3. **The secret-page rung** (`docs/DESIGN-2026-12-13-secret-pages.md`) goes to its own core-memory design read. This
+2. **The secret-page rung** (`docs/DESIGN-2026-12-13-secret-pages.md`) goes to its own core-memory design read. This
    note's guarantee 3 depends on it for the WM-panic case.
