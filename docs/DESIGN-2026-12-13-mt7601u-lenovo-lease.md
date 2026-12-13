@@ -1,12 +1,16 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # DESIGN: the shortest honest road to a Wi-Fi lease on the Lenovo, through the MT7601U dongle
 
-**Status:** design only; no build. **Revision 3** (2026-12-13), after relay 946's review
-(`Plans/RETURN-2026-12-13-mt7601u-lenovo-lease-note-r2-jarvis.md`): a key inventory by stage replaces "one live
-PMK"; admission and loss of authority are one transaction on an owner epoch; a join can wait while the dongle binds;
-every accepted request keeps its verdict through an event ring; abnormal key-bearing USB transfers are retired
-before they are zeroed; the success lifecycle is separated from teardown; the codebook and tests are closed out.
-Revision 2 answered relay 937 (`Plans/RETURN-2026-12-13-mt7601u-lenovo-lease-note-jarvis.md`). **Seat:** R. **Base:** `main` at `e463a51e5` (the review's
+**Status:** design only; no build. **Revision 4** (2026-12-13), after relay 958's review
+(`Plans/RETURN-2026-12-13-mt7601u-lenovo-lease-note-r3-jarvis.md`), and after a promise-by-promise pass of my own
+(§2.7):
+- the erasure promise is per copy, one table, with the handshake and unwrap buffers listed;
+- device state lives under the mailbox lock, with a table of every event in every state;
+- a verdict slot is reserved at admission, so nothing is dropped, and verdicts and link events are separate types;
+- USB retirement is ordered and gated, erases only the secret fields, and quarantines what it can't prove;
+- the tests cover each of these.
+Earlier rounds: relays 937, 946.
+**Seat:** R. **Base:** `main` at `e463a51e5` (the review's
 snapshot); `driver` below means `kernel/src/drivers/usb/mt7601u/mod.rs` at that commit.
 **Asked by:** the PM (2026-12-13), for J.c.: *"J.c. wants that laptop on Wi-Fi."* The Lenovo's own card (AR9565) has
 no driver and stays the long lane (`docs/DESIGN-2026-12-13-ar9565-wifi-skeleton.md`, branch
@@ -98,221 +102,256 @@ a **production join path**:
   memory; abnormal exit of the WM.
 - Out of scope: physical memory access, a debugger, a VM snapshot, a privileged capture.
 
-**Guarantees** (each has its mechanism in §2.3-2.5 and its test in §4.1):
-1. **Nothing about the passphrase or a key is ever formatted.** No log, sink, progress-console or panic line, and no
-   pixel beyond the fixed mask. Secret types implement neither `Debug` nor `Display`, and are never assertion
-   operands.
-2. **The assembled passphrase exists only in the WM's secret page** (the `SecretLine` buffer) **and never reaches the
-   kernel.** This covers the assembled entry buffer; the per-key input events are a stated limit below.
-3. **Every buffer in the key inventory below is zeroed on every path the code controls,** before the step that ends
-   its owner's use is published. That covers success, error, cancel, replacement, loss of authority, interface
-   down and WM exit, including a WM panic, through the secret page (§2.3 step 2).
-4. **A bounded key inventory with one owner per stage.** It replaces revision 2's "at most one live PMK", which
-   §2.5's own pending-plus-active design contradicted.
+**Two guarantees hold everywhere:**
+- **G1. Nothing about the passphrase or a key is ever formatted.** No log, sink, progress-console or panic line, and
+  no pixel beyond the fixed mask. The secret types implement neither `Debug` nor `Display`, and are never assertion
+  operands.
+- **G2. The assembled passphrase exists only in the WM's secret page (the `SecretLine` buffer) and never reaches the
+  kernel.** This is about the assembled buffer; the per-key input events are a stated limit below.
 
-**The key inventory: every copy of a PMK, by stage**
+**Every other erasure promise is per copy.** The table is the whole promise; no sentence elsewhere in this note
+widens or narrows it.
+- "Wiped" means a volatile zero of the copy's **full capacity**, done by the named owner, before the named event is
+  published.
+- "Quarantined" means the copy can't be proven free of controller ownership, so it is kept, never freed or reused,
+  and owned by the device's terminal record until a controller reset or a reboot. It is reported as
+  `erasure=unconfirmed` (§2.5).
 
-| # | Where | Owner | Exists from → to | Count at most | Wiped by |
-|---|---|---|---|---|---|
-| K1 | the WM's secret page: the PBKDF2 output | the Join card | derivation → syscall return | 1 | the card, every return; the kernel's secret-page teardown on WM exit |
-| K2 | the syscall's guarded stack buffer `JoinScratch` (32 bytes, fixed, no `Clone`/`Debug`) | the syscall | copy-in → return | 1 per call in flight | explicit volatile wipe on every return, including a fault part-way through the copy |
-| K3 | the mailbox's pending slot | the mailbox (leaf lock) | admission → dequeue or replacement | 1 | dequeue (copied to K4, slot zeroed in place) or replacement (zeroed before the new one is written), under the mailbox lock |
-| K4 | the worker's active buffer | the worker, for one generation | dequeue → that generation's teardown | 1 | teardown step 4 (§2.6) |
-| K5 | the 4-way's derived material: PRF output, PTK (KCK, KEK, TK), GTK | the worker, for the active generation | derived → installed (TK, GTK) or → teardown (KCK, KEK) | 1 set | TK and GTK scratch: after install, success or failure. KCK and KEK: kept while the link is up, for group rekeys; wiped at teardown |
-| K6 | key words in EP0 setup TRBs and the chip-write scratch | the xHCI ring, for one tracked transfer | submission → retirement (§2.5, retirement) | 1 transfer | after retirement, normal or forced; never while the controller may still own it |
-| K7 | the chip's key table | the device | install → clear | 1 pairwise + 1 group | teardown step 3, under the same retirement rule |
+| # | Copy | Owner | Lives from → to | How many | Wiped when | Quarantine possible? |
+|---|---|---|---|---|---|---|
+| K1 | PBKDF2 output, in the WM's secret page | the Join card | derivation → syscall return | one per card | every return of the call; on WM exit, the secret-page rung zeroes the page's frames | no |
+| K2 | `JoinScratch`, 32 bytes on the syscall's kernel stack | the syscall | copy-in start → syscall return | one per **in-flight call** (WM threads aren't serialised before the mailbox) | every return, including a fault part-way through the copy | no |
+| K3 | the mailbox's pending slot | the mailbox (leaf lock) | admission → dequeue, replacement, loss hook or device retirement | ≤ 1 | at each of those, under the mailbox lock (dequeue copies to K4 first) | no |
+| K4 | the worker's active PMK | the worker, for one generation | dequeue → that generation's teardown | ≤ 1 | teardown step 4 (§2.6) | no |
+| K5a | PRF output buffer, at its full allocated capacity (`kernel/src/net/wpa/kdf.rs:38`, `:49`), including the truncated tail | the worker | derivation → split into K5b and K5c | ≤ 1 | right after the split, on every path | no |
+| K5b | KCK and KEK | the worker, for one generation | split → teardown | ≤ 1 pair | teardown step 4. **Kept while the link is up**, for group rekeys (`driver:3847`, `:3888`, `:3915`, `:3974`) | no |
+| K5c | TK scratch | the worker | split → install attempt | ≤ 1 | after the install attempt, success or failure | no |
+| K5d | GTK unwrap: the helper's state `r`, `block` and `ga` (`kernel/src/net/wpa/keywrap.rs:39`, `:46`, `:56`), the plaintext (`:58`, `:60`), and the caller's output (`driver:3914`) | the worker | unwrap start → install attempt | ≤ 1 set, per unwrap (the 4-way's M3 and each group rekey) | **redesigned:** the helper takes a caller-supplied `UnwrapScratch` (guarded, no `Clone`/`Debug`) holding all of `r`, `block`, `ga` and the plaintext, with no other locals. It is wiped on success, on an integrity failure (`:64`) and on every other return | no |
+| K6 | key words in an EP0 setup TRB's parameter fields, and the chip-write data buffer (`driver:1313`, `:1325`, `:1333`; `xhci.rs:2549`, `:2559`) | the xHCI ring, per tracked attempt | submission → retirement | **≤ 1 physical attempt per logical key write**: a retry is never submitted until the previous attempt has retired (§2.5) | after retirement, normal or forced; never while the controller may own it | **yes** (§2.5): forced retirement that can't be proven |
+| K7 | the chip's pairwise and group key slots (`driver:3899`, `:3920`) | the device | install → clear | 1 pairwise + 1 group | teardown step 3, by key writes that follow K6's rule | **yes**: the clear can't be confirmed, or the dongle is unplugged |
 
-**At rest, simultaneously:** at most K3 (one pending request) plus K4 and K5 (one active request). **Transiently:**
-K1 and K2 for one join call, and K6 for one transfer. **Never:** a copy per candidate. `AssocTarget` stops carrying the
-PMK (today `driver:577`, cloned at `:4062` and `:4111`); the association borrows K4.
+**At rest at once:** at most K3 + K4 + K5b + K7 (one pending request and one active or online generation).
+**Transiently:** K1, K2 (one per in-flight call), K5a, K5c, K5d and K6.
+**Never:** a copy per candidate. `AssocTarget` loses the PMK (today `driver:577`, cloned at `:4062`, `:4111`); the
+association borrows K4.
+
+**Authority loss** invalidates a request immediately (§2.4) and cancels it at the worker's next checkpoint (bounded,
+§2.5). Its copies are then wiped by the table above; K6 and K7 may end up quarantined.
 
 **Not guaranteed (stated limits):**
-- **Per-key input events:** HID reports, kernel input-ring slots, focus events, the WM's event array and decoded
-  `Key::Char` values (`userland/neo-atrium/src/keys.rs:10`, `:25`). The WM zeroes its event array after each decode
-  and drains and zeroes its focus queue when the card closes. Kernel input-ring slots are overwritten as the ring
-  wraps; they aren't scrubbed in v1.
-- **Compiler and library temporaries:** register spills and stack temporaries, including RustCrypto's internal
-  PBKDF2 and HMAC state. In-place output reduces them; nothing proves them absent. "In the page" means only
-  storage the caller places there itself.
-- **Kernel-memory reads by the kernel itself** (the HHDM), and **the device after unplug**.
+- per-key input events: HID reports, kernel input-ring slots, focus events, the WM's event array, decoded
+  `Key::Char`. The WM zeroes its event array after each decode and drains and zeroes its focus queue on close;
+  kernel ring slots are overwritten as the ring wraps;
+- compiler and library temporaries: register spills, stack temporaries, RustCrypto's internal PBKDF2 and HMAC state.
+  This doesn't excuse **repository-owned** buffers such as K5d; those are in the table;
+- kernel reads through the HHDM; K7 after unplug; quarantined K6 and K7 until reset.
 
 ### 2.3 The mechanisms
 
-1. **The secret page (userland).** The password field is a `SecretLine`. It edits in place inside a page from
-   `SYS_MAP_SECRET` (its own rung: `docs/DESIGN-2026-12-13-secret-pages.md`, branch `claude/ot131-secret-pages`).
+1. **The secret page (userland).** The password field is a `SecretLine` in a page from `SYS_MAP_SECRET`
+   (`docs/DESIGN-2026-12-13-secret-pages.md`).
    - It has no `Clone`, `Copy`, `Debug` or `Display`, and is never moved.
-   - Backspace zeroes the removed byte.
-   - The whole capacity is zeroed on Enter, Esc, card close and drop.
-2. **Teardown wipe (kernel).** The secret-page rung zeroes such frames on unmap and on process teardown: after the
-   TLB shootdown, before the free. That covers the WM's abort panic (`userland/neo-init/src/main.rs:9277`).
-3. **The PMK in userland, in place.** PBKDF2-HMAC-SHA1, 4096 rounds, the SSID as salt, written into K1 inside the
-   page, using the vault's guarded-output discipline (`userland/vault-core/src/lib.rs:121-131`).
-   - Then the passphrase is wiped.
-   - Then the syscall is called with K1's address.
-   - Then K1 is wiped, whatever the call returned.
-4. **The copy-in (kernel)** never uses `copy_user_bytes`. That helper copies into a `Vec`'s capacity before setting
-   its length (`kernel/src/arch/x86_64/syscall.rs:1822-1828`), so a fault part-way through can free copied key
-   bytes the caller never sees.
-   - Instead, the fault-tolerant `user_copy` writes straight into `JoinScratch` (K2), a fixed 32-byte buffer on the
-     syscall's stack. A partial copy stays inside K2, and K2 is wiped on every return.
-   - The user copy is zeroed with `zero_user_bytes` (`:1972`) after `check_user_writable`, following the TLS
-     precedent (`:6294-6322`).
-   - A fault during that wipe returns `EFAULT` and nothing is queued. The user page may then be partly wiped; the
-     guarantee is "nothing queued", not "the user copy erased" (the precedent's own note).
-5. **The mailbox and the worker (kernel):** §2.5.
-6. **Handshake material (K5)** lives in fixed guarded buffers, with no `Clone` or `Debug`. Every exit wipes them:
-   success, M3 timeout (`driver:3808`/`:3860`), M3 MIC or parse failure (`:3889`, `:3891`), GTK unwrap failure
-   (`:3963`), M4 transmit error, the first key-write failure (`:3494`) and cancellation. Chip-write scratch
-   (`driver:3489`) is wiped after each write.
-7. **USB key transfers (K6) and the chip table (K7):** the retirement rule in §2.5.
-8. **No secret formatting:** the secret types don't implement `Debug` or `Display`, so a `{:?}` won't compile. A
-   compile-time test checks the trait bounds. Review rule: no `assert!`, `unwrap` or `expect` message takes a secret
-   operand.
+   - Backspace zeroes the removed byte; the whole capacity is zeroed on Enter, Esc, close and drop.
+   - On WM exit, the rung zeroes the page's frames after the shootdown and before they can be reused.
+2. **K1:** PBKDF2-HMAC-SHA1, 4096 rounds, the SSID as salt, written into K1 in the page (the vault's discipline,
+   `userland/vault-core/src/lib.rs:121-131`). Then the passphrase is wiped, the syscall called, and K1 wiped
+   whatever it returned.
+3. **Copy-in (kernel).**
+   - **The key** goes through `user_copy` straight into K2. A partial copy stays in K2, and K2 is wiped on every
+     return. `copy_user_bytes`, whose `Vec` can strand a partial copy (`syscall.rs:1822-1828`), is never used.
+   - **The SSID** goes into a separate 32-byte non-secret buffer (`JoinName`).
+   - The user key is zeroed with `zero_user_bytes` after `check_user_writable`, following the TLS precedent
+     (`:6294-6322`). If that wipe faults, the call returns `EFAULT` and nothing is queued; the user copy may then be
+     partly wiped.
+4. **Handshake material:** K5a-K5d as in the table. Every wipe runs on all returns. The helpers write only into
+   caller-supplied guarded buffers.
+5. **USB and the chip:** §2.5's retirement rule.
+6. **No secret formatting:** a compile-time check that the secret types lack `Debug` and `Display`. Review rule: no
+   `assert!`, `unwrap` or `expect` message takes a secret operand.
 
-### 2.4 The syscall contract
+### 2.4 Device states, the syscall, and every event in every state
 
-`SYS_WIFI_JOIN(ssid_ptr, ssid_len, key_ptr, key_len, flags) -> i64` and `SYS_WIFI_STATUS(out_ptr, out_len) -> i64`.
-Numbers claimed by the PM in `PM-STATE.md` (2026-12-13): `SYS_WIFI_JOIN = 0x61`, `SYS_WIFI_STATUS = 0x62`
-(`SYS_MAP_SECRET = 0x60`; `0x63`-`0x6F` reserved for the block), mirrored in libneo, with feature-off `ENOSYS` in
-both.
+**Device state lives under the mailbox lock.** `WIFI_MAILBOX`, a leaf lock, holds:
+- the device state;
+- `WIFI_OWNER_EPOCH`;
+- K3 and the pending request's reservation;
+- `cancel_through`;
+- the status record;
+- the verdict ring (§2.5).
 
-**Synchronous refusals are outside the verdict protocol.** A refused call gets an errno, no generation, no worker
-event and no verdict line. The card shows the refusal. Revision 2's code 40 is removed.
+Every device transition takes this lock: bind start and finish, bind failure, a terminal transition, unplug and
+`Disabled`. So does the final admission check. A transition can't interleave with an admission, because admission's
+**last** step re-reads the device state under that same lock.
 
-**The owner epoch (admission versus loss of authority).** The kernel keeps `WIFI_OWNER_EPOCH`, a counter changed
-only under the mailbox lock.
-- **The loss hook.** An InputSystem handle can leave a process through close, revoke, drain or process exit; every
-  one passes the handle-removal chokepoint (`kernel/src/sched/process.rs:2278`, `notify_removed`). There the kernel
-  takes the mailbox lock, which is a leaf (nothing is acquired under it, so taking it under the handle-table lock is
-  safe). Under it:
-  1. it increments `WIFI_OWNER_EPOCH`;
-  2. it zeroes K3 and records a `wm-gone` terminal event for the pending request;
-  3. it raises `cancel_through` to cover the active request, if that request's owner epoch is older.
-  A delayed old event carries the epoch it retires, so it can never cancel a request admitted under a newer epoch.
-- **Admission is one transaction against that hook:**
-  1. read `E = WIFI_OWNER_EPOCH` **before** the holder check;
-  2. check `caller_holds_input_system()` (`syscall.rs:10511`, which requires the InputSystem kind with USE and
-     SYSTEM rights, `process.rs:2432`);
-  3. validate and copy (table below);
-  4. under the mailbox lock: if `WIFI_OWNER_EPOCH != E`, refuse with `EPERM` and wipe K2. Otherwise admit, with
-     `owner_epoch = E`.
-- **Why that is enough:**
-  - If the holder left before step 1, step 2 fails.
-  - If it left after step 2, its hook either ran before step 4 (the epoch differs, so the join is refused) or runs
-    after it (and then cancels what was just admitted).
-  - So an admitted request can't outlive the authority that admitted it.
+**The states:**
+- `Absent`: no dongle enumerated.
+- `Disabled`: the firmware module failed §1.3.
+- `Discovered`: enumerated; bind running, including bind's scan.
+- `Idle`: bound; no generation active.
+- `Joining`: a generation active, before its verdict.
+- `Online`: a generation's verdict was `online code=0`, and the link is up.
+- `Terminal`: a latched command path, a retune failure, or a retirement that couldn't be proven.
 
-**Validation, in order:**
+**What each event does in each state** (all under the mailbox lock, except the worker's own operations):
 
-| Check | Result |
-|---|---|
-| Feature off | `ENOSYS` |
-| Epoch read, then the holder check | `EPERM` |
-| `flags` uses only `OPEN` (bit 0) and `CANCEL` (bit 1), not both | `EINVAL` |
-| `CANCEL`: all four pointer and length arguments zero. Allowed in any device state, so retained state can always be retired | `EINVAL` |
-| Join: `ssid_len` 1-32, range valid (`validate_user_buf`, `:1678`) | `EINVAL` / `EFAULT` |
-| `OPEN`: key null and `key_len` 0 | `EINVAL` |
-| WPA2: `key_len` exactly 32, range valid, every page writable (`check_user_writable`) | `EINVAL` / `EFAULT` |
-| Copy the SSID and key into K2 with `user_copy` (step 4 above) | `EFAULT`, K2 wiped |
-| Zero the user key (`zero_user_bytes`) | `EFAULT`, K2 wiped, nothing queued |
-| Device state `Absent`, `Disabled` (§1.3) or `Terminal` | `ENODEV`, K2 wiped |
-| Under the mailbox lock: the epoch check, then admit or replace | the new generation, or `EPERM` |
+| State | JOIN (admission) | CANCEL | Owner loss (the hook) | Unplug | Bind fails / terminal transition |
+|---|---|---|---|---|---|
+| `Absent` | `ENODEV` | accepted (nothing to cancel) | epoch bump | — | — |
+| `Disabled` | `ENODEV` | accepted | epoch bump | → `Absent` | — |
+| `Discovered` | admitted into K3 (it waits for bind) | wipes K3 and records its `cancelled` verdict | epoch bump; K3 wiped, `wm-gone` verdict | → `Absent`: K3 wiped, verdict `device code=10` | → `Terminal` or `Absent`: K3 wiped, verdict with the bind failure's code |
+| `Idle` | admitted; the worker dequeues | wipes K3 if present | epoch bump; K3 wiped, `wm-gone` | → `Absent`: K3 wiped, verdict `device code=10` | → `Terminal`: K3 wiped, verdict with the code |
+| `Joining` | admitted into K3, replacing any pending one (that one gets `superseded`); raises `cancel_through` to the active generation | raises `cancel_through` and wipes K3 | epoch bump; K3 wiped (`wm-gone`); `cancel_through` raised if the active generation's epoch is older | → `Absent`: K3 wiped, verdict `device code=10`; the active generation is cancelled, and its verdict `device code=10` comes after its teardown, which finds the device gone (`erasure=unconfirmed`: the unplug limit) | → `Terminal`: K3 wiped, verdict with the terminal code; the active generation is cancelled, and its verdict carries the terminal code |
+| `Online` | as `Joining`: the online generation is cancelled and gets a `link ended` line | raises `cancel_through`; the online generation gets `link ended reason=cancel` | as `Joining`; `link ended reason=wm-gone` | → `Absent`: `link ended reason=unplug`, teardown (K7 unconfirmed) | → `Terminal`: `link ended reason=terminal` |
+| `Terminal` | `ENODEV` | accepted | epoch bump | → `Absent` (a replug starts again from `Discovered`) | — |
 
-**Device states for admission:**
-- `Discovered`: the dongle enumerated (`148f:7601`) and bind is running, including bind's boot scan (`driver:5063`,
-  before `BOUND` at `:5098`).
-- `Bound`.
-- Both admit a join.
-- If bind then fails, the worker retires the pending request with a device or radio verdict and zeroes K3.
+**`SYS_WIFI_JOIN(ssid_ptr, ssid_len, key_ptr, key_len, flags)`** is `0x61`, and **`SYS_WIFI_STATUS(out_ptr,
+out_len)`** is `0x62` (claimed). Both are mirrored in libneo, with feature-off `ENOSYS`. Admission is one transaction:
+1. `ENOSYS` if the feature is off.
+2. Read `E = WIFI_OWNER_EPOCH`.
+3. `caller_holds_input_system()` (`syscall.rs:10511`; InputSystem with USE and SYSTEM, `process.rs:2432`,
+   non-delegable, `:455-459`); else `EPERM`.
+4. Flags: only `OPEN` (bit 0) and `CANCEL` (bit 1), not both; else `EINVAL`. **`CANCEL` skips to step 8**: it has no
+   readiness or input checks beyond all-zero pointers and lengths.
+5. Join inputs:
+   - `ssid_len` 1-32 and a valid range;
+   - `OPEN` with a null key and `key_len` 0;
+   - WPA2 with `key_len` exactly 32, a valid range and every page writable;
+   - else `EINVAL` or `EFAULT`.
+6. Copy the SSID into `JoinName` and the key into K2 (§2.3); a fault returns `EFAULT` with K2 wiped.
+7. Zero the user key; a fault returns `EFAULT` with K2 wiped, and nothing queued.
+8. **Under the mailbox lock:**
+   - if `WIFI_OWNER_EPOCH != E`: `EPERM`;
+   - for a join, if the state is `Absent`, `Disabled` or `Terminal`: `ENODEV`;
+   - for a join, if no verdict slot can be reserved: `EAGAIN` (§2.5);
+   - otherwise admit or cancel per the table, and return the generation (or 0 for `CANCEL`).
+   - K2 is wiped before the syscall returns, on every path.
 
-**`SYS_WIFI_STATUS` is scoped to the owner epoch.** It returns the latest record `{generation, stage, code,
-link_up}` only if that record's `owner_epoch` equals the current one. Otherwise it returns an empty record
-(generation 0). A restarted WM can't read the old WM's requests. Records hold no names, addresses or keys.
+**The loss hook** runs synchronously at the handle-removal chokepoint (`process.rs:2278`, reached from close `:2400`,
+revoke `:2450`, `:2466`, drain `:2494` and exit `:3528`). Under the mailbox lock it bumps the epoch and applies the
+table's owner-loss column. The hook never takes the handle-table lock under the mailbox lock, and admission releases
+the mailbox before taking the handle-table lock, so the order stays acyclic.
 
-### 2.5 The worker: ownership, ordering, retirement
+**Status** is scoped to the owner epoch: a record from an older epoch reads as empty (generation 0).
 
-**One kernel thread, `wifi-join`.** The syscall only admits, and never waits for the worker.
+### 2.5 The worker, the verdict ring, and USB retirement
 
-- **The mailbox** (`WIFI_MAILBOX`, a leaf lock) holds:
-  - K3, the pending request;
-  - `WIFI_OWNER_EPOCH`, `cancel_through` and the next generation;
-  - the status record;
-  - an **event ring** of terminal events `{owner_epoch, generation, stage, code}`, 16 entries.
-- **The event ring is how no accepted request vanishes.** When request C replaces pending B, the admission zeroes
-  B's key and appends B's `superseded` event under the same lock. B's verdict survives without its key. The worker
-  drains the ring and prints one verdict line per event. If the ring is full, the oldest entries are counted in a
-  `verdicts_dropped=` field on the next line, so nothing is lost silently.
-- **The ordering point** is the mailbox lock. Every cancellation check (the worker compares its active generation
-  with `cancel_through`) and every status or event publication happens under it. So a cancel and a publication
-  can't interleave.
-- **The device lock** (`USB_DEVICE`) is taken for one bounded operation at a time, with interrupts off, never
-  together with the mailbox lock in either order. Today `driver:5220` holds it across the whole association; the
-  worker splits it at operation boundaries.
-- **One reader** of management and EAPOL frames during a join: the data path's RX (`driver:4007`) hands them to the
-  worker's queue.
-- **Cancellation points**, all under the mailbox lock: before each bounded operation, before key use, before
-  publishing association, before DHCP, and before the verdict.
-- **DHCP per generation.** Today's client is one shared instance (`kernel/src/net/dhcpv4.rs:23`). The worker tags it
-  with the generation that started it, and stopping a generation stops it.
-- **Rescan rule:** if the target's name is in the table and the last survey is under 120 s old, park directly on a
-  candidate's channel; otherwise run one survey for this request.
+**The worker (`wifi-join`) is the only thread that touches the radio.**
+- The syscall and the hook never wait for it.
+- The device lock (`USB_DEVICE`) is taken for one bounded operation at a time, with interrupts off, and never
+  together with the mailbox lock in either order.
+- Management and EAPOL frames go to the worker's queue while a generation is active (`driver:4007`).
+- Cancellation points, each under the mailbox lock: before each operation, before key use, before publishing
+  association, before DHCP, and before the verdict.
+- DHCP is tagged with its generation (`dhcpv4.rs:23`) and stopped with it.
+- **Rescan rule:** if the target's name is in the table and the last survey is under 120 s old, park on a candidate's
+  channel; otherwise run one survey.
 
-**Retirement of key-bearing transfers (K6, K7)**, for every exit, including abnormal ones:
-1. Every vendor request that carries key words is a **tracked secret transfer**. Its ring entries and data buffer are
-   recorded, and they stay recorded across retries.
-2. **Normal completion:** after the transfer event retires it, the host zeroes its setup TRB and data buffer.
-3. **No completion, a stall or a desync** (`kernel/src/drivers/usb/xhci.rs:2581`, `:2591`, `:2600`): the worker
-   stops EP0 and waits, bounded, for the command to complete. Stop Endpoint and Reset Endpoint exist
-   (`xhci.rs:1144-1151`, used for bulk recovery at `:2208-2211`). Then it moves the dequeue pointer past the entry
-   (`cmd_set_tr_dequeue`, `:1158`). The ring is host-owned again, so the entry and the buffer are zeroed. Zeroing
-   never happens while the controller may still own the entry.
-4. **The chip-clear writes** (teardown step 3) follow the same rule.
-5. **If the stop, reset or clear can't complete within its budget,** the device goes `Terminal`:
-   - the verdict is `radio code 26` (a key transfer not retired) or `27` (chip keys not confirmed cleared);
-   - no further request is admitted (`ENODEV`);
-   - the line says the erasure is **not confirmed**.
-   Recovery is a controller reset or a reboot, never silent reuse.
+**Verdicts: exactly one per accepted generation, with nothing dropped.**
+- **Reservation.** Every admitted join reserves one slot in the 16-slot verdict ring at admission (step 8). The
+  reservation travels with the generation and is filled exactly once. If no slot is free, the join is refused with
+  `EAGAIN`: a synchronous refusal the card shows, not an accepted request. So the ring can't overflow, and there is
+  no drop policy.
+- **Two event kinds,** typed so one can't be mistaken for the other:
+  - `Verdict {owner_epoch, generation, stage, code, erasure}`: the reserved slot, filled once;
+  - `LinkEnded {generation, reason, erasure}`: printed directly by the worker, which is the only producer. It needs
+    no ring slot.
+- **Who fills a verdict:**
+  - for the pending request, whoever retires it: admission (`superseded`), the hook (`wm-gone`), `CANCEL`
+    (`cancelled`), or a device transition (its code);
+  - for the active generation, the worker. A generation is marked as having a verdict the moment its slot is
+    filled. **A second fill is a bug** (debug assertion); the worker's later lines for that generation are
+    `LinkEnded` only.
+- **Printing.** The worker prints filled slots in generation order (the `wifi: result …` line), then frees each.
+- **The commit point for a failed join:**
+  1. the worker runs teardown steps 1-4 (§2.6);
+  2. it fills the verdict with the **first** observed terminal condition as `stage`/`code`, and the teardown's
+     outcome as `erasure=confirmed` or `unconfirmed`;
+  3. it prints it.
+  For an online generation, the success verdict was filled when it went online; the later `LinkEnded` line carries
+  that teardown's `erasure`. Retirement failures never fill a second verdict: they appear as `erasure=unconfirmed`,
+  and also as the verdict's code (26/27) only if they were the first terminal condition of a join still without a
+  verdict.
+
+**USB retirement for key-bearing transfers (K6), and the chip-clear writes (K7):**
+- **Tracking:** every vendor request carrying key words is a tracked attempt. A retry (today `driver:1321`, `:1329`)
+  is submitted **only after the previous attempt is retired**. If it can't be retired, there is no retry, and the
+  device goes `Terminal`.
+- **Normal completion:** the transfer event retires the attempt, and the host erases the setup TRB's **parameter
+  fields** (the request words carrying key bits) and the data buffer. It does **not** zero the control dword: the
+  cycle bit stays as published (`xhci.rs:1959-1965`; cycle start and wrap, `xhci_ring_logic.rs:275`, `:285-294`), so
+  a later lap's ownership stays correct. No Stop or Reset is needed.
+- **Missing completion, stall or desync** (`xhci.rs:2581`, `:2591`, `:2600`), in strict order, each step gated on its
+  own success. The bulk wrapper is not reused, because it requeues even when the stop failed (`xhci.rs:2164`,
+  `:2185`).
+  1. Quiesce EP0 with the state-appropriate command (Reset for Halted, Stop for running, none if already Stopped;
+     `recover_endpoint_stop`'s choice, `:2198`). The command must complete with code 1 within its budget.
+  2. `cmd_set_tr_dequeue` (`:1158`) to the entry after the attempt, with the correct DCS for the lap. It must
+     complete with code 1 within its budget.
+  3. Only then erase the parameter fields and the data buffer, as in a normal completion. The attempt is retired.
+  4. An event naming a retired attempt's TRB that arrives later is ignored and counted.
+- **Any step failing or timing out:**
+  - the attempt's TRB and data buffer are **quarantined**: owned by the device's terminal record, never erased,
+    freed or reused while the controller may own them;
+  - EP0 isn't used again;
+  - the device goes `Terminal` (the table's terminal column runs: K3 wiped, the active generation cancelled);
+  - `erasure=unconfirmed`.
+  Recovery is a controller reset (Disable Slot, or HCRST) or a reboot. After a successful Disable Slot, the
+  quarantined buffers are erased.
+- **Unplug:** the slot is disabled. If Disable Slot completes, retained attempts are erased; if not, they stay
+  quarantined. K7 is unreachable: `erasure=unconfirmed` (a stated limit).
 
 ### 2.6 Lifecycle: the join verdict, the online link, and teardown
 
-- **Join verdict, exactly one per accepted generation:**
-  - `online code=0` once the lease is valid and a DNS lookup and a TCP connect over `wlan0` succeeded;
-  - or a failure code;
-  - or a request code: superseded, cancelled, down, wm-gone.
-- **On success: no teardown.** Only the success-only scratch is wiped: PRF output, TK and GTK scratch,
-  chip-write scratch and retired TRBs. The link stays up. The worker keeps K4 (the PMK) and K5's KCK and KEK for
-  group rekeys while the generation is active.
-- **A generation that went online stays active until** one of:
-  - a replacing join;
-  - `CANCEL`;
-  - loss of authority;
-  - interface down;
-  - link loss (deauthentication, beacon loss).
-  At that point the worker prints a **link event**, `wifi: link ended req=G reason=<…>`. That is a second lifecycle
-  line, not a second verdict. Then it runs teardown.
-- **Teardown** runs for any generation that ends, after a failure verdict or after a link event. Its steps, in
-  order:
+- **A generation's verdict** is one of:
+  - `online code=0`: the lease is valid, then a DNS lookup and a TCP connect over `wlan0` succeeded;
+  - a failure (§3.1);
+  - a request code: superseded, cancelled, down, wm-gone.
+- **Going online runs no teardown.** At that moment the worker wipes only the success scratch: K5a (already wiped
+  at the split), K5c, K5d and the retired K6 attempts. It keeps K4, K5b and K7, and the generation stays active
+  (`Online`).
+- **An online generation ends** on a replacing join, `CANCEL`, owner loss, interface down, link loss
+  (deauthentication, beacon loss), unplug or a terminal transition. The worker then:
+  1. runs teardown;
+  2. prints `wifi: link ended req=G reason=<…> erasure=<…>`;
+  3. dequeues the next request.
+- **Teardown,** for any generation that ends, in order:
   1. stop that generation's DHCP;
-  2. mark `wlan0` down (the flag in `WifiNetDevice`, whose TX and RX then return early without the device lock);
-  3. clear the chip's key slots under the retirement rule;
-  4. zero K4 and K5 and any retained K6;
-  5. publish the terminal event;
-  6. only then dequeue the next request.
-- **`wlan0` is registered once** (`kernel/src/drivers/net/mod.rs:55` appends) and reused; later generations flip its
-  state.
-- **Terminal device states** (a latched command path, `driver:1238`; a retune failure, `:4102`; an unretired
-  transfer): no further admission until a replug or a reboot.
+  2. mark `wlan0` down (`WifiNetDevice`'s flag; its TX and RX then return early without the device lock);
+  3. clear the chip's key slots (K7) with key writes under §2.5's rule;
+  4. wipe K4, K5b, and any K5c, K5d or retired K6 still held. Quarantined K6 is left to the terminal record;
+  5. (failed joins) fill the verdict, or (online) print `LinkEnded`, with the `erasure` result;
+  6. dequeue the next request.
+- `wlan0` is registered once (`kernel/src/drivers/net/mod.rs:55`) and reused.
+
+### 2.7 Promise check (the pass the PM asked for)
+
+Each promise in §2.2-2.6, the sentence that could contradict it, and how they're reconciled:
+
+| Promise | Could be contradicted by | Reconciled |
+|---|---|---|
+| G1, no secret formatting | panic output (`kernel/src/panic.rs:49`); existing diagnostic lines | secret types lack `Debug`/`Display`; §3.2 redacts every emitter |
+| G2, the passphrase only in the secret page | per-key input events | a stated limit; G2 covers the assembled buffer only |
+| The per-copy table is the whole erasure promise | revision 3's "every buffer zeroed on every path" and "every exit wipes the handshake buffers" | both sentences removed. Each copy's row is its only statement; K5b survives success; K6/K7 can be quarantined |
+| ≤ 1 physical K6 attempt | retries at `driver:1321`, `:1329` | no retry before retirement; retirement failure ends in `Terminal`, not a retry |
+| K1/K2 bounds | concurrent WM threads | K2 is per in-flight call, said so |
+| Authority loss ends a request | erasure that can't be confirmed | "ends" means invalidated now and cancelled at the next checkpoint; erasure per the table, possibly unconfirmed |
+| Admission respects device state | a bind failure or terminal transition between validation and admission | device state is read last, under the mailbox lock, where every transition happens |
+| Exactly one verdict per accepted generation | a ring overflow; a teardown after a failure verdict; `LinkEnded` | reservation at admission (else `EAGAIN`); the verdict filled once, after teardown; `LinkEnded` a separate type |
+| Success keeps the link up | teardown after the verdict | success runs no teardown; teardown runs only when a generation ends |
+| Erasure after retirement only | zeroing a whole TRB, the cycle bit | only the parameter fields and data are erased; the cycle and control fields are kept |
+| CANCEL works in any state | JOIN-only checks | CANCEL skips readiness and input checks |
 
 ## 3. Item C: the first blind run, conclusive from photos
 
 ### 3.1 The verdict codebook
 
 Each line reports the **observed terminal condition**, not a root cause. Advice, where given, is labelled as advice.
-**Synchronous syscall refusals aren't verdicts** (§2.4); the card shows them.
+Synchronous syscall refusals (including `EAGAIN` for a full verdict ring) aren't verdicts: the card shows them.
 
-`wifi: result req=<generation> stage=<stage> code=<n> [detail]`: exactly one per accepted generation, printed by the
-worker from the event ring (§2.5). A later `wifi: link ended req=G reason=<…>` is a lifecycle line, not a verdict
-(§2.6).
+`wifi: result req=<generation> stage=<stage> code=<n> erasure=<confirmed|unconfirmed> [detail]` is printed **exactly
+once per accepted generation**, from its reserved slot (§2.5). `stage`/`code` give the first terminal condition;
+`erasure` gives the teardown's outcome. A generation that went online later prints `wifi: link ended req=G
+reason=<…> erasure=<…>`, a separate event type, never a second verdict (§2.6).
 
 | Stage | Code | Observed condition | Detail printed |
 |---|---|---|---|
@@ -325,7 +364,7 @@ worker from the event ring (§2.5). A later `wifi: link ended req=G reason=<…>
 | radio | 23 | EEPROM or calibration data read failed (I/O) / read but invalid (content) | `io` or `content`, and the field |
 | radio | 24 | command path latched unusable (`driver:1238`) | — |
 | radio | 25 | deferred post-association calibration failed (`driver:3772`) | the step |
-| radio | 26 / 27 | a key transfer not retired / chip keys not confirmed cleared (§2.5); device terminal, erasure not confirmed | the step |
+| radio | 26 / 27 | a key transfer couldn't be retired / chip keys couldn't be confirmed cleared, **when that was the first terminal condition of a join still without a verdict**. In every other case a retirement failure shows only as `erasure=unconfirmed`. The device is `Terminal` | the failed step (stop/reset, set-dequeue, clear) |
 | scan | 30 / 31 | scan empty / retune failed | channels completed, frames dropped by class |
 | match | 50 / 51 | no network with that name / name matches but security doesn't fit | count by name, count wrong-security, the first mismatch's parsed AKM/cipher/MFP class |
 | assoc | 60 / 61 | auth status ≠ 0 / association status ≠ 0 | the status code |
@@ -401,63 +440,75 @@ The other two output routes:
 
 ### 4.1 What QEMU and the host prove first
 
-Every oracle below comes with a **deliberate leak as its negative control**: a test-only fault that keeps one
-covered copy, or prints one. The oracle must fail on it, which proves it can see the leak it guards against.
+Every oracle has a **deliberate fault as its negative control**: a test build that keeps one covered copy, prints
+one, drops or duplicates one event, or erases one TRB too early. The oracle must fail on it.
 
 **Host tests:**
-- the join and lifecycle state machine as a pure module, covering every interleaving:
-  - a duplicate join;
-  - replacement at each stage, including **B accepted pending and replaced by C before dequeue** (B must get exactly
-    one `superseded` verdict, and its key must be zeroed);
-  - `CANCEL`, down, link loss and `wm-gone` at each stage;
-  - **admission racing the loss hook** at each point of §2.4's transaction (before the epoch read, between the holder
-    check and the mailbox lock, after admission);
-  - a delayed old-epoch event arriving after a new WM's join (it must not cancel the new join);
-  - a join during bind (`Discovered`), then bind failing;
-  - success, then a link event;
-  - the event ring overflowing (the `verdicts_dropped=` count).
-  Each must end in exactly one verdict per accepted generation, with the right owner epoch, and the K3/K4/K5 wipes
-  before the next dequeue;
-- the validation table as a pure function;
-- `SecretLine` editing and wipe, including bytes removed by backspace;
-- the K2 copy path with a fault injected after 0, 1, 16 and 31 bytes: K2 reads zero after each;
-- compile-time checks that the secret types implement none of `Clone`, `Copy`, `Debug`, `Display`;
-- PBKDF2 against the IEEE 802.11i published vectors, read raw.
+- **The state machine** as a pure model of §2.4's table. Every state × every event, plus these interleavings:
+  - admission paused after validation, then each transition (bind failure, terminal, unplug), then admission
+    resumes. It must get `ENODEV`, with K2 wiped and no slot used;
+  - each transition first, then admission. Same result;
+  - a pending request when the device goes `Terminal` or `Absent`: K3 wiped and its verdict filled;
+  - `CANCEL` in every state (accepted, no readiness check);
+  - pending B replaced by C before dequeue: B gets exactly one `superseded` verdict, and its key is zeroed;
+  - the admission-versus-loss race at each transaction step;
+  - a delayed old-epoch event after a new WM's join (it must not cancel it);
+  - success then a link event; success then a group rekey (K5b survives, K5d wiped after the install);
+  - **ring full:** 16 reserved slots, then a 17th join, which must get `EAGAIN`. Emitted verdicts equal admitted
+    generations, with none dropped, duplicated or out of order. The controls are a test build that drops an event
+    and one that fills a slot twice: each must fail.
+- The validation table as a pure function.
+- `SecretLine` editing and wipe, including the bytes removed by backspace.
+- **The K2 copy** with a fault after 0, 1, 16 and 31 bytes, and K2 inspected **before** the syscall frame is reused
+  (a test hook at the return), not only at teardown.
+- **K5:** the PRF buffer's full capacity, including the truncated tail; KCK/KEK, TK and the unwrap scratch `r`,
+  `block`, `ga` and plaintext, on success **and** on an integrity failure. The controls are a test build keeping
+  `r`, and one keeping `block`: each must fail.
+- Compile-time checks that the secret types implement none of `Clone`, `Copy`, `Debug`, `Display`.
+- PBKDF2 against the IEEE 802.11i vectors, read raw.
 
-**QEMU, `wifi_join_secret` (merge-blocking for B).** It runs the real syscall, mailbox, owner epoch, worker, event
-ring and teardown against a **scripted radio** (only the radio half is replaced). It drives:
+**QEMU, `wifi_join_secret` (merge-blocking for B).** It runs the real syscall, mailbox, epoch, device-state
+transitions, worker, verdict ring and teardown against a **scripted radio**. It drives:
 - a canary passphrase typed with `sendkey`;
-- the authority cases: a client without the input system; an InputSystem close, revoke and drain each during an
-  admission (paused at the transaction's steps by a test hook); WM death; and a restarted WM calling
-  `SYS_WIFI_STATUS` (it must get the empty record);
-- **mid-copy and mid-wipe faults:** a sibling thread unmaps the key page while the copy or the wipe is part-way
-  through (a test hook pauses between pages), not only pages invalid at entry;
-- the bad inputs: SSID 0 and 33, a 31-byte key, unknown flags, read-only and unmapped key pages;
-- replacement while pending and while active, `CANCEL`, down, and a WM panic.
+- the authority cases: no input system (`EPERM`); close, revoke and drain each during an admission, paused at each
+  step by a hook; WM death; a restarted WM's `STATUS` (empty);
+- **mid-copy and mid-wipe faults with the key placed straddling a page boundary,** and a sibling unmapping the
+  second page while the copy or the wipe is part-way through (a hook pauses inside the copy);
+- the bad inputs (SSID 0 and 33, a 31-byte key, unknown flags, read-only and unmapped key pages);
+- replacement while pending and while active, `CANCEL`, down, a WM panic;
+- a scripted bind failure and a scripted terminal transition racing an admission, in both orders;
+- 17 joins against a held worker, to fill the ring.
 
 It checks:
-- the canary, its PMK (hex and raw) and the PTK appear on no serial, sink or panic output;
-- **the framebuffer:** the mask region matches the expected fixed-mask pixels exactly. The whole frame is compared
-  against a reference rendered without the secret, and must differ only where the visible SSID is expected. A test
-  build that draws the canary as text must fail the same check (the negative control);
-- the `wifi_secret_storage_zero=true` probe (one boolean) after every teardown, covering K2, K3, K4, K5, retired K6
-  and chip-write scratch;
+- the canary, its PMK (hex and raw), the PTK and the GTK appear on no serial, sink or panic output;
+- the framebuffer: exact expected mask pixels and an exact reference frame, apart from the intended SSID; the
+  control is a build that renders the canary, which must fail;
+- `wifi_secret_storage_zero=true` (one boolean) after each teardown, covering K2, K3, K4, K5a-K5d and retired K6.
+  While a generation is online, a separate probe shows K5b present and the success scratch zero;
 - freed secret-page frames read zero (the secret-page rung's probe);
-- exactly one verdict per accepted generation, and no stale `online` after a replacement.
+- emitted verdicts equal admitted generations, none dropped or duplicated; the `LinkEnded` lines are separate.
 
-**QEMU, `secret_usb_transfer`: the low-level key-transfer path, on real xHCI.** A vendor request that carries a
-canary as a tracked secret transfer is sent to a device QEMU models (`usb-kbd`'s EP0). A test hook then forces:
-- a normal completion;
-- a missing completion;
-- a stall;
-- a retry.
-After each, the probe reads the ring entry and the data buffer: both must be zero, and only after the Stop or Reset
-Endpoint completed. Another hook makes the stop command time out; that must take the device to `Terminal` with code
-26, and admit nothing after.
+**QEMU, `secret_usb_transfer`, on real QEMU xHCI.** A key-bearing vendor request is sent to `usb-kbd`'s EP0 as a
+tracked attempt carrying a canary. Separate legs with separate oracles:
+- **normal completion:** no Stop or Reset issued; after the event, the parameter fields and the data buffer read
+  zero and the cycle bit is unchanged;
+- **forced retirement** after each of: a missing completion, a stall and a desync. The Stop or Reset completes, then
+  Set TR Dequeue completes, then the erasure. Each step is checked in order;
+- **ring wrap:** attempts across a cycle-bit wrap. After erasure every entry's cycle bit is what the lap requires, so
+  no stale entry looks newly published. The control is a build that zeroes the whole TRB, which must fail on the
+  wrap;
+- **late completion:** an event for an already retired attempt arrives; it is ignored and counted, and nothing is
+  reused;
+- **retry ownership:** a retry is attempted while the first attempt is unretired; it is refused (no second physical
+  attempt), and the device goes `Terminal`;
+- **the failure branches,** each injected: stop or reset times out; Set TR Dequeue fails or times out after a
+  successful stop; the chip-clear write fails. Each leaves the attempt **quarantined** (buffers unerased, owned by
+  the terminal record, never freed or reused: an allocator probe confirms), the device `Terminal`, the pending
+  request retired, and new joins `ENODEV`. The verdict or `LinkEnded` line says `erasure=unconfirmed`. The control
+  is a build that erases after a failed Set TR Dequeue, which must fail the ownership probe.
 
-**Not proven by these:** the real radio, OT-39's paths, the Lenovo's xHCI and hub. `mt7601u_wlan0_dora` and
-`wpa3_sae` are prerequisites for the logic, not coverage of the worker. These tests prove the stated inventory and
-output guarantee, not the excluded input or compiler copies.
+**Not proven by these:** the real radio, OT-39's paths, the Lenovo's xHCI and hub. These tests prove the per-copy
+table and the output guarantees, not the stated limits.
 
 ### 4.2 The cold proof on silicon
 
