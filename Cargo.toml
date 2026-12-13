@@ -98,6 +98,7 @@ members = [
     "tools/mem-account-logic-tests",
     "tools/net-if-status-abi-tests",
     "tools/net-rx-logic-tests",
+    "tools/wifi-scan-logic-tests",
     "tools/xhci-silicon-logic-tests",
     "tools/i2c-hid-logic-tests",
     # OT-131: the BE211 (Intel Wi-Fi 7) groundwork, host KATs.

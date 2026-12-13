@@ -2945,6 +2945,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "wifi-scan-logic-tests"
+version = "0.0.1"
+
+[[package]]
 name = "winapi"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"

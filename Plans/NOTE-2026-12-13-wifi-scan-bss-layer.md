@@ -71,6 +71,21 @@ One pure module, `kernel/src/net/wifi/scan_logic.rs`, plus one small trait. Ever
 | 3 | The `ScanRadio` trait and the generic loop; the MT7601U's `scan` becomes its two trait calls | Yes | as step 2 | as step 2; the serial lines the bring-up runbooks read stay the same text |
 | 4 | The AR9565 driver uses steps 1-3 from its first scan rung | Yes (that driver's own lane) | its THINK | its own |
 
+**Step 1 as built** (`kernel/src/net/wifi/scan_logic.rs`, tests in `tools/wifi-scan-logic-tests`; not in the
+kernel's module tree, so no kernel build compiles it yet):
+- `parse_bss` rejects the whole frame on any malformed element: a header cut off, a length past the end, an SSID
+  over 32 bytes, a DS Parameter Set that isn't 1 byte, HT Capabilities that aren't 26 bytes or HT Operation that
+  isn't 22, Supported Rates of 0 or more than 8 bytes, an empty Extended Rates, a duplicated SSID/DS/HT/RSN/rates
+  element, or an RSN element whose version, counts or capabilities don't fit. Each shape has its own test. A
+  sweep sets every element byte of each frame to all 256 values, and cuts every prefix; nothing panics, and a
+  prefix parses only at an element boundary.
+- **A behaviour change for step 2 to decide.** Today `frame_bssid` records a BSS whatever its elements hold, and
+  `frame_ssid`/`frame_channel` disagree on a malformed element (one gives up, the other keeps what it had). The
+  new parser drops such a frame. Step 2's replay test will show any frame the MT7601U recorded that is now
+  dropped; the PM decides then whether that is acceptable or step 2 keeps a lenient mode.
+- The table's full policy is counted (`BssTable::dropped`) and tested, including that a known network still
+  updates in a full table.
+
 Steps 1 and 2 are one dependency chain. Step 3 can wait until the AR9565 THINK settles how that chip reports
 RX completion (interrupt or polled), so the trait isn't designed around USB polling alone. None of these steps
 needs the Lenovo. Step 2's risk is a behaviour change in a driver proven on silicon (OT-27), so it wants an
@@ -93,8 +108,25 @@ MT7601U bare-metal rerun as its acceptance milestone, not as a merge gate (the m
 - **WPA3 transition mode** advertises PSK and SAE AKMs in one RSN element. Selection must accept it for either
   target, and the association must pick the AKM the target asks for.
 
-## 6. Licences
+## 6. Licences and the prior-art survey (the 2026-10-27 rule)
 
-Nothing here is copied from anywhere. The layer is our own code on 802.11 element layouts (IEEE 802.11-2020 §9.4.2).
-mac80211's `scan.c`/`bss.c` are GPL-2.0 and would be read for principle only, as the THINK says. The AR9565 side
-can use ISC `ath9k` code under the vendoring rule; that belongs to its own THINK, not to this layer.
+Nothing is copied from anywhere. The layer is our own code on the 802.11 element layouts (IEEE 802.11-2020
+§9.3.3.2, §9.3.3.10, §9.4.1.4, §9.4.2.2-4, §9.4.2.24, §9.4.2.55-56). The AR9565 side can use ISC `ath9k` code
+under the vendoring rule; that belongs to its own THINK, not to this layer.
+
+Each source was read raw, with `git` (a blobless depth-1 clone) or `curl` of `raw.githubusercontent.com`, and the
+crates' metadata through the crates.io API. **The last commit to each file couldn't be determined from this
+session** (the GitHub API is refused here), so the commit read and its committer date are given, as in Seat K's
+THINK.
+
+| Project | What it does | Licence | Read at (commit, date) | What we take |
+|---|---|---|---|---|
+| FreeBSD `net80211` (`ieee80211_input.c` `ieee80211_parse_beacon`, `ieee80211_scan_sta.c`) | Beacon parse and scan cache. On an element running past the end it discards the frame (`IEEE80211_VERIFY_LENGTH` → `IEEE80211_BPARSE_BADIELEN`); it rejects an SSID over 32 bytes and a DS Parameter Set whose length isn't 1 | BSD-2-Clause (SPDX header) | `fc71b89d21ee`, 2026-12-13 | **The principle only**: reject the whole frame. It ignores one trailing byte (`while (efrm - frm > 1)`); we reject that too |
+| OpenBSD `net80211` (`ieee80211_input.c`) | Beacon parse | BSD (Onoe, Leffler, Bergamini notices) | `0e4e76f4286b`, 2026-12-13 | Cross-check only |
+| Linux `net/wireless/scan.c` (cfg80211) | BSS table, element walk (`for_each_element`) | GPL-2.0 | `09a36f3815fa` (master on 2026-12-13; Seat K's THINK reads it at committer date 2026-12-12) | **Principle only, nothing copied** |
+| Rust `ieee80211` crate (`Frostie314159/ieee80211-rs`) | `no_std` 802.11 frame parsing and building | MIT OR Apache-2.0 | crate 0.5.9 (2025-08-16); repo HEAD `a2690f6015327f53`, 2025-10-26 | Nothing. It pulls in `bitfield-struct`, `macro-bits`, `mac-parser`, `const_soft_float` and crypto crates for a job that is about 300 lines here. It has had no release for four months; alive, not abandoned |
+| Rust `libwifi` crate (`nukesor/libwifi`) | 802.11 frame parsing (std, for monitor-mode tools) | MIT OR Apache-2.0 | crate 0.5.0 (2026-02-23); repo HEAD `8dc3b3d1c427`, 2026-10-26 | Nothing: `std`, built for capture tools |
+| IWD `src/scan.c` | Scan and BSS ranking in a userspace supplicant | LGPL-2.1 | **not read**: `git.kernel.org` is refused by this session's network policy | — |
+
+**Why our own code:** the kernel needs `core` only, no allocation, a fixed-capacity table and a reject-whole-frame
+rule we can state and test. Both Rust crates would bring dependency trees into the kernel for less than that.
