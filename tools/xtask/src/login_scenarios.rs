@@ -49,6 +49,7 @@ pub const LOGIN_BACKOFF_REBOOT_SCENARIO: &str = "login_backoff_reboot";
 pub const LOGIN_BELOW_FLOOR_SCENARIO: &str = "login_below_floor";
 pub const LOGIN_LOCK_SESSION_SCENARIO: &str = "login_lock_session";
 pub const LOGIN_LOCK_IDLE_SCENARIO: &str = "login_lock_idle";
+pub const LOGIN_LOCK_NO_POINTER_SCENARIO: &str = "login_lock_no_pointer";
 pub const LOGIN_LOCK_STALL_SCENARIO: &str = "login_lock_stall";
 pub const LOGIN_LOCK_PARK_SCENARIO: &str = "login_lock_park";
 pub const LOGIN_TERMINAL_LOCK_SCENARIO: &str = "login_terminal_lock";
@@ -98,6 +99,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | LOGIN_CUT_SCENARIO
             | LOGIN_LOCK_SESSION_SCENARIO
             | LOGIN_LOCK_IDLE_SCENARIO
+            | LOGIN_LOCK_NO_POINTER_SCENARIO
             | LOGIN_LOCK_STALL_SCENARIO
             | LOGIN_LOCK_PARK_SCENARIO
             | LOGIN_TERMINAL_LOCK_SCENARIO
@@ -522,6 +524,35 @@ const LOCK_IDLE: &[SerialScriptStep] = &[
         ],
     ),
     step(b"LOCK prompt=password", P1),
+];
+
+/// `login_lock_no_pointer` (park audit H6): the WM's pointer claim fails
+/// (`lock-no-pointer-test`), so the park has no pointer route. In Home, `z`,
+/// 1 s later Super+L alone, 3 s later `a`. The lock must engage on the chord
+/// itself, so the `a` reaches its password field; not when the `a` wakes the
+/// WM (the kernel's lock route queues the `a` for the WM's focus either way,
+/// and a lock engaged only then discards it as typed before the lock). Then
+/// a Backspace for the `a`, and the password.
+const LOCK_NO_POINTER: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(
+        b"LOGIN session started view=home",
+        &[
+            PAUSE,
+            PAUSE,
+            b'z',
+            PAUSE,
+            HMP_SUPER_L,
+            PAUSE,
+            PAUSE,
+            PAUSE,
+            b'a',
+        ],
+    ),
+    step(b"LOCK prompt=password", b"\x08first-pass\n"),
 ];
 
 /// `login_lock_stall` (AAG F3): Arthur, launched from Home, stalls 8 s
@@ -992,6 +1023,7 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         }
         LOGIN_LOCK_SESSION_SCENARIO
         | LOGIN_LOCK_IDLE_SCENARIO
+        | LOGIN_LOCK_NO_POINTER_SCENARIO
         | LOGIN_LOCK_STALL_SCENARIO
         | LOGIN_LOCK_PARK_SCENARIO
         | LOGIN_TERMINAL_LOCK_SCENARIO
@@ -1495,6 +1527,7 @@ fn lock(
     let open_with_yield = scenario.name == LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO;
     let terminal = scenario.name == LOGIN_TERMINAL_LOCK_SCENARIO || windows;
     let switch = scenario.name == LOGIN_SWITCH_LOCK_SCENARIO;
+    let no_pointer = scenario.name == LOGIN_LOCK_NO_POINTER_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
     let observed = boot(
         scenario,
@@ -1518,6 +1551,8 @@ fn lock(
             OPEN_WITH_LOCK
         } else if open_with_yield {
             OPEN_WITH_YIELD
+        } else if no_pointer {
+            LOCK_NO_POINTER
         } else {
             LOCK_IDLE
         }),
@@ -1541,6 +1576,8 @@ fn lock(
         open_with_lock_checks(scenario, &observed)
     } else if open_with_yield {
         open_with_yield_checks(scenario, &observed)
+    } else if no_pointer {
+        lock_no_pointer_checks(scenario, &observed)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -2715,6 +2752,44 @@ fn switch_lock_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
         ],
         "A2 (Muse, #98): a Super+Tab taken with Super+L is dropped; no client is signalled as the session locks or while it is locked",
     )
+}
+
+/// Park audit H6: with no pointer route, Super+L still wakes the parked WM.
+/// The lock engages on the chord, with nothing queued for it to discard, and
+/// the `a` typed 3 s later reaches its password field. A WM whose park waits
+/// on the latch only with a pointer route sleeps through the chord; the `a`
+/// wakes it, and the lock it engages then discards the `a` as typed before
+/// it. By sequence, not by time (relay 791 item 6): no bound for a slow
+/// runner to miss.
+fn lock_no_pointer_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP pointer claim forced=none",
+            "DESKTOP park sak path=wait",
+            "LOCK armed",
+            "LOGIN session started view=home",
+            "DESKTOP home keystroke ascii=122",
+            "LOCK locked reason=sak",
+            "LOCK prompt=password",
+            "LOCK field key",
+            "LOCK unlocked failures=0",
+            "LOCK boot test done",
+        ],
+        "park audit H6: with no pointer route the park waits on the SAK latch, so Super+L locks on the chord and the key typed 3 s later reaches the lock's field",
+    )?;
+    let serial = read_serial(observed)?;
+    if let Some(line) = serial.lines().find(|l| {
+        l.contains("DESKTOP handoff to=home via=lock discarded=") && !l.ends_with("discarded=0")
+    }) {
+        return Err(format!(
+            "`{}`: the WM slept through Super+L with no pointer route: the lock engaged only when a later key woke it, and discarded it (`{line}`); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    Ok(())
 }
 
 fn lock_idle_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {

@@ -296,6 +296,12 @@ struct Scene {
     /// DI-1a: the WM's pointer (`None`: no route, ADR-074 mouse).
     #[cfg(feature = "desktop-pointer")]
     pointer: Option<pointer::Pointer>,
+    /// Park audit H6: whether the kernel answers a `WAIT_KIND_SAK` item for
+    /// this WM ([`probe_sak_wait`]). With a pointer route the park waits on
+    /// the latch as before; without one, only once this is `Yes`. `Unknown`
+    /// (the probe found no wait slot) is probed again at the next park.
+    #[cfg(feature = "desktop-park")]
+    sak_wait: core::cell::Cell<SakWait>,
     /// Where the sprite is drawn on the output (window view only), and
     /// which one.
     #[cfg(feature = "desktop-pointer")]
@@ -397,6 +403,8 @@ impl Scene {
             home: None,
             #[cfg(feature = "desktop-pointer")]
             pointer: None,
+            #[cfg(feature = "desktop-park")]
+            sak_wait: core::cell::Cell::new(SakWait::Unknown),
             #[cfg(feature = "desktop-pointer")]
             sprite_at: None,
             #[cfg(feature = "desktop-pointer")]
@@ -480,11 +488,23 @@ impl Scene {
                 handle: pointer.route().0,
                 kind: WAIT_KIND_INPUT,
             };
-            items[n + 1] = WaitItem {
+            n += 1;
+        }
+        // Park audit H6: the SAK latch is waited on with a pointer route, as
+        // before, and without one whenever the kernel answers it. Without
+        // the route (its claim failed: EEXIST after a WM restart, say),
+        // `lock::service` still takes the latch, but a park without this
+        // item slept through Super+L until an unrelated wake. A probe that
+        // found no wait slot is asked again here (relay 791 item 7).
+        if self.sak_wait.get() == SakWait::Unknown {
+            self.sak_wait.set(probe_sak_wait());
+        }
+        if self.pointer.is_some() || self.sak_wait.get() == SakWait::Yes {
+            items[n] = WaitItem {
                 handle: 0,
                 kind: WAIT_KIND_SAK,
             };
-            n += 2;
+            n += 1;
         }
         // A3p: the idle lock is a time, not an item; a signed-in session
         // never sleeps past it (and, locked, the lock screen gets its tick).
@@ -1339,6 +1359,67 @@ impl Scene {
     }
 }
 
+/// Park audit H6: the probe's answer ([`probe_sak_wait`]).
+#[cfg(feature = "desktop-park")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SakWait {
+    /// The kernel answers a `WAIT_KIND_SAK` item for this WM.
+    Yes,
+    /// It doesn't (`EINVAL`: no `atrium-pointer-forward`; `EPERM`: no
+    /// input-system authority; `ENOSYS`: no `wait-multiplex`).
+    No,
+    /// No wait slot (`EAGAIN`): asked again at the next park.
+    Unknown,
+}
+
+/// Park audit H6: does the kernel answer a `WAIT_KIND_SAK` item for this
+/// WM? One `SYS_WAIT_ANY` on that item alone, with no wait (deadline 0).
+///
+/// Not read-only (relay 791 item 1): a wait with an input or SAK item first
+/// pumps the routed keyboard input, so a Super+L still queued sets the latch
+/// during the probe. Nothing is taken or lost: only the take clears the
+/// latch. A ready answer (`rc > 0`) means a chord is pending; the session
+/// loop's first turn takes it (`lock::service`, the pointer tick), as for
+/// any latched chord, and the first park returns at once while it is.
+///
+/// `Yes` (`rc >= 0`, or `ETIMEDOUT`): the park waits on the latch with or
+/// without a pointer route. `No` (any other error): it waits on it only
+/// with the pointer route, as before. In those kernels the take is refused
+/// too, so `lock::arm` has already found there is no keyboard lock (`LOCK
+/// unavailable`). `Unknown` (`EAGAIN`, no wait slot): asked again at the
+/// next park. Logged when it settles. There is no tick: polling a take that
+/// is refused would take nothing.
+#[cfg(feature = "desktop-park")]
+fn probe_sak_wait() -> SakWait {
+    use libneo::{WAIT_KIND_SAK, WaitItem};
+    let item = [WaitItem {
+        handle: 0,
+        kind: WAIT_KIND_SAK,
+    }];
+    let rc = libneo::sys_wait_any(&item, 0);
+    let answer = if rc >= 0 || rc == libneo::ETIMEDOUT {
+        SakWait::Yes
+    } else if rc == libneo::EAGAIN {
+        SakWait::Unknown
+    } else {
+        SakWait::No
+    };
+    match answer {
+        SakWait::Yes => Line::new()
+            .s(b"DESKTOP park sak path=wait pending=")
+            .n(u64::from(rc > 0))
+            .s(b"\n")
+            .emit(),
+        SakWait::No => Line::new()
+            .s(b"DESKTOP park sak path=none errno=")
+            .n(rc.unsigned_abs())
+            .s(b"\n")
+            .emit(),
+        SakWait::Unknown => {}
+    }
+    answer
+}
+
 pub fn run() -> i32 {
     log(b"DESKTOP session boot compositor=neo-init policy=userland-wm\n");
     let (width, height) = match sys_fb_output_query() {
@@ -1375,6 +1456,8 @@ pub fn run() -> i32 {
     {
         scene.pointer = pointer::Pointer::claim(geo.screen);
     }
+    #[cfg(feature = "desktop-park")]
+    scene.sak_wait.set(probe_sak_wait());
     #[cfg(feature = "desktop-home")]
     let home_focus = match home::claim_focus() {
         Ok(focus) => focus,
@@ -10045,6 +10128,16 @@ mod pointer {
         /// kernel has no `atrium-pointer-forward` or this is not the session
         /// root.
         pub fn claim(screen: Rect) -> Option<Self> {
+            // Test only (`lock-no-pointer-test`, park audit H6): the claim
+            // fails, as after a WM restart (EEXIST), on a kernel that still
+            // answers the SAK wait.
+            #[cfg(feature = "lock-no-pointer-test")]
+            {
+                let _ = screen;
+                log(b"DESKTOP pointer claim forced=none\n");
+                return None;
+            }
+            #[cfg_attr(feature = "lock-no-pointer-test", allow(unreachable_code))]
             match sys_input_pointer_claim(false) {
                 Ok(route) => {
                     log(b"DESKTOP pointer route claimed authority=input-system policy=wm\n");

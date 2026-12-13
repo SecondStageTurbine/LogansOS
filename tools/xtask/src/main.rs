@@ -3766,6 +3766,7 @@ fn scenario_timeout(name: &str) -> Duration {
         // OT-66 L2: one boot each (the account, then the locks).
         "login_lock_session"
         | "login_lock_idle"
+        | "login_lock_no_pointer"
         | "login_lock_stall"
         | "login_lock_park"
         | "login_terminal_lock"
@@ -5170,6 +5171,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: login_scenarios::LOGIN_LOCK_IDLE_SCENARIO,
         feature: "neo-test-lock-idle",
         user_feature: Some("lock-idle-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Park audit H6: the WM's pointer claim fails (as after a restart);
+        // Super+L, alone after a quiet moment, must still lock at once.
+        name: login_scenarios::LOGIN_LOCK_NO_POINTER_SCENARIO,
+        feature: "neo-test-lock-no-pointer",
+        user_feature: Some("lock-no-pointer-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -10925,6 +10935,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("login-attempts-per-boot-control")
         | Some("lock-spawn-test")
         | Some("lock-idle-test")
+        | Some("lock-no-pointer-test")
         | Some("lock-stall-test")
         | Some("lock-park-test")
         | Some("settings-boot-test")
@@ -11252,7 +11263,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("login-backoff-test")
         | Some("login-attempts-per-boot-control")
         | Some("settings-cut-test")
-        | Some("lock-idle-test") => vec!["desktop-session-boot-test", "desktop-home"],
+        | Some("lock-idle-test")
+        | Some("lock-no-pointer-test") => vec!["desktop-session-boot-test", "desktop-home"],
         // OT-66 L2: the product's Arthur (no model) talking to the full
         // desktop's WM, with the lock probe's pictures and emblem.
         Some("lock-spawn-test") => vec![

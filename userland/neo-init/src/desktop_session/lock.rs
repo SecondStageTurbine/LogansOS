@@ -463,6 +463,10 @@ fn tick(scene: &mut Scene) -> Result<(), i32> {
                 }
             }
             _ => {
+                // Test only (`lock-no-pointer-test`, park audit H6): a key
+                // reached the password field (typed after the lock engaged).
+                #[cfg(feature = "lock-no-pointer-test")]
+                Line::new().s(b"LOCK field key\n").emit();
                 if scene.lock.line.edit(key) {
                     let field = super::wm_rect(scene.chrome.layout.field);
                     paint(scene, field)?;
@@ -741,6 +745,7 @@ mod test {
         feature = "lock-idle-test",
         feature = "lock-stall-test",
         feature = "lock-park-test",
+        feature = "lock-no-pointer-test",
         feature = "settings-boot-test",
         feature = "settings-refused-test",
         feature = "arthur-actions-test",
@@ -774,6 +779,7 @@ mod test {
         feature = "lock-idle-test",
         feature = "lock-stall-test",
         feature = "lock-park-test",
+        feature = "lock-no-pointer-test",
         feature = "settings-boot-test",
         feature = "settings-refused-test"
     ))]
