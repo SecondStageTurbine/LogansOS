@@ -4218,6 +4218,30 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-tick-preempt-ring3")]
     {
         let exit_code = _ipc_smoke();
+        // The limit (neo-init's `tick_preempt::MAX_GAP_NS`) is computed for a
+        // rotation of exactly RUNNABLE threads on the BSP, none of them a
+        // kernel thread. The diagnostic's samples are what was measured; any
+        // other set fails here by name, before the gap verdict, because the
+        // limit doesn't apply to it (the #218 red: the boot thread's yield
+        // loop was a fourth runnable thread at every sample).
+        const RUNNABLE: u64 = 3;
+        let (runnable, kernel) = crate::sched::scheduler::tick_diag_bsp_runnable_max();
+        serial_println!(
+            "TICKPRE runnable_set bsp_max={} kernel_max={} expected={}",
+            runnable,
+            kernel,
+            RUNNABLE
+        );
+        if runnable != RUNNABLE || kernel != 0 {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=tick_preempt_ring3_runnable_set runnable={} kernel={} expected={}",
+                SCENARIO,
+                runnable,
+                kernel,
+                RUNNABLE
+            );
+            debug_exit(EXIT_FAILURE);
+        }
         if exit_code == 0 {
             pass("tick_preempt_ring3=ok spinners=2 compute_worst_gap<=40ms");
         }

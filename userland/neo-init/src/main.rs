@@ -2700,18 +2700,22 @@ mod tick_preempt {
     /// Three runnable processes share the BSP and a fair rotation gives each
     /// one tick (10 ms) in three. The worker reads the monotonic clock, which
     /// counts 100 Hz ticks, so a gap is measured in whole ticks:
-    /// - 2 other slices: the compute process's last read is in its own tick
-    ///   T, and the two spinners run in T+1 and T+2;
-    /// - + 1 tick of read quantization: its next read is in tick T+3, so the
+    /// - the other RUNNABLE - 1 = 2 slices: the compute process's last read is
+    ///   in its own tick T, and the two spinners run in T+1 and T+2;
+    /// - one tick of read quantization: its next read is in tick T+3, so the
     ///   steady state reads 30 ms;
-    /// - + 1 tick of slack = 40 ms.
+    /// - one tick of slack, for 40 ms in all.
     ///
-    /// This used to be 30 ms, which sat on the steady state with no slack:
-    /// one late tick on a slow runner read 40 ms and failed (the shard-5 reds
-    /// of 2026-12-06). A starved rotation still fails: a fourth runnable
-    /// thread reads 50 ms. A host that stalls the guest for two ticks or more
-    /// can still exceed the limit; that is the residual of an emulated clock.
-    pub const MAX_GAP_NS: u64 = 40_000_000;
+    /// The kernel checks that the BSP's runnable set really was these
+    /// RUNNABLE processes and no kernel thread (`tick_preempt_ring3_runnable_set`):
+    /// until 2026-12-13 the boot thread's yield loop was a fourth, unmodelled,
+    /// at every sample, which left no slack and made the verdict follow the
+    /// runner's speed (30 ms locally, 40 ms on #213's run, 60 ms on #218's).
+    /// A host that stalls the guest for two ticks or more can still exceed
+    /// the limit; that is the residual of an emulated clock.
+    pub const RUNNABLE: u64 = 3;
+    pub const TICK_NS: u64 = 10_000_000;
+    pub const MAX_GAP_NS: u64 = (RUNNABLE - 1 + 2) * TICK_NS;
 
     fn say(m: &[u8]) {
         let _ = sys_write(1, m.as_ptr(), m.len());

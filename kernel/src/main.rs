@@ -511,12 +511,33 @@ fn spawn_neo_init() -> i32 {
     // sys_exit which routes through sched::exit; the reaper drains the
     // zombie queue and removes the Process from the registry.
     while process::any_user_process() {
+        // `tick_preempt_ring3` measures a rotation of exactly three ring-3
+        // processes on the BSP: this thread parks for 10 s per check (longer
+        // than the 5 s measurement) instead of being a fourth runnable thread
+        // there. Its control keeps the old yield loop.
+        #[cfg(all(
+            feature = "neo-test-tick-preempt-ring3",
+            not(feature = "neo-test-tick-preempt-ring3-spin-waiter")
+        ))]
+        sched::tick_sleep::sleep_ticks(1000);
         // OT-22: with the multiplex, sleep a tick per check instead of
         // yield-spinning, so an idle desktop leaves the BSP to its idle
         // thread (this loop was the last spinner on it). Off: as before.
-        #[cfg(feature = "wait-multiplex")]
+        #[cfg(all(
+            feature = "wait-multiplex",
+            any(
+                not(feature = "neo-test-tick-preempt-ring3"),
+                feature = "neo-test-tick-preempt-ring3-spin-waiter"
+            )
+        ))]
         sched::wait_any::sleep_ticks(1);
-        #[cfg(not(feature = "wait-multiplex"))]
+        #[cfg(all(
+            not(feature = "wait-multiplex"),
+            any(
+                not(feature = "neo-test-tick-preempt-ring3"),
+                feature = "neo-test-tick-preempt-ring3-spin-waiter"
+            )
+        ))]
         sched::yield_now();
         sched::reap_and_drain();
     }

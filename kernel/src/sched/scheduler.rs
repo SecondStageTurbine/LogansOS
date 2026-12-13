@@ -1456,6 +1456,15 @@ pub fn on_tick() {
     if consume_preempt_defer() {
         return;
     }
+    // `tick_preempt_ring3`'s slow-preemption control: a ring-3 thread is
+    // preempted on every second tick only, so each slice doubles.
+    #[cfg(feature = "neo-test-tick-preempt-ring3-slow-preempt")]
+    {
+        static SKIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if current_pid().0 != 0 && SKIP.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
+            return;
+        }
+    }
     yield_now_recording(YieldKind::TimerPreemption);
 }
 
@@ -1501,6 +1510,9 @@ pub(crate) fn tick_diag_dump(now: u64) {
             snap.ready_len,
             snap.idle_tid
         );
+        if idx == 0 {
+            snap.record_bsp();
+        }
         for row in snap.rows[..snap.len].iter() {
             crate::serial_println_isr!(
                 "TICKDIAG t={} cpu={} {} tid={} pid={} state={:?} defer={}",
@@ -1517,6 +1529,24 @@ pub(crate) fn tick_diag_dump(now: u64) {
             crate::serial_println_isr!("TICKDIAG t={} cpu={} omitted={}", now, idx, snap.omitted);
         }
     }
+}
+
+/// The most runnable threads, and runnable kernel threads, any tick-diagnostic
+/// sample saw on the BSP (test only; `tick_preempt_ring3`'s runnable set).
+#[cfg(feature = "neo-test-tick-diag")]
+static TICK_DIAG_BSP_RUNNABLE_MAX: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "neo-test-tick-diag")]
+static TICK_DIAG_BSP_KERNEL_MAX: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// (most runnable threads, most runnable kernel threads) the BSP's samples saw.
+#[cfg(feature = "neo-test-tick-diag")]
+pub fn tick_diag_bsp_runnable_max() -> (u64, u64) {
+    (
+        TICK_DIAG_BSP_RUNNABLE_MAX.load(Ordering::Relaxed),
+        TICK_DIAG_BSP_KERNEL_MAX.load(Ordering::Relaxed),
+    )
 }
 
 /// The most thread rows one CPU's tick-diagnostic snapshot keeps (test only).
@@ -1578,6 +1608,25 @@ impl TickDiagSnap {
             }
         }
         snap
+    }
+
+    /// `tick_preempt_ring3`: the BSP's runnable threads at this sample (the
+    /// current one unless it is idle, and the ready ring), and how many of
+    /// them are kernel threads; each kept as a maximum over the run.
+    fn record_bsp(&self) {
+        let mut runnable = 0u64;
+        let mut kernel = 0u64;
+        for row in self.rows[..self.len].iter() {
+            let counted = row.role == "ready" || (row.role == "cur" && row.tid != self.idle_tid);
+            if counted {
+                runnable += 1;
+                if row.pid == 0 {
+                    kernel += 1;
+                }
+            }
+        }
+        TICK_DIAG_BSP_RUNNABLE_MAX.fetch_max(runnable, Ordering::Relaxed);
+        TICK_DIAG_BSP_KERNEL_MAX.fetch_max(kernel, Ordering::Relaxed);
     }
 
     fn push(&mut self, role: &'static str, t: &Thread) {

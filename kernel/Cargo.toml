@@ -1598,8 +1598,17 @@ neo-test-tick-diag = ["neo-test"]
 # OT-tick-1 (relay 381): two ring-3 spinners and a compute process on the BSP;
 # the compute process's worst gap between runs must stay within ~3 ticks. With
 # the diagnostic above, so a red run shows why. `browser-runtime` for the
-# compute process's SYS_CLOCK_GETTIME.
-neo-test-tick-preempt-ring3 = ["neo-test", "neo-test-tick-diag", "browser-runtime"]
+# compute process's SYS_CLOCK_GETTIME. `tick-sleep`: the boot thread's wait for
+# neo-init parks instead of yield-spinning on the BSP, so the runnable set is
+# the three processes the limit is computed for (the #218 red, 2026-12-13); the
+# scenario fails `runnable_set` if the BSP ever samples another.
+neo-test-tick-preempt-ring3 = ["neo-test", "neo-test-tick-diag", "browser-runtime", "tick-sleep"]
+# Control: the boot thread yield-spins on the BSP as before (a fourth runnable
+# thread): must FAIL tick_preempt_ring3_runnable_set.
+neo-test-tick-preempt-ring3-spin-waiter = ["neo-test-tick-preempt-ring3"]
+# Control: a ring-3 thread is preempted only on every second tick (each slice
+# doubles): must FAIL tick_preempt_ring3_starved.
+neo-test-tick-preempt-ring3-slow-preempt = ["neo-test-tick-preempt-ring3"]
 neo-test-lapic-timer = ["neo-test", "lapic-timer"]
 neo-test-lapic-timer-x2apic = ["neo-test-lapic-timer"]
 # lapic_timer_demote: the first armed mode is silent (masked), so it must be
