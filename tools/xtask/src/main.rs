@@ -25432,7 +25432,17 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             require_lens_capture(scenario, DESKTOP_LENS_BOOT_CAPTURE_REL, None)?;
         }
     }
-    if scenario.name == "desktop_full_boot" {
+    if matches!(
+        scenario.name,
+        "desktop_full_boot" | "desktop_spring_rm_boot"
+    ) {
+        // OT-127 I4b: the Reduce Motion twin, with the feature on, is held to
+        // the same session and DM-1's Reduced profile, and runs no spring.
+        let (profile, end) = if scenario.name == "desktop_spring_rm_boot" {
+            (MotionProfile::Reduced, DESKTOP_SPRING_RM_BOOT_CAPTURE_REL)
+        } else {
+            (MotionProfile::Full, DESKTOP_FULL_BOOT_CAPTURE_REL)
+        };
         require_serial_sequence(
             scenario,
             observed,
@@ -25491,7 +25501,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "DL-1: Arthur gets its configure mailbox in the full build",
         )?;
         require_single_arthur(scenario, observed, true)?;
-        require_framebuffer_capture(scenario, DESKTOP_FULL_BOOT_CAPTURE_REL)?;
+        require_framebuffer_capture(scenario, end)?;
         // DM-1: `desktop-full` carries motion; every transition of the
         // session (moves and resizes are direct manipulation, not motion)
         // is held to the plan, bounded, paced and ends on its own present —
@@ -25499,11 +25509,49 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         require_serial_contains(
             scenario,
             observed,
-            MotionProfile::Full.boot_line(),
+            profile.boot_line(),
             "DM-1: desktop-full must run with motion (the default profile)",
         )?;
-        require_motion(scenario, observed, MotionProfile::Full, &MOTION_KIND_NAMES)?;
-        require_dock_capture(scenario, DESKTOP_FULL_BOOT_CAPTURE_REL)?;
+        require_motion(scenario, observed, profile, &MOTION_KIND_NAMES)?;
+        require_dock_capture(scenario, end)?;
+        if scenario.name == "desktop_spring_rm_boot" {
+            require_serial_absent(
+                scenario,
+                observed,
+                "DESKTOP spring",
+                "OT-127 I4b: under Reduce Motion the Lens blooms with DM-1's dissolve, never a spring",
+            )?;
+        }
+    }
+    // OT-127 I4b: the Lens bloom on a spring.
+    if scenario.name == "desktop_spring_lens_boot" {
+        let serial = read_serial(observed)?;
+        check_spring_lens(&serial).map_err(|e| format!("`{}` spring: {e}", scenario.name))?;
+        // The other transitions are still DM-1's, held to the plan.
+        require_motion(
+            scenario,
+            observed,
+            MotionProfile::Full,
+            &["open", "view", "focus"],
+        )?;
+        let (capture, raster) = load_capture(
+            scenario,
+            DESKTOP_SPRING_LENS_BOOT_MID_REL,
+            ("held bloom capture", "mid capture", ""),
+        )?;
+        let got = spring_rect_fnv(&raster);
+        if got != spring_fixture::SPRING_MID_GLASS {
+            return Err(format!(
+                "`{}` held bloom frame digest 0x{got:016x} != oracle 0x{:016x} (scene_oracle.py spring-fixture); capture={}",
+                scenario.name,
+                spring_fixture::SPRING_MID_GLASS,
+                capture.display()
+            ));
+        }
+    }
+    if scenario.name == "desktop_spring_esc_boot" {
+        let serial = read_serial(observed)?;
+        check_spring_esc(&serial).map_err(|e| format!("`{}` spring: {e}", scenario.name))?;
     }
     // F11 S1 (setup-menu THINK §5 S1): the walk, page by page, then the
     // intro session; no Network page (it doesn't exist until S4).
@@ -29415,6 +29463,186 @@ fn require_motion(
     Ok(())
 }
 
+/// OT-127 I4b: the spring oracle's numbers (`scene_oracle.py spring-fixture`).
+mod spring_fixture {
+    include!("../../../fixtures/desktop-i4b/spring_digests.rs");
+}
+
+/// OT-127 I4b: the most frames one spring motion of the Lens may take
+/// (neo-atrium's `BLOOM_FRAME_BOUND`; the design's §6, relay 930).
+const SPRING_FRAME_BOUND: u64 = 60;
+
+/// OT-127 I4b: the most a park may oversleep a spring frame (CP-14): two of
+/// its 60 Hz periods. The WM's monotonic clock ticks every 10 ms, so a single
+/// period (16.7 ms) can't be told from one tick of lateness (the first run
+/// measured 20 ms). A lost wakeup overslept by the next event, hundreds of ms.
+const SPRING_OVERSLEEP_MS: u64 = 33;
+
+/// FNV-1a over the Lens's two rects of a capture, row by row, the masks as
+/// zero (the spring fixture's digest).
+fn spring_rect_fnv(raster: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &(rx, ry, rw, rh) in &spring_fixture::SPRING_RECTS {
+        for y in ry..ry + rh {
+            for x in rx..rx + rw {
+                let masked = spring_fixture::SPRING_MASKS
+                    .iter()
+                    .any(|&(bx, by, bw, bh)| x >= bx && y >= by && x < bx + bw && y < by + bh);
+                let word = if masked { 0 } else { rgb(raster, x, y) };
+                for b in word.to_le_bytes() {
+                    hash ^= u64::from(b);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+            }
+        }
+    }
+    hash
+}
+
+/// A `key=value` number on a line.
+fn spring_field(line: &str, key: &str) -> Option<u64> {
+    line.split_whitespace()
+        .find_map(|w| w.strip_prefix(key)?.strip_prefix('='))?
+        .parse()
+        .ok()
+}
+
+/// OT-127 I4b (`desktop_spring_lens_boot`), each requirement on its own:
+/// - the bloom starts closed and its first frames carry the oracle's weights,
+///   and it holds at the oracle's frame and weight;
+/// - the release kills the Lens and the close retargets from mid-bloom
+///   (`0 < at < 256`); the bloom never completes;
+/// - the close rests within the frame bound, every frame presented over both
+///   rects and logged, paced (none early), no park oversleeping a frame by
+///   more than one period (CP-14), and its end frame equal to a fresh
+///   composition.
+fn check_spring_lens(serial: &str) -> Result<(), String> {
+    let lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("DESKTOP "))
+        .collect();
+    let find = |pat: &str| lines.iter().position(|l| l.starts_with(pat));
+    let start =
+        find("DESKTOP spring start kind=bloom from=0").ok_or("no bloom started from closed")?;
+    for (k, &want) in spring_fixture::SPRING_WEIGHTS.iter().enumerate() {
+        let n = k + 1;
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("DESKTOP spring frame kind=bloom n={n} ")))
+            .ok_or_else(|| format!("no bloom frame {n}"))?;
+        if spring_field(line, "weight") != Some(u64::from(want)) {
+            return Err(format!("bloom frame {n}: {line} (oracle weight {want})"));
+        }
+    }
+    let hold = find("DESKTOP spring hold kind=bloom").ok_or("the bloom never held")?;
+    let hold_line = lines[hold];
+    let want = u64::from(spring_fixture::SPRING_WEIGHTS[spring_fixture::SPRING_WEIGHTS.len() - 1]);
+    if spring_field(hold_line, "frame") != Some(u64::from(spring_fixture::SPRING_HOLD_FRAME))
+        || spring_field(hold_line, "weight") != Some(want)
+    {
+        return Err(format!("the hold is not the oracle's: {hold_line}"));
+    }
+    let killed =
+        find("DESKTOP lens killed by=test").ok_or("the Lens was not killed at the release")?;
+    let retarget =
+        find("DESKTOP spring retarget kind=unbloom").ok_or("the close did not retarget")?;
+    let at = spring_field(lines[retarget], "at").unwrap_or(0);
+    if !(start < hold && hold < killed && killed < retarget) || at == 0 || at >= 256 {
+        return Err(format!(
+            "the close did not start from mid-bloom: {}",
+            lines[retarget]
+        ));
+    }
+    if lines
+        .iter()
+        .any(|l| l.starts_with("DESKTOP spring kind=bloom"))
+    {
+        return Err("the bloom completed: it was not turned back".into());
+    }
+    let run = lines
+        .iter()
+        .find(|l| l.starts_with("DESKTOP spring kind=unbloom"))
+        .ok_or("the close never came to rest")?;
+    let num = |k: &str| spring_field(run, k).ok_or_else(|| format!("no {k}: {run}"));
+    let frames = num("frames")?;
+    if num("from")? != at {
+        return Err(format!(
+            "the close's run is not from the retarget's weight {at}: {run}"
+        ));
+    }
+    if frames == 0 || frames > SPRING_FRAME_BOUND {
+        return Err(format!(
+            "the close took {frames} frames (bound {SPRING_FRAME_BOUND}): {run}"
+        ));
+    }
+    let logged = lines
+        .iter()
+        .filter(|l| l.starts_with("DESKTOP spring frame kind=unbloom"))
+        .count() as u64;
+    if num("presented")? != frames * num("rects")? || logged != frames {
+        return Err(format!(
+            "presents {} != frames {frames} x rects, or {logged} frame lines: {run}",
+            num("presented")?
+        ));
+    }
+    let paced = (frames - 1) * 16_666_667 / 1_000_000;
+    if num("paced_ms")? != paced || num("elapsed_ms")? < paced || num("early")? != 0 {
+        return Err(format!("the close was not paced: {run}"));
+    }
+    if num("overslept_ms")? > SPRING_OVERSLEEP_MS {
+        return Err(format!("a park overslept a spring frame (CP-14): {run}"));
+    }
+    if num("end_mismatch")? != 0 {
+        return Err(format!(
+            "the close's end frame is not the fresh composition: {run}"
+        ));
+    }
+    Ok(())
+}
+
+/// OT-127 I4b (`desktop_spring_esc_boot`): Esc at the held bloom makes Arthur
+/// yield; the spring is cut (`view`) before the view changes, with no spring
+/// frame drawn after the hold, and the bloom never completes.
+fn check_spring_esc(serial: &str) -> Result<(), String> {
+    let lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("DESKTOP "))
+        .collect();
+    let find_after = |from: usize, pat: &str| {
+        lines[from..]
+            .iter()
+            .position(|l| l.starts_with(pat))
+            .map(|i| i + from)
+    };
+    let hold = find_after(0, "DESKTOP spring hold kind=bloom").ok_or("the bloom never held")?;
+    let cut =
+        find_after(hold, "DESKTOP spring cut reason=view").ok_or("no view cut after the hold")?;
+    let home =
+        find_after(hold, "DESKTOP view switch=home").ok_or("the view never switched to Home")?;
+    if cut > home {
+        return Err(format!(
+            "the cut came after the view switch: {}",
+            lines[cut]
+        ));
+    }
+    if let Some(f) = lines[hold..cut]
+        .iter()
+        .find(|l| l.starts_with("DESKTOP spring frame"))
+    {
+        return Err(format!("a spring frame was drawn after the hold: {f}"));
+    }
+    if lines
+        .iter()
+        .any(|l| l.starts_with("DESKTOP spring kind=bloom"))
+    {
+        return Err("the bloom completed: Esc did not cut it".into());
+    }
+    if find_after(0, "DESKTOP arthur yield focus=home").is_none() {
+        return Err("Arthur did not yield on Esc".into());
+    }
+    Ok(())
+}
+
 /// DM-1: the first hold's mid frame (the window view focused blending toward
 /// Home with Arthur held) against `scene_oracle.py motion-fixture`, labels
 /// and Arthur's client masked.
@@ -32934,6 +33162,122 @@ mod tests {
         assert!(
             body("desktop_session.rs", "animate").contains("spring_cut("),
             "DM-1's animate must cut first"
+        );
+    }
+
+    /// OT-127 I4b: the spring checks pass the boot test's real lines (the
+    /// first run's), and each requirement, broken alone, fails.
+    #[test]
+    fn spring_checks_hold_each_requirement() {
+        let mut ok = String::from(
+            "DESKTOP spring start kind=bloom from=0\n\
+             DESKTOP spring frame kind=bloom n=1 weight=6\n\
+             DESKTOP spring frame kind=bloom n=2 weight=21\n\
+             DESKTOP spring frame kind=bloom n=3 weight=41\n\
+             DESKTOP spring frame kind=bloom n=4 weight=65\n\
+             DESKTOP spring hold kind=bloom frame=4 weight=65\n\
+             DESKTOP spring released by=pointer\n\
+             DESKTOP spring frame kind=bloom n=5 weight=89\n\
+             DESKTOP lens killed by=test\n\
+             DESKTOP spring retarget kind=unbloom at=89 after_frames=5\n",
+        );
+        for n in 1..=3 {
+            ok.push_str(&format!(
+                "DESKTOP spring frame kind=unbloom n={n} weight=50\n"
+            ));
+        }
+        ok.push_str(
+            "DESKTOP spring kind=unbloom from=89 frames=3 rects=2 presented=6 elapsed_ms=60 paced_ms=33 early=0 overslept_ms=20 end_mismatch=0\n",
+        );
+        assert_eq!(check_spring_lens(&ok), Ok(()));
+        let fails =
+            |s: String, why: &str| assert!(check_spring_lens(&s).is_err(), "{why} must fail");
+        fails(
+            ok.replace("from=0\n", "from=12\n"),
+            "a bloom not from closed",
+        );
+        fails(
+            ok.replace("n=3 weight=41", "n=3 weight=42"),
+            "a weight off the oracle",
+        );
+        fails(
+            ok.replace(
+                "hold kind=bloom frame=4 weight=65",
+                "hold kind=bloom frame=5 weight=89",
+            ),
+            "a hold off the oracle",
+        );
+        fails(ok.replace("DESKTOP lens killed by=test\n", ""), "no kill");
+        fails(
+            ok.replace("at=89 after", "at=256 after"),
+            "a close from open",
+        );
+        fails(
+            format!("{ok}DESKTOP spring kind=bloom from=0 frames=38\n"),
+            "a completed bloom",
+        );
+        fails(
+            ok.replace("from=89 frames=3", "from=88 frames=3"),
+            "a run not from the retarget",
+        );
+        fails(
+            ok.replace(
+                "frames=3 rects=2 presented=6",
+                "frames=61 rects=2 presented=122",
+            ),
+            "past the bound",
+        );
+        fails(
+            ok.replace("presented=6", "presented=5"),
+            "a skipped present",
+        );
+        fails(
+            ok.replacen("DESKTOP spring frame kind=unbloom n=2 weight=50\n", "", 1),
+            "a frame not logged",
+        );
+        fails(ok.replace("early=0", "early=1"), "an early frame");
+        fails(ok.replace("elapsed_ms=60", "elapsed_ms=20"), "unpaced");
+        fails(
+            ok.replace("overslept_ms=20", "overslept_ms=40"),
+            "a lost wakeup",
+        );
+        fails(
+            ok.replace("end_mismatch=0", "end_mismatch=9"),
+            "a stale end frame",
+        );
+
+        let esc = "DESKTOP spring hold kind=bloom frame=4 weight=65\n\
+                   DESKTOP arthur yield focus=home held=true\n\
+                   DESKTOP spring cut reason=view kind=bloom at=65 frames=4\n\
+                   DESKTOP view switch=home stale_pixels=0\n";
+        assert_eq!(check_spring_esc(esc), Ok(()));
+        let esc_fails =
+            |s: String, why: &str| assert!(check_spring_esc(&s).is_err(), "esc: {why} must fail");
+        esc_fails(
+            esc.replace("cut reason=view", "cut reason=lock"),
+            "no view cut",
+        );
+        esc_fails(
+            esc.replace(
+                "DESKTOP spring cut reason=view kind=bloom at=65 frames=4\nDESKTOP view switch=home stale_pixels=0\n",
+                "DESKTOP view switch=home stale_pixels=0\nDESKTOP spring cut reason=view kind=bloom at=65 frames=4\n",
+            ),
+            "a cut after the switch",
+        );
+        esc_fails(
+            esc.replace(
+                "DESKTOP arthur yield",
+                "DESKTOP spring frame kind=bloom n=5 weight=89\nDESKTOP arthur yield",
+            ),
+            "a frame after the hold",
+        );
+        esc_fails(
+            format!("{esc}DESKTOP spring kind=bloom from=0 frames=38\n"),
+            "a completed bloom",
+        );
+        esc_fails(
+            esc.replace("DESKTOP arthur yield focus=home held=true\n", ""),
+            "no yield",
         );
     }
 
