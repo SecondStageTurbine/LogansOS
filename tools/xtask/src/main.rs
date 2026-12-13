@@ -10317,11 +10317,15 @@ fn cmd_syscall_closure() -> Result<(), String> {
     for warning in &report.warnings {
         println!("warning (not a failure): {warning}");
     }
+    for line in &report.attested {
+        println!("attested (not verified, not a failure): {line}");
+    }
     println!(
-        "syscall-closure: {} scenarios, {} program builds, {} handle-kind declaration(s) checked (by kind only); {} finding(s), {} trap(s), {} problem(s), {} stale allow-list entr(ies); {} call(s) allowed by {SYSCALL_PROBES}",
+        "syscall-closure: {} scenarios, {} program builds, {} handle-kind declaration(s) checked (by kind only), {} of them accepted under an attested condition (the condition's relation to the handle is not verified); {} finding(s), {} trap(s), {} problem(s), {} stale allow-list entr(ies); {} call(s) allowed by {SYSCALL_PROBES}",
         report.scenarios,
         report.programs,
         report.kind_pairs,
+        report.kind_attested,
         report.findings.len(),
         report.traps.len(),
         report.problems.len(),

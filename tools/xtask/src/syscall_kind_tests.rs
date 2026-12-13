@@ -745,6 +745,16 @@ fn a_declaration_must_name_the_condition_it_relies_on() {
     );
     assert!(report.clean(), "{report:#?}");
     assert_eq!(report.kind_pairs, 1);
+    // It passes as an attestation, and says so: listed and counted apart.
+    assert_eq!(report.kind_attested, 1, "{report:#?}");
+    assert_eq!(report.attested.len(), 1, "{report:#?}");
+    let line = &report.attested[0];
+    assert!(
+        line.contains("accepted under an attested condition")
+            && line.contains("when = STDOUT_FD")
+            && line.contains("NOT verified"),
+        "{line}"
+    );
 
     let report = run(
         "guard-wrong",
@@ -770,6 +780,120 @@ fn a_declaration_must_name_the_condition_it_relies_on() {
         !report.clean(),
         "refused for most slots, accepted for one: {report:#?}"
     );
+}
+
+/// Relay 1013 item 1, pinned as the stated limit: `when = NAME` checks the
+/// spelling only. Here the kernel's condition does not involve the handle at
+/// all (`if STDOUT_FD == 1`), and the declaration still passes. That is why
+/// it is reported as attested and not as checked.
+#[test]
+fn limit_a_named_condition_is_an_attestation_not_a_proof() {
+    let vacuous = SIDE_PATH.replace("if fd == STDOUT_FD {", "if STDOUT_FD == 1 {");
+    let kernel = kernel_with(&vacuous)
+        .replace("SYS_X: u64 = 7", "SYS_CLOSE: u64 = 14")
+        .replace("SYS_X =>", "SYS_CLOSE =>")
+        .replace(
+            "        _ => ENOSYS,",
+            "        SYS_WRITE => w(a0),\n        _ => ENOSYS,",
+        )
+        + "pub const SYS_WRITE: u64 = 1;\n";
+    let main = "fn main() { lib::sys_write(); lib::kernel_accepts!(SYS_CLOSE, NetDial, when = STDOUT_FD); if lib::sys_close(1) != 0 { lib::sys_write(); } }";
+    let report = run("guard-vacuous", &kernel, main, &[("s", LINEAGE, &[])]);
+    assert!(report.clean(), "{report:#?}");
+    assert_eq!(
+        (
+            report.kind_pairs,
+            report.kind_attested,
+            report.attested.len()
+        ),
+        (1, 1, 1),
+        "{report:#?}"
+    );
+    assert!(report.attested[0].contains("NOT verified"), "{report:#?}");
+    // A declaration that passes without `when =` is not attested.
+    let both = vacuous.replace(
+        "Handle::File { .. } => true,",
+        "Handle::File { .. } | Handle::NetDial { .. } => true,",
+    );
+    let kernel = kernel_with(&both)
+        .replace("SYS_X: u64 = 7", "SYS_CLOSE: u64 = 14")
+        .replace("SYS_X =>", "SYS_CLOSE =>")
+        .replace(
+            "        _ => ENOSYS,",
+            "        SYS_WRITE => w(a0),\n        _ => ENOSYS,",
+        )
+        + "pub const SYS_WRITE: u64 = 1;\n";
+    let report = run("guard-unneeded", &kernel, main, &[("s", LINEAGE, &[])]);
+    assert!(report.clean(), "{report:#?}");
+    assert_eq!((report.kind_attested, report.attested.len()), (0, 0));
+}
+
+/// Relay 1013 item 4: a sort inside a `match` scrutinee never adds an
+/// unguarded acceptance. The reviewer's shape: the scrutinee holds
+/// `matches!(h, Handle::NetDial { .. })` and the arms refuse `NetDial`.
+/// Before the scrutinee was scanned this was "refused"; pooled unguarded it
+/// would be "accepted". It is neither: the scrutinee's sort makes it
+/// "accepted under a condition" with nothing to name, which fails whichever
+/// way it is declared.
+#[test]
+fn a_sort_in_a_match_scrutinee_never_adds_an_acceptance() {
+    const SHAPE: &str = "fn sys_x_impl(fd: u64) -> i64 {
+    take(fd, |h| match (matches!(h, Handle::NetDial { .. }), h) {
+        (_, Handle::NetDial { .. }) => false,
+        (_, Handle::File { .. }) => true,
+        _ => false,
+    }) as i64
+}";
+    let v = x(SHAPE, "plain", "NetDial");
+    assert!(
+        matches!(&v, KindVerdict::AcceptedUnder(g) if g.names.is_empty()),
+        "never accepted outright: {v:?}"
+    );
+    // Without the scrutinee's sort the arms decide, as before.
+    let without = SHAPE.replace("(matches!(h, Handle::NetDial { .. }), h)", "(0, h)");
+    assert!(
+        refused(&x(&without, "plain", "NetDial")),
+        "{:?}",
+        x(&without, "plain", "NetDial")
+    );
+    // The other kinds are read from the arms either way.
+    assert_eq!(x(SHAPE, "plain", "File"), KindVerdict::Accepted);
+    assert!(refused(&x(SHAPE, "plain", "Process")));
+
+    // The shape the fix was for: the only sort is in the scrutinee. A kind
+    // it lists is not "accepted" (the arms decide what its result means);
+    // a kind it does not list is refused.
+    const ONLY: &str = "fn sys_x_impl(fd: u64) -> i64 {
+    match take(fd, |h| matches!(h, Handle::NetDial { .. })) {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}";
+    assert!(matches!(
+        x(ONLY, "plain", "NetDial"),
+        KindVerdict::AcceptedUnder(g) if g.names.is_empty()
+    ));
+    assert!(refused(&x(ONLY, "plain", "File")));
+
+    // Through the whole check: both declarations fail, and `when =` cannot
+    // rescue it (there is no name to give).
+    let kernel = kernel_with(SHAPE);
+    for decl in [
+        "lib::kernel_accepts!(SYS_X, NetDial);",
+        "lib::kernel_refuses!(SYS_X, NetDial);",
+        "lib::kernel_accepts!(SYS_X, NetDial, when = fd);",
+    ] {
+        let main = format!("fn main() {{ {decl} lib::sys_x(); }}");
+        let report = run("scrutinee", &kernel, &main, &[("s", LINEAGE, &[])]);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("inside the scrutinee of the `match`")),
+            "{decl}: {report:#?}"
+        );
+        assert_eq!(report.kind_attested, 0);
+    }
 }
 
 /// The real body: in the fetch broker's kernel a dial capability is accepted
