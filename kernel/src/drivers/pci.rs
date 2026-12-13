@@ -337,8 +337,13 @@ pub fn find_by_class(class_code: u8, subclass: u8, prog_if: u8) -> Option<Device
     None
 }
 
+/// At most this many `pci: network` lines are printed; the rest are
+/// counted in one closing line (relay 873 item 2).
+const NETWORK_LINES_SHOWN: u32 = 8;
+
 pub fn scan_network_devices() -> NetworkScanSummary {
     let mut summary = NetworkScanSummary::default();
+    let mut network_lines: u32 = 0;
     for bus in 0..=u8::MAX {
         for device in 0..32u8 {
             let vendor = config_read_u16(bus, device, 0, 0x00);
@@ -380,7 +385,14 @@ pub fn scan_network_devices() -> NetworkScanSummary {
                                 dev.device_id
                             );
                         }
+                        NetworkKind::Other
+                            if dev.class_code == CLASS_NETWORK
+                                && network_lines >= NETWORK_LINES_SHOWN =>
+                        {
+                            network_lines += 1;
+                        }
                         NetworkKind::Other if dev.class_code == CLASS_NETWORK => {
+                            network_lines += 1;
                             // OT-123: every network-class function we have no
                             // driver for, with its subsystem ids (which name
                             // the card's maker), so a photo of the first boot
@@ -404,6 +416,12 @@ pub fn scan_network_devices() -> NetworkScanSummary {
                 }
             }
         }
+    }
+    if network_lines > NETWORK_LINES_SHOWN {
+        serial_println!(
+            "[ kernel ] pci: network ... {} more network functions not shown",
+            network_lines - NETWORK_LINES_SHOWN
+        );
     }
     summary
 }
