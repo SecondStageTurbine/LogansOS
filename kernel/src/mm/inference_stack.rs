@@ -39,13 +39,14 @@
 //!   marker. The three are separate atomics, published and cleared with
 //!   interrupts masked; only tests read the owner tid/pid, so no safety
 //!   decision rests on them.
-//! - **Overflow fails closed.** The 64 KiB low guard turns an overflow into
+//! - **Overflow fails closed.** The low guard (64 KiB; 1 MiB with
+//!   `signed-install`, `inference_stack_logic::LAYOUT`) turns an overflow into
 //!   `#DF` (see the module docs of `inference_stack_logic`); the `#DF` handler
 //!   reports `inference stack overflow` and halts. Two cases halt without
 //!   that label (as a plain `#PF`): an underflow into the high guard (its
 //!   `#PF` frame can be pushed), and a timer frame copy that faults on a
 //!   nearly full stack. The kernel emits no stack probes, so a single frame
-//!   over 64 KiB could still step past the guard; none exists in the forward.
+//!   over the guard's size could still step past it; none exists in the forward.
 //! - **Canary and high-water.** Each call starts from a canary plus fill
 //!   pattern; afterwards the canary is checked (panic if hit) and the depth
 //!   used is folded into a high-water mark the census reports.
