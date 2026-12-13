@@ -1,8 +1,11 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: a TCP close that tells the peer (FIN on close, RST on abort)
 
-Status: scoping note, nothing built. By Seat D. Raised during K1 (2026-12-07): the kernel's close sends neither a FIN
-nor a RST. The PM said it would record it as its own defect. This note scopes the fix and asks for one decision.
+Status: design note, r2, nothing built. By Seat D. Raised during K1 (2026-12-07): the kernel's close sends neither a
+FIN nor a RST. It is recorded on main as a defect (PM-STATE, relay 795).
+
+r2 records the PM's decision D1 (§2), and adds the prior-art check the PM asked for (§7a). It goes to a design read
+before the build. The build comes after K1, since both change `tcp.rs`'s close.
 
 Source references are to `origin/main` @ `aea77739f`. `tcp.rs` is `kernel/src/net/tcp.rs`.
 
@@ -39,14 +42,15 @@ Source references are to `origin/main` @ `aea77739f`. `tcp.rs` is `kernel/src/ne
 | Revoke, or a refused install | RST (K1 §3 and §3a: authority removed) | Remove now. K1 already does this under `net-socket-lineage` |
 | A state with nothing to close gracefully (`SynSent`, `Closed`, already `FinWait*`/`LastAck`) | RST for `SynSent`, nothing otherwise | Remove now, or leave the orphan already closing |
 
-**D1 (the one decision), what an exit or kill sends:**
+**D1, decided by the PM (PM-STATE, 2026-12-07): option (a).** Exit and kill send what an explicit close sends: FIN,
+or RST on unread data. Revokes and refused installs stay RST. The options as they were put:
 - **(a) As an explicit close: FIN, or RST if there's unread data.** This is what Linux and the BSDs do: exit closes
   the descriptors normally. A crashed browser's server connections then end cleanly.
 - **(b) RST always.** Simpler, with no orphans from exits. But a peer sees every exit as an abort, and the last
   bytes a process sent before exiting can be lost behind the RST if the peer hasn't read them yet.
 
-**I recommend (a).** It is the expected behaviour, and the orphan machinery is needed for explicit close anyway, so
-(b) saves nothing. A kill is still an exit for the peer.
+(a) is the expected behaviour, and the orphan machinery is needed for explicit close anyway, so (b) would save
+nothing. A kill is still an exit for the peer. So legs C4 and C5 (§5) take (a)'s results.
 
 ## 3. The orphan
 
@@ -119,10 +123,26 @@ nothing, orphan | remove). One test per row of §2's table.
 - **Gate:** `full-alone` if it touches `process.rs`. I'd keep the change to `tcp.rs` and the harness, so it is
   quick-tier eligible.
 - **Review:** contained kernel code, so GPT-6-Luna, high. Muse reads it too, as Claude-authored network code.
-- **Prior art:** RFC 9293 and RFC 1122 for the rules. Linux's orphan bounds (`tcp_max_orphans`, `tcp_fin_timeout`)
-  are read for the principle only. Nothing is borrowed.
+- **Prior art:** §7a.
+
+## 7a. Prior art (survey)
+
+**The rules** come from RFC 9293 §3.10.4 (the CLOSE call) and RFC 1122 4.2.2.13 (a close with unread data resets).
+I couldn't reach rfc-editor.org from this session, so the RFC text isn't quoted here. The design read should check
+§2's table against it.
+
+| Source | What it does on close | Licence (GitHub API, 2026-12-13) | Alive? | Fit | What we take |
+|---|---|---|---|---|---|
+| smoltcp (`smoltcp-rs/smoltcp`), `src/socket/tcp.rs` at `7de37764f7` | `close()` "Close the transmit half": SYN-RECEIVED and ESTABLISHED go to FIN-WAIT-1, CLOSE-WAIT to LAST-ACK ("needs to be explicitly closed with a FIN"); SYN-SENT and LISTEN go straight to CLOSED. `abort()` "instantly closes the socket. One reset packet will be sent". (Read from the raw file at that commit, lines 1162-1201.) | 0BSD | Active: last commit `7de37764f7` on 2026-11-24; not archived | Close: a Rust, `no_std`, single-owner socket model, like ours | The design: our close and reset paths map onto its `close()` and `abort()`, state for state. Our extra is the orphan: smoltcp's owner keeps the socket until it reaches CLOSED, and our process has gone |
+| FreeBSD (`freebsd/freebsd-src`), `sys/netinet/tcp_usrreq.c` | The BSD close path: a graceful FIN, and the connection is left for the stack to finish after the descriptor is gone. That is the "orphan" model, bounded by the FIN-WAIT-2 timeout | `NOASSERTION` on GitHub (BSD-family licences per file) | Active: last commit `7b03bbd0b2` on 2026-12-12; not archived | Close: the same ownership split as ours (the process goes, the connection stays until the exchange ends) | The design: the bounded orphan and its timeout. No code |
+| Linux (`tcp_close`) | FIN, or RST when unread data is discarded; `tcp_max_orphans` and `tcp_fin_timeout` bound the orphans | GPL-2.0 | — | — | Principle only, never copied. It is the source of the 64-orphan cap idea |
+
+**Nothing is vendored.** The fix is a small change to our own close path, so the survey is for the semantics.
+
+**The FreeBSD row describes its design from the BSD literature, not from a fetched file:** I didn't read
+`tcp_usrreq.c` this session. The design read should confirm the row, or the build should read the file.
 
 ## 8. Steps
 
-1. The PM decides D1 and where this sits in the order. It builds after K1, since both touch `tcp.rs`'s close.
-2. The build, branch-only while landing mode lasts.
+1. The design read of this r2. The PM's routing, after K1's.
+2. The build after K1 lands: branch-only, then a PR.
