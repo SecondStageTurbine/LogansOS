@@ -54,6 +54,9 @@ pub struct State {
     /// The counter at the last read (for the log).
     #[cfg(feature = "desktop-presence-rate")]
     decoded: u64,
+    /// The target the light steps toward, held against a flapping rate
+    /// (`presence::hold_target`).
+    held: u32,
 }
 
 /// OT-127 I3b-1: while Arthur works, the counter is read this often even
@@ -189,7 +192,8 @@ impl Scene {
         let per_s = self.presence_rate(inputs.working, now);
         #[cfg(not(feature = "desktop-presence-rate"))]
         let per_s = 0;
-        let level = light::advance_rate(&mut self.presence.light, inputs, per_s);
+        let goal = light::hold_target(&mut self.presence.held, light::wm_target(inputs, per_s));
+        let level = light::advance_to(&mut self.presence.light, inputs, goal);
         let bounds = if level == 0 { Rect::default() } else { laid };
         let damage = if level == before && bounds == self.presence.bounds {
             Rect::default()
@@ -200,7 +204,11 @@ impl Scene {
         self.presence.frames += 1;
         let changed = inputs.working != self.presence.was_working;
         self.presence.was_working = inputs.working;
-        let goal = light::wm_target(inputs, per_s);
+        let goal = if inputs.home || inputs.reduce_motion {
+            0
+        } else {
+            goal
+        };
         self.presence.next_ns = if level != goal {
             now.saturating_add(FRAME_NS)
         } else {

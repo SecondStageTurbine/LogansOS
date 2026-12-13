@@ -387,11 +387,17 @@ pub fn wm_target(inputs: WmInputs, per_s: u32) -> u32 {
 /// OT-127 I3b-1: one WM frame of the light with the measured rate. Home or
 /// Reduce Motion puts it out at once, as [`advance`] does.
 pub fn advance_rate(light: &mut Presence, inputs: WmInputs, per_s: u32) -> u32 {
+    advance_to(light, inputs, wm_target(inputs, per_s))
+}
+
+/// One WM frame of the light toward `t` (a target from [`wm_target`],
+/// perhaps held by [`hold_target`]). Home or Reduce Motion puts it out at
+/// once, as [`advance`] does.
+pub fn advance_to(light: &mut Presence, inputs: WmInputs, t: u32) -> u32 {
     if inputs.home || inputs.reduce_motion {
         light.level = 0;
         return 0;
     }
-    let t = wm_target(inputs, per_s);
     light.level = light.level.min(FULL);
     light.level = if t > light.level {
         (light.level + ATTACK).min(t)
@@ -450,4 +456,21 @@ impl RateMeter {
     pub fn per_s(&self) -> u32 {
         self.per_s
     }
+}
+
+/// How far the rate's target must move before the light follows it.
+pub const HOLD_STEP: u32 = 24;
+
+/// OT-127 I3b-1: the target the light steps toward, held against small
+/// changes of the measured rate. A rate that flaps by a token a second
+/// would otherwise move the level, and repaint the whole pool, every few
+/// frames while Arthur generates (`desktop_presence_rate_boot`'s first run:
+/// the busy emblem starved to 70 presents of 359 due). Going out (0) and
+/// coming on (from 0) follow at once; any other change follows only when it
+/// is at least [`HOLD_STEP`].
+pub fn hold_target(held: &mut u32, target: u32) -> u32 {
+    if target == 0 || *held == 0 || target.abs_diff(*held) >= HOLD_STEP {
+        *held = target;
+    }
+    *held
 }

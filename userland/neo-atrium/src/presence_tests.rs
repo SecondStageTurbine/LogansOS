@@ -533,7 +533,9 @@ fn the_bounds_hold_every_pixel_the_light_changes() {
 
 // OT-127 I3b-1: the measured rate.
 
-use crate::presence::{RATE_STALE_NS, RATE_WINDOW_NS, RateMeter, advance_rate, wm_target};
+use crate::presence::{
+    RATE_STALE_NS, RATE_WINDOW_NS, RateMeter, advance_rate, advance_to, wm_target,
+};
 
 /// THINK-2026-12-13 §3 (relay 846 item 5): with every progress read at zero
 /// (the kernel's switch off), the light is I3b-0's light, frame for frame,
@@ -544,7 +546,12 @@ fn presence_progress_off_is_i3b0() {
         if bits % 7 != 0 {
             continue; // a spread sample of the 2^24 runs, all input bits move
         }
-        let (mut a, mut b) = (Presence::default(), Presence::default());
+        let (mut a, mut b, mut c) = (
+            Presence::default(),
+            Presence::default(),
+            Presence::default(),
+        );
+        let mut held = 0;
         let mut meter = RateMeter::default();
         for f in 0..8 {
             let inputs = WmInputs {
@@ -554,11 +561,14 @@ fn presence_progress_off_is_i3b0() {
             };
             let per_s = meter.observe(0, f as u64 * 33_333_333);
             assert_eq!(per_s, 0);
+            // The WM's own path: the held target, then a step to it.
+            let goal = hold_target(&mut held, wm_target(inputs, per_s));
             assert_eq!(
-                advance_rate(&mut a, inputs, per_s),
+                advance_to(&mut a, inputs, goal),
                 advance(&mut b, inputs),
                 "bits={bits:#x} f={f}"
             );
+            assert_eq!(advance_rate(&mut c, inputs, per_s), b.level);
         }
     }
 }
@@ -613,4 +623,19 @@ fn the_meter_measures_with_the_observers_clock() {
     m.observe(500, 0);
     assert_eq!(m.observe(10, RATE_WINDOW_NS), 0);
     assert_eq!(m.observe(14, 2 * RATE_WINDOW_NS), 16);
+}
+
+use crate::presence::{HOLD_STEP, hold_target};
+
+#[test]
+fn the_held_target_ignores_a_flapping_rate_and_follows_real_change() {
+    let mut held = 0;
+    assert_eq!(hold_target(&mut held, 63), 63, "coming on is at once");
+    for t in [78, 63, 70, 78, 63, 78] {
+        assert_eq!(hold_target(&mut held, t), 63, "flapping by {t}");
+    }
+    assert_eq!(hold_target(&mut held, 63 + HOLD_STEP), 63 + HOLD_STEP);
+    assert_eq!(hold_target(&mut held, 127), 127);
+    assert_eq!(hold_target(&mut held, 0), 0, "going out is at once");
+    assert_eq!(hold_target(&mut held, 30), 30);
 }
