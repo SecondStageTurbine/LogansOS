@@ -343,9 +343,21 @@ fn a_record_that_breaks_a_rule_is_not_read() {
         assert_eq!(Record::decode(&bytes), Err(Refusal::Inconsistent), "{what}");
     };
     inconsistent("generation 0", with(&bytes, 16, &[0]));
-    // Rule 6 alone: slot A placed, with a sequence above good_sequence, so
-    // that rule 5 holds of both slots and only "no slot is good" is left.
-    let no_good = with(&with(&bytes, SLOT_A, &[2]), SLOT_A + 16, &[6]);
+    // A record whose roots all name release key version 1: slot A good at
+    // sequence 5 under root 1, slot B placed at sequence 7 under root 2,
+    // the floor at 5. The rules that compare sequences are tested on it,
+    // because on the hand-laid record slot B is under another key version.
+    let same_key = Record::first(root_object(1), A, 5, hash(5), 1).expect("first");
+    let same_key = step(&same_key, same_key.placing(B, 1));
+    let same_key = step(&same_key, same_key.placed(B, release(1, 2, 7), &rots(1, 2)));
+    let same_key = same_key.encode();
+    // Rule 6 alone: slot A placed, with a sequence above the floor. Both
+    // slots are then candidates under the key version the pending rotation
+    // reaches, both above the floor, so rule 5 holds of both and only "no
+    // slot is good" is left. (Removing rule 6's predicate from
+    // `Record::check`, and nothing else, makes this assertion fail: relay
+    // 847, item 6.)
+    let no_good = with(&with(&same_key, SLOT_A, &[2]), SLOT_A + 16, &[6]);
     inconsistent("no good slot", no_good.clone());
     // The same bytes with slot A good again, and good_sequence at its 6,
     // are a record: nothing else in them was wrong.
@@ -356,14 +368,8 @@ fn a_record_that_breaks_a_rule_is_not_read() {
     // same bytes with the floor at B's 7 are a record. The comparison
     // within one key version is refused below, on the one-pair chain.
     assert!(Record::decode(&with(&bytes, 24, &[7])).is_ok());
-    let same_key = Record::first(root_object(1), A, 5, hash(5), 1).expect("first");
-    let same_key = step(&same_key, same_key.placing(B, 1));
-    let same_key = step(&same_key, same_key.placed(B, release(1, 2, 7), &rots(1, 2)));
-    assert!(Record::decode(&with(&same_key.encode(), 24, &[6])).is_ok());
-    inconsistent(
-        "a placed slot not above it",
-        with(&same_key.encode(), 24, &[7]),
-    );
+    assert!(Record::decode(&with(&same_key, 24, &[6])).is_ok());
+    inconsistent("a placed slot not above it", with(&same_key, 24, &[7]));
     inconsistent(
         "an anchor above the admitted root",
         with(&bytes, SLOT_A + 4, &[2]),
