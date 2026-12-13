@@ -31,6 +31,7 @@ Every part is merged in unchanged, so every reviewed commit keeps its SHA.
 | `aa8e6581a` (from `8b8f58c84`) | The view draws the three revoke results Seat L's A0b-2 defines (revoked, already gone, failed closed), over the base plane. |
 | `e6933a915`, `8698017e4` | Fixes to `b4aded70f`: `mod grants_view` had been placed between `mod permission`'s cfg and the module (so `permission` lost its `arthur-actions` gate), then the two modules in rustfmt's order. |
 | `8d9eb953f` (merge of I4b) | Three additive conflicts resolved by keeping both sides: `lock.rs` (the grants-owed test's `end_client` and the spring lock test's `end_arthur` cfg), `login_scenarios.rs` (the grants and spring scenarios in `lock()`), `neo-atrium/Cargo.toml` (the panel features and `spring`). |
+| `3e8de11b7` | The composition seam I4b's wait scan caught: the grants view (`grants_view::open`) is a modal loop that serves the scene, so it cuts a moving Lens spring on entry (a `panel` cut, as permission's picker), before it takes its room from the base plane. The scan table and the I4b note's §3.3 and §3.4 tables gain its row. Compiles to nothing without the spring feature. |
 | `cd634c081`, `2e64fde11` | On the I4b branch: removes 24 empty rustc crash files that `ef22fc67b` committed by mistake. They never reach this PR's tree. |
 
 The view's list and revoke are a stub seam: an empty list, and nothing to revoke. Seat L's A0b-2 revoke replaces the
@@ -55,10 +56,11 @@ A revert of this PR takes all of it: the two host panels, Super+G, the grants vi
 - **Host:** everything the parts carried (the panel KATs, the 4.5:1 KATs, the park rule's pinned list,
   `neo_init_sak_latch_reads_only_in_sak_latch`, the spring KATs and oracle, DM-1 weighted equality, the spring
   source scans).
-- **Local QEMU, on this branch:** (to be filled in) `login_grants_view`, `login_grants_owed`, `login_spring_lock`,
-  `desktop_spring_lens_boot`, `desktop_spring_esc_boot`, `desktop_spring_rm_boot`, `desktop_pointer_boot`,
-  `desktop_motion_boot`, `desktop_full_boot`.
-- **Close-gate:** (to be filled in on the final head).
+- **Local QEMU, on this branch (`d012ca769`; the later commits are docs, main's docs and `3e8de11b7`, whose guard is
+  compiled out of every one of these images but the spring ones):** all PASS: `login_grants_view`, `login_grants_owed`,
+  `login_spring_lock`, `desktop_spring_lens_boot`, `desktop_spring_esc_boot`, `desktop_spring_rm_boot`,
+  `desktop_pointer_boot`, `desktop_motion_boot`, `desktop_full_boot`.
+- **Close-gate:** SATISFIED at `91bac6270` against main `bc1ae803b` (37 files, +7430 −70).
 
 ## Weakened
 
