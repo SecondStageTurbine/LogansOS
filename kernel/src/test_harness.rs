@@ -1415,6 +1415,8 @@ const SCENARIO: &str = "ot90_cap";
 const SCENARIO: &str = "ot90_quiesce_heap_held";
 #[cfg(feature = "neo-test-sys-getrandom")]
 const SCENARIO: &str = "sys_getrandom";
+#[cfg(feature = "neo-test-boot-wait-tokens-full")]
+const SCENARIO: &str = "boot_wait_tokens_full";
 #[cfg(feature = "neo-test-phase3-kthread-spawn-join-smoke")]
 const SCENARIO: &str = "phase3_kthread_spawn_join_smoke";
 #[cfg(feature = "neo-test-phase3-kthread-stop-join-smoke")]
@@ -2065,7 +2067,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-none",
     feature = "neo-test-dma-isolation-dmar",
     feature = "neo-test-dma-isolation-ivrs",
-    feature = "neo-test-usb-ehci-iommu"
+    feature = "neo-test-usb-ehci-iommu",
+    feature = "neo-test-boot-wait-tokens-full"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -6858,6 +6861,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-phase3-nvme-neofs-mount-and-readwrite")]
     run_phase3_nvme_neofs_mount_and_readwrite();
+
+    #[cfg(feature = "neo-test-boot-wait-tokens-full")]
+    run_boot_wait_tokens_full();
 
     #[cfg(feature = "neo-test-phase3-kthread-spawn-join-smoke")]
     run_phase3_kthread_spawn_join_smoke();
@@ -51535,5 +51541,55 @@ fn run_dma_isolation() -> ! {
         debug_exit(EXIT_FAILURE);
     }
     serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
+    debug_exit(EXIT_SUCCESS);
+}
+
+/// B-17 (relay 1014 F1): the boot thread's wait pass with every scheduler
+/// token slot on its CPU taken and the tick-sleep table free. Each pass must
+/// fall back to the yield loop (counted), not panic; the control
+/// (`neo-test-boot-wait-tokens-full-control`, the old infallible park) panics.
+#[cfg(feature = "neo-test-boot-wait-tokens-full")]
+fn run_boot_wait_tokens_full() -> ! {
+    const WAITS: u32 = 3;
+    let r = crate::sched::tick_sleep::tokens_full_selftest(WAITS, || {
+        crate::sched::user_wait_pass(crate::sched::WaitLegacy::Yield)
+    });
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} holders={} refused={} wrong_cpu={} sleep_free={} tokens_full={} spins={} woken={} joined={}",
+        SCENARIO,
+        r.holders,
+        r.refused,
+        r.wrong_cpu,
+        r.sleep_free,
+        r.tokens_full,
+        r.spins,
+        r.woken,
+        r.joined
+    );
+    // The fill must end refused, on this CPU, with the sleep table free:
+    // otherwise the waits did not test the token capacity at all.
+    if r.refused == 0 || r.holders == 0 {
+        fail("reason=boot_wait_tokens_not_filled");
+    }
+    if r.wrong_cpu != 0 {
+        fail("reason=boot_wait_tokens_wrong_cpu");
+    }
+    if !r.sleep_free {
+        fail("reason=boot_wait_tokens_sleep_table_full");
+    }
+    if r.tokens_full != u64::from(WAITS) || r.spins == 0 {
+        fail("reason=boot_wait_tokens_no_fallback");
+    }
+    if r.woken != r.holders || r.joined != r.holders + r.refused {
+        fail("reason=boot_wait_tokens_holders_not_released");
+    }
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} boot_wait_tokens_full=fallback holders={} waits={} tokens_full={} spins={}",
+        SCENARIO,
+        r.holders,
+        WAITS,
+        r.tokens_full,
+        r.spins
+    );
     debug_exit(EXIT_SUCCESS);
 }

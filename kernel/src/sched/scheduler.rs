@@ -2577,7 +2577,13 @@ where
 /// back, never a kernel panic (the kernel is panic=abort; a user-reachable
 /// panic is a full-system DoS — the C1.0 AAG lesson). On `Err` the caller's
 /// guard is returned untouched (nothing was installed, nothing switched).
-#[cfg(any(feature = "browser-runtime", feature = "wait-multiplex"))]
+/// `tick-sleep` uses it too (B-17, relay 1014 F1): a kernel nap must not
+/// panic when threads parked by the futex or a join hold every token slot.
+#[cfg(any(
+    feature = "browser-runtime",
+    feature = "wait-multiplex",
+    feature = "tick-sleep"
+))]
 pub fn try_block_current_with_token_and_guard<T, G, F>(
     mut caller_guard: G,
     install: F,

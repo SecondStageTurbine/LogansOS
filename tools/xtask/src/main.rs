@@ -8356,6 +8356,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // B-17 (relay 1014 F1): the boot thread's wait with every scheduler token
+    // slot on its CPU taken falls back to yielding instead of panicking.
+    TestScenario {
+        name: "boot_wait_tokens_full",
+        feature: "neo-test-boot-wait-tokens-full",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // Phase 3 BUILD-3 sub-commit 3A: scheduler-owned kthread lifecycle.
     TestScenario {
         name: "phase3_kthread_spawn_join_smoke",

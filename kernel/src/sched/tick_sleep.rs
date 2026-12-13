@@ -21,6 +21,11 @@
 //!   lock (I-14(a)).
 //! - **Table full.** The sleeper falls back to the old yield loop and counts
 //!   it (`full`, `spins`), so a full table is slower, never wrong.
+//! - **Scheduler tokens full (B-17, relay 1014 F1).** A park also needs one of
+//!   its CPU's 16 scheduler token slots, a separate capacity from this table:
+//!   threads parked by the futex, a join or storage I/O can hold all 16 while
+//!   this table has room. The park is the fallible one, so that case also falls
+//!   back to the yield loop and is counted (`tokens_full`); it never panics.
 //! - **Stop.** A kthread stop request does not end a sleep early; the sleep
 //!   still ends at its deadline.
 //!
@@ -53,6 +58,9 @@ static EARLIEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static PARKED: AtomicU64 = AtomicU64::new(0);
 static FULL: AtomicU64 = AtomicU64::new(0);
 static SPINS: AtomicU64 = AtomicU64::new(0);
+/// Sleeps that found every scheduler token slot on their CPU taken (they
+/// yield-spun too, counted in `SPINS`).
+static TOKENS_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// Sleep at least `ticks` timer ticks (at least one).
 pub fn sleep_ticks(ticks: u64) {
@@ -62,8 +70,17 @@ pub fn sleep_ticks(ticks: u64) {
 /// Sleep until the tick count reaches `deadline`. Returns at once if it
 /// already has.
 pub fn sleep_until(deadline: u64) {
-    if park_until(deadline) == Park::Full {
-        FULL.fetch_add(1, Ordering::Relaxed);
+    let park = park_until(deadline);
+    match park {
+        Park::Full => {
+            FULL.fetch_add(1, Ordering::Relaxed);
+        }
+        Park::NoToken => {
+            TOKENS_FULL.fetch_add(1, Ordering::Relaxed);
+        }
+        Park::Slept | Park::Due | Park::Refused => {}
+    }
+    if matches!(park, Park::Full | Park::NoToken) {
         while TICKS.load(Ordering::Relaxed) < deadline {
             SPINS.fetch_add(1, Ordering::Relaxed);
             super::yield_now();
@@ -80,6 +97,12 @@ enum Park {
     Due,
     /// No free slot: not parked.
     Full,
+    /// No free scheduler token slot on this CPU: not parked.
+    NoToken,
+    /// The scheduler refused the park: the caller's process is being killed
+    /// (`current_must_not_park`). Not parked; the sleep returns at once, as a
+    /// thread leaving its process must not wait.
+    Refused,
 }
 
 /// Park until `deadline`.
@@ -96,13 +119,38 @@ fn park_until(deadline: u64) -> Park {
         let Some(free) = table.iter().position(Option::is_none) else {
             return Park::Full;
         };
-        PARKED.fetch_add(1, Ordering::Relaxed);
-        let _ = scheduler::block_current_with_token_and_guard(table, |slots, token| {
-            slots[free] = Some(Sleeper { deadline, token });
-            SLEEPING.fetch_add(1, Ordering::Relaxed);
-            EARLIEST.fetch_min(deadline, Ordering::Relaxed);
-        });
-        Park::Slept
+        // B-17 (relay 1014 F1): the fallible park. With every scheduler token
+        // slot on this CPU taken it hands the guard back untouched (nothing
+        // installed, nothing switched) and the caller yield-spins instead.
+        #[cfg(not(feature = "neo-test-boot-wait-tokens-full-control"))]
+        {
+            let mut parked = false;
+            let ret = scheduler::try_block_current_with_token_and_guard(table, |slots, token| {
+                slots[free] = Some(Sleeper { deadline, token });
+                SLEEPING.fetch_add(1, Ordering::Relaxed);
+                EARLIEST.fetch_min(deadline, Ordering::Relaxed);
+                PARKED.fetch_add(1, Ordering::Relaxed);
+                parked = true;
+            });
+            match ret {
+                Ok(_) if parked => Park::Slept,
+                Ok(_) => Park::Refused,
+                Err(_table) => Park::NoToken,
+            }
+        }
+        // Control (`neo-test-boot-wait-tokens-full-control`): the old
+        // infallible park, which panics when the token slots are all taken.
+        // `boot_wait_tokens_full` must FAIL with it.
+        #[cfg(feature = "neo-test-boot-wait-tokens-full-control")]
+        {
+            PARKED.fetch_add(1, Ordering::Relaxed);
+            let _ = scheduler::block_current_with_token_and_guard(table, |slots, token| {
+                slots[free] = Some(Sleeper { deadline, token });
+                SLEEPING.fetch_add(1, Ordering::Relaxed);
+                EARLIEST.fetch_min(deadline, Ordering::Relaxed);
+            });
+            Park::Slept
+        }
     })
 }
 
@@ -167,6 +215,12 @@ pub fn on_tick_expire() {
     for token in due.iter().flatten() {
         let _ = scheduler::wake_thread_token(*token, 0);
     }
+}
+
+/// Sleeps that found every scheduler token slot on their CPU taken.
+#[cfg(feature = "neo-test")]
+pub fn tokens_full() -> u64 {
+    TOKENS_FULL.load(Ordering::Relaxed)
 }
 
 /// `(parked, full, spins)` for the overlay.
@@ -275,4 +329,124 @@ pub fn selftest() -> (bool, bool, bool, bool, u64) {
     // A deadline already passed: returns on this thread without parking.
     let past_skips = park_until(ticks_now()) == Park::Due;
     (parked, woken_early, woken, past_skips, slept)
+}
+
+/// What [`tokens_full_selftest`] saw.
+#[cfg(feature = "neo-test-boot-wait-tokens-full")]
+pub struct TokensFullReport {
+    /// Holder threads parked on the caller's CPU.
+    pub holders: usize,
+    /// Holders whose park found the token slots full (the fill is complete
+    /// when one is refused).
+    pub refused: usize,
+    /// Holders that ran on another CPU than the caller's.
+    pub wrong_cpu: usize,
+    /// This table still had a free slot while the token slots were full.
+    pub sleep_free: bool,
+    /// `tokens_full` and `spins` counted across the waits.
+    pub tokens_full: u64,
+    pub spins: u64,
+    /// Holders woken and joined at the end.
+    pub woken: usize,
+    pub joined: usize,
+}
+
+/// B-17 discriminator (`boot_wait_tokens_full`, relay 1014 F1): fill this
+/// CPU's scheduler token slots with parked kernel threads while this table
+/// stays free, then run `wait` (the boot thread's wait pass) `waits` times.
+/// Each wait must fall back to the yield loop and count `tokens_full`; the old
+/// infallible park (`neo-test-boot-wait-tokens-full-control`) panics in the
+/// first one. Then every holder is woken and joined.
+#[cfg(feature = "neo-test-boot-wait-tokens-full")]
+pub fn tokens_full_selftest(waits: u32, wait: impl Fn()) -> TokensFullReport {
+    use crate::arch::x86_64::per_cpu;
+    use crate::sched::kthread::{self, KthreadExitState, KthreadJoinResult};
+    use alloc::vec::Vec;
+
+    /// More than the 16 token slots per CPU, so the fill always ends refused.
+    const MAX_HOLDERS: usize = 24;
+    static HOLD: IrqSafeMutex<[Option<ThreadWakeToken>; MAX_HOLDERS]> =
+        IrqSafeMutex::new([None; MAX_HOLDERS]);
+    static HELD: AtomicUsize = AtomicUsize::new(0);
+    static REFUSED: AtomicUsize = AtomicUsize::new(0);
+    static WRONG_CPU: AtomicUsize = AtomicUsize::new(0);
+
+    let cpu = per_cpu::current_cpu_id();
+    let mut handles = Vec::new();
+    // Spawn one holder at a time and let it park (or be refused) before the
+    // next: the fill ends exactly when this CPU has no free token slot,
+    // whatever else already held one.
+    for i in 0..MAX_HOLDERS {
+        let job = move |_stop| {
+            if per_cpu::current_cpu_id() != cpu {
+                WRONG_CPU.fetch_add(1, Ordering::AcqRel);
+            }
+            let ret = crate::arch::x86_64::without_interrupts(|| {
+                scheduler::try_block_current_with_token_and_guard(HOLD.lock(), |hold, token| {
+                    hold[i] = Some(token);
+                    HELD.fetch_add(1, Ordering::AcqRel);
+                })
+            });
+            if ret.is_err() {
+                REFUSED.fetch_add(1, Ordering::AcqRel);
+            }
+            KthreadExitState::Success
+        };
+        handles.push(kthread::spawn_owned("tokens-full-holder", job));
+        let start = TICKS.load(Ordering::Relaxed);
+        while HELD.load(Ordering::Acquire) + REFUSED.load(Ordering::Acquire) <= i
+            && TICKS.load(Ordering::Relaxed) < start + 500
+        {
+            super::yield_now();
+        }
+        if REFUSED.load(Ordering::Acquire) != 0 {
+            break;
+        }
+    }
+
+    let sleep_free =
+        crate::arch::x86_64::without_interrupts(|| TABLE.lock().iter().any(Option::is_none));
+    let (tokens_before, spins_before) = (
+        TOKENS_FULL.load(Ordering::Relaxed),
+        SPINS.load(Ordering::Relaxed),
+    );
+    for _ in 0..waits {
+        wait();
+    }
+    let tokens_full = TOKENS_FULL.load(Ordering::Relaxed) - tokens_before;
+    let spins = SPINS.load(Ordering::Relaxed) - spins_before;
+
+    let tokens: [Option<ThreadWakeToken>; MAX_HOLDERS] =
+        crate::arch::x86_64::without_interrupts(|| {
+            core::mem::replace(&mut *HOLD.lock(), [None; MAX_HOLDERS])
+        });
+    let woken = tokens
+        .iter()
+        .flatten()
+        .filter(|t| {
+            matches!(
+                scheduler::wake_thread_token(**t, 0),
+                scheduler::WakeTokenResult::Woken
+            )
+        })
+        .count();
+    let joined = handles
+        .iter()
+        .filter(|h| {
+            matches!(
+                h.join(),
+                KthreadJoinResult::Exited(KthreadExitState::Success)
+            )
+        })
+        .count();
+    TokensFullReport {
+        holders: HELD.load(Ordering::Acquire),
+        refused: REFUSED.load(Ordering::Acquire),
+        wrong_cpu: WRONG_CPU.load(Ordering::Acquire),
+        sleep_free,
+        tokens_full,
+        spins,
+        woken,
+        joined,
+    }
 }

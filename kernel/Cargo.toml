@@ -533,6 +533,12 @@ neo-test = ["tick-sleep"]
 # B-17's kill switch: each wait for user processes is its old loop again (the
 # yield, or the multiplex's one-tick sleep where it had one).
 neo-test-boot-wait-spin = ["neo-test"]
+# B-17 (relay 1014 F1): the boot thread's wait pass with every scheduler token
+# slot on its CPU held by parked kernel threads and the tick-sleep table free.
+# It must fall back to the yield loop, counted. The control is the old
+# infallible park, which panics there: `boot_wait_tokens_full` must FAIL.
+neo-test-boot-wait-tokens-full = ["neo-test"]
+neo-test-boot-wait-tokens-full-control = ["neo-test-boot-wait-tokens-full"]
 neo-test-instrumentation = []
 neo-test-ipc-smoke = ["neo-test"]
 # OT-61 browser C0.5: spawn the real-std-linked smoke ELF (built with
