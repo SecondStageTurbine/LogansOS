@@ -9192,6 +9192,7 @@ fn main() -> ExitCode {
         "tzdata" => tzdata::cmd_tzdata(&args[1..], &workspace_root()),
         "product-elf-check" => cmd_product_elf_check(&args[1..]),
         "image-kernel-build" => cmd_image_kernel_build(&args[1..]),
+        "product-kernel-features" => cmd_product_kernel_features(&args[1..]),
         "size-budget" => cmd_size_budget(&args[1..]),
         "neo-test-build" => cmd_neo_test_build(&args[1..]),
         "ot61-closure-build" => cmd_ot61_closure_build(&args[1..]),
@@ -9360,6 +9361,9 @@ fn print_help() {
         "                  (--with-model <neom>: the product image; kernel at opt-level {PRODUCT_IMAGE_KERNEL_OPT_LEVEL})"
     );
     println!("    image-kernel-build  build exactly the product image's kernel (CI)");
+    println!(
+        "    product-kernel-features  print image A's kernel features, comma-joined (CI, close-gate)"
+    );
     println!(
         "    size-budget   measure image A's kernel .text and ISO (less kernel debug sections) against {SIZE_BUDGET_REL} (CI); --stability: check a behaviour-free change barely moves them"
     );
@@ -9600,6 +9604,14 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // PowerControl cap's alone. K6 stops only disks the write guard armed, so
     // the Zenbook's Windows NVMe is never touched.
     "power-cap",
+    // The capability-free network syscalls compiled out
+    // (docs/THINK-2026-12-07-image-a-net-dial-cap.md): socket create, bind,
+    // sendto and recvfrom, connect, resolve and the three-argument dial
+    // answer ENOSYS, and dial and listen need a NetDial, which only init
+    // holds (the kernel's root; image A passes it to no one). The kernel's
+    // own DHCP isn't a syscall. Not `net-dial-public-only` yet: nothing in
+    // image A dials, and that costs about 4.7 KB of `.text`.
+    "net-dial-cap",
 ];
 
 /// The product image's kernel opt-level (Arthur latency NOTE, fix 1). The
@@ -9671,6 +9683,23 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
         kernel_opt_level: Some(PRODUCT_IMAGE_KERNEL_OPT_LEVEL),
         kernel_target_rustflags: (!ub_checks_on).then_some(PRODUCT_IMAGE_UB_CHECKS_OFF),
     })
+}
+
+/// Image A's kernel features as one `--features` value.
+fn product_kernel_features_csv() -> String {
+    PRODUCT_IMAGE_KERNEL_FEATURES.join(",")
+}
+
+/// `cargo xtask product-kernel-features`: print image A's kernel features,
+/// comma-joined (relay 821 item 5). CI's `product-real-lm` clippy entry and
+/// the close-gate read this, so what they lint is the list the image builds,
+/// not a hand-kept copy.
+fn cmd_product_kernel_features(args: &[String]) -> Result<(), String> {
+    if !args.is_empty() {
+        return Err("product-kernel-features takes no arguments".to_string());
+    }
+    println!("{}", product_kernel_features_csv());
+    Ok(())
 }
 
 /// `cargo xtask image-kernel-build`: build exactly the kernel
@@ -26085,6 +26114,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                     "DW1 focus switch=A delivered=1 unfocused_b=0 wm_event_bytes=0",
                     "DW1 focus switch=B delivered=1 unfocused_a=0 focus_atomicity=count_conserved injected=2 delivered=2 lost=0 duplicated=0",
                     "stage=desktop role_text_surfaces=2 focus_switches=2 focused_deliveries=2 unfocused_deliveries=0 direct_present=eperm,eperm",
+                    "stage=network legacy_syscalls=enosys root_slot0=net_dial",
                     "SHOWCASE surface created role=TEXT client=arthur cap=dedicated-channel",
                     "SHOWCASE focus activated surface=arthur no_snoop=true",
                     "SHOWCASE product typed question=hello_world bytes=12 source=input_focus_test_router",
@@ -32744,6 +32774,95 @@ mod tests {
     /// sign-in draws from; the WM's `login` without `kernel-rng` would exit
     /// at first boot. L2: and the lock, without which the WM never arms it
     /// (`LOCK unavailable`).
+    /// Image A keeps `net-dial-cap`, so no process there has network access
+    /// without a capability. Dropping it reopens the ambient syscalls to
+    /// every process (on an RTL8125 machine the kernel takes a DHCP lease at
+    /// boot, so they reach the real network).
+    /// Relay 821 item 5: CI's `product-real-lm` clippy entry and the
+    /// close-gate both lint exactly image A's kernel features, read from
+    /// `cargo xtask product-kernel-features` (this list), never a copy.
+    #[test]
+    fn product_clippy_reads_image_a_features() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |p: &str| fs::read_to_string(root.join(p)).expect(p);
+        let ci = read(".github/workflows/ci.yml");
+        assert!(
+            ci.contains("product_features=\"$(cargo xtask product-kernel-features)\""),
+            "ci.yml must read image A's features from xtask"
+        );
+        assert!(
+            ci.contains("\"product-real-lm|${product_features}\""),
+            "ci.yml's product-real-lm entry must be the xtask list, not a copy"
+        );
+        assert_eq!(
+            ci.matches("\"product-real-lm|").count(),
+            1,
+            "one product-real-lm entry"
+        );
+        // Relay 834 item 3: the captured list is what reaches clippy, in
+        // both readers, not merely that the command is named.
+        // CI: within the one step that captures it, the capture feeds the
+        // product-real-lm entry, the loop takes each entry's features, and
+        // those are the `--features` clippy gets. Nothing reassigns it.
+        let capture = "product_features=\"$(cargo xtask product-kernel-features)\"";
+        let step_start = ci.find(capture).expect("capture");
+        let step_end = step_start + ci[step_start..].find("\n      - name:").expect("step end");
+        let step = &ci[step_start..step_end];
+        for flow in [
+            "\"product-real-lm|${product_features}\"",
+            "for entry in \"${configs[@]}\"; do",
+            "features=\"${entry#*|}\"",
+            "cargo clippy -Zjson-target-spec --features \"${features}\"",
+        ] {
+            assert!(
+                step.contains(flow),
+                "ci.yml's product clippy step lacks `{flow}`"
+            );
+        }
+        assert_eq!(
+            step.matches("product_features=").count(),
+            1,
+            "product_features is assigned once"
+        );
+        assert_eq!(
+            step.matches("features=\"").count(),
+            2,
+            "features is set only from the entry"
+        );
+        // The close-gate: one command captures the list and passes exactly
+        // that capture to clippy.
+        let gate = read("scripts/worker-close-gate.sh");
+        let lines: Vec<&str> = gate
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter(|l| l.contains("cargo xtask product-kernel-features"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "one close-gate line reads image A's features"
+        );
+        assert!(
+            lines[0].contains(
+                "f=\"$(cargo xtask product-kernel-features)\" && [ -n \"$f\" ] && cd kernel && \
+                 cargo clippy -Zjson-target-spec --features \"$f\" "
+            ),
+            "the close-gate must pass the captured list itself to clippy"
+        );
+        assert_eq!(lines[0].matches("--features").count(), 1);
+        assert_eq!(
+            super::product_kernel_features_csv()
+                .split(',')
+                .collect::<Vec<_>>(),
+            PRODUCT_IMAGE_KERNEL_FEATURES.to_vec()
+        );
+    }
+
+    #[test]
+    fn product_image_closes_the_ambient_network_syscalls() {
+        assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"net-dial-cap"));
+    }
+
     #[test]
     fn product_image_pairs_login_with_kernel_rng() {
         assert!(PRODUCT_IMAGE_KERNEL_FEATURES.contains(&"kernel-rng"));

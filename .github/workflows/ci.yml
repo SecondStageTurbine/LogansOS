@@ -1585,7 +1585,9 @@ jobs:
     #   desktop:      desktop                           -> the shipped desktop set: product +
     #                 desktop-session (atrium-input-routing, usb-hid, usb-hid-mouse) +
     #                 SYS_FB_OUTPUT_QUERY + the production session boot path in main.rs
-    #   product-real-lm: desktop,atrium-pointer-forward,real-lm,model-boot-module,boot-model-preload
+    #   product-real-lm: exactly image A's kernel features, read from
+    #     `cargo xtask product-kernel-features` (PRODUCT_IMAGE_KERNEL_FEATURES);
+    #     the close-gate lints the same set
     #                 -> the B1c product image's kernel: real-lm (phase9-real-quant, inference-stack,
     #                 MAX_ORDER 16), and the boot model built once at boot (Zenbook ask-freeze)
     #   kill-*:       one force-kill scenario each (B1c inference_stack_kill, its
@@ -1608,18 +1610,25 @@ jobs:
       - name: "cargo clippy kernel, every feature-gated configuration (blocking)"
         if: success() || failure()
         run: |
+          # Image A's kernel features, from the list the image builds
+          # (relay 821 item 5): never a hand-kept copy.
+          product_features="$(cargo xtask product-kernel-features)"
+          if [ -z "${product_features}" ]; then
+            echo "::error::cargo xtask product-kernel-features printed nothing"
+            exit 1
+          fi
           configs=(
             "wifi-usb|mt7601u,wpa3-sae"
             "gpu-iommu|accel-intel,vtd"
             "audio|audio-hda,vtd"
             "audio-no-vtd|audio-hda"
             "atrium-ai|atrium-compositor-g1,threaded-matmul,forward-perf,ot16-graph-walker,phase9-data-driven-config"
-            "misc|browser-runtime,net-dial-cap,net-dial-public-only,virtio-accel,framebuffer-console,kernel-rng,model-boot-module,net-info"
+            "misc|browser-runtime,net-dial-cap,net-dial-public-only,virtio-accel,framebuffer-console,kernel-rng,model-boot-module,net-info,net-tick"
             "rng-seed|rng-jitter-seed"
             "rng-witness|rng-fail-closed-witness"
             "boot-eth0|boot-eth0,net-info"
             "desktop|desktop"
-            "product-real-lm|desktop,atrium-pointer-forward,real-lm,model-boot-module,fb-progress-console,lapic-timer,boot-model-preload,freeze-watchdog,i2c-hid-touchpad,i2c-hid-bar-assign,key-autorepeat,rtl8125,rtl8125-dma-without-iommu,prefill-perf,matmul-steal-grace-time,tick-sleep,hwp-performance,net-tick"
+            "product-real-lm|${product_features}"
             "kill-inference|neo-test-inference-kill"
             "kill-inference-control|neo-test-inference-kill-control"
             "kill-admission-park-control|neo-test-admission-park-kill-control"
