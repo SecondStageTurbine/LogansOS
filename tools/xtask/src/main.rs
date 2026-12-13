@@ -235,6 +235,11 @@ const DESKTOP_WORKFIELD_DEATH_BOOT_CAPTURE_REL: &str =
 const DESKTOP_LENS_POINTER_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_pointer_boot.ppm";
 const DESKTOP_LENS_FAULT_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_fault_boot.ppm";
 const DESKTOP_FULL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_full_boot.ppm";
+// OT-127 I4b: the Lens bloom on a spring.
+const DESKTOP_SPRING_LENS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_spring_lens_boot.ppm";
+const DESKTOP_SPRING_LENS_BOOT_MID_REL: &str = "target/neo-test/desktop_spring_lens_boot_mid.ppm";
+const DESKTOP_SPRING_ESC_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_spring_esc_boot.ppm";
+const DESKTOP_SPRING_RM_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_spring_rm_boot.ppm";
 const DESKTOP_MOTION_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_motion_boot.ppm";
 const DESKTOP_MOTION_RM_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_motion_rm_boot.ppm";
 /// DM-1: the first hold, captured at its mid frame.
@@ -1776,7 +1781,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 75] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -2252,6 +2257,37 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
             "desktop_full_boot",
             DESKTOP_FULL_BOOT_HID_STEPS,
             DESKTOP_FULL_BOOT_CAPTURE_REL,
+            b"\x1a\x1a\x03\x04",
+        )
+    },
+    // OT-127 I4b: the spring's bloom, its mid frame captured at the hold, the
+    // Home end view after Arthur ends.
+    DesktopScenario {
+        mid: Some((DESKTOP_SPRING_HOLD_PROMPT, DESKTOP_SPRING_LENS_BOOT_MID_REL)),
+        long_timeout: true,
+        ..desktop(
+            "desktop_spring_lens_boot",
+            DESKTOP_SPRING_LENS_BOOT_HID_STEPS,
+            DESKTOP_SPRING_LENS_BOOT_CAPTURE_REL,
+            b"q",
+        )
+    },
+    DesktopScenario {
+        long_timeout: true,
+        ..desktop(
+            "desktop_spring_esc_boot",
+            DESKTOP_SPRING_ESC_BOOT_HID_STEPS,
+            DESKTOP_SPRING_ESC_BOOT_CAPTURE_REL,
+            b"q",
+        )
+    },
+    // The Reduce Motion twin: desktop_full_boot's session and checks.
+    DesktopScenario {
+        long_timeout: true,
+        ..desktop(
+            "desktop_spring_rm_boot",
+            DESKTOP_FULL_BOOT_HID_STEPS,
+            DESKTOP_SPRING_RM_BOOT_CAPTURE_REL,
             b"\x1a\x1a\x03\x04",
         )
     },
@@ -3030,6 +3066,47 @@ const DESKTOP_FULL_BOOT_HID_STEPS: &[SerialScriptStep] = &[
         b"DESKTOP arthur pointer buttons=0 phase=3 local=564,264",
         b"q",
     ),
+];
+
+/// OT-127 I4b: the spring's hold line at its frame-4 bloom (the mid capture's
+/// step).
+const DESKTOP_SPRING_HOLD_PROMPT: &[u8] = b"DESKTOP spring hold kind=bloom";
+
+/// OT-127 I4b (`desktop_spring_lens_boot`): desktop_full_boot's session up to
+/// the bloom (the pre-bloom drag, so the bloom slides the window). The bloom
+/// holds at spring frame 4 (captured); a pointer move (`0x0f`) releases it
+/// and, with `desktop-spring-kill-test`, kills the Lens: the close runs from
+/// mid-bloom. Then `q` ends Arthur (the Home end capture).
+const DESKTOP_SPRING_LENS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"\x1c\x1c\x1c\x16\x03\x1e\x1e\x1e\x1e\x04",
+    ),
+    step(b"DESKTOP pointer move from=674,337", b"\x1b"),
+    HOLD_LIST,
+    LIST_ENTER,
+    step(DESKTOP_SPRING_HOLD_PROMPT, b"\x0f"),
+    step(b"DESKTOP spring kind=unbloom", b"q"),
+];
+
+/// OT-127 I4b (`desktop_spring_esc_boot`): the same, but Esc at the hold:
+/// Arthur yields to Home, a `view` cut of the spring; then Enter resumes him
+/// and `q` ends him.
+const DESKTOP_SPRING_ESC_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"\x1c\x1c\x1c\x16\x03\x1e\x1e\x1e\x1e\x04",
+    ),
+    step(b"DESKTOP pointer move from=674,337", b"\x1b"),
+    HOLD_LIST,
+    LIST_ENTER,
+    step(DESKTOP_SPRING_HOLD_PROMPT, b"\x1b"),
+    step(b"DESKTOP home hold client=arthur", b"\n"),
+    step(b"DESKTOP view switch=resume residue_pixels=0", b"q"),
 ];
 
 /// Key-eviction discriminator: each character is preceded by a `mouse_move`
@@ -5819,6 +5896,38 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         name: "desktop_full_boot",
         feature: "neo-test-desktop-full-boot",
         user_feature: Some("desktop-full-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-127 I4b: desktop_full_boot's session with the Lens bloom on a
+        // spring. The bloom holds at spring frame 4 (the mid capture, against
+        // `scene_oracle.py spring-fixture`); the pointer's release kills the
+        // Lens, and the close runs from mid-bloom; each motion rests within
+        // 60 frames, paced, with no oversleep and its end frame equal to a
+        // fresh composition.
+        name: "desktop_spring_lens_boot",
+        feature: "neo-test-desktop-spring-lens-boot",
+        user_feature: Some("desktop-spring-kill-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-127 I4b: Esc during the held bloom: Arthur yields to Home, a
+        // `view` cut of the spring before the view changes.
+        name: "desktop_spring_esc_boot",
+        feature: "neo-test-desktop-spring-esc-boot",
+        user_feature: Some("desktop-spring-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-127 I4b: the feature on under Reduce Motion: desktop_full_boot's
+        // checks with DM-1's Reduced profile for every kind (the bloom too),
+        // and no spring at all.
+        name: "desktop_spring_rm_boot",
+        feature: "neo-test-desktop-spring-rm-boot",
+        user_feature: Some("desktop-spring-rm-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -11005,6 +11114,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-motion-rm-boot-test")
         | Some("desktop-full")
         | Some("desktop-full-boot-test")
+        | Some("desktop-spring-boot-test")
+        | Some("desktop-spring-kill-test")
+        | Some("desktop-spring-rm-boot-test")
         | Some("desktop-intro")
         | Some("desktop-intro-boot-test")
         | Some("install-atrium-boot-test")
@@ -11402,7 +11514,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-lens",
             "desktop-resize",
         ],
-        Some("desktop-full-boot-test") => vec![
+        Some("desktop-full-boot-test")
+        | Some("desktop-spring-boot-test")
+        | Some("desktop-spring-kill-test")
+        | Some("desktop-spring-rm-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "desktop-lens",
@@ -32638,6 +32753,188 @@ mod tests {
         // Not a real generation, and a missing second answer.
         assert!(check_busy_emblem_pace(&format!("{}{}", line(500, 6), line(2_000, 12))).is_err());
         assert!(check_busy_emblem_pace(&line(30_000, 361)).is_err());
+    }
+
+    /// OT-127 I4b: the WM's sources, function by function: (file, function,
+    /// line number, line) for every non-comment line.
+    fn wm_source_lines() -> Vec<(String, String, usize, String, bool)> {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../userland/neo-init/src");
+        let mut files = vec![root.join("desktop_session.rs")];
+        let mut sub: Vec<_> = std::fs::read_dir(root.join("desktop_session"))
+            .expect("desktop_session/")
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+            .collect();
+        sub.sort();
+        files.extend(sub);
+        files.push(root.join("installer_view.rs"));
+        files.push(root.join("power_view.rs"));
+        let mut out = Vec::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let mut current = String::new();
+            for (i, line) in text.lines().enumerate() {
+                let t = line.trim_start();
+                let head = t
+                    .trim_start_matches("pub(super) ")
+                    .trim_start_matches("pub(crate) ")
+                    .trim_start_matches("pub ")
+                    .trim_start_matches("const ");
+                let is_fn = head.starts_with("fn ");
+                if is_fn {
+                    current = head[3..]
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                }
+                out.push((
+                    name.clone(),
+                    current.clone(),
+                    i + 1,
+                    line.to_string(),
+                    is_fn,
+                ));
+            }
+        }
+        out
+    }
+
+    /// OT-127 I4b (design §3.3, relays 941 and 955): every write to the base
+    /// or glow plane, and both lock swaps of the base, comes after a
+    /// `spring_guard!` in the same function (or, in the spring's own code, a
+    /// `// spring: own` mark), so a moving Lens spring is cut before its F
+    /// and T go stale. A new write without one fails here.
+    #[test]
+    fn every_plane_write_is_guarded_for_the_spring() {
+        const WRITES: [&str; 4] = [
+            "base.slice_mut()",
+            "glow.slice_mut()",
+            "mem::replace(&mut scene.base",
+            "mem::replace(&mut self.base",
+        ];
+        let mut guarded = false;
+        let mut last_fn = (String::new(), String::new());
+        let mut seen = 0;
+        for (file, func, line_no, line, is_fn) in wm_source_lines() {
+            if is_fn || (file.clone(), func.clone()) != last_fn {
+                guarded = false;
+                last_fn = (file.clone(), func.clone());
+            }
+            let t = line.trim_start();
+            if t.starts_with("//") {
+                guarded |= t.contains("spring: own");
+                continue;
+            }
+            guarded |= line.contains("spring_guard!(");
+            if WRITES.iter().any(|w| line.contains(w)) {
+                seen += 1;
+                assert!(
+                    guarded,
+                    "{file}:{line_no} in `{func}` writes a plane the spring reads with no spring_guard! before it: {}",
+                    line.trim()
+                );
+            }
+        }
+        // The design's table (main b51c04631): 17 writes, two of them the
+        // lock's swaps, one the spring's own.
+        assert!(seen >= 17, "the scan found only {seen} plane writes");
+    }
+
+    /// OT-127 I4b (design §3.4, relay 941): every wait that serves the scene
+    /// is classified, and holds its class: it steps the spring itself, calls
+    /// something that does, or cuts it first. A new waiting function fails
+    /// here until it is classified (and the design's table gains its row).
+    #[test]
+    fn every_scene_wait_steps_or_cuts_the_spring() {
+        const WAITS: [&str; 5] = [
+            "lock::service(",
+            ".park(",
+            "sys_wait_any(",
+            "guard_input()",
+            "wait_until(",
+        ];
+        // (file, function, class): "self" steps the spring; "calls" must
+        // call `pointer_tick(`, `serve_wait(` or `.park(`; "cut" must hold a
+        // `spring_guard!(` or `spring_cut(`; "design" is §3.4's reasoned
+        // exception (no spring can move there), named in the table.
+        const CLASSES: [(&str, &str, &str); 17] = [
+            ("desktop_session.rs", "park", "self"),
+            ("desktop_session.rs", "pointer_tick", "self"),
+            ("desktop_session.rs", "serve_wait", "self"),
+            ("desktop_session.rs", "settle_arthur_a", "calls"),
+            ("desktop_session.rs", "arthur_session_turns", "calls"),
+            ("desktop_session.rs", "serve_input", "calls"),
+            ("desktop_session.rs", "recv_proof", "calls"),
+            ("desktop_session.rs", "read_intent", "calls"),
+            ("desktop_session.rs", "view", "calls"),
+            ("permission.rs", "recv_part", "calls"),
+            ("permission.rs", "ask", "cut"),
+            ("installer_view.rs", "next_input", "calls"),
+            ("power_view.rs", "next_input", "calls"),
+            ("login.rs", "idle", "calls"),
+            ("setup.rs", "idle", "calls"),
+            // `recv_control` can't reach the scene; its callers cut first.
+            ("desktop_session.rs", "recv_control", "design"),
+            // DM-1's frames: `animate` cuts before `play` runs.
+            ("desktop_session.rs", "play", "design"),
+        ];
+        let lines = wm_source_lines();
+        let body = |file: &str, func: &str| -> String {
+            lines
+                .iter()
+                .filter(|(f, n, ..)| f == file && n == func)
+                .map(|(.., l, _)| l.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let mut found = std::collections::BTreeSet::new();
+        for (file, func, line_no, line, is_fn) in &lines {
+            let t = line.trim_start();
+            if *is_fn || t.starts_with("//") || !WAITS.iter().any(|w| line.contains(w)) {
+                continue;
+            }
+            let class = CLASSES
+                .iter()
+                .find(|(f, n, _)| f == file && n == func)
+                .map(|c| c.2);
+            assert!(
+                class.is_some(),
+                "{file}:{line_no} `{func}` waits while serving the scene and is not classified for the spring: {}",
+                line.trim()
+            );
+            found.insert((file.clone(), func.clone()));
+        }
+        for (file, func, class) in CLASSES {
+            assert!(
+                found.contains(&(file.to_string(), func.to_string())),
+                "{file} `{func}` is classified but no longer waits: update the table"
+            );
+            let b = body(file, func);
+            match class {
+                "self" => assert!(
+                    b.contains("lens_spring_tick()"),
+                    "{file} `{func}` must step the spring"
+                ),
+                "calls" => assert!(
+                    b.contains("pointer_tick(")
+                        || b.contains("serve_wait(")
+                        || b.contains(".park("),
+                    "{file} `{func}` must reach a stepping site"
+                ),
+                "cut" => assert!(
+                    b.contains("spring_guard!(") || b.contains("spring_cut("),
+                    "{file} `{func}` must cut the spring first"
+                ),
+                _ => {}
+            }
+        }
+        assert!(
+            body("desktop_session.rs", "animate").contains("spring_cut("),
+            "DM-1's animate must cut first"
+        );
     }
 
     /// The product image turns the busy emblem on in both halves, or in
