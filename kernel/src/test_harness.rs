@@ -1385,6 +1385,13 @@ const SCENARIO: &str = "accel_intel_blur_silicon";
 const SCENARIO: &str = "accel_intel_blur_silicon_narrowed";
 #[cfg(feature = "neo-test-kernel-rng-selftest")]
 const SCENARIO: &str = "kernel_rng_selftest";
+#[cfg(all(
+    feature = "neo-test-elf-reserved-range",
+    not(feature = "neo-test-elf-reserved-range-control")
+))]
+const SCENARIO: &str = "elf_reserved_range";
+#[cfg(feature = "neo-test-elf-reserved-range-control")]
+const SCENARIO: &str = "elf_reserved_range_control";
 #[cfg(feature = "neo-test-dma-isolation-none")]
 const SCENARIO: &str = "dma_isolation_none";
 #[cfg(feature = "neo-test-dma-isolation-dmar")]
@@ -2057,6 +2064,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-accel-intel-blur-silicon-narrowed",
     feature = "neo-test-ai-latency-oracle",
     feature = "neo-test-kernel-rng-selftest",
+    feature = "neo-test-elf-reserved-range",
     feature = "neo-test-ot90-s5-exits-qemu",
     feature = "neo-test-ot90-restart-second-boot",
     feature = "neo-test-ot90-restart-fallback-i8042",
@@ -6471,6 +6479,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     {
         run_kernel_rng_selftest();
     }
+
+    #[cfg(feature = "neo-test-elf-reserved-range")]
+    run_elf_reserved_range();
 
     #[cfg(any(
         feature = "neo-test-dma-isolation-none",
@@ -46218,6 +46229,134 @@ fn run_ot90_restart(neutral_step1: bool) -> ! {
 #[cfg(feature = "neo-test-ot90-kill-switch-off")]
 fn run_ot90_kill_switch_off() -> ! {
     pass("power_control=off");
+}
+
+/// A crafted ELF64 executable: the header, then one PT_LOAD per segment
+/// (`vaddr`, `memsz`, read-only, no file bytes). The entry is the first
+/// segment's address.
+#[cfg(feature = "neo-test-elf-reserved-range")]
+fn elf_with_segments(segments: &[(u64, u64)]) -> alloc::vec::Vec<u8> {
+    let mut b = alloc::vec![0u8; 64 + 56 * segments.len()];
+    b[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    b[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    b[18..20].copy_from_slice(&0x3Eu16.to_le_bytes()); // x86-64
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[24..32].copy_from_slice(&segments[0].0.to_le_bytes()); // entry
+    b[32..40].copy_from_slice(&64u64.to_le_bytes()); // phoff
+    b[52..54].copy_from_slice(&64u16.to_le_bytes()); // ehsize
+    b[54..56].copy_from_slice(&56u16.to_le_bytes()); // phentsize
+    b[56..58].copy_from_slice(&(segments.len() as u16).to_le_bytes()); // phnum
+    for (i, &(vaddr, memsz)) in segments.iter().enumerate() {
+        let ph = &mut b[64 + 56 * i..64 + 56 * (i + 1)];
+        ph[0..4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        ph[4..8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+        ph[16..24].copy_from_slice(&vaddr.to_le_bytes());
+        ph[40..48].copy_from_slice(&memsz.to_le_bytes());
+        ph[48..56].copy_from_slice(&0x1000u64.to_le_bytes()); // align
+    }
+    b
+}
+
+/// B-22: the loader refuses a PT_LOAD at or above the heap window's base
+/// (the heap window, the gap, the main stack and its guard pages), checks
+/// every segment before mapping any, and still loads a segment that ends
+/// exactly at the base. The control skips the check: the heap-window image
+/// loads.
+#[cfg(feature = "neo-test-elf-reserved-range")]
+fn run_elf_reserved_range() -> ! {
+    use crate::loader::elf::{Elf, ElfError};
+    use crate::mm::frame::frames_in_use;
+    use crate::mm::pmap::{Pmap, USER_HEAP_BASE, USER_HEAP_LIMIT};
+    use x86_64::VirtAddr;
+
+    const STACK_PAGE: u64 = 0x0000_7fff_ffff_0000;
+    const TOP_GUARD: u64 = 0x0000_7fff_ffff_f000;
+    const IMAGE: u64 = 0x40_0000;
+
+    // Loads `segments` into a fresh pmap: the result, whether each address
+    // in `probe` is mapped after, and whether any frame was taken.
+    let load = |segments: &[(u64, u64)], probe: &[u64]| {
+        let image = elf_with_segments(segments);
+        let elf = Elf::parse(&image).unwrap_or_else(|_| fail("reason=crafted_elf_parse"));
+        let pmap = Pmap::new().unwrap_or_else(|_| fail("reason=pmap_new"));
+        let before = frames_in_use();
+        let result = elf.load_into(&pmap);
+        let frames_taken = frames_in_use() != before;
+        let mut mapped = [false; 2];
+        for (m, &va) in mapped.iter_mut().zip(probe) {
+            *m = pmap.translate(VirtAddr::new(va)).is_some();
+        }
+        (result, mapped, frames_taken)
+    };
+
+    #[cfg(feature = "neo-test-elf-reserved-range-control")]
+    {
+        let (result, mapped, _) = load(&[(USER_HEAP_BASE, 0x1000)], &[USER_HEAP_BASE]);
+        if result.is_ok() && mapped[0] {
+            pass("elf_reserved_range_control=expected loaded_in_heap_window");
+        }
+        fail("reason=control_refused_heap_window_image");
+    }
+
+    #[cfg(not(feature = "neo-test-elf-reserved-range-control"))]
+    {
+        let refused = |what: &str, segments: &[(u64, u64)], probe: &[u64]| {
+            let (result, mapped, frames_taken) = load(segments, probe);
+            let reserved = matches!(result, Err(ElfError::SegmentInReservedRange));
+            serial_println!(
+                "elf_reserved_range {} refused={} mapped={} frames_taken={}",
+                what,
+                reserved,
+                mapped.iter().any(|&m| m),
+                frames_taken
+            );
+            if !reserved || mapped.iter().any(|&m| m) || frames_taken {
+                fail("reason=reserved_segment_not_refused_cleanly");
+            }
+        };
+        refused("heap", &[(USER_HEAP_BASE, 0x1000)], &[USER_HEAP_BASE]);
+        refused(
+            "straddle",
+            &[(USER_HEAP_BASE - 0x1000, 0x2000)],
+            &[USER_HEAP_BASE - 0x1000, USER_HEAP_BASE],
+        );
+        refused(
+            "heap_end",
+            &[(USER_HEAP_LIMIT - 0x1000, 0x1000)],
+            &[USER_HEAP_LIMIT - 0x1000],
+        );
+        refused("gap", &[(USER_HEAP_LIMIT, 0x1000)], &[USER_HEAP_LIMIT]);
+        refused("stack", &[(STACK_PAGE, 0x1000)], &[STACK_PAGE]);
+        refused("top_guard", &[(TOP_GUARD, 0x1000)], &[TOP_GUARD]);
+        // Every segment is checked before any is mapped: the good first
+        // segment is not left behind.
+        refused(
+            "prefix",
+            &[(IMAGE, 0x1000), (USER_HEAP_BASE, 0x1000)],
+            &[IMAGE, USER_HEAP_BASE],
+        );
+
+        // The boundary: a segment ending exactly at the base loads.
+        let (result, mapped, _) = load(
+            &[(USER_HEAP_BASE - 0x1000, 0x1000)],
+            &[USER_HEAP_BASE - 0x1000],
+        );
+        if result.is_err() || !mapped[0] {
+            fail("reason=segment_ending_at_heap_base_refused");
+        }
+        serial_println!("elf_reserved_range boundary loaded=true");
+
+        // Unchanged: the kernel half is still its own refusal.
+        let (result, _, _) = load(&[(0x0000_8000_0000_0000, 0x1000)], &[]);
+        if !matches!(result, Err(ElfError::SegmentInKernelHalf)) {
+            fail("reason=kernel_half_not_refused");
+        }
+        serial_println!("elf_reserved_range kernel_half refused=true");
+
+        pass(
+            "elf_reserved_range=ok heap=refused straddle=refused heap_end=refused gap=refused stack=refused top_guard=refused prefix=unmapped boundary=loaded kernel_half=refused",
+        );
+    }
 }
 
 #[cfg(feature = "neo-test-kernel-rng-selftest")]

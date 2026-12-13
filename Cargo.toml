@@ -96,6 +96,7 @@ members = [
     "tools/image-decode-logic-tests",
     "tools/image-decode-fuzz",
     "tools/cap-graph-logic-tests",
+    "tools/elf-range-tests",
     "tools/mem-account-logic-tests",
     "tools/net-if-status-abi-tests",
     "tools/net-rx-logic-tests",

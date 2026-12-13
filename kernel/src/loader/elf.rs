@@ -7,6 +7,8 @@
 //!   - e_machine = AMD64 (0x3E)
 //!   - e_type in {EXEC, DYN}  (we currently only really test EXEC)
 //!   - All PT_LOAD virt addresses fit in user half (< 0x0000_8000_0000_0000)
+//!   - ...and lie wholly below the heap window (B-22, `elf_range`), checked
+//!     for every segment before any is mapped
 //!   - Entry RIP falls inside one of the loaded segments
 //!
 //! Does NOT support: dynamic linking, relocations, PT_INTERP, PT_TLS,
@@ -27,6 +29,8 @@ use crate::mm::{
 };
 use crate::serial_println;
 
+use super::elf_range::{RangeError, segment_pages};
+
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
@@ -39,8 +43,6 @@ const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 
-const USER_HALF_LIMIT: u64 = 0x0000_8000_0000_0000;
-
 #[derive(Debug)]
 pub enum ElfError {
     TooSmall,
@@ -52,6 +54,9 @@ pub enum ElfError {
     NotExecutable,
     BadProgramHeader,
     SegmentInKernelHalf,
+    /// B-22: a PT_LOAD reaches the heap window or above (the gap, the main
+    /// stack and its guard pages), where a later mapping would overwrite it.
+    SegmentInReservedRange,
     /// Per-segment p_flags has both PF_W and PF_X set. We refuse W+X mappings
     /// to enforce W^X — defends against malformed/malicious ELFs that would
     /// otherwise install writable+executable user pages.
@@ -159,6 +164,13 @@ impl<'a> Elf<'a> {
         let mut entry_in_segment = false;
         let mut segments_loaded = 0u32;
 
+        // B-22: every segment's range first, so a refused image maps nothing.
+        for ph in self.program_headers()? {
+            if ph.p_type == PT_LOAD {
+                segment_range(ph)?;
+            }
+        }
+
         for ph in self.program_headers()? {
             if ph.p_type != PT_LOAD {
                 continue;
@@ -169,11 +181,8 @@ impl<'a> Elf<'a> {
             let filesz = ph.p_filesz;
             let offset = ph.p_offset as usize;
 
-            if vaddr >= USER_HALF_LIMIT
-                || vaddr.checked_add(memsz).is_none_or(|e| e > USER_HALF_LIMIT)
-            {
-                return Err(ElfError::SegmentInKernelHalf);
-            }
+            // Page-aligned, in the user half and below the heap window.
+            let (vaddr_start, vaddr_end) = segment_range(ph)?;
 
             // W^X enforcement — refuse segments that are simultaneously
             // writable AND executable. Modern ELFs never produce these;
@@ -182,9 +191,6 @@ impl<'a> Elf<'a> {
                 return Err(ElfError::SegmentWriteAndExecute);
             }
 
-            // Page-align the virt range we'll map.
-            let vaddr_start = vaddr & !0xFFF;
-            let vaddr_end = (vaddr + memsz + 0xFFF) & !0xFFF;
             let pages = ((vaddr_end - vaddr_start) / 0x1000) as usize;
 
             // Compose flags via the precomposed Pmap constants. After the
@@ -268,6 +274,23 @@ impl<'a> Elf<'a> {
             segments_loaded
         );
         Ok(entry)
+    }
+}
+
+/// A PT_LOAD's page-aligned range, or why it is refused (`elf_range`).
+fn segment_range(ph: &Elf64ProgramHeader) -> Result<(u64, u64), ElfError> {
+    match segment_pages(ph.p_vaddr, ph.p_memsz) {
+        Ok(range) => Ok(range),
+        Err(RangeError::OutsideUserHalf) => Err(ElfError::SegmentInKernelHalf),
+        // The negative control (`elf_reserved_range_control`): the check is
+        // skipped, so the scenario shows the image loading where it mustn't.
+        #[cfg(feature = "neo-test-elf-reserved-range-control")]
+        Err(RangeError::Reserved) => Ok((
+            ph.p_vaddr & !0xFFF,
+            (ph.p_vaddr + ph.p_memsz + 0xFFF) & !0xFFF,
+        )),
+        #[cfg(not(feature = "neo-test-elf-reserved-range-control"))]
+        Err(RangeError::Reserved) => Err(ElfError::SegmentInReservedRange),
     }
 }
 

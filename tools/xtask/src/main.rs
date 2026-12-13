@@ -9027,6 +9027,23 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // B-22: the ELF loader refuses a segment in the heap window or above it
+    // (the gap, the main stack and its guards), before mapping anything; the
+    // control skips the check and the heap-window image loads.
+    TestScenario {
+        name: "elf_reserved_range",
+        feature: "neo-test-elf-reserved-range",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "elf_reserved_range_control",
+        feature: "neo-test-elf-reserved-range-control",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-123: the device-isolation state from the firmware tables, and the
     // no-IOMMU notice exactly once. `_none`: q35 with no IOMMU; `_dmar`: an
     // intel-iommu (a DMAR, not driven without `vtd`); `_ivrs`: an amd-iommu.
@@ -26395,6 +26412,35 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "an inference-stack overflow must reach #DF on the low guard, named, after both controls",
             )?;
         }
+    }
+    if scenario.name == "elf_reserved_range" {
+        for needle in [
+            "elf_reserved_range heap refused=true mapped=false frames_taken=false",
+            "elf_reserved_range straddle refused=true mapped=false frames_taken=false",
+            "elf_reserved_range heap_end refused=true mapped=false frames_taken=false",
+            "elf_reserved_range gap refused=true mapped=false frames_taken=false",
+            "elf_reserved_range stack refused=true mapped=false frames_taken=false",
+            "elf_reserved_range top_guard refused=true mapped=false frames_taken=false",
+            "elf_reserved_range prefix refused=true mapped=false frames_taken=false",
+            "elf_reserved_range boundary loaded=true",
+            "elf_reserved_range kernel_half refused=true",
+            "elf_reserved_range=ok ",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "a PT_LOAD at or above the heap window's base must be refused before anything is mapped",
+            )?;
+        }
+    }
+    if scenario.name == "elf_reserved_range_control" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "elf_reserved_range_control=expected loaded_in_heap_window",
+            "without the check, the crafted image must load into the heap window (what the scenario catches)",
+        )?;
     }
     if scenario.name == "inference_stack_shootdown" {
         for needle in [
