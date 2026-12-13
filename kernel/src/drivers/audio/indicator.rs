@@ -111,7 +111,7 @@ pub fn show() -> bool {
         SHOWN_COUNT.fetch_add(1, Ordering::Relaxed);
         note(super::indicator_logic::event::SHOWN);
     }
-    crate::serial_println!(
+    crate::hda_log!(
         "audio-hda: mic indicator on gen={} shown={}",
         generation,
         drawn
@@ -141,7 +141,7 @@ pub fn hide() {
         ON.store(false, Ordering::Release);
     }
     note(super::indicator_logic::event::OFF);
-    crate::serial_println!("audio-hda: mic indicator off");
+    crate::hda_log!("audio-hda: mic indicator off");
 }
 
 /// How many times the indicator reached the screen (gate-read).

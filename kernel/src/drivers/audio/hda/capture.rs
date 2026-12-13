@@ -108,7 +108,7 @@ fn hide_if_quiet() {
     if MIC_QUIET.load(Ordering::Acquire) {
         indicator::hide();
     } else if indicator::is_on() {
-        serial_println!("audio-hda: mic indicator stays on (capture stop not proven)");
+        crate::hda_log!("audio-hda: mic indicator stays on (capture stop not proven)");
     }
 }
 
@@ -146,6 +146,9 @@ static START_HOLD_MAX: AtomicU64 = AtomicU64::new(0);
 /// stream, the canary and status writes, the route's verbs, RUN and after.
 #[cfg(feature = "neo-test")]
 static START_PART_MAX: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// neo-test only: the longest `indicator::show` a START waited for.
+#[cfg(feature = "neo-test")]
+static SHOW_MAX: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "neo-test")]
 fn tsc_now() -> u64 {
     // SAFETY: RDTSC has no side effects.
@@ -208,7 +211,7 @@ pub const CANARY: u8 = 0xa5;
 /// read. No route: capture opens say ENODEV.
 pub(super) fn discover(ctrl: &mut Controller) {
     let Some(play) = ctrl.play.as_ref() else {
-        serial_println!("audio-hda: capture none (no graph)");
+        crate::hda_log!("audio-hda: capture none (no graph)");
         return;
     };
     let (cad, afg) = (play.cad, play.afg);
@@ -218,11 +221,11 @@ pub(super) fn discover(ctrl: &mut Controller) {
         return;
     };
     let Some(route) = codec::find_capture_route(&widgets, afg_pcm) else {
-        serial_println!("audio-hda: capture none (no ADC reaches a mic or line in)");
+        crate::hda_log!("audio-hda: capture none (no ADC reaches a mic or line in)");
         return;
     };
     let Some(sd_index) = ctrl.gcap.input_index(0) else {
-        serial_println!("audio-hda: capture none (no input stream)");
+        crate::hda_log!("audio-hda: capture none (no input stream)");
         return;
     };
     let Some(sd) = ctrl.gcap.stream_offset(sd_index) else {
@@ -269,7 +272,7 @@ pub(super) fn discover(ctrl: &mut Controller) {
     for (slot, hop) in path.iter_mut().zip(&route.hops) {
         *slot = hop.nid;
     }
-    serial_println!(
+    crate::hda_log!(
         "audio-hda: capture route adc={:#04x} path={:02x?} pin={:#04x} device={} pin_control={:#04x} amps={} sd={}",
         route.adc,
         &path[..n],
@@ -350,7 +353,7 @@ fn capture_stream_stop(ctrl: &Controller, sd: usize) -> bool {
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
         .is_ok()
     {
-        serial_println!("audio-hda: capture stop timeout (injected)");
+        crate::hda_log!("audio-hda: capture stop timeout (injected)");
         return false;
     }
     logic::stream_stop(&mut RegsOnly(ctrl.regs), sd)
@@ -431,7 +434,7 @@ fn teardown(ctrl: &mut Controller, cap: &mut Capture) {
     // Dropping the slot scrubs its staging (`Drop for CaptureSlot`).
     let slot = cap.slot.take();
     CAPTURE_TEARDOWNS.fetch_add(1, Ordering::Relaxed);
-    serial_println!(
+    crate::hda_log!(
         "audio-hda: capture gen={} closed stopped={} completed={}",
         slot.as_ref().map_or(0, |s| s.obj.generation()),
         stopped,
@@ -494,7 +497,7 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
     let forced = false;
     if elapsed >= LAP_TICKS || forced {
         // A period may have been overwritten unread: stop, never guess.
-        serial_println!(
+        crate::hda_log!(
             "audio-hda: capture lap lost (service {} ticks late{}); stopped as an overrun",
             elapsed,
             if forced { ", injected" } else { "" }
@@ -502,7 +505,7 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
         #[cfg(feature = "neo-test")]
         {
             let [nap, wait, pass, sync] = super::loop_timing();
-            serial_println!(
+            crate::hda_log!(
                 "audio-hda: last service loop (TSC cycles; nap is one tick): nap={} lock_wait={} pass={} rest={}",
                 nap,
                 wait,
@@ -662,7 +665,7 @@ pub(super) fn open(cfg: abi::Config) -> Result<Arc<AudioStream>, CallError> {
             staging: alloc::boxed::Box::new(abi::ByteRing::new()),
             last_tick: 0,
         });
-        serial_println!("audio-hda: capture gen={} opened", obj.generation());
+        crate::hda_log!("audio-hda: capture gen={} opened", obj.generation());
         Ok(obj)
     })
     .unwrap_or(Err(CallError::NoDevice))
@@ -756,8 +759,14 @@ impl Drop for HoldTimer {
 
 pub(super) fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
     abi::control_action(action).map_err(CallError::Abi)?;
+    #[cfg(feature = "neo-test")]
+    let s0 = tsc_now();
     let shown = action == abi::ACTION_START
         && crate::arch::x86_64::with_interrupts_enabled(indicator::show);
+    #[cfg(feature = "neo-test")]
+    if action == abi::ACTION_START {
+        SHOW_MAX.fetch_max(tsc_now() - s0, Ordering::Relaxed);
+    }
     let r = control_locked(obj, action, shown);
     if r.is_err() && action == abi::ACTION_START {
         settle_indicator();
@@ -800,7 +809,7 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
             if !shown || !indicator::visible() {
                 INDICATOR_REFUSALS.fetch_add(1, Ordering::Relaxed);
                 indicator::note(event::REFUSED);
-                serial_println!("audio-hda: capture refused: indicator not shown");
+                crate::hda_log!("audio-hda: capture refused: indicator not shown");
                 // Depak (relay 742, item 3): after an XRUN the stream may
                 // still hold staged samples. The indicator can't be shown,
                 // so they are discarded here, before it can go off: nothing
@@ -882,7 +891,7 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
         Ok(())
     });
     if let Some(generation) = started {
-        serial_println!("audio-hda: capture gen={} running", generation);
+        crate::hda_log!("audio-hda: capture gen={} running", generation);
     }
     r
 }
@@ -997,8 +1006,13 @@ pub fn debug_start_hold_max() -> u64 {
 /// RUN and after.
 #[cfg(feature = "neo-test")]
 #[allow(dead_code)]
-pub fn debug_start_parts_max() -> [u64; 4] {
-    core::array::from_fn(|i| START_PART_MAX[i].load(Ordering::Relaxed))
+pub fn debug_start_parts_max() -> [u64; 5] {
+    let mut v = [0; 5];
+    for (i, x) in v.iter_mut().take(4).enumerate() {
+        *x = START_PART_MAX[i].load(Ordering::Relaxed);
+    }
+    v[4] = SHOW_MAX.load(Ordering::Relaxed);
+    v
 }
 #[cfg(feature = "neo-test")]
 #[allow(dead_code)]

@@ -5243,9 +5243,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         #[cfg(feature = "neo-test-audio-hda-bringup-capture-churn")]
         let ok = {
             serial_println!(
-                "[ kernel ] audio-bringup-capture: start_hold_max_tsc={} tick_tsc={} parts(program,status,verbs,run)={:?} play_laps_lost={}",
+                "[ kernel ] audio-bringup-capture: start_hold_max_tsc={} tick_tsc={} parts(program,status,verbs,run,show_outside_lock)={:?} play_laps_lost={}",
                 hda::debug_start_hold_max(),
-                hda::loop_nap_tsc(),
+                audio_tsc_per_tick(),
                 hda::debug_start_parts_max(),
                 play.laps_lost
             );
@@ -5253,7 +5253,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             // measured as the service thread's last one-tick nap), so the
             // playback service it shares the lock with is never held off
             // anywhere near a lap.
-            let tick = hda::loop_nap_tsc();
+            let tick = audio_tsc_per_tick();
             exit_code == 0
                 && ledger_ok
                 && clean
@@ -32288,6 +32288,26 @@ fn run_rtl8125_vtd() -> ! {
 
 /// The duplex codec's vendor word (QEMU `hda-codec.c`: vendor 0x1af4, id
 /// 0x22 with the mixer).
+/// TSC cycles per timer tick, measured here across four ticks (the
+/// capture START-lock control's yardstick).
+#[cfg(feature = "neo-test-audio-hda-bringup-capture-churn")]
+fn audio_tsc_per_tick() -> u64 {
+    use crate::arch::x86_64::timer::TICKS;
+    use core::sync::atomic::Ordering;
+    // SAFETY: RDTSC has no side effects.
+    let tsc = || unsafe { core::arch::x86_64::_rdtsc() };
+    let start = TICKS.load(Ordering::Relaxed);
+    while TICKS.load(Ordering::Relaxed) == start {
+        core::hint::spin_loop();
+    }
+    let t0 = TICKS.load(Ordering::Relaxed);
+    let a = tsc();
+    while TICKS.load(Ordering::Relaxed) < t0 + 4 {
+        core::hint::spin_loop();
+    }
+    (tsc() - a) / 4
+}
+
 #[cfg(any(
     feature = "neo-test-audio-hda-codec-identity",
     feature = "neo-test-audio-hda-no-iommu",
@@ -46213,6 +46233,10 @@ fn debug_exit(code: u32) -> ! {
     } else if code == EXIT_FAILURE {
         crate::scenario::phase(crate::scenario::ScenarioPhase::Fail("FAIL"));
     }
+    // The audio driver's queued log lines (`deferred_log`), so a cell's
+    // serial log is complete when it ends.
+    #[cfg(feature = "audio-hda")]
+    crate::drivers::audio::deferred_log::flush();
     crate::log::flush();
     write_debug_exit_port(code);
     crate::arch::halt_forever();
