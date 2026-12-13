@@ -180,7 +180,16 @@ pub(crate) fn detach_subtree(root_port: u32, route: u32) -> usize {
     let under = |d: &UsbDevice| {
         u32::from(d.port) == root_port && xhci_silicon_logic::route_is_under(d.route, route)
     };
-    DEVICES.lock().retain(|d| !under(d));
+    DEVICES.lock().retain(|d| {
+        if under(d) {
+            // B-23 H4: the slot's generation changes, so a recovery that
+            // captured the old one refuses to touch it, and any event still
+            // pending for it is dropped.
+            xhci::retire_slot(d.slot_id);
+            return false;
+        }
+        true
+    });
     #[cfg(feature = "xhci-silicon")]
     {
         let gone: Vec<u8> = BOUND
