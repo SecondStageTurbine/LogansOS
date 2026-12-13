@@ -2623,6 +2623,13 @@ neo-test-log-sink-target-nvme = []
 # (ChaCha20 RFC 8439 + SHA-256 NIST + golden composition) at boot and emits
 # NEO_TEST/1 event=PASS when all three pass. Requires RDRAND passthrough in QEMU.
 neo-test-kernel-rng-selftest = ["neo-test", "kernel-rng"]
+# THINK long-IF=0 §7 (the primitive's acceptance): the held-spin count on
+# every lock kind, a window taking a pending tick, a forced skip, the IF-on
+# stretch, per-thread attribution across a switch. Needs NEO_SMP>=1.
+neo-test-irq-window = ["neo-test", "syscall-irq-windows"]
+# ...and its control: nothing is counted, so the window under a lock opens
+# (the scenario reports it; the forced skip can fail).
+neo-test-irq-window-count-off-control = ["neo-test-irq-window"]
 # OT-123: the device-isolation state from the firmware tables (no IOMMU, a DMAR,
 # an IVRS), and the notice exactly once wherever the arena alone is allowed
 # (no IOMMU, or one this kernel does not drive: J.c., 2026-12-05). All three

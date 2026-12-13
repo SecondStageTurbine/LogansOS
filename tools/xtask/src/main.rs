@@ -9127,6 +9127,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // THINK long-IF=0 §7: the interrupt-window primitive's acceptance (the
+    // held-spin count on every lock kind, a window taking a pending tick, a
+    // forced skip, per-thread attribution), and its count-off control, where
+    // the window under a lock opens.
+    TestScenario {
+        name: "irq_window_primitive",
+        feature: "neo-test-irq-window",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "irq_window_count_off_control",
+        feature: "neo-test-irq-window-count-off-control",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-123: the device-isolation state from the firmware tables, and the
     // no-IOMMU notice exactly once. `_none`: q35 with no IOMMU; `_dmar`: an
     // intel-iommu (a DMAR, not driven without `vtd`); `_ivrs`: an amd-iommu.
@@ -26488,6 +26506,31 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "an inference-stack overflow must reach #DF on the low guard, named, after both controls",
             )?;
         }
+    }
+    if scenario.name == "irq_window_primitive" {
+        for needle in [
+            "irq_window counts switch=1 ticket=1 irqsafe=1 once=1 lazy=1 failed_try=0 if_restored=true balanced=true",
+            "irq_window take opened=true tick_taken=true if_after=off",
+            "irq_window skip opened=false tick_pending=true skipped=1",
+            "irq_window stretch on=true under_lock=skipped runs=1 if_restored=off",
+            "irq_window switch holder=1 main=0 holder_after=0",
+            "irq_window_primitive=ok counts=balanced window=tick skip=forced stretch=checked switch=per_thread",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "every spin lock must count once per holder, and a window must open only at count 0",
+            )?;
+        }
+    }
+    if scenario.name == "irq_window_count_off_control" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "irq_window_count_off_control=expected window_opened_under_lock tick_taken=true",
+            "with nothing counted, the window under a lock must open (the forced skip is what the count buys)",
+        )?;
     }
     if scenario.name == "inference_stack_shootdown" {
         for needle in [

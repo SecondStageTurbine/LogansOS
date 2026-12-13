@@ -155,6 +155,11 @@ mod kernel_side {
     /// Charge the current thread for `charge`'s acquisition.
     #[inline(always)]
     pub fn acquire(charge: &Charge) {
+        // The negative control (`irq_window_count_off_control`): nothing is
+        // counted, so a window under a lock is not seen and opens.
+        if cfg!(feature = "neo-test-irq-window-count-off-control") {
+            return;
+        }
         let ok = charge.take(current_counter());
         debug_assert!(ok, "held-spin count over its limit: a lock leak");
     }
