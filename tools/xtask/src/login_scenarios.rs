@@ -51,6 +51,8 @@ pub const LOGIN_LOCK_SESSION_SCENARIO: &str = "login_lock_session";
 pub const LOGIN_LOCK_IDLE_SCENARIO: &str = "login_lock_idle";
 /// OT-127 I4b: the lock over a Lens bloom held mid-flight.
 pub const LOGIN_SPRING_LOCK_SCENARIO: &str = "login_spring_lock";
+/// OT-127: What Arthur holds opened over a held Lens bloom.
+pub const LOGIN_SPRING_GRANTS_SCENARIO: &str = "login_spring_grants";
 pub const LOGIN_LOCK_STALL_SCENARIO: &str = "login_lock_stall";
 pub const LOGIN_LOCK_PARK_SCENARIO: &str = "login_lock_park";
 pub const LOGIN_TERMINAL_LOCK_SCENARIO: &str = "login_terminal_lock";
@@ -103,6 +105,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | LOGIN_LOCK_SESSION_SCENARIO
             | LOGIN_LOCK_IDLE_SCENARIO
             | LOGIN_SPRING_LOCK_SCENARIO
+            | LOGIN_SPRING_GRANTS_SCENARIO
             | LOGIN_LOCK_STALL_SCENARIO
             | LOGIN_LOCK_PARK_SCENARIO
             | LOGIN_TERMINAL_LOCK_SCENARIO
@@ -528,6 +531,28 @@ const LOCK_IDLE: &[SerialScriptStep] = &[
             b'd',
         ],
     ),
+    step(b"LOCK prompt=password", P1),
+];
+
+/// `login_spring_grants` (OT-127, the combined interface branch): the
+/// lock-spring image with What Arthur holds. The bloom holds at frame 4;
+/// Super+G opens the view over it; Esc closes the view; Super+L and the
+/// password end the boot.
+const SPRING_GRANTS: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(
+        b"LOGIN session started view=home",
+        &[PAUSE, b'h', b'i', b'\n'],
+    ),
+    step(b"DESKTOP arthur answer composited round=1", b"\x1b"),
+    step(b"DESKTOP home hold client=arthur", b"list /"),
+    step(b"DESKTOP home keystroke ascii=47\n", b"\n"),
+    step(b"DESKTOP spring hold kind=bloom", &[HMP_SUPER_G]),
+    step(b"GRANTS view open", &[PAUSE, PAUSE, 0x1b]),
+    step(b"GRANTS view closed by=esc", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", P1),
 ];
 
@@ -1113,6 +1138,7 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         LOGIN_LOCK_SESSION_SCENARIO
         | LOGIN_LOCK_IDLE_SCENARIO
         | LOGIN_SPRING_LOCK_SCENARIO
+        | LOGIN_SPRING_GRANTS_SCENARIO
         | LOGIN_LOCK_STALL_SCENARIO
         | LOGIN_LOCK_PARK_SCENARIO
         | LOGIN_TERMINAL_LOCK_SCENARIO
@@ -1621,6 +1647,7 @@ fn lock(
     let grants = scenario.name == LOGIN_GRANTS_OWED_SCENARIO;
     let view = scenario.name == LOGIN_GRANTS_VIEW_SCENARIO;
     let spring = scenario.name == LOGIN_SPRING_LOCK_SCENARIO;
+    let spring_grants = scenario.name == LOGIN_SPRING_GRANTS_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
     let observed = boot(
         scenario,
@@ -1650,6 +1677,8 @@ fn lock(
             GRANTS_VIEW
         } else if spring {
             SPRING_LOCK
+        } else if spring_grants {
+            SPRING_GRANTS
         } else {
             LOCK_IDLE
         }),
@@ -1679,6 +1708,8 @@ fn lock(
         grants_view_checks(scenario, &observed)
     } else if spring {
         spring_lock_checks(scenario, &observed, dir)
+    } else if spring_grants {
+        spring_grants_checks(scenario, &observed)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -2529,6 +2560,64 @@ fn lock_session_checks(
     }
     eprintln!(
         "[xtask] neo-test: `{}` locked frames unchanged (cap0 = cap1, cap3 = cap4), no probe pixels while locked, {shown} after unlock",
+        scenario.name
+    );
+    Ok(())
+}
+
+/// `login_spring_grants`: the view is a panel, so it cuts the spring before
+/// it is drawn:
+/// - after the hold, the next spring line is `cut reason=panel`, and it
+///   precedes `GRANTS view open`;
+/// - no spring frame from the hold until the view is closed.
+fn spring_grants_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "LOGIN session started view=home",
+            "DESKTOP spring start kind=bloom from=0",
+            "DESKTOP spring hold kind=bloom frame=4",
+            "DESKTOP spring cut reason=panel",
+            "GRANTS view open",
+            "GRANTS view closed by=esc",
+            "LOCK locked reason=sak",
+            "LOCK unlocked failures=0",
+            "LOCK boot test done",
+        ],
+        "Super+G at a held bloom must cut the spring before the view is drawn",
+    )?;
+    let serial = read_serial(observed)?;
+    let lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("DESKTOP spring") || l.starts_with("GRANTS view"))
+        .collect();
+    let hold = lines
+        .iter()
+        .position(|l| l.starts_with("DESKTOP spring hold"))
+        .ok_or("no hold")?;
+    let next = lines[hold + 1..].first().ok_or("no line after the hold")?;
+    if !next.starts_with("DESKTOP spring cut reason=panel") {
+        return Err(format!(
+            "`{}`: after the hold the spring must be cut for the view first: {next}",
+            scenario.name
+        ));
+    }
+    let closed = lines
+        .iter()
+        .position(|l| l.starts_with("GRANTS view closed"))
+        .ok_or("no close")?;
+    if let Some(f) = lines[hold..closed]
+        .iter()
+        .find(|l| l.starts_with("DESKTOP spring frame"))
+    {
+        return Err(format!(
+            "`{}`: a spring frame was drawn while the view was up: {f}",
+            scenario.name
+        ));
+    }
+    eprintln!(
+        "[xtask] neo-test: `{}` spring cut for the view, no frame while it was up",
         scenario.name
     );
     Ok(())

@@ -449,6 +449,10 @@ lock-spawn-test = ["lock-boot-test"]
 lock-idle-test = ["lock-boot-test"]
 # OT-127 I4b: `login_spring_lock`: a bloom held mid-flight, then Super+L.
 lock-spring-test = ["lock-boot-test", "desktop-spring-hold-test"]
+# OT-127: `login_spring_grants`: the same image with What Arthur holds, so
+# Super+G at a held bloom opens the view over it (the grants view's panel
+# cut). The only image with both the view and the spring.
+spring-grants-test = ["lock-spring-test", "desktop-caps"]
 # `lock_stall` (AAG F3): Arthur stalls in its handshake; Super+L must lock.
 lock-stall-test = ["lock-boot-test"]
 # `lock_park` (L2b): Arthur never receives the WM's reply; Super+L must lock.
