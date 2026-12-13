@@ -10318,7 +10318,7 @@ fn cmd_syscall_closure() -> Result<(), String> {
         println!("warning (not a failure): {warning}");
     }
     println!(
-        "syscall-closure: {} scenarios, {} program builds, {} handle-kind declaration(s) checked; {} finding(s), {} trap(s), {} problem(s), {} stale allow-list entr(ies); {} call(s) allowed by {SYSCALL_PROBES}",
+        "syscall-closure: {} scenarios, {} program builds, {} handle-kind declaration(s) checked (by kind only); {} finding(s), {} trap(s), {} problem(s), {} stale allow-list entr(ies); {} call(s) allowed by {SYSCALL_PROBES}",
         report.scenarios,
         report.programs,
         report.kind_pairs,
