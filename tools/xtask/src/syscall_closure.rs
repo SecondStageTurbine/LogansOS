@@ -441,9 +441,18 @@ fn extent(toks: &[Tok], mut start: usize) -> usize {
                     return j + 1;
                 }
                 // An expression goes on after a block only through `else`,
-                // a method call, `?` or `as`.
-                let goes_on =
-                    next.is_some_and(|t| t.is("else") || t.is(".") || t.is("?") || t.is("as"));
+                // a method call, `?` or `as`. A match arm's pattern
+                // (`Kind::A { .. } | Kind::B { .. } if guard => body`) goes on
+                // through `|`, `if` and `=>` to its body.
+                let goes_on = next.is_some_and(|t| {
+                    t.is("else")
+                        || t.is(".")
+                        || t.is("?")
+                        || t.is("as")
+                        || t.is("=>")
+                        || t.is("|")
+                        || t.is("if")
+                });
                 if !goes_on {
                     return if next.is_some_and(|t| t.is(";") || t.is(",")) {
                         j + 2
@@ -925,6 +934,8 @@ struct LibFn {
     /// In `impl Trait for Type { .. }`: the type. Such a method can run
     /// without being named (`Drop`, `Display`), so it is reached with its type.
     trait_impl_for: Option<String>,
+    /// `kernel_accepts!` / `kernel_refuses!` in its body.
+    decls: Vec<(bool, String, String, u32)>,
 }
 
 /// Identifiers inside a library file's item-level macro calls
@@ -1038,10 +1049,13 @@ fn functions(file: &SourceFile) -> Vec<LibFn> {
                     name: name.to_string(),
                     idents: toks[i..=end]
                         .iter()
-                        .filter_map(Tok::ident)
+                        .zip(in_kind_decl(&toks[i..=end]))
+                        .filter(|(_, declared)| !declared)
+                        .filter_map(|(t, _)| t.ident())
                         .map(str::to_string)
                         .collect(),
                     trait_impl_for: impls.last().map(|(ty, _)| ty.clone()),
+                    decls: kind_decls(&toks[i..=end]),
                 });
             }
             i += 2;
@@ -1212,6 +1226,7 @@ pub(crate) struct UserCall {
 /// `features`. See the module comment for what "may" means. `bin` is the
 /// binary's root file in a crate with several (`src/bin/ud.rs`); the crate's
 /// own `src/lib.rs` is then a library to it.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn user_calls(
     root: &Path,
     program: &Path,
@@ -1219,6 +1234,19 @@ pub(crate) fn user_calls(
     features: &[&str],
     problems: &mut Vec<String>,
 ) -> Result<Vec<UserCall>, String> {
+    user_reach(root, program, bin, features, problems).map(|(calls, _)| calls)
+}
+
+/// [`user_calls`], and the handle-kind declarations the program reaches:
+/// those in its own source that survive `#[cfg]`, and those in the library
+/// functions it reaches.
+pub(crate) fn user_reach(
+    root: &Path,
+    program: &Path,
+    bin: Option<&str>,
+    features: &[&str],
+    problems: &mut Vec<String>,
+) -> Result<(Vec<UserCall>, Vec<KindDecl>), String> {
     let program = normalize(program);
     let resolved = resolve_features(&program, features)?;
     let mut consts: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
@@ -1231,6 +1259,7 @@ pub(crate) fn user_calls(
     let mut first_use: BTreeMap<String, String> = BTreeMap::new();
     let mut lib_items: BTreeSet<String> = BTreeSet::new();
     let mut literals: Vec<(u64, String)> = Vec::new();
+    let mut decls: Vec<KindDecl> = Vec::new();
     // Each crate's files, and whether they are the program's own.
     let mut units: Vec<(Vec<SourceFile>, bool)> = Vec::new();
     for (dir, feats) in &resolved {
@@ -1267,8 +1296,9 @@ pub(crate) fn user_calls(
                     .unwrap_or(&file.path)
                     .display()
                     .to_string();
+                let declared = in_kind_decl(&file.toks);
                 for (ti, t) in file.toks.iter().enumerate() {
-                    if uncalled[fi][ti] {
+                    if uncalled[fi][ti] || declared[ti] {
                         continue;
                     }
                     if let Some(id) = t.ident() {
@@ -1276,6 +1306,25 @@ pub(crate) fn user_calls(
                             .entry(id.to_string())
                             .or_insert_with(|| format!("{rel}:{}", t.line));
                     }
+                }
+                let live: Vec<Tok> = file
+                    .toks
+                    .iter()
+                    .enumerate()
+                    .filter(|(ti, _)| !uncalled[fi][*ti])
+                    .map(|(_, t)| t.clone())
+                    .collect();
+                for line in handle_casts(&live) {
+                    problems.push(format!("{CAST_WARNING}{rel}:{line}: a handle of another type is wrapped as a `FileHandle`; say its kind with a typed libneo wrapper or `kernel_accepts!`"));
+                }
+                for (accepts, syscall, kind, line) in kind_decls(&live) {
+                    decls.push(KindDecl {
+                        accepts,
+                        syscall,
+                        kind,
+                        place: format!("{rel}:{line}"),
+                        in_program: true,
+                    });
                 }
                 continue;
             }
@@ -1370,6 +1419,19 @@ pub(crate) fn user_calls(
         }
     }
     let _ = by_name;
+    for (f, _) in lib_fns.iter().zip(&taken).filter(|(_, taken)| **taken) {
+        for (accepts, syscall, kind, _) in &f.decls {
+            decls.push(KindDecl {
+                accepts: *accepts,
+                syscall: syscall.clone(),
+                kind: kind.clone(),
+                place: format!("libneo's `{}`", f.name),
+                in_program: false,
+            });
+        }
+    }
+    decls.sort();
+    decls.dedup();
     let mut out = Vec::new();
     for (name, numbers) in &consts {
         if !reached.contains(name) {
@@ -1420,7 +1482,7 @@ pub(crate) fn user_calls(
             path: format!("{place}, by number"),
         });
     }
-    Ok(out)
+    Ok((out, decls))
 }
 
 /// The raw entry points: `rawN(num, ..)` / `syscallN(num, ..)` and an
@@ -2004,9 +2066,14 @@ pub(crate) struct Report {
     pub stale_probes: Vec<String>,
     /// Allow-list entries in use: what each allows, how often, and why.
     pub allowed_by: Vec<String>,
+    /// Reported and not failures: the handle casts.
+    pub warnings: Vec<String>,
     pub scenarios: usize,
     pub programs: usize,
     pub allowed: usize,
+    /// Handle-kind declarations checked, one per scenario build that reaches
+    /// one.
+    pub kind_pairs: usize,
 }
 
 impl Report {
@@ -2018,12 +2085,33 @@ impl Report {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check(
     root: &Path,
     kernel_manifest: &str,
     kernel_syscalls: &str,
     scenarios: &[ScenarioBuild],
     probes: &[Probe],
+) -> Result<Report, String> {
+    check_with_kinds(
+        root,
+        kernel_manifest,
+        kernel_syscalls,
+        scenarios,
+        probes,
+        None,
+    )
+}
+
+/// [`check`], with the kernel's `Handle` variants: a handle-kind declaration
+/// that names none of them is then a problem.
+pub(crate) fn check_with_kinds(
+    root: &Path,
+    kernel_manifest: &str,
+    kernel_syscalls: &str,
+    scenarios: &[ScenarioBuild],
+    probes: &[Probe],
+    handle_kinds: Option<&BTreeSet<String>>,
 ) -> Result<Report, String> {
     let table = super::parse_features(kernel_manifest);
     let kernel = parse_kernel_syscalls(kernel_syscalls)
@@ -2045,6 +2133,8 @@ pub(crate) fn check(
     let mut kernel_cache: BTreeMap<Vec<String>, BTreeSet<u64>> = BTreeMap::new();
     // (syscall name, number, program, path) -> scenarios it is absent in.
     let mut absent: BTreeMap<(String, u64, String, String), Vec<String>> = BTreeMap::new();
+    let mut decls_cache: BTreeMap<Build, Vec<KindDecl>> = BTreeMap::new();
+    let mut kind_work: Vec<(String, Vec<String>, String, KindDecl)> = Vec::new();
     let mut used = vec![0usize; probes.len()];
     // The distinct syscalls each entry allowed (a prefix's count is of these).
     let mut matched: Vec<BTreeSet<String>> = vec![BTreeSet::new(); probes.len()];
@@ -2091,9 +2181,30 @@ pub(crate) fn check(
             if !calls_cache.contains_key(&key) {
                 let list: Vec<&str> = features.iter().map(String::as_str).collect();
                 let mut p = Vec::new();
-                let calls = user_calls(root, dir, bin.as_deref(), &list, &mut p)
+                let (calls, decls) = user_reach(root, dir, bin.as_deref(), &list, &mut p)
                     .map_err(|e| format!("scenario `{}`, {program}: {e}", s.name))?;
                 problems.extend(p);
+                // A declaration's syscall is one the program can call, and
+                // its kind is one the kernel has.
+                for d in &decls {
+                    if !calls.iter().any(|c| c.name == d.syscall) {
+                        problems.insert(format!(
+                            "{}: `{}!({}, {})` in {program}, which cannot call {} in this build: the declaration is stale",
+                            d.place,
+                            if d.accepts { "kernel_accepts" } else { "kernel_refuses" },
+                            d.syscall,
+                            d.kind,
+                            d.syscall
+                        ));
+                    }
+                    if handle_kinds.is_some_and(|kinds| !kinds.contains(&d.kind)) {
+                        problems.insert(format!(
+                            "{}: `{}` is not a kind of handle the kernel has (`Handle` in sched/process.rs)",
+                            d.place, d.kind
+                        ));
+                    }
+                }
+                decls_cache.insert(key.clone(), decls);
                 let own = resolve_features(dir, &list)?
                     .remove(&normalize(dir))
                     .unwrap_or_default();
@@ -2101,12 +2212,124 @@ pub(crate) fn check(
             }
             let (calls, own) = &calls_cache[&key];
             judge(program, calls, own);
+            for d in &decls_cache[&key] {
+                kind_work.push((
+                    s.name.clone(),
+                    s.kernel_features.clone(),
+                    program.clone(),
+                    d.clone(),
+                ));
+            }
         }
         for (program, calls) in &s.given {
             judge(program, calls, &BTreeSet::new());
         }
     }
     report.programs = calls_cache.len();
+
+    // Handle kinds: what each scenario's kernel does with each declared pair.
+    let mut bodies: BTreeMap<Vec<String>, (KernelBodies, BTreeSet<String>)> = BTreeMap::new();
+    let mut verdicts: BTreeMap<(Vec<String>, String, String), KindVerdict> = BTreeMap::new();
+    // (syscall, kind, program, place, what is wrong) -> scenarios.
+    let mut kind_wrong: BTreeMap<(String, String, String, String, String), Vec<String>> =
+        BTreeMap::new();
+    for (scenario, features, program, d) in &kind_work {
+        report.kind_pairs += 1;
+        if !bodies.contains_key(features) {
+            let list: Vec<&str> = features.iter().map(String::as_str).collect();
+            let closure = feature_closure(&table, &list)?;
+            bodies.insert(
+                features.clone(),
+                (KernelBodies::read(kernel_syscalls, &closure), closure),
+            );
+        }
+        let key = (features.clone(), d.syscall.clone(), d.kind.clone());
+        if !verdicts.contains_key(&key) {
+            let (kernel_bodies, closure) = &bodies[features];
+            let arm = kernel.arms.iter().find(|a| {
+                a.names.contains(&d.syscall)
+                    && a.cfgs.iter().all(|p| eval_pred(p, closure))
+                    && !a.refuses(closure)
+            });
+            let verdict = match arm {
+                Some(arm) => kernel_bodies.verdict(&arm.body, &d.kind),
+                // The syscall is not compiled here: the syscall findings
+                // (or the allow-list) already say so.
+                None => {
+                    KindVerdict::Refused(format!("{} is not compiled in this kernel", d.syscall))
+                }
+            };
+            verdicts.insert(key.clone(), verdict);
+        }
+        let wrong = match (&verdicts[&key], d.accepts) {
+            (KindVerdict::Accepted, true) | (KindVerdict::Refused(_), false) => continue,
+            (KindVerdict::Refused(why), true) => format!("refuses it: {why}"),
+            (KindVerdict::Accepted, false) => "accepts it".to_string(),
+            (KindVerdict::CannotTell(why), _) => format!("cannot be read for it ({why})"),
+        };
+        kind_wrong
+            .entry((
+                d.syscall.clone(),
+                d.kind.clone(),
+                program.clone(),
+                d.place.clone(),
+                wrong,
+            ))
+            .or_default()
+            .push(scenario.clone());
+    }
+    for ((syscall, kind, program, place, wrong), scenarios) in kind_wrong {
+        let shown: Vec<&str> = scenarios.iter().take(6).map(String::as_str).collect();
+        let more = scenarios.len().saturating_sub(shown.len());
+        let line = format!(
+            "{syscall} given a `{kind}` handle: {program} declares it ({place}), and in {} scenario kernel(s) the syscall {wrong}: {}{}",
+            scenarios.len(),
+            shown.join(", "),
+            if more > 0 {
+                format!(", and {more} more")
+            } else {
+                String::new()
+            },
+        );
+        if wrong.starts_with("cannot be read") {
+            problems.insert(line);
+        } else {
+            report.findings.push(line);
+        }
+    }
+    // A declaration in a program's own source that no scenario's build
+    // reaches is stale.
+    let reached: BTreeSet<&str> = kind_work
+        .iter()
+        .filter(|(_, _, _, d)| d.in_program)
+        .map(|(_, _, _, d)| d.place.as_str())
+        .collect();
+    let mut program_dirs: BTreeSet<&PathBuf> = BTreeSet::new();
+    for s in scenarios {
+        program_dirs.extend(s.programs.iter().map(|(_, dir, _, _)| dir));
+    }
+    for dir in program_dirs {
+        let mut files = Vec::new();
+        collect_rs(&dir.join("src"), &mut files)?;
+        for path in files {
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+            for (_, syscall, kind, line) in kind_decls(&lex(&text)) {
+                let place = format!("{rel}:{line}");
+                if !reached.contains(place.as_str()) {
+                    problems.insert(format!(
+                        "{place}: the declaration for ({syscall}, {kind}) is in no scenario's build of this program: remove it, or it is under a `#[cfg]` no scenario turns on"
+                    ));
+                }
+            }
+        }
+    }
     for ((name, number, program, path), scenarios) in absent {
         let shown: Vec<&str> = scenarios.iter().take(6).map(String::as_str).collect();
         let more = scenarios.len().saturating_sub(shown.len());
@@ -2124,7 +2347,12 @@ pub(crate) fn check(
         ));
     }
     report.traps = traps.into_iter().collect();
-    report.problems = problems.into_iter().collect();
+    for message in problems {
+        match message.strip_prefix(CAST_WARNING) {
+            Some(warning) => report.warnings.push(warning.to_string()),
+            None => report.problems.push(message),
+        }
+    }
     for ((p, used), matched) in probes.iter().zip(used).zip(matched) {
         if let Some(count) = p.count.filter(|c| used > 0 && *c != matched.len()) {
             let names: Vec<&str> = matched.iter().map(String::as_str).collect();
@@ -2466,4 +2694,554 @@ fn collect_overlay_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+// ── Does a syscall accept this kind of handle? ───────────────────────────────
+//
+// `Plans/NOTE-2026-12-13-syscall-kind-check.md`. A program says, beside a
+// call, which kind of handle it gives a syscall and that it needs the kernel
+// to accept it: `libneo::kernel_accepts!(SYS_CLOSE, NetDial)`. The check reads
+// how the syscall's body sorts handles by kind, in the kernel a scenario
+// builds, and says accepted, refused, or cannot tell.
+
+/// The prefix of a message in `problems` that is a warning: reported, and
+/// not a failure (the handle cast, until the wrappers replace it).
+pub(crate) const CAST_WARNING: &str = "warning: ";
+
+/// `kernel_accepts!(SYS_X, Kind)` or `kernel_refuses!(SYS_X, Kind)` in a
+/// program or a library function it reaches.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct KindDecl {
+    /// `true`: the kernel must accept the kind; `false`: it must refuse it.
+    pub accepts: bool,
+    pub syscall: String,
+    pub kind: String,
+    /// `file:line` in the program, or the library function that carries it.
+    pub place: String,
+    /// The declaration is in the program's own source (not a library's).
+    pub in_program: bool,
+}
+
+/// Whether each token is part of a declaration (`kernel_accepts ! ( SYS_X ,
+/// Kind )`). A declaration names a syscall without calling it, so its tokens
+/// are not uses.
+fn in_kind_decl(toks: &[Tok]) -> Vec<bool> {
+    let mut out = vec![false; toks.len()];
+    for i in 0..toks.len() {
+        if !(toks[i].is("kernel_accepts") || toks[i].is("kernel_refuses")) {
+            continue;
+        }
+        let at = |k: usize, text: &str| toks.get(i + k).is_some_and(|t| t.is(text));
+        if at(1, "!") && at(2, "(") && at(4, ",") && at(6, ")") {
+            out[i..=i + 6].iter_mut().for_each(|d| *d = true);
+        }
+    }
+    out
+}
+
+/// The declarations in `toks`: (accepts, syscall, kind, line).
+fn kind_decls(toks: &[Tok]) -> Vec<(bool, String, String, u32)> {
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        let accepts = match toks[i].ident() {
+            Some("kernel_accepts") => true,
+            Some("kernel_refuses") => false,
+            _ => continue,
+        };
+        let at = |k: usize, text: &str| toks.get(i + k).is_some_and(|t| t.is(text));
+        if !(at(1, "!") && at(2, "(") && at(4, ",") && at(6, ")")) {
+            continue;
+        }
+        if let (Some(sys), Some(kind)) = (
+            toks.get(i + 3).and_then(Tok::ident),
+            toks.get(i + 5).and_then(Tok::ident),
+        ) {
+            out.push((accepts, sys.to_string(), kind.to_string(), toks[i].line));
+        }
+    }
+    out
+}
+
+/// `FileHandle(x.0)`: a handle of another type wrapped as a file handle, the
+/// cast that hid #235's close of a dial capability from its own types.
+/// Returns each one's line. A warning, not a failure, until the typed
+/// wrappers have replaced these.
+pub(crate) fn handle_casts(toks: &[Tok]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for i in 0..toks.len() {
+        if !(toks[i].is("FileHandle") && toks.get(i + 1).is_some_and(|t| t.is("("))) {
+            continue;
+        }
+        // Not the type's own definition or a pattern binding.
+        if i > 0 && (toks[i - 1].is("struct") || toks[i - 1].is("fn")) {
+            continue;
+        }
+        let close = match_close(toks, i + 1).min(toks.len());
+        let inner = &toks[i + 2..close];
+        let field = inner
+            .windows(2)
+            .any(|w| w[0].is(".") && w[1].kind == Kind::Num);
+        if field {
+            out.push(toks[i].line);
+        }
+    }
+    out
+}
+
+/// What the kernel does with a kind of handle given to a syscall.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KindVerdict {
+    Accepted,
+    /// With where the refusal is.
+    Refused(String),
+    /// The check could not decide, and why. Reported, never passed.
+    CannotTell(String),
+}
+
+/// One arm of a `match` that sorts handles.
+struct SortArm {
+    /// The `Handle::<Kind>` names in its pattern.
+    kinds: Vec<String>,
+    /// `Err(..)`: about the error, not a kind.
+    is_err: bool,
+    /// The binding of a fall-through arm (`other`, `_`).
+    binding: Option<String>,
+    body: Vec<Tok>,
+    line: u32,
+}
+
+/// A place that sorts handles by kind.
+enum Sort {
+    /// A `match` with at least one `Handle::<Kind>` arm. `on_result`: its
+    /// patterns are wrapped (`Ok(Handle::..)`): it sorts what an operation
+    /// returned, it does not decide whether the operation is allowed.
+    Match { arms: Vec<SortArm>, on_result: bool },
+    /// `matches!(x, Handle::A { .. } | Handle::B { .. })`: an accept list.
+    List { kinds: Vec<String>, line: u32 },
+}
+
+/// The body with its wrapping removed: braces, parentheses, `return`, a
+/// trailing `;` or `,`, a surviving attribute.
+fn unwrap_body(mut body: &[Tok]) -> &[Tok] {
+    loop {
+        let n = body.len();
+        if n == 0 {
+            return body;
+        }
+        if body[n - 1].is(",") || body[n - 1].is(";") {
+            body = &body[..n - 1];
+        } else if (body[0].is("{") || body[0].is("(")) && match_close(body, 0) == n - 1 {
+            body = &body[1..n - 1];
+        } else if body[0].is("return") {
+            body = &body[1..];
+        } else if let Some((after, false, _, _)) = attr_at(body, 0) {
+            body = &body[after..];
+        } else {
+            return body;
+        }
+    }
+}
+
+/// `EBADF`, `ENOSYS`: an errno constant's name.
+fn is_errno(t: &Tok) -> bool {
+    t.ident().is_some_and(|id| {
+        id.len() >= 3
+            && id.starts_with('E')
+            && id
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    })
+}
+
+/// A body that only refuses: `false`, an errno, `Err(<errno>)`.
+fn is_refusal(body: &[Tok]) -> bool {
+    match unwrap_body(body) {
+        [only] => only.is("false") || is_errno(only),
+        [err, open, e, close] => err.is("Err") && open.is("(") && is_errno(e) && close.is(")"),
+        _ => false,
+    }
+}
+
+/// The `Handle::<Kind>` names in a pattern.
+fn handle_kinds(pattern: &[Tok]) -> Vec<String> {
+    let mut out = Vec::new();
+    for i in 2..pattern.len() {
+        let variant = pattern[i - 2].is("Handle") && pattern[i - 1].is("::");
+        if let (true, Some(kind)) = (variant, pattern[i].ident()) {
+            out.push(kind.to_string());
+        }
+    }
+    out
+}
+
+/// Every place in `toks` that sorts handles by kind.
+fn handle_sorts(toks: &[Tok]) -> Vec<Sort> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        // matches!(x, <pattern>)
+        if toks[i].is("matches")
+            && toks.get(i + 1).is_some_and(|t| t.is("!"))
+            && toks.get(i + 2).is_some_and(|t| t.is("("))
+        {
+            let close = match_close(toks, i + 2).min(toks.len());
+            let kinds = handle_kinds(&toks[i + 3..close]);
+            if !kinds.is_empty() {
+                out.push(Sort::List {
+                    kinds,
+                    line: toks[i].line,
+                });
+            }
+            i = close;
+            continue;
+        }
+        if !toks[i].is("match") {
+            i += 1;
+            continue;
+        }
+        // The scrutinee, then the `{` of the arms.
+        let mut open = i + 1;
+        while open < toks.len() && !toks[open].is("{") {
+            if toks[open].is("(") || toks[open].is("[") {
+                open = match_close(toks, open);
+            }
+            open += 1;
+        }
+        if open >= toks.len() {
+            break;
+        }
+        let end = match_close(toks, open).min(toks.len());
+        let mut arms = Vec::new();
+        let mut k = open + 1;
+        while k < end {
+            while let Some((after, false, _, _)) = attr_at(toks, k) {
+                k = after;
+            }
+            let Some(arrow) = (k..end).find(|&a| toks[a].is("=>")) else {
+                break;
+            };
+            let pattern = &toks[k..arrow];
+            let mut b = arrow + 1;
+            if toks.get(b).is_some_and(|t| t.is("{")) {
+                b = match_close(toks, b) + 1;
+                if toks.get(b).is_some_and(|t| t.is(",")) {
+                    b += 1;
+                }
+            } else {
+                while b < end && !toks[b].is(",") {
+                    if opener(&toks[b]) {
+                        b = match_close(toks, b);
+                    }
+                    b += 1;
+                }
+                b += 1;
+            }
+            let kinds = handle_kinds(pattern);
+            let binding = kinds.is_empty().then(|| {
+                pattern
+                    .iter()
+                    .rev()
+                    .find_map(|t| {
+                        t.ident()
+                            .filter(|id| !matches!(*id, "Ok" | "Some" | "ref" | "mut"))
+                    })
+                    .unwrap_or("_")
+                    .to_string()
+            });
+            arms.push(SortArm {
+                kinds,
+                is_err: pattern.first().is_some_and(|t| t.is("Err")),
+                binding,
+                body: toks[arrow + 1..b.min(end)].to_vec(),
+                line: pattern.first().map(|t| t.line).unwrap_or(toks[i].line),
+            });
+            k = b;
+        }
+        if arms.iter().any(|a| !a.kinds.is_empty()) {
+            let on_result = arms.iter().any(|a| {
+                !a.kinds.is_empty()
+                    && toks[open..end].windows(3).any(|w| {
+                        (w[0].is("Ok") || w[0].is("Some")) && w[1].is("(") && w[2].is("Handle")
+                    })
+            });
+            out.push(Sort::Match { arms, on_result });
+        }
+        // Arms may hold further sorts: keep scanning inside.
+        i = open + 1;
+    }
+    out
+}
+
+/// The functions of a kernel file, with `#[cfg]` already applied: name ->
+/// each definition's tokens from `fn` to its closing brace.
+fn kernel_functions(toks: &[Tok]) -> BTreeMap<String, Vec<(usize, usize)>> {
+    let mut out: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut i = 0;
+    while i + 1 < toks.len() {
+        if let (true, Some(name)) = (toks[i].is("fn"), toks[i + 1].ident()) {
+            let mut j = i + 2;
+            while j < toks.len() && !toks[j].is("{") && !toks[j].is(";") {
+                if toks[j].is("(") || toks[j].is("[") {
+                    j = match_close(toks, j);
+                }
+                j += 1;
+            }
+            if toks.get(j).is_some_and(|t| t.is("{")) {
+                out.entry(name.to_string())
+                    .or_default()
+                    .push((j, match_close(toks, j)));
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A kernel's syscall file with `#[cfg]` applied for one feature closure.
+pub(crate) struct KernelBodies {
+    toks: Vec<Tok>,
+    fns: BTreeMap<String, Vec<(usize, usize)>>,
+}
+
+impl KernelBodies {
+    pub(crate) fn read(src: &str, closure: &BTreeSet<String>) -> Self {
+        let mut problems = Vec::new();
+        let toks = apply_cfg(src, closure, "syscall.rs", &mut problems);
+        let fns = kernel_functions(&toks);
+        Self { toks, fns }
+    }
+
+    /// The one surviving body of `name`.
+    fn body(&self, name: &str) -> Result<&[Tok], String> {
+        match self.fns.get(name).map(Vec::as_slice) {
+            Some([(open, close)]) => Ok(&self.toks[*open..=(*close).min(self.toks.len() - 1)]),
+            Some(defs) => Err(format!(
+                "`{name}` has {} definitions in this kernel",
+                defs.len()
+            )),
+            None => Err(format!("`{name}` is not a function in syscall.rs")),
+        }
+    }
+
+    /// What a predicate helper says of `kind`: its body is `true`, `false`,
+    /// or sorts handles.
+    fn helper(&self, name: &str, kind: &str, depth: usize) -> KindVerdict {
+        let body = match self.body(name) {
+            Ok(body) => body,
+            Err(why) => return KindVerdict::CannotTell(why),
+        };
+        match unwrap_body(body) {
+            [only] if only.is("true") => return KindVerdict::Accepted,
+            [only] if only.is("false") => {
+                return KindVerdict::Refused(format!(
+                    "`{name}` (line {}) returns false for every kind in this kernel",
+                    only.line
+                ));
+            }
+            _ => {}
+        }
+        let sorts = handle_sorts(body);
+        let predicates: Vec<&Sort> = sorts
+            .iter()
+            .filter(|s| {
+                !matches!(
+                    s,
+                    Sort::Match {
+                        on_result: true,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        if predicates.is_empty() {
+            return KindVerdict::CannotTell(format!(
+                "`{name}` does not sort handles by kind in a way the check reads"
+            ));
+        }
+        self.predicates(&predicates, kind, depth)
+    }
+
+    /// Whether some predicate sort accepts `kind`.
+    fn predicates(&self, sorts: &[&Sort], kind: &str, depth: usize) -> KindVerdict {
+        let mut refused = None;
+        let mut unknown = None;
+        for sort in sorts {
+            let verdict = match sort {
+                Sort::List { kinds, line } => {
+                    if kinds.iter().any(|k| k == kind) {
+                        KindVerdict::Accepted
+                    } else {
+                        KindVerdict::Refused(format!(
+                            "the `matches!` at line {line} does not list `Handle::{kind}`"
+                        ))
+                    }
+                }
+                Sort::Match { arms, .. } => self.match_verdict(arms, kind, depth),
+            };
+            match verdict {
+                KindVerdict::Accepted => return KindVerdict::Accepted,
+                KindVerdict::Refused(why) => refused = refused.or(Some(why)),
+                KindVerdict::CannotTell(why) => unknown = unknown.or(Some(why)),
+            }
+        }
+        match (unknown, refused) {
+            (Some(why), _) => KindVerdict::CannotTell(why),
+            (None, Some(why)) => KindVerdict::Refused(why),
+            (None, None) => KindVerdict::CannotTell("no sort of handles found".to_string()),
+        }
+    }
+
+    fn match_verdict(&self, arms: &[SortArm], kind: &str, depth: usize) -> KindVerdict {
+        if let Some(arm) = arms.iter().find(|a| a.kinds.iter().any(|k| k == kind)) {
+            return if is_refusal(&arm.body) {
+                KindVerdict::Refused(format!(
+                    "the arm for `Handle::{kind}` at line {} refuses",
+                    arm.line
+                ))
+            } else {
+                KindVerdict::Accepted
+            };
+        }
+        // Not named: the fall-through decides.
+        let Some(arm) = arms.iter().find(|a| !a.is_err && a.binding.is_some()) else {
+            return KindVerdict::CannotTell(format!(
+                "no arm names `Handle::{kind}` and there is no fall-through (line {})",
+                arms.first().map(|a| a.line).unwrap_or(0)
+            ));
+        };
+        if is_refusal(&arm.body) {
+            return KindVerdict::Refused(format!(
+                "no arm names `Handle::{kind}` and the fall-through at line {} refuses",
+                arm.line
+            ));
+        }
+        // `other => helper(other)`: the helper decides.
+        let binding = arm.binding.as_deref().unwrap_or("_");
+        if let [name, open, arg, close] = unwrap_body(&arm.body)
+            && let (Some(name), true, true, true) =
+                (name.ident(), open.is("("), arg.is(binding), close.is(")"))
+        {
+            if depth == 0 {
+                return KindVerdict::CannotTell(format!(
+                    "the fall-through at line {} calls `{name}`, beyond the depth the check follows",
+                    arm.line
+                ));
+            }
+            return match self.helper(name, kind, depth - 1) {
+                KindVerdict::Refused(why) => KindVerdict::Refused(format!(
+                    "no arm names `Handle::{kind}`; the fall-through at line {} asks `{name}`, and {why}",
+                    arm.line
+                )),
+                other => other,
+            };
+        }
+        if arm.body.iter().any(|t| t.is("("))
+            && binding != "_"
+            && arm.body.iter().any(|t| t.is(binding))
+        {
+            return KindVerdict::CannotTell(format!(
+                "the fall-through at line {} passes the handle on in a way the check does not read",
+                arm.line
+            ));
+        }
+        KindVerdict::Accepted
+    }
+
+    /// What `syscall`'s body does with a handle of `kind`. `arm_body` is the
+    /// dispatch arm's body (the functions it calls are where the check
+    /// starts).
+    pub(crate) fn verdict(&self, arm_body: &str, kind: &str) -> KindVerdict {
+        const DEPTH: usize = 2;
+        let arm = lex(arm_body);
+        let mut predicates: Vec<Sort> = Vec::new();
+        let mut results: Vec<Sort> = Vec::new();
+        let mut entered = false;
+        for i in 0..arm.len() {
+            let Some(name) = arm[i].ident() else { continue };
+            if !arm.get(i + 1).is_some_and(|t| t.is("(")) || !self.fns.contains_key(name) {
+                continue;
+            }
+            let body = match self.body(name) {
+                Ok(body) => body,
+                Err(why) => return KindVerdict::CannotTell(why),
+            };
+            entered = true;
+            for sort in handle_sorts(body) {
+                match sort {
+                    Sort::Match {
+                        on_result: true, ..
+                    } => results.push(sort),
+                    other => predicates.push(other),
+                }
+            }
+        }
+        if !entered {
+            return KindVerdict::CannotTell(
+                "the dispatch arm calls no function in syscall.rs".to_string(),
+            );
+        }
+        // What the operation returned must not be refused by name.
+        for sort in &results {
+            if let Sort::Match { arms, .. } = sort
+                && let Some(arm) = arms
+                    .iter()
+                    .find(|a| a.kinds.iter().any(|k| k == kind) && is_refusal(&a.body))
+            {
+                return KindVerdict::Refused(format!(
+                    "the result arm for `Handle::{kind}` at line {} refuses",
+                    arm.line
+                ));
+            }
+        }
+        if predicates.is_empty() {
+            let named = results.iter().any(|s| matches!(s, Sort::Match { arms, .. } if arms.iter().any(|a| a.kinds.iter().any(|k| k == kind))));
+            return if named {
+                KindVerdict::Accepted
+            } else {
+                KindVerdict::CannotTell(format!(
+                    "nothing in the syscall's body decides by kind whether `Handle::{kind}` is allowed"
+                ))
+            };
+        }
+        let refs: Vec<&Sort> = predicates.iter().collect();
+        self.predicates(&refs, kind, DEPTH)
+    }
+}
+
+/// The variants of the kernel's `Handle` enum (every `#[cfg]` taken as on).
+pub(crate) fn kernel_handle_kinds(process_rs: &str) -> Result<BTreeSet<String>, String> {
+    let toks = lex(process_rs);
+    let at = (0..toks.len())
+        .find(|&i| {
+            toks[i].is("enum")
+                && toks.get(i + 1).is_some_and(|t| t.is("Handle"))
+                && toks.get(i + 2).is_some_and(|t| t.is("{"))
+        })
+        .ok_or("no `enum Handle {` in sched/process.rs")?;
+    let end = match_close(&toks, at + 2);
+    let mut out = BTreeSet::new();
+    let mut k = at + 3;
+    while k < end {
+        while let Some((after, false, _, _)) = attr_at(&toks, k) {
+            k = after;
+        }
+        if let Some(name) = toks[k].ident() {
+            out.insert(name.to_string());
+        }
+        // To the comma that ends the variant.
+        k += 1;
+        while k < end && !toks[k].is(",") {
+            if opener(&toks[k]) {
+                k = match_close(&toks, k);
+            }
+            k += 1;
+        }
+        k += 1;
+    }
+    if out.is_empty() {
+        return Err("`enum Handle` has no variants read".to_string());
+    }
+    Ok(out)
 }

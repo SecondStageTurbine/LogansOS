@@ -660,6 +660,16 @@ fn keep_fn() {
         drop_arg,
         keep_arg,
     );
+    let keep_sorted = match keep_handle {
+        #[cfg(feature = \"x\")]
+        Kind::DropA { .. } | Kind::DropB { .. } => drop_struct_arm(),
+        #[cfg(feature = \"x\")]
+        Kind::DropC { .. } if drop_guard() => {
+            drop_block_arm()
+        }
+        Kind::KeepD { .. } => keep_struct_arm(),
+        keep_other => keep_fall(keep_other),
+    };
 }
 #[cfg(any(feature = \"x\", all(feature = \"y\", not(feature = \"z\"))))]
 struct KeepOrDrop { keep_field: u8 }
@@ -676,8 +686,25 @@ mod drop_tests { fn drop_test() {} }
             "keep_expr",
             "keep_arm",
             "keep_call",
-            "keep_arg"
+            "keep_arg",
+            "keep_sorted",
+            "keep_handle",
+            "keep_struct_arm",
+            "keep_other",
+            "keep_fall",
+            "keep_other",
         ]
+    );
+    // A configured-out arm leaves nothing behind: not its pattern, its
+    // guard, its `=>`, or its body.
+    let mut problems = Vec::new();
+    let arrows = apply_cfg(src, &BTreeSet::new(), "fixture.rs", &mut problems)
+        .iter()
+        .filter(|t| t.text == "=>")
+        .count();
+    assert_eq!(
+        arrows, 3,
+        "the first match's `_ =>` and the second's two kept arms"
     );
     let on = survivors(src, &["x"]);
     assert!(

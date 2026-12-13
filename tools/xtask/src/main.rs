@@ -106,6 +106,8 @@ mod syscall_closure;
 #[cfg(test)]
 mod syscall_closure_tests;
 #[cfg(test)]
+mod syscall_kind_tests;
+#[cfg(test)]
 mod vendored_table_tests;
 
 mod qwen35_llama_cpp_golden {
@@ -10309,12 +10311,14 @@ fn syscall_closure_report() -> Result<syscall_closure::Report, String> {
     let read =
         |rel: &str| fs::read_to_string(root.join(rel)).map_err(|e| format!("read {rel}: {e}"));
     let probes = syscall_closure::parse_probes(&read(SYSCALL_PROBES)?)?;
-    syscall_closure::check(
+    let kinds = syscall_closure::kernel_handle_kinds(&read("kernel/src/sched/process.rs")?)?;
+    syscall_closure::check_with_kinds(
         &root,
         &read("kernel/Cargo.toml")?,
         &read("kernel/src/arch/x86_64/syscall.rs")?,
         &syscall_closure_scenarios()?,
         &probes,
+        Some(&kinds),
     )
 }
 
@@ -10333,10 +10337,14 @@ fn cmd_syscall_closure() -> Result<(), String> {
     {
         println!("{line}");
     }
+    for warning in &report.warnings {
+        println!("warning (not a failure): {warning}");
+    }
     println!(
-        "syscall-closure: {} scenarios, {} program builds; {} finding(s), {} trap(s), {} problem(s), {} stale allow-list entr(ies); {} call(s) allowed by {SYSCALL_PROBES}",
+        "syscall-closure: {} scenarios, {} program builds, {} handle-kind declaration(s) checked; {} finding(s), {} trap(s), {} problem(s), {} stale allow-list entr(ies); {} call(s) allowed by {SYSCALL_PROBES}",
         report.scenarios,
         report.programs,
+        report.kind_pairs,
         report.findings.len(),
         report.traps.len(),
         report.problems.len(),

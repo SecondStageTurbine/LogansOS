@@ -32,9 +32,9 @@ use fetch_proto::http::{Framing, Head, parse_head};
 use fetch_proto::policy::{self, Target};
 use fetch_proto::wire::{self, ErrorCode, Header, Method, Msg};
 use libneo::{
-    CapRights, EACCES, EAGAIN, EBADF, EPERM, FileHandle, Handle, NetDialCap, meta_rights,
-    net_dial_rights, sys_close, sys_derive, sys_exit, sys_grant, sys_net_dial,
-    sys_net_dial_cap_derive, sys_recv, sys_revoke, sys_send, sys_tcp_close, sys_write,
+    CapRights, EACCES, EAGAIN, EBADF, EPERM, Handle, NetDialCap, meta_rights, net_dial_rights,
+    sys_close_net_dial, sys_derive, sys_exit, sys_grant, sys_net_dial, sys_net_dial_cap_derive,
+    sys_recv, sys_revoke, sys_send, sys_tcp_close, sys_write,
 };
 
 use tls::TlsStream;
@@ -121,7 +121,7 @@ fn request_root() -> NetDialCap {
             sys_exit(2);
         }
     };
-    if sys_close(FileHandle(ROOT_DIAL.0.0)) != 0 {
+    if sys_close_net_dial(ROOT_DIAL) != 0 {
         say("[ fetch-broker ] could not close the root dial cap\n");
         sys_exit(2);
     }
