@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: MPL-2.0
+#
+# The kernel's feature-gated clippy configurations (OT-69), one per line:
+#
+#   name|comma-separated kernel features
+#
+# Each line is built as
+#   cd kernel && cargo clippy -Zjson-target-spec --features <features> -- -D warnings -A dead_code
+# by two readers, which is why the list is here and not in either of them:
+#   - .github/workflows/ci.yml, the "Build Checks" job (blocking);
+#   - scripts/worker-close-gate.sh, before a coder declares a build done.
+# A host test (tools/xtask/src/close_gate_tests.rs) fails if either stops
+# reading this file or carries a list of its own, and checks every feature
+# named here is one kernel/Cargo.toml declares.
+#
+# What each configuration covers is described above the ci.yml step. Add a
+# line when a feature (or a scenario with a feature set no line builds) is
+# added; neo-test scenarios conflict with each other, so a line carries at
+# most one.
+
+wifi-usb|mt7601u,wpa3-sae
+gpu-iommu|accel-intel,vtd
+audio|audio-hda,vtd
+audio-no-vtd|audio-hda
+atrium-ai|atrium-compositor-g1,threaded-matmul,forward-perf,ot16-graph-walker,phase9-data-driven-config
+misc|browser-runtime,net-dial-cap,net-dial-public-only,virtio-accel,framebuffer-console,kernel-rng,model-boot-module,net-info
+rng-seed|rng-jitter-seed
+rng-witness|rng-fail-closed-witness
+boot-eth0|boot-eth0,net-info
+desktop|desktop
+product-real-lm|desktop,atrium-pointer-forward,real-lm,model-boot-module,fb-progress-console,lapic-timer,boot-model-preload,freeze-watchdog,i2c-hid-touchpad,i2c-hid-bar-assign,key-autorepeat,rtl8125,rtl8125-dma-without-iommu,prefill-perf,matmul-steal-grace-time,tick-sleep,hwp-performance,net-tick
+kill-inference|neo-test-inference-kill
+kill-inference-control|neo-test-inference-kill-control
+kill-admission-park-control|neo-test-admission-park-kill-control
+real-lm-generate|neo-test-real-lm-generate
+kill-ipc-park-control|neo-test-ipc-park-kill-control
+preemptible-liveness|neo-test-inference-preemptible-liveness
+neofs-dir-ops|neo-test-neofs-dir-ops
+arthur-store|arthur-store
+arthur-store-system-store|arthur-store,system-store
+system-store|system-store
+arthur-store-gate|neo-test-arthur-store-gate
+neofs-dir-ops-arthur|neo-test-neofs-dir-ops-arthur
+sak-grants|sak-grants,sak-lock-route
