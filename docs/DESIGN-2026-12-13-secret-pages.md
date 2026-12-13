@@ -93,6 +93,43 @@ Per path:
 process (256 KiB of stores), bounded by the per-process cap. It runs where the shootdown already runs, outside both
 locks; no new lock is taken (§6).
 
+### 3.2a Writers after the zero, and the interrupts-off cost (asked for relay 953)
+
+**Can anything write the frame after the zero?** Every writer, by route:
+- **A thread of the process, on another CPU, in user mode.** The PTE is cleared before the shootdown; the shootdown
+  flushes that CPU's TLB, so its next store to the page faults. Its stores *before* the IPI: x86 is TSO, so the
+  stores that CPU issued before taking the interrupt become globally visible before its acknowledgement store, and
+  the initiator zeroes only after it has seen every acknowledgement. No such store can land after the zero.
+- **A kernel copy through the user address** (`kernel/src/arch/x86_64/user_copy.rs`, one `rep movsb` through the
+  process's own page tables). `rep movsb` is interruptible between iterations; after the shootdown its next
+  iteration re-walks the cleared PTE and faults, and the fault-tolerant copy returns `EFAULT`. Nothing lands after
+  the zero.
+- **A kernel copy through the frame's HHDM address**: IPC into a peer (`kernel/src/ipc/mod.rs:941-971`, via
+  `Pmap::with_user_frame`, `pmap.rs:1371`) and `Pmap::write_user_bytes` (`:1117`). Both hold the target `Pmap`'s
+  `inner` lock for the whole copy; `unmap_user_range` clears PTEs under that same lock (`:943`), so such a copy has
+  finished before the PTE is cleared, and a later one finds no translation. `Pmap::drop` can't overlap either: the
+  copier holds a reference to the `Pmap`. (The existing `user_copy_fault` race test, `ipc/mod.rs:1000-1058`, already
+  proves the unmap waits for a copy holding a frame open.)
+- **The new design adds no route that writes a user frame without one of those two disciplines,** and §3.4 forbids
+  DMA, sharing and borrowing for secret frames. A test-build assertion in `with_user_frame` and `write_user_bytes`
+  checks the `Pmap` lock is held when they write.
+- **The test:** §4's SMP=4 run has a sibling thread storing to the secret page in a loop, and a second sibling in a
+  syscall whose kernel copy targets the page, while the page is unmapped or the process killed; the frame must read
+  zero.
+
+**The interrupts-off cost.** Syscall bodies run with interrupts off unless they opt in (`SYSCALL` masks IF), so
+`SYS_VM_UNMAP` zeroes with interrupts off; `Pmap::drop`'s context varies.
+- **Bound:** at most 64 secret pages per process (§3.1), so at most 256 KiB of stores per unmap or teardown. At the
+  memory bandwidth of the slowest target here (the Lenovo's A8-6410, assume ≥ 4 GB/s for plain stores) that is
+  ≤ ~64 µs, once per process lifetime at most. The same paths already wait on a cross-CPU shootdown, whose timeout
+  is 500 M cycles.
+- **Measured, not assumed:** the test build records TSC cycles around the zero pass and prints the maximum per run
+  (`secret-pages: zero max_cycles=N pages=P`), on QEMU and on any bare-metal run that carries the feature.
+- **The fallback, if a measurement exceeds 100 µs** (the PM's call): a deferred zero. Secret frames go, still owned
+  and not freed, onto a per-CPU queue that a kernel thread zeroes with interrupts on and only then frees. That
+  keeps "zero before free" and moves the cost out of the IF-off window, at the price of delayed reuse and one more
+  thread. Not built first, because the inline bound is small and the deferred path adds a lifetime to reason about.
+
 ### 3.3 Off mode
 
 Feature `secret-pages`, off by default. Off: `SYS_MAP_SECRET` is `ENOSYS` in the kernel and libneo, `SECRET_LEAF` is
@@ -179,13 +216,13 @@ so a naive probe passes even if our zero never ran. The test removes that vacuou
   secrets we know about.
 - **Physical capture, a debugger, VM snapshots:** out of scope, as in ADR-075.
 
-## 8. Syscall numbers: a proposal for the PM to confirm
+## 8. Syscall numbers
 
 `docs/SDK-ABI.md`'s range table on `main` shows **`0x56–0xFF` reserved and empty** (and `30–0x3F` reserved for base
 extensions). I scanned `main`'s `syscall.rs` for every `SYS_*` constant: nothing in `0x56`–`0xFF`. I did **not** scan
 open branches; the PM's claim in `PM-STATE.md` settles that.
 
-**Proposed block: `0x60–0x6F`, "secret memory and Wi-Fi join"**:
+**The block: `0x60–0x6F`, "secret memory and Wi-Fi join"** (claimed, below):
 
 | Number | Syscall | Feature |
 |---|---|---|
@@ -194,7 +231,8 @@ open branches; the PM's claim in `PM-STATE.md` settles that.
 | `0x62` | `SYS_WIFI_STATUS(out_ptr, out_len)` | same |
 | `0x63–0x6F` | reserved for this block | — |
 
-**Test-only:** the next two free numbers after `main`'s highest test probe (`0xF0B`): `0xF0C SYS_TEST_SECRET_PFN`,
-`0xF0D SYS_TEST_FRAME_ZERO`, never shipping.
+**Test-only:** `0xF0E SYS_TEST_SECRET_PFN` and `0xF0F SYS_TEST_FRAME_ZERO`, never shipping. (`0xF0C` and `0xF0D`,
+first proposed, are taken on Seat D's open branches: the lineage and net-dial seams.)
 
-None of these is assumed until the PM confirms the claim.
+**Claimed by the PM in `PM-STATE.md` (2026-12-13), checked against every open branch:** `0x60`-`0x62` as above,
+`0x63`-`0x6F` reserved for this block, and the two test probes `0xF0E`, `0xF0F`.
