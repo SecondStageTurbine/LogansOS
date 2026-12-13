@@ -2,8 +2,10 @@
 # The boot thread's wait for user processes, in every test kernel (B-17)
 
 The design note for `docs/BACKLOG.md` B-17. That row arrives with #249; this note is written against main
-`469e4f42e` with #249's change in mind. It is a note only: nothing is built until #249 lands and the PM
-dispatches it.
+`469e4f42e` with #249's change in mind. The build is on `claude/b17-boot-wait`, stacked on #249's head
+`79404d038`: `6cabfb5da` (the change) and `b6809191d` (relay 1014 F1, the fallible park). Revision 4 answers
+relay 1014: section 2's loop table, section 3's capacity and `tick_preempt_ring3` items, section 6's
+pitfall table and section 7's run results.
 
 ## 1. The finding
 
@@ -39,17 +41,45 @@ sits between its `name:` and `feature:` lines. The recount strips comments first
 `TestScenario {` blocks, of which four are not table rows: the struct's definition and three
 `..scenario` / `..by_name(...)` updates. That leaves 611 rows.
 
-The loop only runs while a user process exists, so a scenario is affected only if it runs user code. The
-loops are:
-- `kernel/src/main.rs:513`, the wait after `spawn_neo_init`. Every scenario that calls `_ipc_smoke()` goes
-  through it: 75 call sites in `kernel/src/test_harness.rs`.
-- `kernel/src/main.rs:339`, the std module spawn wait (`spawn_std_real_smoke`). It is shared by
-  `std_real_smoke`, `std_entropy`, `std_sealed` and `std_sealed_ambient` (relay 977).
-- 18 harness-local loops in `kernel/src/test_harness.rs`: `servo_host_smoke`, `stylo_smoke`,
-  `servo_closure_smoke`, `cxx_runtime_smoke` (2), `swgl_smoke`, `swgl_atrium_smoke`, `swgl_grant_smoke`,
-  `browser_io_smoke`, `webrender_smoke`, `layout_smoke` (3), `script_render_smoke`, `std_real_smoke`,
-  `std_threads` (2), and the ring-3 fault probe loop. That last loop is shared by every `ring3_fault_*`
-  scenario (`_db`, `_de`, `_gp`, `_mf`, `_ss`, `_ud`, `_xm`; relay 977). All of them yield-spin.
+The loop only runs while a user process exists, so a scenario is affected only if it runs user code.
+
+**The loops, and the scenarios that run each one** (revision 4, relay 1014 item 2: reconciled with the build
+at `b6809191d`; every loop below calls `sched::user_wait_pass`). Two in `kernel/src/main.rs`, 18 in
+`kernel/src/test_harness.rs`:
+
+| # | Loop (at `b6809191d`) | Scenarios that run it |
+|---|---|---|
+| 1 | `main.rs:530`, `spawn_neo_init`'s wait | every scenario that calls `_ipc_smoke()`: 75 call sites. `tick_preempt_ring3` keeps its own 1000-tick park instead (`main.rs:522`, see section 3) |
+| 2 | `main.rs:340`, `spawn_std_real_smoke`'s wait | `std_real_smoke` |
+| 3 | `test_harness.rs:3114` | `servo_host_smoke` |
+| 4 | `:3198` | `stylo_smoke` |
+| 5 | `:3291` | `servo_closure_smoke`, `servo_closure_smoke_avx` (its feature implies the first) |
+| 6, 7 | `:3362`, `:3383` | `cxx_runtime_smoke` |
+| 8 | `:3434` | `swgl_smoke` |
+| 9 | `:3489` | `swgl_atrium_smoke` |
+| 10 | `:3580` | `swgl_grant_smoke` |
+| 11 | `:3675` | `browser_io_smoke` |
+| 12 | `:3734` | `webrender_smoke` |
+| 13 | `:3785` | `layout_smoke` |
+| 14 | `:3846` | `mozjs_smoke`, `mozjs_smoke_single` |
+| 15 | `:3924` | `mozjs_smoke_oom`, `mozjs_smoke_crash`, `mozjs_smoke_exit` (the first process and the recovery process both wait here) |
+| 16 | `:4059` | `script_page_smoke`, `script_layout_smoke`, `script_render_smoke` |
+| 17 | `:15116`, `spawn_std_real_panic` | `std_real_smoke` |
+| 18 | `:15163`, `spawn_std_real_threads` | `std_threads` (three spawns) |
+| 19 | `:15202`, `spawn_std_real_module_with` | `std_real_smoke` (its entropy leg), `std_entropy`, `std_sealed`, `std_sealed_ambient` |
+| 20 | `:15253`, `ring3_fault_probe_run` | all seven `ring3_fault_*`: `_db`, `_de`, `_gp`, `_mf`, `_ss`, `_ud`, `_xm` |
+
+That is **31 distinct direct-loop scenarios**: `std_real_smoke`, `std_entropy`, `std_sealed`,
+`std_sealed_ambient`, `std_threads`; `servo_host_smoke`, `stylo_smoke`, both servo-closure variants,
+`cxx_runtime_smoke`, `swgl_smoke`, `swgl_atrium_smoke`, `swgl_grant_smoke`, `browser_io_smoke`,
+`webrender_smoke`, `layout_smoke`; the five `mozjs_smoke*`; the three `script_*_smoke`; the seven
+`ring3_fault_*`. `ring3_fault_ss` and `ring3_fault_xm` are `ignored` in xtask's table on main
+(`tools/xtask/src/main.rs:4216`, `:4237`; not changed here), so 29 run.
+
+Revision 3 listed these by loop owner and was wrong in two places: it named `layout_smoke (3)` for loops 14 to
+16, which `layout_smoke` does not run, so the five `mozjs_smoke*`, `script_page_smoke`, `script_layout_smoke` and
+`servo_closure_smoke_avx` were missing; and it said `main.rs`'s std wait (loop 2) was shared by the four
+`std_*` module scenarios, which use loop 19.
 
 Kernel-only scenarios (no user process) never enter any of these loops and are unchanged.
 
@@ -92,12 +122,40 @@ What changes in each affected kernel:
    There is no fixed constant. With the last user process gone, R is usually 1 or 2. Today's spinning
    waiter pays the same R − 1 and D already; the only addition is the one tick to the deadline. Scenario
    budgets are seconds, against ticks of 10 ms.
+
+   **This bound is for the general helper, not for `tick_preempt_ring3`** (relay 1014 item 3). That scenario
+   keeps #249's park of **1000 ticks** by design (`kernel/src/main.rs:522`), so its measurement window has
+   exactly three runnable user threads and no waiter turns. Its reap can therefore wait up to about 1000
+   ticks after the last exit: with R = 1 and D = 0, a last exit just after the park waits almost the whole
+   1000. That is #249's measurement isolation, kept as it is; the scenario's budget covers it.
 3. **`tick-sleep`'s other users** park instead of spinning in test kernels as they already do in the
    product: `usb::nap_ticks`, the touchpad's polled fallbacks and the boot input check. That moves the test
    kernels closer to the product, not further.
-4. **Table capacity.** `tick_sleep` has 8 slots. The boot thread takes one, and today's other users take at
-   most one each. A full table falls back to the old yield loop and counts it (`full`), so it is slower,
-   never wrong. The gate run checks `full` stays 0.
+4. **Two capacities, both falling back to the yield loop** (revision 4, relay 1014 F1). A tick-sleep park
+   needs a slot in two tables, and they fill independently:
+   - **`tick_sleep`'s own table: 8 slots.** The boot thread takes one, and today's other users take at most
+     one each. A full table falls back to the old yield loop and counts it (`full`).
+   - **The scheduler's token slots: 16 per CPU** (`TOKEN_PARKED_SLOTS`), shared with every other token park
+     on that CPU: the futex, thread join, storage I/O, wait-any. A process with its 16 threads all parked
+     in futex waits on the boot CPU fills them while the sleep table has room.
+
+   Revision 3 said only the first. The build at `6cabfb5da` parked through the infallible
+   `block_current_with_token_and_guard`, which panics on the second (`scheduler.rs:2523`), where the old
+   yield waiter needed no token and survived (Chad, relay 1014 F1, a static schedule). The build at
+   `b6809191d` parks through `try_block_current_with_token_and_guard` (its cfg gains `tick-sleep`): with no
+   token slot free, the guard comes back untouched, the sleep yield-spins to its deadline, and it is counted
+   (`tokens_full`). That keeps CP-81's rule for both capacities: a full table is slower, never wrong.
+
+   The alternative was to reserve token capacity for kernel waiters. It was not taken: a reserve of k
+   slots still fails at k + 1 kernel waiters, so it moves the panic rather than removing it, and it lowers
+   the futex's user-visible limit by k on every CPU.
+
+   Discriminator: `boot_wait_tokens_full` parks kernel threads on the boot CPU, one at a time, until one is
+   refused (on QEMU: 16 held, 1 refused), checks the sleep table still has a free slot, then runs the boot
+   thread's wait pass (`user_wait_pass`) three times. PASS needs three `tokens_full` fallbacks, then every
+   holder woken and joined. Its control, `neo-test-boot-wait-tokens-full-control`, compiles the old
+   infallible park and must FAIL: it panics with "token parked table full". A check of `full == 0` alone
+   could not see this case.
 
 Kill switch: `neo-test-boot-wait-spin` restores the yield loop in the helper, the previous layer,
 bit-for-bit. Its identity is checked against main's test kernels.
@@ -143,6 +201,16 @@ turn) changes when they sample.
     exit-record lock is held), so two concurrent exits can't record out of order (relay 985).
   - The same check runs on main's spinning waiter first, to show the new verdict agrees with the old one
     where the old one was sound.
+  - **Publication rule for the test-only exit order** (relay 1014 item 1): `exit_order::record` stores the
+    pid before the sequence number, so a reader racing an exit could see the pid with sequence 0. `seq()` is
+    therefore read only after the wait loop has seen no user process (`any_user_process()` takes the same
+    `PROCESSES` lock as the recording), when every exit is complete. A future reader that runs earlier must
+    publish and check the sequence first.
+- **`servo_closure_smoke` and `servo_closure_smoke_avx`: the futex-waiter peak** (`test_harness.rs:3285`,
+  `:3305`), a fifth verdict sampled inside the wait (relay 1014 item 3, omitted by revision 3). The six
+  waiters hold their futex wait for 500 ms (`userland/servo-closure-smoke/src/main.rs:761`, `:780`), about
+  50 ticks, while the parked waiter samples once per tick plus the reap bound. A 50-tick hold against a
+  one-tick cadence leaves ordinary headroom; both variants are in the local run.
 
 **Dynamic, by gate.** A full-tier run with the change, compared scenario by scenario with a main baseline at
 the same base:
@@ -162,10 +230,32 @@ results: the kill switch is the previous layer.
   the `neo-test` feature set. Its PR run is the full tier, all 8 shards, and its merge evidence is a batch of
   one.
 - Before that run:
-  - local QEMU of every loop owner's scenarios, including the shared loops' users (`std_real_smoke`,
-    `std_entropy`, `std_sealed`, `std_sealed_ambient`, and all seven `ring3_fault_*`), plus
-    `tick_preempt_ring3` and its six controls, plus `phase2_perf_proxy`;
+  - local QEMU of all 29 runnable direct-loop scenarios in section 2's table (the two ignored
+    `ring3_fault_*` are recorded as skipped, not passed), plus `tick_preempt_ring3` and its six controls,
+    plus `phase2_perf_proxy_baseline`, plus `servo_host_smoke` under the kill switch, plus
+    `boot_wait_tokens_full` and its control, plus the other `tick-sleep` users (`threads_tls`,
+    `usb_hotplug`, `wire_rx_demux`, `net_tick_retransmit`, and two `audio_hda_*`), since the fallible
+    park changes every tick-sleep kernel. The results are in section 7;
   - the identity hash of the product kernel (`product,real-lm`) and of a kernel-only scenario
     (`neo-test-lapic-timer`), both unchanged.
 - Cross-family review: SMP and scheduler-adjacent (the boot thread's parking, CP-81's lost-wake rule in
   `tick_sleep`), so a Codex reviewer at high effort, per the routing table.
+
+## 6. Pitfall-bank consultation (relay 1014 item 3)
+
+`docs/concurrency-pitfalls.md`, for the change at `79404d038..b6809191d`: the boot thread's wait pass parks
+through `wait_any::sleep_ticks(1)` (kernels with `wait-multiplex`) or `tick_sleep::sleep_ticks(1)` (every
+other test kernel); `tick_sleep`'s park becomes fallible; the test-only exit order.
+
+| Entry | What it guards | This change | Discriminator |
+|---|---|---|---|
+| CP-14, lost wakeup (park/unpark ordering) | the check-to-park window | **Guard, both paths.** `tick_sleep`: the deadline check and the slot install hold `TABLE` with IF off, and the switch releases it on the new stack (`tick_sleep.rs:110`, `park_until`); the tick takes tokens under `TABLE` and wakes after dropping it. `wait_any`: a tick before the park sets `fired`, which the park checks under `WAIT_TABLE` (`wait_any.rs:225`) before it installs the token. The fallible park keeps this: on `Err` nothing was installed and the guard is dropped, so no tick can find a half-installed sleeper. | `usb_hotplug`'s tick-sleep selftest (parked, not woken early, woken by the tick) and its `full = spins = 0` check; `wait_any_core`. No exit-event wake is needed: the timer ends every park, so an exit between `any_user_process()` and the park is reaped a tick later. |
+| CP-81, a nap whose sleep path is compiled out becomes a yield loop | a waiter that spins because its sleep is not built | **Guard.** This is B-17 itself: `neo-test` gains `tick-sleep`, so no test kernel waits by spinning. Kill switch `neo-test-boot-wait-spin` restores the spin. | `tick_preempt_ring3` (runnable set; its spin-waiter control FAILs `runnable_set`); `servo_host_smoke` with and without the kill switch |
+| Proposed new entry, number to be assigned by the PM: **a park whose two capacities fill independently** | a sleep with room in its own table but none in the scheduler's token slots, through an infallible park | **Introduced by `6cabfb5da`, guarded by `b6809191d`.** Shape: `tick_sleep` checked only its own 8 slots; the 16 per-CPU token slots are shared with futex, join and I/O parks, so user threads could fill them and the boot thread's sleep panicked. Guard: the fallible park, a counted yield fallback (`tokens_full`). | `boot_wait_tokens_full` (fills the token slots, sleep table free; PASS with 3 fallbacks); control `neo-test-boot-wait-tokens-full-control` (old park) FAILs `kernel_panic` "token parked table full" |
+| CP-31, off-ring token parking must keep re-entry capacity | a wake that finds the ready ring full | **Not applicable (unchanged).** The boot thread parks and is woken through the same token and `push_ready_locked` path as every token park; B-17 adds no admission. Under `browser-runtime` the live-count cap still bounds re-entry. | existing `token_wake_ring_pressure` |
+| CP-16, wake path under a foreign lock | lock order on the wake | **Guard (unchanged order).** `tick_sleep`: `TABLE` → scheduler in the park; the tick wakes after dropping `TABLE`. `wait_any`: `WAIT_TABLE` → scheduler. The boot thread holds no other lock across the helper. | `tick_sleep` and `wait_any` selftests as above |
+| CP-58, a periodic rescuer hides a missing wake | a tick that masks a lost event wake | **Not applicable.** The waiter has no event wake to lose: the tick is its only wake, by design, and the loop re-checks `any_user_process()` each pass. | none needed; recorded so a later exit-event wake is tested on its own |
+| CP-69, trusting a tick that never arrives | a timed park with no tick | **Leave, with a bound.** Every test kernel now depends on the tick to end the wait, as `wait-multiplex` kernels already did. QEMU's tick is the PIT or the LAPIC timer (`lapic_timer_tick` scenario); a stopped tick hangs the scenario until xtask's timeout, which names it. | `lapic_timer_tick`; the scenario timeout |
+| CP-98, a kill that assumes its target is Ready or parked | a force-kill finding a thread in a token slot | **Not applicable to the boot thread** (a kernel thread with no process). The fallible park's `current_must_not_park` check returns without parking for a dying process's thread; `tick_sleep` returns at once in that case (`Park::Refused`), so a user thread napping through `SYS_TEST_TLS` op 3 leaves instead of waiting. | `threads_tls` (its op-3 nap) |
+| CP-8, shootdown to a published-but-not-ready CPU | TLB shootdown ordering | **Not applicable.** No mapping or shootdown change. (`tick_sleep.rs`'s header cites CP-8 beside CP-14 for its no-lost-wake rule; the bank's CP-8 is the shootdown entry, so that citation should read CP-14 alone, to fix with the next `tick_sleep` change.) | none |
+| Test-only exit order (relay 985, 1014 item 1) | a sequence read racing its writer | **Guard by precondition.** `record` runs inside `record_exit_code`'s `PROCESSES` section; `seq()` is read only after `any_user_process()`, under the same lock, finds none. The pid is published before the sequence, so an earlier reader is not supported (section 4). | `servo_host_smoke`: both the sampled and the event verdict are logged; both runs show the same |
