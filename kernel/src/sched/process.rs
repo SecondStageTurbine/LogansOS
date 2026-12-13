@@ -4299,6 +4299,41 @@ pub fn complete_grant(
     Ok(installed)
 }
 
+/// B-17, `servo_host_smoke` only: the order in which exits were recorded.
+/// [`record`] runs in `record_exit_code`'s winning claim, under `PROCESSES`,
+/// so two concurrent exits take their numbers in the order their records
+/// are made (relay 985).
+#[cfg(feature = "neo-test-servo-host-smoke")]
+pub mod exit_order {
+    use super::ProcessId;
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+    const SLOTS: usize = 32;
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static PIDS: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
+    static SEQS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
+
+    /// Called with `PROCESSES` held.
+    pub(super) fn record(pid: ProcessId) {
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        for (p, s) in PIDS.iter().zip(SEQS.iter()) {
+            if p.load(Ordering::Relaxed) == 0 {
+                p.store(pid.0, Ordering::Relaxed);
+                s.store(seq, Ordering::Release);
+                return;
+            }
+        }
+    }
+
+    /// `pid`'s place in the exit order, if its exit was recorded.
+    pub fn seq(pid: ProcessId) -> Option<u64> {
+        PIDS.iter()
+            .zip(SEQS.iter())
+            .find(|(p, _)| p.load(Ordering::Relaxed) == pid.0)
+            .map(|(_, s)| s.load(Ordering::Acquire))
+    }
+}
+
 /// Record the current process's `sys_exit` code before its thread moves to
 /// Zombie. The reaper transfers this into `COMPLETED_EXIT_CODES` before it
 /// deregisters the process and drops the Pmap.
@@ -4353,6 +4388,10 @@ pub fn record_exit_code(pid: ProcessId, code: i32) -> bool {
             .is_ok();
         if won {
             proc_arc.exit_code.store(code, Ordering::Release);
+            // B-17: the exit's place in the order, in the same section under
+            // `PROCESSES` as the claim and the store (relay 985).
+            #[cfg(feature = "neo-test-servo-host-smoke")]
+            exit_order::record(pid);
         }
         won
     });

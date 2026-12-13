@@ -36,6 +36,43 @@ pub mod tick_sleep;
 pub mod wait_any;
 #[cfg(feature = "wait-multiplex")]
 pub mod wait_any_logic;
+/// B-17: what a wait for user processes did before (the kill switch's
+/// choice of old loop).
+#[derive(Clone, Copy)]
+pub enum WaitLegacy {
+    /// The neo-init wait: the multiplex's one-tick sleep with it, else yield.
+    MultiplexOrYield,
+    /// Every other wait: yield.
+    Yield,
+}
+
+/// B-17 (`docs/NOTE-2026-12-13-boot-thread-wait.md`): one check of a wait
+/// for user processes. It parks for a tick, so the waiting thread is not a
+/// runnable thread on its CPU for the whole wait: the multiplex's sleep where
+/// the kernel has it, else `tick_sleep`'s (every test kernel), else a yield.
+/// `neo-test-boot-wait-spin` (the kill switch) is each wait's old loop.
+#[inline(always)]
+pub fn user_wait_pass(legacy: WaitLegacy) {
+    #[cfg(feature = "neo-test-boot-wait-spin")]
+    match legacy {
+        #[cfg(feature = "wait-multiplex")]
+        WaitLegacy::MultiplexOrYield => wait_any::sleep_ticks(1),
+        #[cfg(not(feature = "wait-multiplex"))]
+        WaitLegacy::MultiplexOrYield => yield_now(),
+        WaitLegacy::Yield => yield_now(),
+    }
+    #[cfg(not(feature = "neo-test-boot-wait-spin"))]
+    {
+        let _ = legacy;
+        #[cfg(feature = "wait-multiplex")]
+        wait_any::sleep_ticks(1);
+        #[cfg(all(not(feature = "wait-multiplex"), feature = "tick-sleep"))]
+        tick_sleep::sleep_ticks(1);
+        #[cfg(not(any(feature = "wait-multiplex", feature = "tick-sleep")))]
+        yield_now();
+    }
+}
+
 /// OT-61 C1.1: cross-CPU wake-delivery tracer — the `threads_futex` hang
 /// discriminator. `neo-test`-gated in full; stays armed permanently once it has
 /// localised the seam (discriminators are paid-down debt, never removed).

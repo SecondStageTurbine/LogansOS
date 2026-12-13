@@ -337,7 +337,7 @@ pub(crate) fn spawn_std_real_smoke() -> i32 {
     serial_println!("[ kernel ] proc: std-real-smoke spawned pid={}", pid.0);
 
     while process::any_user_process() {
-        sched::yield_now();
+        sched::user_wait_pass(sched::WaitLegacy::Yield);
         sched::reap_and_drain();
     }
     // A drop deferred by the last pass's teardown (the #226 bounce).
@@ -520,25 +520,14 @@ fn spawn_neo_init() -> i32 {
             not(feature = "neo-test-tick-preempt-ring3-spin-waiter")
         ))]
         sched::tick_sleep::sleep_ticks(1000);
-        // OT-22: with the multiplex, sleep a tick per check instead of
-        // yield-spinning, so an idle desktop leaves the BSP to its idle
-        // thread (this loop was the last spinner on it). Off: as before.
-        #[cfg(all(
-            feature = "wait-multiplex",
-            any(
-                not(feature = "neo-test-tick-preempt-ring3"),
-                feature = "neo-test-tick-preempt-ring3-spin-waiter"
-            )
-        ))]
-        sched::wait_any::sleep_ticks(1);
-        #[cfg(all(
-            not(feature = "wait-multiplex"),
-            any(
-                not(feature = "neo-test-tick-preempt-ring3"),
-                feature = "neo-test-tick-preempt-ring3-spin-waiter"
-            )
-        ))]
+        // `tick_preempt_ring3`'s spin-waiter control: the old yield loop.
+        #[cfg(feature = "neo-test-tick-preempt-ring3-spin-waiter")]
         sched::yield_now();
+        // OT-22 and B-17: park a tick per check instead of yield-spinning, so
+        // this thread is not a runnable thread on the BSP for the whole
+        // session (the multiplex's sleep, else `tick_sleep`'s).
+        #[cfg(not(feature = "neo-test-tick-preempt-ring3"))]
+        sched::user_wait_pass(sched::WaitLegacy::MultiplexOrYield);
         sched::reap_and_drain();
     }
     // A drop deferred by the last pass's teardown (the #226 bounce).

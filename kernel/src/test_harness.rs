@@ -3108,12 +3108,30 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
                 oom_code = Some(code);
                 smoke_alive_at_oom = process::get(smoke).is_some();
             }
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let oom_code = oom_code
             .or_else(|| process::take_spawned_exit_code(oom))
             .unwrap_or(255);
+        // B-17: "the smoke process outlived the OOM twin" from the order the
+        // two exits were recorded (`process::exit_order`), not from when this
+        // loop happened to look. The sampled answer is kept in the log.
+        let sampled_alive_at_oom = smoke_alive_at_oom;
+        let (oom_seq, smoke_seq) = (
+            process::exit_order::seq(oom),
+            process::exit_order::seq(smoke),
+        );
+        serial_println!(
+            "[ kernel ] proc: servo-host-smoke exit order oom={:?} smoke={:?} sampled_alive_at_oom={}",
+            oom_seq,
+            smoke_seq,
+            sampled_alive_at_oom
+        );
+        let smoke_alive_at_oom = match (oom_seq, smoke_seq) {
+            (Some(o), Some(s)) => o < s,
+            _ => fail_with("exit_order_unknown", 0, 0),
+        };
         let smoke_code = process::take_spawned_exit_code(smoke).unwrap_or(255);
         let (used, underflows) = (root.used(), root.underflows());
         serial_println!(
@@ -3168,9 +3186,13 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             .unwrap_or_else(|_| fail_with("spawn", 0, 0));
         serial_println!("[ kernel ] proc: stylo-smoke pid={} (256 MiB)", smoke.0);
         let mut frames_peak = frames_before;
+        // B-17: the first sample, taken now (the process is loaded), before
+        // any wait, so the peak's verdict doesn't rest on how often the wait
+        // below looks.
+        frames_peak = frames_peak.max(crate::mm::frame::frames_in_use());
         while process::any_user_process() {
             frames_peak = frames_peak.max(crate::mm::frame::frames_in_use());
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let code = process::take_spawned_exit_code(smoke).unwrap_or(255);
@@ -3263,7 +3285,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         let mut max_parked = 0;
         while process::any_user_process() {
             max_parked = max_parked.max(crate::sched::futex::futex_waiters_of(smoke));
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let code = process::take_spawned_exit_code(smoke).unwrap_or(255);
@@ -3334,7 +3356,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             smoke.0
         );
         while process::any_user_process() {
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let code = process::take_spawned_exit_code(smoke).unwrap_or(255);
@@ -3355,7 +3377,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             process::spawn_user_by_name_budgeted("cxx-hardening-trap", &handles, SMOKE_FRAMES)
                 .unwrap_or_else(|_| fail_with("spawn_trap", 0, 0));
         while process::any_user_process() {
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let trap_code = process::take_spawned_exit_code(trap).unwrap_or(255);
@@ -3406,7 +3428,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             .unwrap_or_else(|_| fail_with("spawn", 0, 0));
         serial_println!("[ kernel ] proc: swgl-smoke pid={} (64 MiB)", smoke.0);
         while process::any_user_process() {
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let code = process::take_spawned_exit_code(smoke).unwrap_or(255);
@@ -3461,7 +3483,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             smoke.0
         );
         while process::any_user_process() {
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let code = process::take_spawned_exit_code(smoke).unwrap_or(255);
@@ -3546,9 +3568,13 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         );
         // The peak shows the count sees the processes' frames at all.
         let mut frames_peak = frames_before;
+        // B-17: the first sample, taken now (the process is loaded), before
+        // any wait, so the peak's verdict doesn't rest on how often the wait
+        // below looks.
+        frames_peak = frames_peak.max(crate::mm::frame::frames_in_use());
         while process::any_user_process() {
             frames_peak = frames_peak.max(crate::mm::frame::frames_in_use());
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let comp_code = process::take_spawned_exit_code(compositor).unwrap_or(255);
@@ -3637,9 +3663,13 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         .unwrap_or_else(|_| fail_with("spawn_smoke", 0, 0));
         drop(channel);
         let mut frames_peak = frames_before;
+        // B-17: the first sample, taken now (the process is loaded), before
+        // any wait, so the peak's verdict doesn't rest on how often the wait
+        // below looks.
+        frames_peak = frames_peak.max(crate::mm::frame::frames_in_use());
         while process::any_user_process() {
             frames_peak = frames_peak.max(crate::mm::frame::frames_in_use());
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let smoke_code = process::take_spawned_exit_code(smoke).unwrap_or(255);
@@ -3698,7 +3728,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             .unwrap_or_else(|_| fail_with("spawn", 0, 0));
         serial_println!("[ kernel ] proc: webrender-smoke pid={} (256 MiB)", smoke.0);
         while process::any_user_process() {
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let code = process::take_spawned_exit_code(smoke).unwrap_or(255);
@@ -3749,7 +3779,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             .unwrap_or_else(|_| fail_with("spawn", 0, 0));
         serial_println!("[ kernel ] proc: layout-smoke pid={} (256 MiB)", smoke.0);
         while process::any_user_process() {
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let code = process::take_spawned_exit_code(smoke).unwrap_or(255);
@@ -3810,7 +3840,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             .unwrap_or_else(|_| fail_with("spawn", 0, 0));
         serial_println!("[ kernel ] proc: {} pid={} (256 MiB)", bin, smoke.0);
         while process::any_user_process() {
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let code = process::take_spawned_exit_code(smoke).unwrap_or(255);
@@ -3888,7 +3918,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
                 .unwrap_or_else(|_| fail_with("spawn", 0, 0));
             serial_println!("[ kernel ] proc: {} pid={} (256 MiB)", bin, pid.0);
             while process::any_user_process() {
-                sched::yield_now();
+                sched::user_wait_pass(sched::WaitLegacy::Yield);
                 sched::reap();
             }
             let code = process::take_spawned_exit_code(pid).unwrap_or(255);
@@ -4023,7 +4053,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             .unwrap_or_else(|_| fail_with("spawn", 0, 0));
         serial_println!("[ kernel ] proc: {} pid={} (512 MiB)", PROBE, page.0);
         while process::any_user_process() {
-            sched::yield_now();
+            sched::user_wait_pass(sched::WaitLegacy::Yield);
             sched::reap();
         }
         let code = process::take_spawned_exit_code(page).unwrap_or(255);
@@ -15077,7 +15107,7 @@ fn spawn_std_real_panic() -> i32 {
         .expect("spawn_user(std-real-panic) failed — C0.5 ELF-loader gap");
     serial_println!("[ kernel ] proc: std-real-panic spawned pid={}", pid.0);
     while process::any_user_process() {
-        sched::yield_now();
+        sched::user_wait_pass(sched::WaitLegacy::Yield);
         sched::reap();
     }
     let exit_code = process::take_spawned_exit_code(pid).unwrap_or_else(|| {
@@ -15124,7 +15154,7 @@ fn spawn_std_real_threads(module: &str, with_cap: bool) -> i32 {
         with_cap
     );
     while process::any_user_process() {
-        sched::yield_now();
+        sched::user_wait_pass(sched::WaitLegacy::Yield);
         sched::reap();
     }
     let exit_code = process::take_spawned_exit_code(pid).unwrap_or(255);
@@ -15163,7 +15193,7 @@ fn spawn_std_real_module_with(
         .unwrap_or_else(|_| panic!("spawn_user({module}) failed"));
     serial_println!("[ kernel ] proc: {} spawned pid={}", module, pid.0);
     while process::any_user_process() {
-        sched::yield_now();
+        sched::user_wait_pass(sched::WaitLegacy::Yield);
         sched::reap();
     }
     let exit_code = process::take_spawned_exit_code(pid).unwrap_or(255);
@@ -15214,7 +15244,7 @@ fn ring3_fault_probe_run(suffix: &str, name: &'static str) -> (&'static str, i32
         .unwrap_or_else(|e| panic!("spawn_user({name}) failed: {e:?}"));
     serial_println!("[ ring3-fault ] spawned {} pid={}", name, pid.0);
     while process::any_user_process() {
-        sched::yield_now();
+        sched::user_wait_pass(sched::WaitLegacy::Yield);
         sched::reap();
     }
     let code = process::take_spawned_exit_code(pid).unwrap_or(255);

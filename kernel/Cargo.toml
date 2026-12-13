@@ -527,7 +527,12 @@ usb-hid-mouse = ["usb-hid"]
 
 # Phase 1.5c BUILD-1 QEMU integration-test harness. `neo-test` enables
 # the common harness; exactly one scenario feature is selected by xtask.
-neo-test = []
+# B-17 (docs/NOTE-2026-12-13-boot-thread-wait.md): every test kernel has
+# `tick-sleep`, so the waits for user processes park instead of spinning.
+neo-test = ["tick-sleep"]
+# B-17's kill switch: each wait for user processes is its old loop again (the
+# yield, or the multiplex's one-tick sleep where it had one).
+neo-test-boot-wait-spin = ["neo-test"]
 neo-test-instrumentation = []
 neo-test-ipc-smoke = ["neo-test"]
 # OT-61 browser C0.5: spawn the real-std-linked smoke ELF (built with
