@@ -496,6 +496,11 @@ power-cap = ["power-quiesce"]
 # Aggregate-only kernel status syscall for neo-shell `status`. OFF by default;
 # when disabled SYS_SYSSTAT returns ENOSYS and exposes no observability surface.
 kernel-sysstat = []
+# OT-127 I3b-1: each process's generation progress (tokens decoded, ever,
+# and the phase), kept by the kernel in its generate paths and read through
+# `SYS_INSPECT` version 2 (`ai::progress`). Off: the fields don't exist and
+# version 2 reads them as zero; version 1 is unchanged either way.
+inference-progress = ["inference-stack"]
 # OT-9: read-only kernel observability. OFF by default; when disabled SYS_OBSERVE
 # returns ENOSYS and scheduler/mm/trace producers compile to inline no-ops.
 kernel-observability = []

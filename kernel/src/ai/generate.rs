@@ -69,6 +69,10 @@ pub fn generate(
 
     let mut context = prompt.to_vec();
     let mut generated = Vec::new();
+    // OT-127 I3b-1: this path recomputes the prefix for each token, so it is
+    // all decode.
+    #[cfg(feature = "inference-progress")]
+    crate::ai::progress::phase(crate::ai::progress::DECODE);
     for _ in 0..config.max_new_tokens {
         if context.len() >= max_context {
             return Err(GenerateError::ContextFull);
@@ -80,6 +84,8 @@ pub fn generate(
         }
         generated.push(next);
         context.push(next);
+        #[cfg(feature = "inference-progress")]
+        crate::ai::progress::token();
         if config.eos_token_id == Some(next) {
             break;
         }

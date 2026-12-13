@@ -429,6 +429,12 @@ pub const EALREADY: i64 = -114;
 pub const WAIT_FLAG_WNOHANG: u64 = 1 << 0;
 pub const WAIT_EXITED_TAG: i64 = 1_i64 << 32;
 pub const PROCESS_SNAPSHOT_V1_VERSION: u32 = 1;
+/// OT-127 I3b-1: `SYS_INSPECT` version 2 ([`ProcessSnapshotV2`]).
+pub const PROCESS_SNAPSHOT_V2_VERSION: u32 = 2;
+/// OT-127 I3b-1: `ProcessSnapshotV2::infer_phase` values.
+pub const INFER_PHASE_IDLE: u32 = 0;
+pub const INFER_PHASE_PREFILL: u32 = 1;
+pub const INFER_PHASE_DECODE: u32 = 2;
 pub const PROCESS_SNAPSHOT_NAME_LEN: usize = 32;
 pub const SYSSTAT_V1_VERSION: u32 = 1;
 pub const KERNEL_OBSERVABILITY_V1_VERSION: u32 = 3;
@@ -478,6 +484,49 @@ const _: () = {
     assert!(core::mem::offset_of!(ProcessSnapshotV1, name_len) == 32);
     assert!(core::mem::offset_of!(ProcessSnapshotV1, name) == 36);
 };
+
+/// OT-127 I3b-1: `SYS_INSPECT` version 2: version 1 (its `version` is 2),
+/// then the target's generation progress, kept by the kernel
+/// (`docs/THINK-2026-12-13-interface-i3b-presence-live.md` §2.1a). Mirror of
+/// the kernel's `ProcessSnapshotV2`; every byte is a named field.
+#[repr(C)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ProcessSnapshotV2 {
+    pub v1: ProcessSnapshotV1,
+    /// Always 0.
+    pub _align: u32,
+    /// Tokens the target has decoded, ever.
+    pub decoded: u64,
+    /// [`INFER_PHASE_IDLE`], [`INFER_PHASE_PREFILL`] or [`INFER_PHASE_DECODE`].
+    pub infer_phase: u32,
+    /// Always 0.
+    pub _pad: u32,
+}
+
+// Mirror of the kernel's version-2 offsets (THINK-2026-12-13 §2.1a's table).
+const _: () = {
+    assert!(core::mem::size_of::<ProcessSnapshotV2>() == 88);
+    assert!(core::mem::offset_of!(ProcessSnapshotV2, _align) == 68);
+    assert!(core::mem::offset_of!(ProcessSnapshotV2, decoded) == 72);
+    assert!(core::mem::offset_of!(ProcessSnapshotV2, infer_phase) == 80);
+    assert!(core::mem::offset_of!(ProcessSnapshotV2, _pad) == 84);
+};
+
+impl ProcessSnapshotV2 {
+    pub const fn empty() -> Self {
+        Self {
+            v1: ProcessSnapshotV1::empty(),
+            _align: 0,
+            decoded: 0,
+            infer_phase: 0,
+            _pad: 0,
+        }
+    }
+}
+
+// OT-127 I3b-1: the hand-laid byte oracle for versions 1 and 2, checked
+// at compile time (a mismatch fails the build).
+mod inspect_v2_oracle;
 
 #[repr(C)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -1691,6 +1740,23 @@ pub fn sys_wait(handle: ProcessHandle, flags: u64) -> Result<i32, i64> {
         return Err(EINVAL);
     }
     Ok((r as u32) as i32)
+}
+
+/// OT-127 I3b-1: `SYS_INSPECT` version 2, with the target's generation
+/// progress (the caller needs the target's INSPECT right, as for v1).
+#[inline]
+pub fn sys_inspect_v2(handle: ProcessHandle) -> Result<ProcessSnapshotV2, i64> {
+    let mut snapshot = ProcessSnapshotV2::empty();
+    // SAFETY: `snapshot` is a valid out pointer for the fixed v2 ABI.
+    let r = unsafe {
+        raw3(
+            SYS_INSPECT,
+            handle.0 as u64,
+            (&mut snapshot as *mut ProcessSnapshotV2) as u64,
+            core::mem::size_of::<ProcessSnapshotV2>() as u64,
+        )
+    };
+    if r < 0 { Err(r) } else { Ok(snapshot) }
 }
 
 #[inline]

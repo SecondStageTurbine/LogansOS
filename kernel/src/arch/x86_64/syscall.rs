@@ -624,6 +624,46 @@ const _: () = {
     assert!(core::mem::offset_of!(ProcessSnapshotV1, name) == 36);
 };
 
+/// OT-127 I3b-1: `SYS_INSPECT` version 2: version 1's 68 bytes (with
+/// `version` = 2), then the target's generation progress
+/// (`docs/THINK-2026-12-13-interface-i3b-presence-live.md` §2.1a). Every
+/// byte is a named field, so no padding byte the writer never set reaches
+/// userland. A 68-byte buffer still gets version 1, byte for byte.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ProcessSnapshotV2 {
+    pub v1: ProcessSnapshotV1,
+    /// Always 0: holds `decoded` to its 8-byte alignment.
+    pub _align: u32,
+    /// Tokens the target has decoded, ever (`ai::progress`).
+    pub decoded: u64,
+    /// `ai::progress::{IDLE, PREFILL, DECODE}` as 0, 1, 2.
+    pub infer_phase: u32,
+    /// Always 0.
+    pub _pad: u32,
+}
+
+pub const PROCESS_SNAPSHOT_V2_VERSION: u32 = 2;
+/// `ProcessSnapshotV2::infer_phase` for a decode (`ai::progress::DECODE`).
+pub const INFER_PHASE_DECODE: u32 = 2;
+
+// The same hand-laid byte oracle as libneo's (one file, both structs), checked
+// at compile time: a layout that drifts from its bytes fails the build.
+#[path = "../../../../userland/libneo/src/inspect_v2_oracle.rs"]
+mod inspect_v2_oracle;
+
+// I-12 byte-oracle for version 2 (THINK-2026-12-13 §2.1a's table, by hand):
+// v1 is 0..68, `_align` 68, `decoded` 72, `infer_phase` 80, `_pad` 84, 88
+// bytes in all. The byte-for-byte example is libneo's host test.
+const _: () = {
+    assert!(core::mem::size_of::<ProcessSnapshotV2>() == 88);
+    assert!(core::mem::offset_of!(ProcessSnapshotV2, v1) == 0);
+    assert!(core::mem::offset_of!(ProcessSnapshotV2, _align) == 68);
+    assert!(core::mem::offset_of!(ProcessSnapshotV2, decoded) == 72);
+    assert!(core::mem::offset_of!(ProcessSnapshotV2, infer_phase) == 80);
+    assert!(core::mem::offset_of!(ProcessSnapshotV2, _pad) == 84);
+};
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct SysStatV1 {
@@ -1269,7 +1309,7 @@ extern "C" fn syscall_dispatch(
         SYS_MOUNT => sys_mount_impl(a0 as u32, a1 as *const u8, a2 as usize, a3 as u32),
         SYS_UMOUNT => sys_umount_impl(a0 as u32, a1 as *const u8, a2 as usize, a3 as u32),
         SYS_WAIT => sys_wait_impl(a0 as u32, a1),
-        SYS_INSPECT => sys_inspect_impl(a0 as u32, a1 as *mut ProcessSnapshotV1, a2 as usize),
+        SYS_INSPECT => sys_inspect_impl(a0 as u32, a1 as *mut u8, a2 as usize),
         SYS_SYSSTAT => sys_sysstat_impl(a0 as *mut SysStatV1, a1 as usize),
         SYS_OBSERVE => sys_observe_impl(a0 as *mut KernelObservabilityV1, a1 as usize),
         SYS_FTRUNCATE => sys_ftruncate_impl(a0 as u32, a1),
@@ -1641,6 +1681,10 @@ pub(crate) fn inference_syscall(arm: impl FnOnce() -> i64) -> i64 {
         ))]
         INFERENCE_MARKED_ENTRIES.fetch_add(1, Ordering::AcqRel);
         let ret = arm();
+        // OT-127 I3b-1: whatever the arm returned (an early error included),
+        // no generation is in progress any more.
+        #[cfg(feature = "inference-progress")]
+        crate::ai::progress::phase(crate::ai::progress::IDLE);
         let torn_down = process::torn_down(pid);
         crate::sched::scheduler::set_current_inference_lifecycle(false);
         if let Some(proc) = &proc {
@@ -2017,6 +2061,13 @@ fn copy_kernel_usize_to_user(dst: *mut usize, value: usize) -> Result<(), i64> {
 fn copy_process_snapshot_to_user(
     dst: *mut ProcessSnapshotV1,
     value: ProcessSnapshotV1,
+) -> Result<(), i64> {
+    write_user(dst, value)
+}
+
+fn copy_process_snapshot_v2_to_user(
+    dst: *mut ProcessSnapshotV2,
+    value: ProcessSnapshotV2,
 ) -> Result<(), i64> {
     write_user(dst, value)
 }
@@ -4720,8 +4771,12 @@ fn generate_inventory_greedy(
     crate::ai::prefill_perf::begin_generation();
     #[cfg(feature = "prefill-perf")]
     let perf_t0 = crate::ai::prefill_perf::tsc();
+    #[cfg(feature = "inference-progress")]
+    crate::ai::progress::phase(crate::ai::progress::PREFILL);
     let (mut source, mut logits) =
         InventoryLogitsSource::prefill(model, prompt, max_context, mode)?;
+    #[cfg(feature = "inference-progress")]
+    crate::ai::progress::phase(crate::ai::progress::DECODE);
     #[cfg(feature = "prefill-perf")]
     crate::ai::prefill_perf::prefill_done(
         prompt.len(),
@@ -4757,6 +4812,8 @@ fn generate_inventory_greedy(
             Err(_) => return Err(EINVAL),
         };
         generated.push(next);
+        #[cfg(feature = "inference-progress")]
+        crate::ai::progress::token();
         if eos == Some(next) {
             break;
         }
@@ -5344,6 +5401,8 @@ fn constrained_loop(
         );
         generated.push(next);
         context.push(next);
+        #[cfg(feature = "inference-progress")]
+        crate::ai::progress::token();
         if eos == Some(next)
             || candidate_sequences.contains(&generated.as_slice())
             || context.len() >= ceiling
@@ -5542,6 +5601,9 @@ fn sys_generate_masked_impl(
     if let Err(e) = copy_kernel_bytes_to_user(out_ptr.cast::<u8>(), &bytes) {
         return e;
     }
+    // OT-127 I3b-1: one step, one token, counted once it reached the caller.
+    #[cfg(feature = "inference-progress")]
+    crate::ai::progress::token();
     #[cfg(feature = "neo-test")]
     serial_println!(
         "masked_sample step=0 tok={} mask_bits={} disabled={} model={}",
@@ -9238,15 +9300,19 @@ fn sys_wait_impl(h: u32, flags: u64) -> i64 {
     crate::sched::process::wait_for_exit_abi(target_pid, flags, claim)
 }
 
-fn sys_inspect_impl(h: u32, out: *mut ProcessSnapshotV1, out_len: usize) -> i64 {
-    let snapshot_len = core::mem::size_of::<ProcessSnapshotV1>();
+/// `SYS_INSPECT`: the buffer's size picks the version: 68 bytes is version 1
+/// (as it always was), 88 is version 2 (OT-127 I3b-1); any other size is
+/// refused, never read as either.
+fn sys_inspect_impl(h: u32, out: *mut u8, out_len: usize) -> i64 {
+    let v1_len = core::mem::size_of::<ProcessSnapshotV1>();
+    let v2_len = core::mem::size_of::<ProcessSnapshotV2>();
     if out.is_null() {
         return EINVAL;
     }
-    if out_len != snapshot_len {
+    if out_len != v1_len && out_len != v2_len {
         return EINVAL;
     }
-    if let Err(e) = validate_user_buf(out as u64, snapshot_len) {
+    if let Err(e) = validate_user_buf(out as u64, out_len) {
         return e;
     }
     let (target_pid, _claim) = match process_handle_lookup_pinned(h, process_rights::INSPECT, true)
@@ -9263,21 +9329,37 @@ fn sys_inspect_impl(h: u32, out: *mut ProcessSnapshotV1, out_len: usize) -> i64 
     let name_bytes = snapshot.name.as_bytes();
     let name_len = min(name_bytes.len(), PROCESS_SNAPSHOT_NAME_LEN);
     name[..name_len].copy_from_slice(&name_bytes[..name_len]);
-    match copy_process_snapshot_to_user(
-        out,
-        ProcessSnapshotV1 {
-            version: PROCESS_SNAPSHOT_V1_VERSION,
-            state: snapshot.state,
-            pid: snapshot.pid.0,
-            exit_code: snapshot.exit_code,
-            thread_count: snapshot.thread_count,
-            handle_count: snapshot.handle_count,
-            channel_handle_count: snapshot.channel_handle_count,
-            network_handle_count: snapshot.network_handle_count,
-            name_len: name_len as u32,
-            name,
-        },
-    ) {
+    let v1 = ProcessSnapshotV1 {
+        version: PROCESS_SNAPSHOT_V1_VERSION,
+        state: snapshot.state,
+        pid: snapshot.pid.0,
+        exit_code: snapshot.exit_code,
+        thread_count: snapshot.thread_count,
+        handle_count: snapshot.handle_count,
+        channel_handle_count: snapshot.channel_handle_count,
+        network_handle_count: snapshot.network_handle_count,
+        name_len: name_len as u32,
+        name,
+    };
+    let written = if out_len == v1_len {
+        copy_process_snapshot_to_user(out.cast(), v1)
+    } else {
+        let (decoded, infer_phase) = process::inference_progress(target_pid);
+        copy_process_snapshot_v2_to_user(
+            out.cast(),
+            ProcessSnapshotV2 {
+                v1: ProcessSnapshotV1 {
+                    version: PROCESS_SNAPSHOT_V2_VERSION,
+                    ..v1
+                },
+                _align: 0,
+                decoded,
+                infer_phase,
+                _pad: 0,
+            },
+        )
+    };
+    match written {
         Ok(()) => 0,
         Err(e) => e,
     }

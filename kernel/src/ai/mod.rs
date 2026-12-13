@@ -122,6 +122,10 @@ pub mod predictor;
 pub mod prefill_perf;
 #[cfg(feature = "prefill-perf")]
 pub mod prefill_perf_logic;
+/// OT-127 I3b-1: the calling process's generation progress (kept by the
+/// kernel, read through `SYS_INSPECT` v2).
+#[cfg(feature = "inference-progress")]
+pub mod progress;
 pub mod reservation;
 pub mod residency_daemon;
 pub mod sharing;

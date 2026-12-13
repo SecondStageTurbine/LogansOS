@@ -532,6 +532,14 @@ pub struct Process {
     /// they exit themselves at the syscall boundary.
     #[cfg(feature = "inference-stack")]
     pub(crate) inference_participants: AtomicU32,
+    /// OT-127 I3b-1: tokens this process has decoded, ever (monotone; the
+    /// generating thread's own increments, `ai::progress`). Read through
+    /// `SYS_INSPECT` v2; nothing in userland can write it.
+    #[cfg(feature = "inference-progress")]
+    pub(crate) decoded: core::sync::atomic::AtomicU64,
+    /// OT-127 I3b-1: `ai::progress::{IDLE, PREFILL, DECODE}`.
+    #[cfg(feature = "inference-progress")]
+    pub(crate) infer_phase: AtomicU8,
     /// OT-61 C1.1 (blocker C): a ring-3 #PF fault-killed this process. Set from
     /// the exception frame (`fault_kill_current_user`), which does only the
     /// minimum there. The heavy sibling drain (IPC-parked + process-wait-parked
@@ -770,6 +778,10 @@ impl Process {
             exiting: AtomicBool::new(false),
             #[cfg(feature = "inference-stack")]
             inference_participants: AtomicU32::new(0),
+            #[cfg(feature = "inference-progress")]
+            decoded: core::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "inference-progress")]
+            infer_phase: AtomicU8::new(0),
             #[cfg(feature = "browser-runtime")]
             fault_killing: AtomicBool::new(false),
             force_killed: AtomicBool::new(false),
@@ -802,6 +814,10 @@ impl Process {
             exiting: AtomicBool::new(false),
             #[cfg(feature = "inference-stack")]
             inference_participants: AtomicU32::new(0),
+            #[cfg(feature = "inference-progress")]
+            decoded: core::sync::atomic::AtomicU64::new(0),
+            #[cfg(feature = "inference-progress")]
+            infer_phase: AtomicU8::new(0),
             #[cfg(feature = "browser-runtime")]
             fault_killing: AtomicBool::new(false),
             force_killed: AtomicBool::new(false),
@@ -4480,6 +4496,20 @@ fn wait_for_exit(target_pid: ProcessId, flags: u64, claim: Option<ExitClaim>) ->
         release_last_process(proc_arc);
     }
     ret
+}
+
+/// OT-127 I3b-1: `target_pid`'s generation progress, `(decoded, phase)`;
+/// `(0, 0)` without `inference-progress` or for a process gone.
+pub fn inference_progress(target_pid: ProcessId) -> (u64, u32) {
+    #[cfg(feature = "inference-progress")]
+    if let Some(proc) = get(target_pid) {
+        return (
+            proc.decoded.load(Ordering::Relaxed),
+            u32::from(proc.infer_phase.load(Ordering::Relaxed)),
+        );
+    }
+    let _ = target_pid;
+    (0, 0)
 }
 
 pub fn inspect_process(target_pid: ProcessId) -> Result<ProcessInspectSnapshot, i64> {
