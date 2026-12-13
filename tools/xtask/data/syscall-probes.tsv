@@ -6,7 +6,10 @@
 # Plans/NOTE-2026-12-13-scenario-syscall-closure-check.md).
 #
 # Five tab-separated fields:
-#   syscall   the SYS_* name
+#   syscall   the SYS_* name, or a counted prefix: SYS_THREAD_*#6 is the six
+#             syscalls whose names start SYS_THREAD_. If it comes to match
+#             any other number (a syscall added later), the check fails
+#             until someone has looked and written the new count
 #   program   neo-init, neo-worker, neo-shell, neo-arthur, or *
 #   scenario  a scenario name, a prefix ending in *, or *
 #   when      -  or  !feature[,!feature]: the entry holds only for a build of
@@ -41,6 +44,22 @@ SYS_NET_CONNECT_TCP	neo-init	net_dial_public_only	-	https_fetch_tests asserts th
 SYS_NET_RESOLVE	neo-init	phase4_https_fetch	-	https_fetch_tests asserts that the raw socket calls answer ENOSYS on a `net-dial-cap` kernel: the dial capability is the only way out
 SYS_NET_RESOLVE	neo-init	net_dial_public_only	-	https_fetch_tests asserts that the raw socket calls answer ENOSYS on a `net-dial-cap` kernel: the dial capability is the only way out
 SYS_STAT_AT	neo-arthur	login_arthur_*	-	Arthur sends the sized READY only when he can stat his model; these kernels have no stat-at by design (OT-133 fallback)
+SYS_THREAD_*#6	*	std_real_smoke	-	std without the thread runtime, by design (C0): only thread spawn issues these, the TLS install first, and spawn returns the kernel's error as Unsupported, which std-real-smoke asserts; nothing at startup calls them
+SYS_FUTEX_*#2	*	std_real_smoke	-	std without the thread runtime, by design (C0): only a contended lock or a park waits or wakes, and a process that cannot spawn has one thread
+SYS_CLOCK_GETTIME	*	std_real_smoke	-	std without the thread runtime, by design (C0): Instant::now panics with `no monotonic clock` on purpose when the call fails, and these binaries take no time
+SYS_SCHED_YIELD	*	std_real_smoke	-	std without the thread runtime, by design (C0): thread::yield_now ignores the result, and a single thread has nothing to yield to
+SYS_PROCESS_SELF	*	std_real_smoke	-	std without the thread runtime, by design (C0): process::id panics with `no pids on this platform` on purpose without the call; these binaries do not ask
+SYS_HANDLE_INFO	*	std_real_smoke	-	std without the thread runtime, by design (C0): std::fs asks it for a RootDirCap and refuses the open with PermissionDenied when there is none, which std-real-smoke asserts
+SYS_THREAD_*#6	*	std_entropy	-	std without the thread runtime, by design (C0): only thread spawn issues these, the TLS install first, and spawn returns the kernel's error as Unsupported, which std-real-smoke asserts; nothing at startup calls them
+SYS_FUTEX_*#2	*	std_entropy	-	std without the thread runtime, by design (C0): only a contended lock or a park waits or wakes, and a process that cannot spawn has one thread
+SYS_CLOCK_GETTIME	*	std_entropy	-	std without the thread runtime, by design (C0): Instant::now panics with `no monotonic clock` on purpose when the call fails, and these binaries take no time
+SYS_SCHED_YIELD	*	std_entropy	-	std without the thread runtime, by design (C0): thread::yield_now ignores the result, and a single thread has nothing to yield to
+SYS_PROCESS_SELF	*	std_entropy	-	std without the thread runtime, by design (C0): process::id panics with `no pids on this platform` on purpose without the call; these binaries do not ask
+SYS_HANDLE_INFO	*	std_entropy	-	std without the thread runtime, by design (C0): std::fs asks it for a RootDirCap and refuses the open with PermissionDenied when there is none, which std-real-smoke asserts
+SYS_THREAD_*#6	*	std_sealed	-	std without the thread runtime, by design (C0): only thread spawn issues these, the TLS install first, and spawn returns the kernel's error as Unsupported, which std-real-smoke asserts; nothing at startup calls them
+SYS_FUTEX_*#2	*	std_sealed	-	std without the thread runtime, by design (C0): only a contended lock or a park waits or wakes, and a process that cannot spawn has one thread
+SYS_CLOCK_GETTIME	*	std_sealed	-	std without the thread runtime, by design (C0): Instant::now panics with `no monotonic clock` on purpose when the call fails, and these binaries take no time
+SYS_SCHED_YIELD	*	std_sealed	-	std without the thread runtime, by design (C0): thread::yield_now ignores the result, and a single thread has nothing to yield to
 SYS_FUTEX_WAIT	neo-worker	desktop_apps_reuse_boot	-	KNOWN DEFECT: probe_app's idle_ns is meant to sleep without spinning, but this kernel has no `browser-runtime`, so the wait answers ENOSYS and the client spins for the 2 s the scenario wants it parked
 SYS_HANDLE_INFO	neo-init	mount_authority	-	KNOWN DEFECT: live_handles counts answers from SYS_HANDLE_INFO, which this kernel does not compile, so it is always 0 and the `nothing created` comparison (exit 41) can never fail
 SYS_SCHED_YIELD	neo-init	exit_codes_bounded	-	KNOWN DEFECT: the wait for the worker's exit yields between SYS_INSPECT polls, but the yield answers ENOSYS here, so the bounded loop is a busy poll
