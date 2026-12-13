@@ -102,6 +102,9 @@ mod product_features_tests;
 mod s2_check7_tests;
 #[cfg(test)]
 mod s3_teardown_tests;
+mod syscall_closure;
+#[cfg(test)]
+mod syscall_closure_tests;
 #[cfg(test)]
 mod vendored_table_tests;
 
@@ -9189,6 +9192,7 @@ fn main() -> ExitCode {
         "vm-image" => cmd_vm_image(&args[1..]),
         "vm-run" => cmd_vm_run(&args[1..]),
         "neo-test" => cmd_neo_test(&args[1..]),
+        "syscall-closure" => cmd_syscall_closure(),
         "tzdata" => tzdata::cmd_tzdata(&args[1..], &workspace_root()),
         "product-elf-check" => cmd_product_elf_check(&args[1..]),
         "image-kernel-build" => cmd_image_kernel_build(&args[1..]),
@@ -10093,12 +10097,129 @@ const FXSAVE_KERNEL_DEFAULTS: &[&str] = &[
     "neofs-cache-index",
 ];
 
-fn build_test_kernel(scenario: TestScenario, mode: ScenarioBundleMode) -> Result<(), String> {
+/// Every scenario as the syscall-closure check needs it: its kernel's
+/// features, and the four always-built programs with the features this
+/// scenario builds them with.
+fn syscall_closure_scenarios() -> Result<Vec<syscall_closure::ScenarioBuild>, String> {
+    let manifest = workspace_root().join("kernel/Cargo.toml");
+    let text =
+        fs::read_to_string(&manifest).map_err(|e| format!("read {}: {e}", manifest.display()))?;
+    let defaults = parse_features(&text).remove("default").unwrap_or_default();
+    let userland = workspace_root().join("userland");
+    let mut plans: std::collections::BTreeMap<Option<&str>, UserFeaturePlan> =
+        std::collections::BTreeMap::new();
+    let mut out = Vec::new();
+    for scenario in TEST_SCENARIOS {
+        if scenario.name == AARCH64_BARRIER_SCENARIO {
+            // Its own runner: neither this kernel nor these programs.
+            continue;
+        }
+        let (features, default_features) = scenario_kernel_features(scenario);
+        let mut kernel_features: Vec<String> = features.iter().map(|f| (*f).to_string()).collect();
+        if default_features {
+            kernel_features.extend(defaults.iter().cloned());
+        }
+        let plan = match plans.entry(scenario.user_feature) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(user_feature_plan(scenario.user_feature)?)
+            }
+        };
+        out.push(syscall_closure::ScenarioBuild {
+            name: scenario.name.to_string(),
+            kernel_features,
+            programs: vec![
+                (
+                    "neo-init".to_string(),
+                    userland.join("neo-init"),
+                    plan.init.clone(),
+                ),
+                (
+                    "neo-worker".to_string(),
+                    userland.join("neo-worker"),
+                    plan.worker.clone(),
+                ),
+                (
+                    "neo-shell".to_string(),
+                    userland.join("neo-shell"),
+                    plan.shell.clone(),
+                ),
+                (
+                    "neo-arthur".to_string(),
+                    userland.join("neo-arthur"),
+                    plan.arthur.clone(),
+                ),
+            ],
+        });
+    }
+    Ok(out)
+}
+
+const SYSCALL_PROBES: &str = "tools/xtask/data/syscall-probes.tsv";
+
+/// The syscall-closure check over the whole scenario table.
+fn syscall_closure_report() -> Result<syscall_closure::Report, String> {
+    let root = workspace_root();
+    let read =
+        |rel: &str| fs::read_to_string(root.join(rel)).map_err(|e| format!("read {rel}: {e}"));
+    let probes = syscall_closure::parse_probes(&read(SYSCALL_PROBES)?)?;
+    syscall_closure::check(
+        &root,
+        &read("kernel/Cargo.toml")?,
+        &read("kernel/src/arch/x86_64/syscall.rs")?,
+        &syscall_closure_scenarios()?,
+        &probes,
+    )
+}
+
+/// `cargo xtask syscall-closure`: every scenario's user programs only call
+/// syscalls its kernel compiles
+/// (Plans/NOTE-2026-12-13-scenario-syscall-closure-check.md).
+fn cmd_syscall_closure() -> Result<(), String> {
+    let report = syscall_closure_report()?;
+    for line in report
+        .problems
+        .iter()
+        .chain(&report.traps)
+        .chain(&report.findings)
+        .chain(&report.stale_probes)
+        .chain(&report.allowed_by)
+    {
+        println!("{line}");
+    }
+    println!(
+        "syscall-closure: {} scenarios, {} program builds; {} finding(s), {} trap(s), {} problem(s), {} stale allow-list entr(ies); {} call(s) allowed by {SYSCALL_PROBES}",
+        report.scenarios,
+        report.programs,
+        report.findings.len(),
+        report.traps.len(),
+        report.problems.len(),
+        report.stale_probes.len(),
+        report.allowed,
+    );
+    if report.clean() {
+        Ok(())
+    } else {
+        Err("syscall-closure: a scenario's program may call a syscall its kernel does not compile (see above)".to_string())
+    }
+}
+
+/// The features a scenario's kernel is built with, before the bare-metal
+/// and operator extras: `neo-test`, the scenario's own, and either the
+/// kernel's defaults (`true`) or the FXSAVE list in their place (`false`).
+/// One source for the build and for the syscall-closure check.
+fn scenario_kernel_features(scenario: &TestScenario) -> (Vec<&'static str>, bool) {
     let mut features = vec!["neo-test", scenario.feature];
     let fxsave_kernel = FXSAVE_KERNEL_SCENARIOS.contains(&scenario.name);
     if fxsave_kernel {
         features.extend_from_slice(FXSAVE_KERNEL_DEFAULTS);
     }
+    (features, !fxsave_kernel)
+}
+
+fn build_test_kernel(scenario: TestScenario, mode: ScenarioBundleMode) -> Result<(), String> {
+    let (mut features, default_features) = scenario_kernel_features(&scenario);
+    let fxsave_kernel = !default_features;
     if mode.is_bare_metal() {
         features.push("neo-test-bare-metal-mode");
         features.push(bare_metal_log_sink_target_feature(scenario.name)?);
@@ -10573,7 +10694,31 @@ fn build_user_for_scenario(scenario: TestScenario) -> Result<(), String> {
     build_user_with_feature(scenario.user_feature)
 }
 
+/// The feature lists the four always-built user programs get for a
+/// scenario's `user_feature`. One source for the build and for the
+/// syscall-closure check (`syscall_closure.rs`).
+pub(crate) struct UserFeaturePlan {
+    init: Vec<String>,
+    worker: Vec<String>,
+    shell: Vec<String>,
+    arthur: Vec<String>,
+}
+
 fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
+    let plan = user_feature_plan(feature)?;
+    fn list(v: &[String]) -> Vec<&str> {
+        v.iter().map(String::as_str).collect()
+    }
+    build_user_members(
+        &list(&plan.init),
+        &list(&plan.worker),
+        &list(&plan.shell),
+        &list(&plan.arthur),
+        feature == Some("arthur-real-brain-boot-qwen35"),
+    )
+}
+
+fn user_feature_plan(feature: Option<&str>) -> Result<UserFeaturePlan, String> {
     let init_features: Vec<&str> = match feature {
         // B1c: the product image's WM is the full desktop with the first-boot
         // intro (#75), as `run-desktop --intro` builds it.
@@ -11479,13 +11624,13 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         init_features.push("boot-time");
         arthur_features.push("arthur-boot-time");
     }
-    build_user_members(
-        init_features.as_slice(),
-        worker_features.as_slice(),
-        shell_features.as_slice(),
-        arthur_features.as_slice(),
-        feature == Some("arthur-real-brain-boot-qwen35"),
-    )
+    let owned = |v: Vec<&str>| -> Vec<String> { v.into_iter().map(str::to_string).collect() };
+    Ok(UserFeaturePlan {
+        init: owned(init_features),
+        worker: owned(worker_features),
+        shell: owned(shell_features),
+        arthur: owned(arthur_features),
+    })
 }
 
 /// A3p: a scenario whose WM is intro-based (the product's base) runs it
