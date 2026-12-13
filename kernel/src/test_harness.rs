@@ -32375,6 +32375,11 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
     // within a tick, so look for the masked reading over several verbs.
     let mut saw_masked = false;
     let mut verbs = 0u32;
+    // Evidence for a failing run: tries where the IRQ count rose during the
+    // verb, and what INTCTL read then (0 = masked; anything else = already
+    // re-enabled by the service, or the IRQ hadn't landed yet).
+    let mut irq_rose = 0u32;
+    let mut reads = alloc::vec::Vec::new();
     for _ in 0..50 {
         let armed = audio_hda_wait(|| {
             hda::report().is_some_and(|r| r.intctl_now == r.intctl_enabled && r.intctl_now != 0)
@@ -32389,14 +32394,29 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
             Err(stage) => fail(&format!("reason=audio_hda_verb stage={}", stage.label())),
         }
         let now = hda::report().map(|r| r.intctl_now).unwrap_or(u32::MAX);
-        if hda::irqs() > irqs && now == 0 {
+        let rose = hda::irqs() > irqs;
+        irq_rose += u32::from(rose);
+        reads.push((rose, now));
+        if rose && now == 0 {
             saw_masked = true;
             break;
         }
     }
     if !saw_masked {
+        serial_println!(
+            "[ kernel ] audio-hda masked-read evidence: verbs={} irq_rose={} rearms={} reads={:x?}",
+            verbs,
+            irq_rose,
+            hda::rearms(),
+            reads
+        );
         fail("reason=audio_hda_irq_never_masked_intctl");
     }
+    serial_println!(
+        "[ kernel ] audio-hda masked-read: seen after {} verb(s), irq_rose={}",
+        verbs,
+        irq_rose
+    );
     if hda::rearms() == 0 || hda::pending() > 32 {
         fail("reason=audio_hda_service_never_rearmed");
     }
