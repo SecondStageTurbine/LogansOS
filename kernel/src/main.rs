@@ -1083,6 +1083,10 @@ extern "C" fn _kernel_start() -> ! {
         // just above the touchpad check, whose hold keeps them on screen.
         #[cfg(all(feature = "rtl8125", feature = "fb-progress-console"))]
         drivers::net::rtl8125::evidence_summary();
+        // OT-123 C1: the eth0 outcome again, likewise kept on screen by the
+        // hold: the adapter path's lines have scrolled off by now.
+        #[cfg(all(feature = "boot-eth0", feature = "fb-progress-console"))]
+        drivers::usb::boot_eth0::evidence_summary();
         // The BE211 identity lines, likewise kept on screen by that hold.
         #[cfg(all(feature = "iwl-be211-probe", feature = "fb-progress-console"))]
         drivers::net::iwl::evidence_summary();

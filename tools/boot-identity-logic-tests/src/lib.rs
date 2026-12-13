@@ -43,6 +43,15 @@ mod tests {
     }
 
     #[test]
+    fn the_build_line_names_the_image() {
+        assert_eq!(BuildLine("3ff30fcaf").to_string(), "build: id=3ff30fcaf");
+        assert_eq!(
+            BuildLine("unknown-build-id").to_string(),
+            "build: id=unknown-build-id"
+        );
+    }
+
+    #[test]
     fn the_a8_6410_line() {
         assert_eq!(
             CpuLine(a8_6410()).to_string(),

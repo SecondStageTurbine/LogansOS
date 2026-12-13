@@ -344,6 +344,7 @@ const DESKTOP_APPS_FLOOD_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_
 const DESKTOP_APPS_GRAB_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_grab_boot.ppm";
 const DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_apps_arthur_hang_boot.ppm";
+const DESKTOP_PARK_LATCH_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_park_latch_boot.ppm";
 const DESKTOP_WINDOWS_DRAG_DEATH_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_windows_drag_death_boot.ppm";
 const DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
@@ -610,6 +611,32 @@ const DESKTOP_WHEEL_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOLD_TAB,
     CHIP1_TAB,
     CHIP0_AGAIN,
+    AGAIN_ENTER,
+];
+
+/// Audit H1 (`desktop_park_latch_boot`): Arthur answers, Esc yields to Home,
+/// and the WM (`park-latch-test`) latches a Terminal chip click in that same
+/// pass, as a click read with Arthur's Yield would be. Home holds Arthur for
+/// three seconds; then `again` resumes him, and his answer ends the session.
+/// Home's park must sleep (its parks are counted), and the stale click must
+/// not launch the terminal on resume.
+const DESKTOP_PARK_LATCH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(b"DESKTOP arthur answer composited round=1", b"\x1b"),
+    step(
+        b"DESKTOP home hold client=arthur",
+        &[
+            HMP_PAUSE_1S,
+            HMP_PAUSE_1S,
+            HMP_PAUSE_1S,
+            b'a',
+            b'g',
+            b'a',
+            b'i',
+            b'n',
+        ],
+    ),
     AGAIN_ENTER,
 ];
 
@@ -1749,7 +1776,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 71] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1799,6 +1826,14 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 71] = [
             b"\n",
         )
     },
+    // Audit H1: a chip click latched at Arthur's Yield; Home sleeps, and the
+    // click is dropped, not run on resume.
+    desktop(
+        "desktop_park_latch_boot",
+        DESKTOP_PARK_LATCH_BOOT_HID_STEPS,
+        DESKTOP_PARK_LATCH_BOOT_CAPTURE_REL,
+        b"\n",
+    ),
     // OT-66 K1b: Home's script, Arthur holding only his scopes.
     DesktopScenario {
         band: Some(true),
@@ -5501,6 +5536,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // Audit H1: a chip click latched at Arthur's Yield neither spins
+        // Home's park nor runs on resume.
+        name: "desktop_park_latch_boot",
+        feature: "neo-test-desktop-park-latch-boot",
+        user_feature: Some("desktop-park-latch-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // A2: Home's `terminal` intent launches the terminal.
         name: "desktop_launch_home_boot",
         feature: "neo-test-desktop-launch-home-boot",
@@ -7536,6 +7580,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-101: the failure flip race with dirty throttling on and the cache
+    // past the threshold, so a held writer's throttle drain runs after the
+    // flip; it must write nothing (CP-113).
+    TestScenario {
+        name: "usb_persist_flip_race_throttle",
+        feature: "neo-test-usb-persist-flip-throttle",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // #30: the stick hot-plugged, bound, read, then pulled with a reader
     // running: every read after (and the one in flight) is NoDevice and the
     // block device leaves the registry.
@@ -8946,6 +9000,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-101: a held cache-miss read under the NeoFS namespace lock; a
+        // second writer parks (and spins with the fix reverted at runtime);
+        // a held throttling drain doesn't hold the lock.
+        name: "phase3_neofs_entries_park",
+        feature: "neo-test-phase3-neofs-entries-park",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "neofs_truncate",
         feature: "neo-test-neofs-truncate",
         user_feature: None,
@@ -9532,7 +9596,7 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // Not here: `boot-evidence-holds` (the Zenbook bring-up's 5 s USB bind
     // wait, its 30 s holds and the 6 s input and touchpad checks). Image A
     // prints the same summary lines and does not wait; a bring-up image adds
-    // the feature back.
+    // the feature back (`iso --evidence-holds`, OT-123 C2).
     // HWP on, full range, performance preference, on every CPU that has it
     // (a CPU without HWP is left alone). Default since the Zenbook A/B of
     // 2026-10-25: A6 (off) ran CPU 0 at 1071 MHz and answered "What's 2+2?"
@@ -9641,6 +9705,9 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
     }
     if usb_ehci_image() {
         kernel_features.push("usb-ehci".to_string());
+    }
+    if evidence_holds_image() {
+        kernel_features.push("boot-evidence-holds".to_string());
     }
     let ub_checks_on = product_image_ub_checks_on();
     eprintln!(
@@ -10032,14 +10099,35 @@ fn usb_ehci_image() -> bool {
     USB_EHCI_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The product-image flags: `--boot-time` (L7.1), and the old
+/// OT-123 C2: `--evidence-holds` adds `boot-evidence-holds` to the product
+/// image, for a bring-up run whose evidence is a photo of the boot console
+/// (the Lenovo 80E3 has no serial port). Each hold is bounded (30 s at most,
+/// 5 s and 6 s for the bind wait and the input checks), ends early on a key
+/// press, and ends by itself with no input at all. Image A without it is
+/// unchanged and does not wait.
+const EVIDENCE_HOLDS_FLAG: &str = "--evidence-holds";
+static EVIDENCE_HOLDS_IMAGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn evidence_holds_image() -> bool {
+    EVIDENCE_HOLDS_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The product-image flags: `--boot-time` (L7.1), `--usb-ehci` and
+/// `--evidence-holds` (OT-123), and the old
 /// `--hwp-performance` and `--perf-probes`, both no-ops now (each feature is
 /// in image A).
 fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
     BOOT_TIME_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     USB_EHCI_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
+    EVIDENCE_HOLDS_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     for arg in args {
-        if arg == USB_EHCI_FLAG {
+        if arg == EVIDENCE_HOLDS_FLAG {
+            EVIDENCE_HOLDS_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[xtask] {command}: {EVIDENCE_HOLDS_FLAG}: image A with the boot evidence holds (each 30 s at most, a key press ends it)"
+            );
+        } else if arg == USB_EHCI_FLAG {
             USB_EHCI_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
             eprintln!("[xtask] {command}: {USB_EHCI_FLAG}: image A with the EHCI host driver");
         } else if arg == BOOT_TIME_FLAG {
@@ -10055,7 +10143,7 @@ fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
             );
         } else {
             return Err(format!(
-                "{command} takes only {BOOT_TIME_FLAG} and {USB_EHCI_FLAG} (got {args:?}); it builds the product image"
+                "{command} takes only {BOOT_TIME_FLAG}, {USB_EHCI_FLAG} and {EVIDENCE_HOLDS_FLAG} (got {args:?}); it builds the product image"
             ));
         }
     }
@@ -10753,6 +10841,14 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-launch-boot-test") => {
             vec!["atrium-terminal", "desktop-home-boot-test"]
         }
+        // Audit H1: and the latch at Yield, and Home's parks counted.
+        Some("desktop-park-latch-boot-test") => {
+            vec![
+                "atrium-terminal",
+                "desktop-home-boot-test",
+                "park-latch-test",
+            ]
+        }
         // OT-67 E2: Home's WM with the editor in its client table, and the
         // scenario's launch table (`editor_launch`).
         Some("desktop-editor-boot-test") => vec!["editor-boot-test"],
@@ -10930,6 +11026,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // its test child).
         Some("desktop-terminal-shell-boot-test")
         | Some("desktop-launch-boot-test")
+        | Some("desktop-park-latch-boot-test")
         | Some("desktop-windows-minimise-boot-test") => vec!["terminal-app"],
         Some("desktop-terminal-echo-boot-test") => vec!["terminal-test-echo"],
         // The login VM's WM has `desktop-resize` (`desktop-full`), so the
@@ -11178,7 +11275,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "atrium-files",
         ],
         // A2: and Files' and Settings' "not available yet".
-        Some("desktop-launch-boot-test") | Some("desktop-windows-minimise-boot-test") => vec![
+        Some("desktop-launch-boot-test")
+        | Some("desktop-park-latch-boot-test")
+        | Some("desktop-windows-minimise-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-terminal",
@@ -21332,6 +21431,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "desktop_editor_boot" | "desktop_editor_refusals_boot" => Some("normal"),
         "desktop_files_boot" | "desktop_files_open_with_boot" => Some("normal"),
         "neofs_dir_ops" | "neofs_dir_ops_arthur" => Some("normal"),
+        "phase3_neofs_entries_park" => Some("normal"),
         "neofs_read_recheck" => Some("normal"),
         "neofs_truncate" => Some("normal"),
         "model_load_cascade" => Some("normal"),
@@ -24685,6 +24785,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         )?;
     }
     // PR #15 review item 4: a grab follows the front, not its press.
+    if scenario.name == "desktop_park_latch_boot" {
+        park_latch_checks(scenario, observed)?;
+    }
     if scenario.name == "desktop_windows_drag_death_boot" {
         require_serial_sequence(
             scenario,
@@ -31929,6 +32032,65 @@ fn windows_two_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
     Ok(())
 }
 
+/// Audit H1: Home's parks while it held Arthur (about four seconds, keys
+/// typed) are a few dozen when it sleeps; a park at deadline 0 on a stale
+/// latch counts thousands.
+const PARK_LATCH_HOME_PARKS_MAX: u64 = 200;
+
+fn park_latch_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP arthur answer composited round=1",
+            "DESKTOP park test latched chip=terminal",
+            // The fix: the session loop drops its latches as Arthur yields.
+            "DESKTOP apps latched dropped why=yield",
+            "DESKTOP home hold client=arthur",
+            "DESKTOP park test home parks=",
+            "DESKTOP arthur line=again\n",
+            // Not run on resume, and not left set to run on a later one.
+            "DESKTOP park test latch at end=clear",
+        ],
+        "audit H1: a chip click latched at Arthur's Yield; Home holds him, and the session ends on his answer",
+    )?;
+    let serial = read_serial(observed)?;
+    let fail = |why: String| {
+        Err(format!(
+            "`{}`: {why}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ))
+    };
+    let Some(parks) = serial
+        .lines()
+        .find_map(|l| l.strip_prefix("DESKTOP park test home parks="))
+        .and_then(|n| n.trim().parse::<u64>().ok())
+    else {
+        return fail("no `DESKTOP park test home parks=` count".into());
+    };
+    eprintln!(
+        "[xtask] {}: Home parked {parks} times while it held Arthur",
+        scenario.name
+    );
+    if parks > PARK_LATCH_HOME_PARKS_MAX {
+        return fail(format!(
+            "Home's park ran {parks} times while it held Arthur (at most {PARK_LATCH_HOME_PARKS_MAX}): it spun on the latched click"
+        ));
+    }
+    let after = serial
+        .find("DESKTOP park test latched chip=terminal")
+        .map_or("", |at| &serial[at..]);
+    if let Some(line) = after.lines().find(|l| {
+        l.contains("DESKTOP apps chip app=terminal") || l.contains("DESKTOP apps front client=3")
+    }) {
+        return fail(format!(
+            "the click latched before Home ran after it: `{line}`"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// PR #58 re-check: the witness line for a raster, digested as the WM's
@@ -32613,7 +32775,19 @@ mod tests {
         assert!(!usb_ehci_image());
         let err = parse_image_flags(&["--features".to_string()], "t").unwrap_err();
         assert!(err.contains("--usb-ehci"), "{err}");
+        assert!(err.contains("--evidence-holds"), "{err}");
+        // OT-123 C2: `--evidence-holds` alone, then both, then off again.
+        parse_image_flags(&["--evidence-holds".to_string()], "t").unwrap();
+        assert!(evidence_holds_image());
+        assert!(!usb_ehci_image());
+        parse_image_flags(
+            &["--usb-ehci".to_string(), "--evidence-holds".to_string()],
+            "t",
+        )
+        .unwrap();
+        assert!(usb_ehci_image() && evidence_holds_image());
         parse_image_flags(&[], "t").unwrap();
+        assert!(!evidence_holds_image());
     }
 
     /// B1c: `iso --with-model` parsing and the size guard.

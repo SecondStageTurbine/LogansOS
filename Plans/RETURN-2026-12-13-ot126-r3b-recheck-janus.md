@@ -1,0 +1,19 @@
+# RETURN 832 — OT-126 audio R3B re-check
+
+Reviewed `claude/ot126-audio-r3b-802` at the requested range `2ac48e003..1ae4c4468` (the single commit `1ae4c4468e2469a6ca4513d277778f61a898ded7`), still on the old R3 base.
+
+## Item 2 — OPEN
+
+- **Pass:** For the no-samples `EAGAIN` path, `Capture16k::read` queries `QUERY_OVERRUNS`; when the returned count exceeds `overruns_seen`, it stores the new count, resets the decimator, and returns `EPIPE` ([userland/libneo/src/lib.rs:1837](userland/libneo/src/lib.rs:1837)-[userland/libneo/src/lib.rs:1845](userland/libneo/src/lib.rs:1845)). The kernel query returns its monotonically accumulated overrun count ([kernel/src/drivers/audio/abi_logic.rs:474](kernel/src/drivers/audio/abi_logic.rs:474)-[kernel/src/drivers/audio/abi_logic.rs:477](kernel/src/drivers/audio/abi_logic.rs:477), [kernel/src/drivers/audio/abi_logic.rs:777](kernel/src/drivers/audio/abi_logic.rs:777)-[kernel/src/drivers/audio/abi_logic.rs:785](kernel/src/drivers/audio/abi_logic.rs:785)). `overruns()` returns the count stored by the client ([userland/libneo/src/lib.rs:1817](userland/libneo/src/lib.rs:1817)-[userland/libneo/src/lib.rs:1820](userland/libneo/src/lib.rs:1820)).
+- **Pass:** Reset replaces the entire decimator with `Self::new()`, clearing all 63 history samples, ring head, and phase ([userland/libneo/src/audio_resample.rs:112](userland/libneo/src/audio_resample.rs:112)-[userland/libneo/src/audio_resample.rs:115](userland/libneo/src/audio_resample.rs:115)). Since this only occurs after staged samples are drained and the no-samples read observes the count, those subsequent output samples cannot use pre-gap filter history.
+- **Fail:** A count increase is collapsed into one `EPIPE`, regardless of how much it increased. If two overruns occur between reads and the next no-samples query returns 2 while `overruns_seen` is 0, the branch stores 2 and returns one `EPIPE`; the following read returns `EAGAIN`. Thus one overrun is never reported as an `EPIPE`, violating once per overrun (even though `overruns()` reports total count 2). The new fixture only exercises one overrun (`overruns() == 1`) and cannot catch this multi-overrun sequence ([userland/neo-init/src/main.rs:11959](userland/neo-init/src/main.rs:11959)-[userland/neo-init/src/main.rs:11994](userland/neo-init/src/main.rs:11994)). The seat's reported step-79 failure with old behavior is its result; I did not run the QEMU fixture.
+
+## Item 3 — CLOSED
+
+- **Pass:** The stated 0.00216 dB measured worst ripple is below the 0.0022 dB limit; the documentation and PR body state 0.0022 dB ([userland/libneo/src/audio_resample.rs:13](userland/libneo/src/audio_resample.rs:13)-[userland/libneo/src/audio_resample.rs:18](userland/libneo/src/audio_resample.rs:18), [Plans/PR-BODY-2026-12-07-ot126-r3b.md:10](Plans/PR-BODY-2026-12-07-ot126-r3b.md:10)). The test computes the committed taps' response and asserts `worst_pass <= 0.0022`, so a measured grid value above the bound fails ([tools/audio-hda-logic-tests/src/capture_tests.rs:852](tools/audio-hda-logic-tests/src/capture_tests.rs:852)-[tools/audio-hda-logic-tests/src/capture_tests.rs:876](tools/audio-hda-logic-tests/src/capture_tests.rs:876)). The sweep is every 10 Hz through 6 kHz; its guarantee is for that sampled grid. I inspected the test but did not run it.
+
+## Other items
+
+The prior-art section remains present and identifies the approach and license, while stating no code was taken ([userland/libneo/src/audio_resample.rs:23](userland/libneo/src/audio_resample.rs:23)-[userland/libneo/src/audio_resample.rs:25](userland/libneo/src/audio_resample.rs:25)). Per dispatch, the prior passes on all other items stand; they were not rechecked.
+
+No build, test, or QEMU run was performed. No throwaway checkout or build output was created; nothing to remove.

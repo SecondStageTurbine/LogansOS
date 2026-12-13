@@ -270,7 +270,7 @@ Before it, only Limine's own screens are.
 | T11 | **Touchpad does nothing** | No pointer movement; `i2c-hid: no match (…)` | PS/2 AUX disabled by design (`drivers/ps2/mod.rs:3`); the I2C-HID lane is Zenbook-only | Expected today. §5 item 2c adds a PS/2 mouse |
 | T12 | **Looks hung, is slow** | Progress console stops on a boot-model line for a long time | Scalar matmul (no AVX2) on a 2 GHz core | Make boot-model preload print a progress line at a fixed interval, with the matmul path (`scalar`/`avx2`), so a photo distinguishes slow from stuck. §5 item 5 |
 | T13 | **Low or odd memory map** | `mm:` lines; an allocation panic | 1 GiB carve-out; a non-contiguous low map | Present: `mm::init` logs the map summary. Expect about 5 GiB usable |
-| T14 | **Internal disk writes** | `block: WRITE REFUSED … table=gpt` lines | The write guard protecting the existing Windows/GPT disk | Expected until the installer run (§3.4) |
+| T14 | **Internal disk writes** | `block: WRITE REFUSED … table=none` (or `gpt`/`mbr`) lines, only if something tries to write | The write guard: a disk without one of our sealed markers is never written, whatever its table. The delivered disk is a blank 1 TB hard disk (seller's sheet, 2026-12-13), so `table=none` | Expected until the installer run (§3.4). See the runbook's hard rule for the code path |
 | T15 | **Reset/power-off** | Power-off or restart doesn't happen | FADT reset is an SMI port (0xB0/0xFB) | Fallbacks 0xCF9 and 0xFE exist (`acpi/power.rs`). Hold the power button |
 | T16 | **The jitter source fails its health tests on the real machine** (Phase 2 item 1) | `[ kernel ] rng: cpu=amd family=0x16 rdrand=ok credited=false jitter=FAIL gcd=… samples=… stuck=… rct_max=… apt_max=… attempts=…`, then `[ kernel ] rng: FAIL-CLOSED at init: no credited entropy source: jitter=FAIL <test> count=<n> rdrand=ok,not-credited cpu=amd family=0x16`, then the panic screen | `<test>` names it: `rct`/`rct-permanent` (the timer delta, or its 2nd/3rd derivative, stuck at zero for 90/180 samples in a row: a coarse or frozen TSC), `apt`/`apt-permanent` (one delta value fills 459/479 of a 512-sample window), `starved` (too many stuck samples spread out), `no-timer` (the TSC never moved). `gcd` shows the timer's step. By design the laptop then **does not boot**: RDRAND is not credited on AMD below family 17h (the policy in `kernel/src/rng/seed_logic.rs`, one constant) | Present in the Phase 2 RNG PR: the `rng:` line with the counters, and the named fail-closed line, both on the progress console before the panic. If it happens, the photo of those two lines is the whole diagnosis; the fix is a tuning of the noise loop or J.c.'s call on RDRAND credit, not a fallback |
 
@@ -314,8 +314,10 @@ and J.c.'s rule of 2026-12-04 for a machine with no IOMMU at all allows it (CLAU
 (c1) alone, with a plain notice in the boot log and Settings. We claim the full I-14 guarantee only where (c2) exists.
 
 ### 3.4 The internal disk (J.c., 2026-12-04: it may be overwritten)
-- **No guard change is needed for the first run.** The disk presumably holds a Windows GPT, so the write guard
-  refuses every write (T14), as on the Zenbook.
+- **No guard change is needed for the first run.** The delivered disk is a blank 1 TB hard disk, not a Windows GPT
+  as first presumed (seller's sheet, 2026-12-13). The guard refuses every write all the same: it arms a device only
+  where one of our sealed markers claims an extent, and a table only removes claims (T14; the runbook's hard rule
+  cites the code).
 - **The installer path already exists.** OT-87's install claim (`kernel/src/drivers/block/install_claim.rs`)
   hands the installer a `ClaimedWriter`, the only path past the guard, after an explicit claim of one enumerated
   disk. After the install, the guard's partition rule (`write_guard_logic.rs:466`, a LogansOS-typed GPT entry with a
