@@ -339,7 +339,39 @@ fn an_open_relay_queued_long_ago_is_overdue() {
     assert_eq!(out.lines().count(), 1, "{out}");
     // A queue given as a file has no history: the check is not made.
     let queue = dir.join("Plans/RELAY-QUEUE.md");
-    let (code, out, _) = run(&["--now", &at(40), "--queue", queue.to_str().unwrap()]);
+    // The lint says the check was not made (Atlas, relay 836, item 3), and
+    // `--overdue`, which asks for nothing else, refuses.
+    let (code, out, err) = run(&["--now", &at(40), "--queue", queue.to_str().unwrap()]);
+    assert_eq!((code, out.as_str()), (0, ""));
+    assert!(
+        err.contains("check 6 (overdue relays) was NOT made: --queue gives a file"),
+        "{err}"
+    );
+    let (code, out, err) = lint(
+        &dir,
+        &[
+            "--now",
+            &at(40),
+            "--overdue",
+            "--queue",
+            queue.to_str().unwrap(),
+        ],
+    );
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+    assert!(err.contains("was NOT made"), "{err}");
+    // Without check 6 asked for, --queue says nothing about it.
+    let (_, _, err) = lint(&dir, &["--queue", queue.to_str().unwrap()]);
+    assert!(!err.contains("check 6"), "{err}");
+    // Atlas, relay 836, item 1: the age is compared in seconds. Twelve hours
+    // and one second is more than twelve hours; twelve hours exactly is not.
+    let seconds = |s: u64| (T0 + s).to_string();
+    let (code, out, _) = run(&["--now", &seconds(12 * HOUR + 1)]);
+    assert_eq!(code, 1);
+    assert!(
+        out.starts_with("relay 1: overdue, queued 12 hours ago"),
+        "{out}"
+    );
+    let (code, out, _) = run(&["--now", &seconds(12 * HOUR)]);
     assert_eq!((code, out.as_str()), (0, ""));
     for args in [
         &["--stale-hours", "x"][..],

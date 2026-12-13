@@ -58,7 +58,10 @@
 #                 RETURNs and no note; duplicates are reported for every id.
 #   --queue FILE  read this file as the queue instead of REF's
 #                 Plans/RELAY-QUEUE.md (files are still looked up in REF).
-#                 A file has no history, so check 6 is not made.
+#                 A file has no history, so check 6 is not made: with
+#                 --stale-hours the lint says so on stderr, and with
+#                 --overdue, where check 6 is all that was asked, it is a
+#                 usage error (exit 2).
 #   --stale-hours N  make check 6, with N hours as the age past which an
 #                 open relay is overdue (0, the default, leaves it off)
 #   --now EPOCH   the time to measure ages against, in seconds since 1970
@@ -153,6 +156,19 @@ done < <(awk -v first="$STANDING_FROM" '
       if (f[i] ~ /^[A-Za-z0-9_.\/-]+\.md$/) { print id "\t" f[i]; break }
   }' "$tmp/queue")
 
+# Check 6 needs the queue's history. A file given with --queue has none: say
+# so, every time, so that "no findings" is not read as "none overdue". When
+# check 6 is the only thing asked for (--overdue), that is an error.
+check6_skipped=""
+if [[ -n "$queue" && "$stale_hours" -gt 0 ]]; then
+  check6_skipped="check 6 (overdue relays) was NOT made: --queue gives a file, which has no history to take ages from"
+  if [[ "$only_overdue" -eq 1 ]]; then
+    echo "relay-queue-lint: ${check6_skipped}. Run it on a ref, without --queue." >&2
+    exit 2
+  fi
+  echo "relay-queue-lint: ${check6_skipped}" >&2
+fi
+
 # 6. When each RELAY line last changed on the ref: `id<TAB>seconds<TAB>commit`.
 # Only for the ref's own queue: a file given with --queue has no history.
 : >"$tmp/ages"
@@ -227,8 +243,11 @@ awk -v from="$from" -v unrelated_file="$tmp/unrelated" -v ages_file="$tmp/ages" 
     # 6. Overdue: a RELAY line the runner should have finished long ago.
     withdrawn = ($0 ~ /^WITHDRAWN/ || $0 ~ /\*\*WITHDRAWN/)
     if (head ~ /^RELAY / && !returned && !withdrawn && (id in queued_at)) {
-      hours = int((now - queued_at[id]) / 3600)
-      if (hours > stale_hours + 0) {
+      # Compared in seconds: 12 hours and one second is more than 12 hours.
+      # The hours printed are whole hours, rounded down.
+      seconds = now - queued_at[id]
+      hours = int(seconds / 3600)
+      if (seconds > stale_hours * 3600) {
         coder = f[2]
         found[id] = found[id] "relay " id ": overdue, queued " hours " hours ago (" coder ", commit " queued_by[id] ") with no RETURNED or WITHDRAWN note\n"
       }
@@ -256,6 +275,6 @@ if [[ "$count" -gt 0 ]]; then
   echo "relay-queue-lint: ${count} finding(s) in ${queue:-${ref}:Plans/RELAY-QUEUE.md}" >&2
   status=1
 else
-  echo "relay-queue-lint: no findings" >&2
+  echo "relay-queue-lint: no findings${check6_skipped:+ (${check6_skipped})}" >&2
 fi
 exit "$status"
