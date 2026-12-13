@@ -226,6 +226,37 @@ static DEVICES: SwitchMutex<Vec<Arc<UsbDevice>>> =
 #[cfg(feature = "xhci-silicon")]
 static CLAIMS: spin::Mutex<Vec<(u8, &'static str)>> = spin::Mutex::new(Vec::new());
 
+/// OT-123 C1: every USB device enumerated, as the eth0 evidence summary
+/// prints it: the first [`boot_eth0_logic::SEEN_SHOWN`] kept, all counted,
+/// and the adapter kept on its own. Model ids and bus position only (no
+/// serial-number string).
+#[cfg(feature = "boot-eth0")]
+static SEEN: spin::Mutex<boot_eth0_logic::SeenLog> =
+    spin::Mutex::new(boot_eth0_logic::SeenLog::new());
+
+#[cfg(feature = "boot-eth0")]
+fn note_seen(device: &UsbDevice, host: boot_eth0_logic::UsbHost, claimed_by: Option<&'static str>) {
+    SEEN.lock().note(boot_eth0_logic::SeenDevice {
+        host,
+        port: device.port,
+        #[cfg(feature = "usb-hotplug")]
+        route: device.route,
+        #[cfg(not(feature = "usb-hotplug"))]
+        route: 0,
+        speed: device.speed.name(),
+        vid: device.vendor_id,
+        pid: device.product_id,
+        class: device.class,
+        claimed_by,
+    });
+}
+
+/// The devices seen, for the evidence summary (a copy; the lock is released).
+#[cfg(feature = "boot-eth0")]
+pub(crate) fn seen_devices() -> boot_eth0_logic::SeenLog {
+    *SEEN.lock()
+}
+
 /// (slot, driver name) for every claimed device.
 #[cfg(feature = "xhci-silicon")]
 pub fn claims() -> Vec<(u8, &'static str)> {
@@ -241,6 +272,12 @@ pub fn register_class_driver(driver: Arc<dyn UsbClassDriver>) {
 /// state back to the caller when NO driver kept it — the caller then runs
 /// the BUILD-A teardown. Returning `None` means a driver owns the slot now.
 pub(crate) fn offer_device(device: UsbDevice, claimed: host::Claimed) -> Option<host::Claimed> {
+    #[cfg(feature = "boot-eth0")]
+    let seen_host = match &claimed {
+        host::Claimed::Xhci(_) => boot_eth0_logic::UsbHost::Xhci,
+        #[cfg(feature = "usb-ehci")]
+        host::Claimed::Ehci(_) => boot_eth0_logic::UsbHost::Ehci,
+    };
     let mut line = String::new();
     use core::fmt::Write as _;
     let _ = write!(
@@ -284,6 +321,8 @@ pub(crate) fn offer_device(device: UsbDevice, claimed: host::Claimed) -> Option<
                 crate::log::flush();
                 #[cfg(feature = "xhci-silicon")]
                 CLAIMS.lock().push((device.slot_id, driver.name()));
+                #[cfg(feature = "boot-eth0")]
+                note_seen(&device, seen_host, Some(driver.name()));
                 #[cfg(feature = "usb-hotplug")]
                 BOUND.lock().push((device.clone(), driver.clone()));
                 DEVICES.lock().push(device);
@@ -302,6 +341,8 @@ pub(crate) fn offer_device(device: UsbDevice, claimed: host::Claimed) -> Option<
             }
         }
     }
+    #[cfg(feature = "boot-eth0")]
+    note_seen(&device, seen_host, None);
     DEVICES.lock().push(device);
     unclaimed
 }
@@ -477,17 +518,35 @@ pub fn input_evidence_hold_for(wait_ticks: u64, hold_ticks: u64, check_ticks: u6
         return true;
     }
     crate::serial_println!(
-        "usb-summary: NO keyboard or mouse after {} s - holding this screen up to {} s (plugging one in ends the hold)",
+        "usb-summary: NO keyboard or mouse after {} s - holding this screen up to {} s (plugging one in, or a key press, ends the hold)",
         wait_ticks / 100,
         hold_ticks / 100
     );
     crate::log::flush();
-    let late = wait_ticks_until(hold_ticks, bound);
+    // OT-123 C2: a machine whose own keyboard is PS/2 (the Lenovo 80E3) can
+    // end the hold with a key press. With no input at all it ends at the
+    // deadline: nothing here waits on a device.
+    let keys_before = ps2_key_bytes();
+    let ended = wait_ticks_until(hold_ticks, || bound() || ps2_key_bytes() != keys_before);
+    let late = bound();
     if late {
         crate::serial_println!("usb-summary: a device bound during the hold:");
         xhci::log_usb_summary();
+    } else if ended {
+        crate::serial_println!("usb-summary: hold ended by a key press");
+        crate::log::flush();
     }
     late
+}
+
+/// Bytes the PS/2 controller has delivered (0 without `ps2-keyboard`): a
+/// change means a key was pressed.
+#[cfg(feature = "xhci-silicon")]
+fn ps2_key_bytes() -> u64 {
+    #[cfg(feature = "ps2-keyboard")]
+    return crate::drivers::ps2::i8042::Counters::now().bytes;
+    #[cfg(not(feature = "ps2-keyboard"))]
+    0
 }
 
 #[cfg(feature = "xhci-silicon")]
@@ -536,16 +595,23 @@ fn input_check(check_ticks: u64, hold_ticks: u64) {
             hold_ticks / 100
         );
         crate::log::flush();
+        // A PS/2 key (the built-in keyboard on the Lenovo 80E3) ends it too
+        // (relay 895 (8)); with no input it ends at the deadline.
+        let keys_before = ps2_key_bytes();
         if wait_ticks_until(hold_ticks, || {
             pump_input_for_check();
-            all_reported()
+            all_reported() || ps2_key_bytes() != keys_before
         }) {
             let (keyboard, mouse) = xhci::report_counts();
-            crate::serial_println!(
-                "usb-summary: input arrived during the hold: keyboard reports={} mouse reports={}",
-                keyboard,
-                mouse
-            );
+            if all_reported() {
+                crate::serial_println!(
+                    "usb-summary: input arrived during the hold: keyboard reports={} mouse reports={}",
+                    keyboard,
+                    mouse
+                );
+            } else {
+                crate::serial_println!("usb-summary: hold ended by a key press");
+            }
             crate::log::flush();
         }
     }
