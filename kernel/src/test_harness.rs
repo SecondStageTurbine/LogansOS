@@ -1239,6 +1239,10 @@ const SCENARIO: &str = "usb_storage_read";
 const SCENARIO: &str = "usb_ehci_hs";
 #[cfg(feature = "neo-test-usb-ehci-hid")]
 const SCENARIO: &str = "usb_ehci_hid";
+#[cfg(feature = "neo-test-mt7601u-fw-check")]
+const SCENARIO: &str = "mt7601u_fw_check";
+#[cfg(feature = "neo-test-mt7601u-fw-check-absent")]
+const SCENARIO: &str = "mt7601u_fw_check_absent";
 #[cfg(feature = "neo-test-usb-storage-unplug")]
 const SCENARIO: &str = "usb_storage_unplug";
 #[cfg(feature = "neo-test-usb-storage-off")]
@@ -1997,6 +2001,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-storage-read",
     feature = "neo-test-usb-ehci-hs",
     feature = "neo-test-usb-ehci-hid",
+    feature = "neo-test-mt7601u-fw-check",
+    feature = "neo-test-mt7601u-fw-check-absent",
     feature = "neo-test-usb-storage-off",
     feature = "neo-test-usb-msc-write",
     feature = "neo-test-usb-persist-two-boot",
@@ -2382,6 +2388,8 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-usb-storage-read",
         feature = "neo-test-usb-ehci-hs",
         feature = "neo-test-usb-ehci-hid",
+        feature = "neo-test-mt7601u-fw-check",
+        feature = "neo-test-mt7601u-fw-check-absent",
         feature = "neo-test-usb-storage-off",
         feature = "neo-test-usb-msc-write",
         feature = "neo-test-usb-persist-two-boot",
@@ -6166,6 +6174,12 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-ehci-hid")]
     run_usb_ehci_hid();
+
+    #[cfg(feature = "neo-test-mt7601u-fw-check")]
+    run_mt7601u_fw_check();
+
+    #[cfg(feature = "neo-test-mt7601u-fw-check-absent")]
+    run_mt7601u_fw_check_absent();
 
     #[cfg(feature = "neo-test-usb-storage-off")]
     run_usb_storage_off();
@@ -19195,6 +19209,76 @@ const USB_STORAGE_FIXTURE_BLOCKS: u64 = 64 * 1024 * 1024 / 512;
 
 /// L3u-2 kill-switch: built without `usb-storage`, the same stick enumerates
 /// (46f4:0001, interface class 8) and no block device is registered for it.
+/// OT-131 (the dongle note §1.3): the boot check passed the synthetic blob
+/// staged as `/mt7601u-fw`, so the driver registered and holds exactly that
+/// slice. The same check, run on the short, long and wrong-hash variants and on
+/// a module that isn't staged, refuses each and hands out no slice. The licence
+/// module is staged beside the blob.
+#[cfg(feature = "neo-test-mt7601u-fw-check")]
+fn run_mt7601u_fw_check() -> ! {
+    use crate::drivers::usb::mt7601u::{self, fw_check_logic::FwCheck};
+    if mt7601u::boot_firmware_check() != Some(FwCheck::Ok) {
+        fail("reason=boot_check_not_ok");
+    }
+    if !crate::drivers::usb::registered_class_driver_names().contains(&"mt7601u") {
+        fail("reason=driver_not_registered_after_ok");
+    }
+    let Some(staged) = crate::find_module_by_path_suffix("/mt7601u-fw") else {
+        fail("reason=test_blob_not_staged");
+    };
+    match mt7601u::validated_firmware() {
+        Some(v) if core::ptr::eq(v, staged) && v.len() == mt7601u::fw_check_logic::TEST_PIN.len => {
+        }
+        _ => fail("reason=validated_slice_is_not_the_module"),
+    }
+    let variants: [(&str, FwCheck); 4] = [
+        ("/fwtest-short", FwCheck::Short),
+        ("/fwtest-long", FwCheck::Long),
+        ("/fwtest-badhash", FwCheck::HashMismatch),
+        ("/fwtest-not-staged", FwCheck::Absent),
+    ];
+    for (suffix, want) in variants {
+        let (got, slice) = mt7601u::check_firmware_module(suffix);
+        serial_println!(
+            "mt7601u: firmware module {} (variant {})",
+            got.word(),
+            suffix
+        );
+        if got != want {
+            fail("reason=variant_misclassified");
+        }
+        if got.driver_enabled() || slice.is_some() {
+            fail("reason=variant_would_enable_driver");
+        }
+    }
+    let Some(licence) = crate::find_module_by_path_suffix("/mt7601u-fw-licence") else {
+        fail("reason=licence_module_not_staged");
+    };
+    if licence.is_empty() {
+        fail("reason=licence_module_empty");
+    }
+    pass(
+        "boot=ok driver=registered short=refused long=refused hash_mismatch=refused absent=refused licence=staged",
+    );
+}
+
+/// OT-131: nothing staged, so the boot check says `absent` and the driver is
+/// not registered for this boot.
+#[cfg(feature = "neo-test-mt7601u-fw-check-absent")]
+fn run_mt7601u_fw_check_absent() -> ! {
+    use crate::drivers::usb::mt7601u::{self, fw_check_logic::FwCheck};
+    if mt7601u::boot_firmware_check() != Some(FwCheck::Absent) {
+        fail("reason=boot_check_not_absent");
+    }
+    if crate::drivers::usb::registered_class_driver_names().contains(&"mt7601u") {
+        fail("reason=driver_registered_without_firmware");
+    }
+    if mt7601u::validated_firmware().is_some() {
+        fail("reason=validated_slice_without_firmware");
+    }
+    pass("boot=absent driver=unregistered");
+}
+
 #[cfg(feature = "neo-test-usb-storage-off")]
 fn run_usb_storage_off() -> ! {
     let devices = crate::drivers::usb::devices();

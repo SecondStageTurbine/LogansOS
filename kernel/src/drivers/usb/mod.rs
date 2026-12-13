@@ -236,6 +236,16 @@ pub fn register_class_driver(driver: Arc<dyn UsbClassDriver>) {
     CLASS_DRIVERS.lock().push(driver);
 }
 
+/// The registered class drivers' names (the MT7601U firmware-check cells
+/// read whether `mt7601u` registered).
+#[cfg(any(
+    feature = "neo-test-mt7601u-fw-check",
+    feature = "neo-test-mt7601u-fw-check-absent"
+))]
+pub fn registered_class_driver_names() -> Vec<&'static str> {
+    CLASS_DRIVERS.lock().iter().map(|d| d.name()).collect()
+}
+
 /// Record an enumerated device, log its identity (the gate's observable),
 /// and offer it to the registered class drivers. Returns the claimed-slot
 /// state back to the caller when NO driver kept it — the caller then runs

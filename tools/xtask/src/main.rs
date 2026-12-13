@@ -37,6 +37,11 @@ mod write_guard_logic;
 #[allow(dead_code)]
 mod boot_model_logic;
 
+/// OT-131: the MT7601U firmware module check and its pins, one source of truth
+/// with the kernel's boot check.
+#[path = "../../../kernel/src/drivers/usb/mt7601u/fw_check_logic.rs"]
+mod fw_check_logic;
+
 /// The binary vocab (`NEOVOCB1`): its converter runs at image build, over
 /// Arthur's own text-sidecar parser and the one format module.
 #[path = "../../../kernel/src/ai/tokenizer_logic.rs"]
@@ -7460,6 +7465,26 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-131 (the dongle note §1.3): the MT7601U firmware module's boot check
+    // against a synthetic blob with its own pin (no vendor blob in CI): the
+    // valid blob registers the driver; short, long, wrong-hash and absent are
+    // refused; the licence is staged beside it.
+    TestScenario {
+        name: "mt7601u_fw_check",
+        feature: "neo-test-mt7601u-fw-check",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-131: nothing staged, so the boot check says absent and the driver
+    // stays unregistered.
+    TestScenario {
+        name: "mt7601u_fw_check_absent",
+        feature: "neo-test-mt7601u-fw-check-absent",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "usb_storage_off",
         feature: "neo-test-usb-storage-off",
@@ -9678,6 +9703,11 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
     if usb_ehci_image() {
         kernel_features.push("usb-ehci".to_string());
     }
+    if wifi_dongle_image() {
+        // Refuse before compiling anything: the image is useless without it.
+        dongle_firmware_on_disk()?;
+        kernel_features.extend(WIFI_DONGLE_KERNEL_FEATURES.iter().map(|f| f.to_string()));
+    }
     let ub_checks_on = product_image_ub_checks_on();
     eprintln!(
         "[xtask] product image kernel: opt-level={} ub-checks={} ({}=on keeps them)",
@@ -10068,14 +10098,40 @@ fn usb_ehci_image() -> bool {
     USB_EHCI_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// OT-131 (the dongle note §1.1): `--wifi-dongle` adds the MT7601U driver to
+/// the product image and **refuses to build** unless the vendor blob and its
+/// licence on disk match their pins (`fw_check_logic::PRODUCT_PIN`,
+/// `LICENCE_PIN`; fetch both with `scripts/fetch-mt7601u-firmware.sh`). The
+/// blob and the whole licence are staged as modules. Image A without the flag
+/// is unchanged. Until J.c. answers the firmware question, no CI job builds
+/// this image.
+const WIFI_DONGLE_FLAG: &str = "--wifi-dongle";
+static WIFI_DONGLE_IMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn wifi_dongle_image() -> bool {
+    WIFI_DONGLE_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The kernel features `--wifi-dongle` adds. The note also names
+/// `mt7601u-scan-logic` (the step-2 switch-over, not on `main` yet) and
+/// `net-log-redact` (section B); each joins this list in the change that
+/// lands it.
+const WIFI_DONGLE_KERNEL_FEATURES: &[&str] = &["mt7601u"];
+
 /// The product-image flags: `--boot-time` (L7.1), and the old
 /// `--hwp-performance` and `--perf-probes`, both no-ops now (each feature is
 /// in image A).
 fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
     BOOT_TIME_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     USB_EHCI_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
+    WIFI_DONGLE_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     for arg in args {
-        if arg == USB_EHCI_FLAG {
+        if arg == WIFI_DONGLE_FLAG {
+            WIFI_DONGLE_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[xtask] {command}: {WIFI_DONGLE_FLAG}: image A with the MT7601U driver and its pinned firmware"
+            );
+        } else if arg == USB_EHCI_FLAG {
             USB_EHCI_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
             eprintln!("[xtask] {command}: {USB_EHCI_FLAG}: image A with the EHCI host driver");
         } else if arg == BOOT_TIME_FLAG {
@@ -10091,7 +10147,7 @@ fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
             );
         } else {
             return Err(format!(
-                "{command} takes only {BOOT_TIME_FLAG} and {USB_EHCI_FLAG} (got {args:?}); it builds the product image"
+                "{command} takes only {BOOT_TIME_FLAG}, {USB_EHCI_FLAG} and {WIFI_DONGLE_FLAG} (got {args:?}); it builds the product image"
             ));
         }
     }
@@ -10562,6 +10618,7 @@ fn build_user() -> Result<(), String> {
     set_stage_reclaim_probe(false);
     set_stage_kat_model(false);
     set_boot_model_stage(None);
+    set_firmware_stage(FirmwareStage::IfPresent);
     build_user_with_feature(None)
 }
 
@@ -10590,6 +10647,7 @@ fn build_user_for_scenario(scenario: TestScenario) -> Result<(), String> {
             | "desktop_busy_boot"
     ));
     set_boot_model_stage(boot_model_stage_for(scenario.name)?);
+    set_firmware_stage(firmware_stage_for(scenario.name));
     build_user_with_feature(scenario.user_feature)
 }
 
@@ -13532,12 +13590,21 @@ fn assemble_iso_with_limine_kaslr(kaslr_override: Option<bool>) -> Result<(), St
     // CLOSED at runtime (the driver's `firmware_blob()` returns a clear error). Same
     // out-of-band, not-in-git discipline as the AI model blob.
     let firmware_blob = firmware_blob_path();
-    let stage_firmware = firmware_blob.exists();
+    let firmware_modules = firmware_modules()?;
+    let stage_firmware = firmware_modules
+        .iter()
+        .any(|(name, _)| *name == "mt7601u-fw");
+    let extra_firmware_modules: Vec<&str> = firmware_modules
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| *name != "mt7601u-fw")
+        .collect();
     write_limine_conf(
         &root.join("boot/limine.conf"),
         &staging_boot.join("limine.conf"),
         kaslr_override,
         stage_firmware,
+        &extra_firmware_modules,
         stage_std_real_smoke(),
         &staged_model_modules(),
     )?;
@@ -13614,11 +13681,22 @@ fn assemble_iso_with_limine_kaslr(kaslr_override: Option<bool>) -> Result<(), St
     // OT-27a: stage the vendor firmware blob as /modules/mt7601u-fw iff present.
     // The driver looks it up by path-suffix `/mt7601u-fw` at cold bring-up.
     if stage_firmware {
-        copy_into(&firmware_blob, &staging_modules.join("mt7601u-fw"))?;
-        eprintln!(
-            "[xtask] staged MT7601U firmware as Limine module /modules/mt7601u-fw ({})",
-            firmware_blob.display()
-        );
+        for (name, bytes) in &firmware_modules {
+            let path = staging_modules.join(name);
+            fs::write(&path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+            eprintln!(
+                "[xtask] staged firmware module /modules/{name} ({} bytes, {:?})",
+                bytes.len(),
+                if wifi_dongle_image() {
+                    "vendor, pinned"
+                } else {
+                    match firmware_stage() {
+                        FirmwareStage::TestBlob => "synthetic test blob",
+                        _ => "from disk",
+                    }
+                }
+            );
+        }
     } else {
         // No silent caps: announce the omission so a WiFi run isn't mystified by
         // the runtime fail-closed.
@@ -30217,6 +30295,7 @@ fn write_limine_conf(
     dst: &Path,
     kaslr_override: Option<bool>,
     firmware_module: bool,
+    extra_firmware_modules: &[&str],
     std_real_smoke_module: bool,
     model_modules: &[&str],
 ) -> Result<(), String> {
@@ -30226,6 +30305,11 @@ fn write_limine_conf(
     }
     if firmware_module {
         conf = inject_firmware_module(&conf)?;
+        // OT-131: the licence (and, for the test cell, the refused variants)
+        // beside the blob.
+        for name in extra_firmware_modules {
+            conf = inject_module_line(&conf, &format!("/modules/{name}"))?;
+        }
     }
     // OT-61 C0.5 (AAG bounce, Finding 2): the neo-std-real-smoke module line is
     // kept OUT of the source boot/limine.conf and injected ONLY for its scenario
@@ -31217,6 +31301,151 @@ fn arthur_path() -> PathBuf {
         .join(USER_TARGET)
         .join("debug")
         .join(ARTHUR_BIN)
+}
+
+/// OT-131: which firmware modules an image stages.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FirmwareStage {
+    /// The vendor blob (and its licence) if present on disk, as before.
+    IfPresent,
+    /// The synthetic test blob as `/mt7601u-fw`, its short, long and
+    /// wrong-hash variants, and a placeholder licence (`mt7601u_fw_check`).
+    TestBlob,
+    /// No firmware module at all, even if the blob is on disk
+    /// (`mt7601u_fw_check_absent`).
+    Nothing,
+}
+
+static FIRMWARE_STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn set_firmware_stage(stage: FirmwareStage) {
+    let v = match stage {
+        FirmwareStage::IfPresent => 0,
+        FirmwareStage::TestBlob => 1,
+        FirmwareStage::Nothing => 2,
+    };
+    FIRMWARE_STAGE.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn firmware_stage() -> FirmwareStage {
+    match FIRMWARE_STAGE.load(std::sync::atomic::Ordering::SeqCst) {
+        1 => FirmwareStage::TestBlob,
+        2 => FirmwareStage::Nothing,
+        _ => FirmwareStage::IfPresent,
+    }
+}
+
+fn firmware_stage_for(scenario: &str) -> FirmwareStage {
+    match scenario {
+        "mt7601u_fw_check" => FirmwareStage::TestBlob,
+        "mt7601u_fw_check_absent" => FirmwareStage::Nothing,
+        _ => FirmwareStage::IfPresent,
+    }
+}
+
+/// The module name of the licence staged beside the blob.
+const FIRMWARE_LICENCE_MODULE: &str = "mt7601u-fw-licence";
+
+/// The placeholder the test cell stages where the vendor licence would go.
+const TEST_FIRMWARE_LICENCE: &[u8] =
+    b"TEST PLACEHOLDER for LICENSES/LICENCE.ralink-a-mediatek-company-firmware.\n\
+This image carries the synthetic test blob of fw_check_logic::TEST_PIN, not the vendor firmware.\n";
+
+/// The synthetic test blob, [`fw_check_logic::TEST_PIN`]'s length.
+fn test_firmware_blob() -> Vec<u8> {
+    (0..fw_check_logic::TEST_PIN.len)
+        .map(fw_check_logic::test_blob_byte)
+        .collect()
+}
+
+fn sha256_digest(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).into()
+}
+
+/// The vendor licence on disk, beside the blob.
+fn firmware_licence_path() -> PathBuf {
+    firmware_blob_path().with_file_name("LICENCE.ralink-a-mediatek-company-firmware")
+}
+
+/// `--wifi-dongle`'s refusal: the blob and its licence must be on disk and
+/// match their pins, or nothing is built. Returns both, checked.
+fn dongle_firmware_on_disk() -> Result<(Vec<u8>, Vec<u8>), String> {
+    dongle_firmware_at(&firmware_blob_path(), &firmware_licence_path())
+}
+
+fn dongle_firmware_at(blob_path: &Path, licence_path: &Path) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let read = |path: &Path| fs::read(path).ok();
+    let blob = read(blob_path);
+    let licence = read(licence_path);
+    let blob_check =
+        fw_check_logic::check(blob.as_deref(), &fw_check_logic::PRODUCT_PIN, sha256_digest);
+    let licence_check = fw_check_logic::check(
+        licence.as_deref(),
+        &fw_check_logic::LICENCE_PIN,
+        sha256_digest,
+    );
+    if !blob_check.driver_enabled() || !licence_check.driver_enabled() {
+        return Err(format!(
+            "{WIFI_DONGLE_FLAG} refuses to build: firmware {} at {}, licence {} at {}; \
+             run scripts/fetch-mt7601u-firmware.sh",
+            blob_check.word(),
+            blob_path.display(),
+            licence_check.word(),
+            licence_path.display()
+        ));
+    }
+    Ok((blob.unwrap_or_default(), licence.unwrap_or_default()))
+}
+
+/// The firmware modules this image stages, by name under `/modules/`, with
+/// their bytes. `mt7601u-fw` is the one the driver loads.
+fn firmware_modules() -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    if wifi_dongle_image() {
+        let (blob, licence) = dongle_firmware_on_disk()?;
+        return Ok(vec![
+            ("mt7601u-fw", blob),
+            (FIRMWARE_LICENCE_MODULE, licence),
+        ]);
+    }
+    match firmware_stage() {
+        FirmwareStage::Nothing => Ok(Vec::new()),
+        FirmwareStage::TestBlob => {
+            let blob = test_firmware_blob();
+            let short = blob[..blob.len() - 1].to_vec();
+            let mut long = blob.clone();
+            long.push(0);
+            let mut badhash = blob.clone();
+            badhash[blob.len() / 2] ^= 0x01;
+            Ok(vec![
+                ("mt7601u-fw", blob),
+                ("fwtest-short", short),
+                ("fwtest-long", long),
+                ("fwtest-badhash", badhash),
+                (FIRMWARE_LICENCE_MODULE, TEST_FIRMWARE_LICENCE.to_vec()),
+            ])
+        }
+        FirmwareStage::IfPresent => {
+            let mut modules = Vec::new();
+            if let Ok(blob) = fs::read(firmware_blob_path()) {
+                let check =
+                    fw_check_logic::check(Some(&blob), &fw_check_logic::PRODUCT_PIN, sha256_digest);
+                if !check.driver_enabled() {
+                    eprintln!(
+                        "[xtask] WARNING: the MT7601U blob at {} is {} against the pin; the kernel's \
+                         boot check will leave the driver disabled",
+                        firmware_blob_path().display(),
+                        check.word()
+                    );
+                }
+                modules.push(("mt7601u-fw", blob));
+                if let Ok(licence) = fs::read(firmware_licence_path()) {
+                    modules.push((FIRMWARE_LICENCE_MODULE, licence));
+                }
+            }
+            Ok(modules)
+        }
+    }
 }
 
 /// OT-27a (ISC-2): the MT7601U vendor firmware blob on disk. NOT committed to git
@@ -32577,11 +32806,22 @@ mod tests {
         }
     }
 
+    /// The image flags and the firmware stage are process-wide statics; the
+    /// tests that set them take this lock so parallel tests can't interleave.
+    static IMAGE_FLAG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn image_flag_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        IMAGE_FLAG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// OT-123: `--usb-ehci` adds `usb-ehci` to the product image; each parse
-    /// starts from off; anything else is refused. (The only test that parses
-    /// image flags, so the global flags don't race another test.)
+    /// starts from off; anything else is refused. (It shares the image flags
+    /// with the OT-131 tests below, so it takes their lock.)
     #[test]
     fn usb_ehci_image_flag() {
+        let _lock = image_flag_test_lock();
         parse_image_flags(&["--usb-ehci".to_string()], "t").unwrap();
         assert!(usb_ehci_image());
         assert!(!boot_time_image());
@@ -32590,6 +32830,95 @@ mod tests {
         let err = parse_image_flags(&["--features".to_string()], "t").unwrap_err();
         assert!(err.contains("--usb-ehci"), "{err}");
         parse_image_flags(&[], "t").unwrap();
+    }
+
+    /// OT-131: `--wifi-dongle` parses like the other image flags and resets.
+    #[test]
+    fn wifi_dongle_image_flag() {
+        let _lock = image_flag_test_lock();
+        parse_image_flags(&["--wifi-dongle".to_string()], "t").unwrap();
+        assert!(wifi_dongle_image());
+        parse_image_flags(&[], "t").unwrap();
+        assert!(!wifi_dongle_image());
+        let err = parse_image_flags(&["--wifi".to_string()], "t").unwrap_err();
+        assert!(err.contains("--wifi-dongle"), "{err}");
+    }
+
+    /// OT-131: the refusal names what is wrong with each file, and passes only
+    /// a blob and a licence that both match their pins. (No vendor bytes here:
+    /// the passing case can't be built without the vendor blob, so this test
+    /// covers the refusals; the fetch script and a local build cover the pass.)
+    #[test]
+    fn wifi_dongle_refuses_without_pinned_firmware() {
+        let dir = env::temp_dir().join(format!("xtask-ot131-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let blob = dir.join("mt7601u.bin");
+        let licence = dir.join("LICENCE");
+        let err = dongle_firmware_at(&blob, &licence).unwrap_err();
+        assert!(
+            err.contains("firmware absent") && err.contains("licence absent"),
+            "{err}"
+        );
+        fs::write(&blob, test_firmware_blob()).unwrap();
+        let err = dongle_firmware_at(&blob, &licence).unwrap_err();
+        assert!(err.contains("firmware hash-mismatch"), "{err}");
+        fs::write(&blob, [0u8; 10]).unwrap();
+        fs::write(&licence, TEST_FIRMWARE_LICENCE).unwrap();
+        let err = dongle_firmware_at(&blob, &licence).unwrap_err();
+        assert!(
+            err.contains("firmware short") && err.contains("licence short"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// OT-131: the test cell stages the synthetic blob as `mt7601u-fw`, the
+    /// three refused variants and the placeholder licence; the absent cell
+    /// stages nothing. Neither reads the vendor blob from disk.
+    #[test]
+    fn firmware_stage_for_the_cells() {
+        let _lock = image_flag_test_lock();
+        assert_eq!(
+            firmware_stage_for("mt7601u_fw_check"),
+            FirmwareStage::TestBlob
+        );
+        assert_eq!(
+            firmware_stage_for("mt7601u_fw_check_absent"),
+            FirmwareStage::Nothing
+        );
+        assert_eq!(
+            firmware_stage_for("usb_storage_off"),
+            FirmwareStage::IfPresent
+        );
+        WIFI_DONGLE_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
+        set_firmware_stage(FirmwareStage::TestBlob);
+        let modules = firmware_modules().unwrap();
+        let names: Vec<&str> = modules.iter().map(|(n, _)| *n).collect();
+        assert_eq!(
+            names,
+            [
+                "mt7601u-fw",
+                "fwtest-short",
+                "fwtest-long",
+                "fwtest-badhash",
+                "mt7601u-fw-licence"
+            ]
+        );
+        let sha = |b: &[u8]| sha256_digest(b);
+        let pin = &fw_check_logic::TEST_PIN;
+        let want = [
+            fw_check_logic::FwCheck::Ok,
+            fw_check_logic::FwCheck::Short,
+            fw_check_logic::FwCheck::Long,
+            fw_check_logic::FwCheck::HashMismatch,
+        ];
+        for ((name, bytes), want) in modules.iter().zip(want) {
+            assert_eq!(fw_check_logic::check(Some(bytes), pin, sha), want, "{name}");
+        }
+        set_firmware_stage(FirmwareStage::Nothing);
+        assert!(firmware_modules().unwrap().is_empty());
+        set_firmware_stage(FirmwareStage::IfPresent);
     }
 
     /// B1c: `iso --with-model` parsing and the size guard.

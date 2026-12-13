@@ -2517,6 +2517,14 @@ neo-test-mt7601u-assoc-baremetal = ["neo-test", "mt7601u"]
 # the group-rx kill-switch (ISC-6). Device-free (no dongle, no live network): the
 # real over-the-air DORA is the bare-metal run. Runs in the QEMU shard set @ SMP=4.
 neo-test-mt7601u-wlan0-dora = ["neo-test", "mt7601u"]
+# OT-131 (the dongle note §1.3): the boot-time firmware module check in QEMU,
+# against a synthetic blob of the vendor blob's length with its own pin
+# (fw_check_logic::TEST_PIN), so no CI image carries the vendor blob. `-fw-check`
+# stages the test blob as /mt7601u-fw plus the short, long and wrong-hash
+# variants; `-fw-check-absent` stages none and proves the driver stays
+# unregistered.
+neo-test-mt7601u-fw-check = ["neo-test", "mt7601u"]
+neo-test-mt7601u-fw-check-absent = ["neo-test", "mt7601u"]
 # CB-5a ISC-5: the hermetic device-less WPA3-SAE gate. A MockAp `ConnectSeam`
 # pumps the full Commit→Confirm→assoc→SAE-PMK-4-way→GKH→BIP sequence through
 # `sae_connect` (no driver DMA, no dongle, no live AP) and asserts the connect
