@@ -1,15 +1,15 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # DESIGN: secret pages — user memory the kernel zeroes on every way out
 
-**Status:** design only, for a core-memory design read before any build. **Revision 2** (2026-12-13), after relay
-953 (`Plans/RETURN-2026-12-13-secret-pages-design-chad.md`):
-- an incoming-frame alias guard at the common install point;
-- zeroing moved out of the interrupts-off unmap and teardown paths, onto a queue that a kernel thread drains with
-  interrupts on;
-- the scope corrections to §1, and the proof of no-late-writer restated as three separate guards;
-- the ledger row re-worded, with its prerequisite named;
-- the survey corrected;
-- the tests strengthened.
+**Status:** design only, for a core-memory design read before any build. **Revision 3** (2026-12-13), after relay
+961 (`Plans/RETURN-2026-12-13-secret-pages-design-r2-chad.md`):
+- the incoming-alias guard is now a frame-**ownership** rule: the installers take move-only frame tokens, and the
+  secret bit is cleared inside the allocator's free (§3.4);
+- the page-table writers on `main` are listed from a stated search (§3.0);
+- the retirement queue has fixed capacity reserved at creation;
+- the completion promise is worded without a deadline, with a shutdown drain handshake (§3.2b);
+- the tests gain a completion rendezvous, transition legs and a stalled-worker leg.
+Revision 2 answered relay 953.
 
 **Seat:** R. **Base:** `main` at `6c6004ba4`. Relay 953 found the cited paths unchanged at `6020c71e5`.
 **Asked by:** the PM (2026-12-13), taking `MAP_SECRET` rather than narrowing guarantee 3 in the dongle note
@@ -68,15 +68,49 @@ Read for principle only. Linux is GPL-2.0: never copied. Commit times are the co
 
 ## 3. The design
 
+### 3.0 Every page-table writer on `main` (the search, so it can be re-run)
+
+At `main` `38abe4c67`, from the repository root:
+
+```
+git grep -n -E "\.set_addr\(|\.set_flags\(|\.set_unused\(|\.map_to\(|map_to_with_table_flags|update_flags\(|\.zero\(\)" -- kernel/src
+git grep -n -E "as_mut_ptr::<PageTable>|new_pml4\[|pml4\[[^]]*\] *=" -- kernel/src
+```
+
+Hits in `test_harness.rs` and unrelated `.zero()` calls (tensor storage, `ai/tensor.rs:493`) are excluded. Every
+remaining writer, by function:
+
+| Function | Line(s) | What it writes | User data leaf? | Rule for secret pages |
+|---|---|---|---|---|
+| `Pmap::new` | `pmap.rs:432`, `:436` | zeroes a fresh PML4, copies the **kernel-half** root entries | no (the user half is zeroed) | none: copies no user leaf |
+| `Pmap::map_user_locked` | `pmap.rs:678-681` (intermediate tables), `:698-699` (the leaf) | installs a user leaf, and tables on the way | **yes**: the single user-leaf install point; callers `map_user` `:561`, `allocate_user_region` `:851`, `allocate_user_region_guarded` `:914`, `map_borrowed_region` `:1261` | takes a frame token (§3.4); refuses a secret destination; asserts the bit |
+| `Pmap::unmap_user_locked` | `pmap.rs:785` | clears a user leaf | removal | secret leaf → queue (via `unmap_user_range`/`drop`); `unmap_user` refuses |
+| `Pmap::reflag_leaf_locked` | `pmap.rs:1061-1062` | rewrites a user leaf's flags, same frame | rewrite | keeps `SECRET_LEAF`; execute refused (protect preflight) |
+| boot HHDM repair | `mm/mod.rs:311` | kernel `map_to` of RAM into the HHDM | no (kernel) | — |
+| `map_kernel_mmio_page` | `mm/mod.rs:551-575` | kernel MMIO leaves and tables | no (kernel) | — |
+| kernel global reflag at boot | `mm/paging.rs:107`, `:130`, `:151` | kernel leaves' GLOBAL bit | no (kernel) | — |
+| boot heap | `mm/heap.rs:200` | kernel `map_to` | no (kernel) | — |
+| inference stack | `mm/inference_stack.rs:102` | kernel `map_to` | no (kernel) | — |
+
+**So the claim is scoped to user data leaves:** every user data-leaf install goes through `map_user_locked`. Kernel
+mappings, including the HHDM that already aliases all RAM (`mm/mod.rs:514`), are outside it; that's §7's stated
+limit. No user page-table clone or fork helper exists.
+
 ### 3.1 The flag, creation, authority and accounting
 
 - **The leaf bit:** `SECRET_LEAF = PageTableFlags::BIT_10`. `BIT_9` is `BORROWED_LEAF` (`pmap.rs:124`); no `BIT_10`
   or `BIT_11` PTE use exists on `main`. Secret leaves are **4 KiB only**; a secret huge leaf is forbidden, and the
   teardown walkers treat one as a bug (debug assertion), not as one 4 KiB zero.
 - **The frame bitmap:** `SECRET_FRAMES`, one bit per physical 4 KiB frame, atomic words, sized from the boot memory
-  map. It costs 32 KiB per GiB (about 192 KiB on the Lenovo's 6 GB) and exists only with the feature on. A bit is
-  set while a frame holds secret-page content, from creation until its zero completes (§3.2). This is what the
-  incoming-alias guard reads (§3.4).
+  map. It costs 32 KiB per GiB (about 192 KiB on the Lenovo's 6 GB) and exists only with the feature on.
+  - **Set** by the secret allocator after all fallible preparation (intermediate tables allocated) and immediately
+    before the secret leaf is written, under the destination's `inner`. An intermediate-table failure (`pmap.rs:673`)
+    happens before the bit is set, so `UnmappedFrame::drop` frees a frame that is unmarked, zeroed and never
+    written.
+  - **Cleared** only inside the allocator's free (`free_secret`), in the same `FRAME_ALLOC` critical section that puts
+    the frame on the free list. There is no moment when the bit is clear and the frame isn't yet the allocator's.
+  - It is the **second** guard (an assertion at install, and the shutdown scan). The first guard is ownership
+    (§3.4).
 - **Creation:** `SYS_MAP_SECRET(size) -> va`, `0x60` (claimed):
   - `size` is in bytes, a non-zero multiple of 4096, at most 16 pages; anything else is `EINVAL`;
   - each page is a freshly allocated, zeroed, `USER_DATA_RW` (user, present, writable, NX, `pmap.rs:108`) leaf with
@@ -112,9 +146,16 @@ Revision 1 zeroed inside unmap and teardown. Relay 953 showed why that is wrong:
 Bounding the bytes didn't bound the ACK delay. So the paths that run with interrupts off now do no zeroing at all.
 
 **The rule:** clear the PTE → drop `inner` → shoot down → **queue the frame, still owned and still charged** → a
-kernel thread zeroes it with interrupts on → clear its `SECRET_FRAMES` bit → free it → release its charge and its
-secret count.
-- **The queue,** `SECRET_ZERO_QUEUE`, holds entries `{frame, charge token, Arc<SecretCount>}`:
+kernel thread zeroes it with interrupts on → frees it with `free_secret`, which clears its `SECRET_FRAMES` bit and
+inserts it in one `FRAME_ALLOC` section → releases its charge and its secret count.
+- **The queue,** `SECRET_ZERO_QUEUE`, a fixed ring of `SECRET_PAGES_MAX` (1024) entries in static storage, with no
+  allocation. It holds entries `{frame token, charge token, Arc<SecretCount>}`:
+  - **Capacity is reserved at creation.** `SYS_MAP_SECRET` reserves one system-wide slot per page (the 1024 cap,
+    mapped plus queued) before allocating, and refuses with `ENOMEM` when none is free. So a push never finds the
+    ring full: backpressure happens at allocation, never at an unmap or an exit, which can't be refused.
+  - **The charge transfers out of the `Pmap`'s ledger** into the entry's charge token when the frame is queued, so
+    `release_all` (`pmap.rs:1589`) and `ChargeLedger::drop` (`mem_account_logic.rs:328`, `:338`) don't release it
+    early. The account stays charged until `secret-zero` frees the frame.
   - Its lock is a leaf: nothing is acquired under it. It is taken only to push or pop one entry, with interrupts
     off for those few instructions.
   - Pushing is O(1) per page and adds no zeroing to the unmap or teardown paths.
@@ -123,10 +164,12 @@ secret count.
   1. pops it under the queue lock;
   2. releases the lock; interrupts are on again;
   3. zeroes 4 KiB through the frame's HHDM address (`write_bytes`, then `compiler_fence(SeqCst)`);
-  4. clears the frame's `SECRET_FRAMES` bit (Release);
-  5. frees it with `with_frame_alloc(|fa| fa.free(frame))`;
-  6. releases the charge (the CP-89 discipline: a charge travels with its frame);
-  7. decrements the secret count.
+  4. frees it with `free_secret(frame token)`: the bit is cleared and the frame inserted in one `FRAME_ALLOC`
+     section;
+  5. releases the charge (the CP-89 discipline: a charge travels with its frame);
+  6. decrements the secret count and returns the system-wide slot.
+  - Its entry precondition is asserted: interrupts are on (`secret-zero` is created with IF=1; a guard drop
+    restores the caller's IF, which is never assumed).
   It parks on a wake token when the queue is empty (the CP-81 discipline: no spinning idle).
 - **Where frames are queued:**
   1. `unmap_user_range`: after `pte_write_fence_and_shootdown` (`pmap.rs:979`), the secret frames are queued, and
@@ -143,13 +186,15 @@ secret count.
     critical sections per process.
   - The 256 KiB of zeroing runs on `secret-zero`, interrupts on, one page between lock acquisitions. There are no
     back-to-back IF=0 sections (CP-73): the zeroing between pops is the window.
-  - Frames come back later than they would today. Memory isn't lost: it's bounded by 64 pages per process, and
-    the queue drains continuously.
+  - Frames come back later than they would today. Memory retained this way is bounded by the 1024-page system
+    cap and stays charged to its account. **No erasure deadline is promised:** if `secret-zero` doesn't run, the
+    frames stay owned, marked and charged, and are never reused (§3.2b).
 
 ### 3.2b The window between unmap and zero (asked for relay 961)
 
-With the queue, a secret frame spends a while unmapped but not yet zeroed. The promise is worded for that: **a secret
-frame is zeroed before it can be reused, and it is never readable through any mapping while it holds secret bytes.**
+With the queue, a secret frame spends a while unmapped but not yet zeroed. **The promise:** unmap or exit revokes
+user access; the kernel keeps the backing frame, owned and charged, until the deferred zero completes, and never
+returns it for reuse before that zero. **No erasure deadline, and no wipe on a panic or a power loss, is promised.**
 Revision 1's "zeroed when unmapped" is not the promise.
 - **What can read it in that window:**
   - **No user mapping:** its PTEs are cleared and shot down.
@@ -164,9 +209,12 @@ Revision 1's "zeroed when unmapped" is not the promise.
 - **Clean power-off and restart** (`SYS_POWER`, the shutdown sequence in `kernel/src/acpi/shutdown.rs`). A new
   bounded step runs right after K1, which terminates and reaps every user process but the caller's, so their secret
   frames are now queued:
-  1. drain the queue;
-  2. scan `SECRET_FRAMES` and zero every marked frame not mapped in the kept caller;
-  3. log `secret-pages: zeroed=N remaining=M`.
+  1. set `DRAINING` and wake `secret-zero`;
+  2. wait, bounded (1024 pages), until the ring is empty or the bound expires;
+  3. on this CPU, with interrupts on, scan `SECRET_FRAMES` and zero (not free) every marked frame not mapped in the
+     kept caller; that covers any entry the worker didn't reach;
+  4. log `secret-pages: drained=N zeroed=M remaining=R`.
+  - The step runs before K4 stops the other CPUs (`shutdown.rs:178`), so `secret-zero` can still run.
   - The caller's own secret pages stay its responsibility. The Join card holds none at rest: K1 is wiped after each
     call, and `SecretLine` on close.
   - Like every shutdown step, it has a bound (1024 pages) and never hangs the sequence.
@@ -226,7 +274,7 @@ kind of writer is excluded by its own guard (relay 953 item 3):
 
 | Path | Rule |
 |---|---|
-| **An incoming alias:** any install of a frame not just allocated (relay 953 item 4) | `map_user_locked` (`pmap.rs:696`) is the common install point for `map_user` (`:542`) and every region allocator. It **refuses any frame whose `SECRET_FRAMES` bit is set** (`PmapError::SecretFrame`, read with Acquire). The only path allowed to install a secret frame is the secret allocator's own `map_secret_locked`, which sets the leaf bit. `map_borrowed_region` (`:1201`) also installs through `map_user_locked` (`:1261`), so the same check covers it; the install call sites are `:561`, `:851`, `:914` and `:1261`. **Synchronisation:** the bit is set (Release) before the secret leaf is published under `inner`, and cleared (Release) only by `secret-zero`, after the zero and before the free, when no mapping of the frame exists. So for the whole time the frame holds secret bytes, every install attempt sees the bit. Current production installers use freshly allocated frames (`loader/elf.rs:245`, `:303`), whose bit is always clear |
+| **An incoming alias:** any install of a frame not just allocated (relay 953 item 4, relay 961 item 4) | **Ownership, by type.** `map_user` and `map_borrowed_region` stop taking a raw `PhysFrame`.<br>• `map_user` takes a move-only `UserFrameToken`, minted only by the frame allocator through `alloc_user_frame` (`pmap.rs:490`, today's `UnmappedFrame`, made available in every build) or handed back by a user-leaf removal.<br>• `map_borrowed_region` takes `BorrowedFrames` minted only by the kernel buffer object that owns them (`syscall.rs:9709`'s `buffer.frames()`).<br>• No safe constructor exists from a raw PFN; the test-only `forge_for_test` is `unsafe` and gated on `neo-test`.<br>• A secret frame's token is held by its leaf while mapped, by its queue entry while queued, and consumed by `free_secret`.<br>So **no installer can hold a token for a frame that is secret, queued or free**. The check-before-set and clear-before-free windows relay 961 described need a second holder of the same frame, which ownership rules out.<br>**Second guard:** `map_user_locked` asserts the frame's `SECRET_FRAMES` bit is clear (`SecretFrame` in release builds too). The bit is cleared only inside `free_secret`, so it is set for the whole time the frame isn't the allocator's.<br>Production callers today: the ELF loader with fresh frames (`loader/elf.rs:245`, `:303`), two test helpers (`syscall.rs:3325`, `:4171`), and the Atrium buffer path. All of them can take tokens. |
 | Protection change | `reflag_leaf_locked` (`pmap.rs:1060`) **keeps `SECRET_LEAF`**. `protect_user` checks the whole range before changing any leaf (`:1013`): execute on any secret page refuses the whole call (`EINVAL`) |
 | Replace, single unmap | refused (§3.2, paths 3 and 4) |
 | Fork, inherit | none exist; a debug assertion that only `map_secret_locked` creates `SECRET_LEAF` |
@@ -241,7 +289,8 @@ kind of writer is excluded by its own guard (relay 953 item 3):
 **The row (proposed I-19):**
 > A frame that backs a secret page is never installed at a second mapping, never moved, swapped or dumped, and is
 > zeroed before it can be reused, is never readable through any mapping while it holds secret bytes, and is
-> drained by a clean shutdown. Byte transfers the owning
+> drained by a clean shutdown; until its deferred zero completes it stays owned and charged by the kernel, and
+> it is never mapped again. The kernel's HHDM alias of all RAM is the stated exception. Byte transfers the owning
 > process requests are outside this row, and are governed by their own destinations.
 
 **Its guards:** the incoming-alias refusal, the queue order, and the tests in §4.
@@ -273,8 +322,11 @@ No row is consumed by this note.
      - (b) exits;
      - (c) aborts (panic, no unwinding);
      - (d) is killed while a sibling is storing to the page in a loop.
-  3. The parent waits for **actual `Pmap` destruction** (a test counter), not just for the kill to start: survivors
-     and peer pins can delay it.
+  3. The parent waits for **retirement completion of this run's generation**: a counter that `secret-zero`
+     increments as it puts each of the run's frames in quarantine. It waits until the counter equals the number of
+     recorded PFNs, or a timeout expires, and a timeout is a failure. For runs (b)-(d) it first waits for actual
+     `Pmap` destruction (survivors and peer pins can delay it), then for retirement. For run (a), retirement alone:
+     the child stays alive until the probe is done, and then exits.
   4. **Pass:** every secret frame is found and reads zero.
   5. **Negative control:** the ordinary frame is found and still holds the canary in runs (b)-(d), which proves the
      probe sees stale bytes.
@@ -287,10 +339,27 @@ No row is consumed by this note.
   - In both: hold the writer, observe the boundary, then require the quarantine entry only after retirement, so a
     single early probe can't miss a late write.
 - **The incoming-alias legs:**
-  - a kernel test calls `map_user(A, F, USER_DATA_RW)` for a fresh `A`, in the same `Pmap` and in another, with `F`
-    a live secret frame. Both must get `SecretFrame`;
-  - the same through `map_borrowed_region`;
-  - after `F` is zeroed and freed, an install of a freshly allocated frame must succeed (the bit is clear).
+  - **ownership, at build time:** a host test that the installers take only tokens, and a source check that
+    `forge_for_test` is the only raw constructor and exists only under `neo-test`;
+  - **the second guard, in every window,** with a forged token for a frame `F` (test only):
+    - `F` live secret: `map_user(A, F)` in the same `Pmap` and in another, and `map_borrowed_region`, must each get
+      `SecretFrame`;
+    - **check-before-set:** a hook pauses the secret allocator between setting `F`'s bit and writing its leaf; a
+      forged install of `F` in that window must be refused;
+    - **queued, then zeroed but not yet freed:** `secret-zero` is paused before `free_secret`. A forged install must
+      be refused (the bit is still set);
+    - after `free_secret`: the frame is the allocator's. A forged install there is the general raw-frame bug class
+      the tokens exist to prevent, so the leg checks that no safe path can reach it, not that the bit catches it;
+  - after `F` is freed, an install of a freshly allocated frame must succeed.
+- **The stalled worker and full capacity:**
+  - `secret-zero` is held unscheduled (a test hook). Processes map secret pages and exit until the 1024-slot
+    system cap is reached. The next `SYS_MAP_SECRET` must get `ENOMEM`; every exit before that must succeed, with
+    no push ever refused.
+  - The held frames stay owned, marked and charged (the account balance shows them).
+  - When the worker resumes: every frame is zeroed into quarantine, the account returns to its starting balance,
+    and all 1024 slots come back.
+- **The shutdown drain:** a scripted power-off with queued frames and a held worker must log `remaining=0`, and the
+  frames must read zero.
 - **Refusals:**
   - execute on a secret page in a mixed range: `EINVAL`, and no leaf in the range changed;
   - sizes 0, 4095, 17 pages: `EINVAL`;
@@ -300,8 +369,10 @@ No row is consumed by this note.
   - feature off: `ENOSYS`.
 - **ACK latency (relay 953 item 5):**
   - CPU 0 unmaps 64 cold secret pages (with interrupts off, as the syscall runs) while CPU 1 sends a real shootdown
-    to CPU 0 just after the unmap starts. The same is done for a 64-page ordinary unmap, and for teardown in the
-    reaper.
+    to CPU 0. The send is **synchronised to the phase being measured**: a hook on CPU 0 signals "queueing started"
+    (for the control build, "inline zero started"), and CPU 1 sends only then, so an early ACK can't make the control
+    pass. The same is done for a 64-page ordinary unmap, and for teardown in the reaper.
+  - Lock acquisition and contention on the queue lock are timed too, not only the push or pop body.
   - The test records the maximum ACK delay and the actual IF state at each point.
   - **Pass:** the secret unmap's ACK delay is within 10 µs of the ordinary unmap's.
   - **Negative control:** a test build that zeroes inline with interrupts off (`neo-test-secret-inline-zero-control`)
