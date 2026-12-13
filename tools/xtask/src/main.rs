@@ -319,6 +319,7 @@ const DESKTOP_BROWSER_BOOT_MID_REL: &str = "target/neo-test/desktop_browser_boot
 /// commit before it replies, and the browser logs this on the reply.
 const DESKTOP_BROWSER_FRONT_PROMPT: &[u8] = b"[ neo-browser ] ok(96) the WM took the page frame";
 const DESKTOP_APPS_FAULT_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_fault_boot.ppm";
+const DESKTOP_BEHIND_HOME_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_behind_home_boot.ppm";
 const DESKTOP_TERMINAL_SHELL_BOOT_CAPTURE_REL: &str = "target/neo-test/terminal_shell_boot.ppm";
 const DESKTOP_TERMINAL_ECHO_BOOT_CAPTURE_REL: &str = "target/neo-test/terminal_echo_boot.ppm";
 const DESKTOP_TERMINAL_FLOOD_BOOT_CAPTURE_REL: &str = "target/neo-test/terminal_flood_boot.ppm";
@@ -1036,6 +1037,26 @@ const DESKTOP_FILES_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 /// regular file, 42), then as Files asks: the editor opens on it, captured. Ctrl+End, `abc`, Ctrl+S
 /// saves; Ctrl+W closes the editor. Super+Tab to Files: its turn lists
 /// `notes.txt` at its new size (captured); Ctrl+W closes Files.
+/// Park audit H2, `desktop_files_behind_home_boot`: Files, Enter on
+/// `notes.txt` (Files sends "open with" 1.5 s later); once Files has it,
+/// Super+Tab back to Arthur and Esc: Home holds him when Files asks. The ask is refused before
+/// the WM's READY (no grant, no launch); 3 s later `zz` resumes Arthur and
+/// `again` ends the session.
+const DESKTOP_FILES_BEHIND_HOME_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    step(b"DESKTOP home ready", b"files"),
+    step(b"DESKTOP home keystroke ascii=115\n", b"\n"),
+    step(DESKTOP_FILES_SHOWN_PROMPT, &[HMP_END, b'\n']),
+    // Files has the Enter (its 1.5 s wait starts): back to Arthur, Esc.
+    step(b"FILES open-with name=notes.txt", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP apps front client=0 via=sak-tab", &[0x1b]),
+    step(
+        b"DESKTOP home hold client=arthur",
+        &[HMP_PAUSE_1S, HMP_PAUSE_1S, HMP_PAUSE_1S, b'z', b'z', b'\n'],
+    ),
+    step(b"DESKTOP arthur line=zz", b"again\n"),
+];
+const DESKTOP_FILES_BEHIND_HOME_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_files_behind_home_boot.ppm";
 const DESKTOP_FILES_OPEN_WITH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     step(b"DESKTOP home ready", b"files"),
     step(b"DESKTOP home keystroke ascii=115\n", b"\n"),
@@ -1216,6 +1237,45 @@ const DESKTOP_YIELD_FRONT_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 /// OT-88 A1a, per-client faults: the probe app exits 7 after its first key.
 /// The WM ends that client alone and gives the front back to Arthur, whose
 /// next line is exactly `again`.
+/// Park audit H2, `desktop_behind_home_boot`: the probe app opened, its key
+/// (it then waits 3 s), Super+Tab back to Arthur and Esc: Home holds him
+/// while the probe app sends 12 commits and exits. During the hold, `a`,
+/// Super+Tab and `b` (Home's own keys, a switch that must not happen), then
+/// the two erased and `zz` resumes Arthur; `again` ends the session.
+const DESKTOP_BEHIND_HOME_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[HMP_PAUSE_1S, b'k'],
+    ),
+    step(b"PROBEAPP behind waiting ms=3000", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP apps front client=0 via=sak-tab", &[0x1b]),
+    step(
+        b"DESKTOP home hold client=arthur",
+        &[
+            HMP_PAUSE_1S,
+            HMP_PAUSE_1S,
+            b'a',
+            HMP_SUPER_TAB,
+            b'b',
+            HMP_PAUSE_1S,
+            HMP_PAUSE_1S,
+            HMP_PAUSE_1S,
+            HMP_PAUSE_1S,
+            b'\x08',
+            b'\x08',
+            b'z',
+            b'z',
+            b'\n',
+        ],
+    ),
+    step(b"DESKTOP arthur line=zz", b"again\n"),
+];
 const DESKTOP_APPS_FAULT_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -1801,7 +1861,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 73] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 75] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -2055,6 +2115,12 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 73] = [
         )
     },
     desktop(
+        "desktop_behind_home_boot",
+        DESKTOP_BEHIND_HOME_BOOT_HID_STEPS,
+        DESKTOP_BEHIND_HOME_BOOT_CAPTURE_REL,
+        b"again\n",
+    ),
+    desktop(
         "desktop_apps_fault_boot",
         DESKTOP_APPS_FAULT_BOOT_HID_STEPS,
         DESKTOP_APPS_FAULT_BOOT_CAPTURE_REL,
@@ -2121,6 +2187,16 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 73] = [
             "desktop_editor_refusals_boot",
             DESKTOP_EDITOR_REFUSALS_BOOT_HID_STEPS,
             DESKTOP_EDITOR_REFUSALS_BOOT_CAPTURE_REL,
+            b"again\n",
+        )
+    },
+    // Park audit H2: Files' "open with" while Home holds Arthur, refused.
+    DesktopScenario {
+        long_timeout: true,
+        ..desktop(
+            "desktop_files_behind_home_boot",
+            DESKTOP_FILES_BEHIND_HOME_BOOT_HID_STEPS,
+            DESKTOP_FILES_BEHIND_HOME_BOOT_CAPTURE_REL,
             b"again\n",
         )
     },
@@ -5654,6 +5730,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // Park audit H2: Files' "open with" sent while Home holds Arthur is
+        // refused before the WM's READY: no grant, no launch behind Home.
+        name: "desktop_files_behind_home_boot",
+        feature: "neo-test-desktop-files-behind-home-boot",
+        user_feature: Some("desktop-files-behind-home-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-88 F1b (E2b): Files' "open with" into the editor, the broker's
         // two refusals, the save seen in Files' listing.
         name: "desktop_files_open_with_boot",
@@ -5665,6 +5750,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         // OT-88 A1a: the probe app exits 7 after one key; the WM ends that
         // client alone and gives the front back to Arthur.
+        name: "desktop_behind_home_boot",
+        feature: "neo-test-desktop-behind-home-boot",
+        user_feature: Some("desktop-behind-home-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Park audit H2: the clients are served while Home holds Arthur
+        // (commits answered, an exit reaped), and nothing behind Home
+        // changes the front or takes Home's keys.
         name: "desktop_apps_fault_boot",
         feature: "neo-test-desktop-apps-fault-boot",
         user_feature: Some("desktop-apps-fault-boot-test"),
@@ -10765,6 +10860,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-scroll-boot-test") => vec!["desktop-home-boot-test"],
         // A9-C2: Home's WM with the pointer and the wheel.
         Some("desktop-wheel-boot-test") => vec!["desktop-wheel", "desktop-home-boot-test"],
+        // Park audit H2: the client table, parked, served behind Home.
+        Some("desktop-behind-home-boot-test") => {
+            vec!["atrium-apps", "desktop-home-boot-test", "desktop-park"]
+        }
         // OT-88 A1a: Home's WM with the client table.
         Some("desktop-apps-boot-test")
         | Some("desktop-apps-fault-boot-test")
@@ -10841,6 +10940,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // with Files and the editor and the broker's "open with".
         Some("desktop-files-boot-test") => vec!["files-boot-test", "files-stale-test"],
         Some("desktop-files-open-with-boot-test") => vec!["files-open-with-boot-test"],
+        // Park audit H2: and parked, with the clients served behind Home.
+        Some("desktop-files-behind-home-boot-test") => {
+            vec!["files-open-with-boot-test", "desktop-park"]
+        }
         // M2: neo-init drives the encrypted scenario, so it needs the marker
         // feature that selects the falsifiable driver (arthur_memory_encrypted_tests).
         // Previously this was empty, so the M2 scenario ran the default no-op driver
@@ -11002,6 +11105,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-drag-cross-boot-test")
         | Some("desktop-drag-cross-control-boot-test") => vec!["probe-app"],
         Some("desktop-apps-fault-boot-test") => vec!["probe-app-exit-after-key"],
+        // Park audit H2: commits and an exit while Home holds Arthur.
+        Some("desktop-behind-home-boot-test") => vec!["probe-app-behind-home"],
         // OT-88 A1b step 6: the probe app draws a frame on each WM `T`.
         Some("desktop-windows-oracle-boot-test") => vec!["probe-app-tick"],
         // L1a.3: the worker is the terminal (and, spawned by it with a stdio,
@@ -11034,6 +11139,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-files-boot-test") => vec!["files-app"],
         Some("desktop-files-open-with-boot-test") => {
             vec!["files-open-with-refusal-test", "editor-app"]
+        }
+        // Park audit H2: Files sends its "open with" 1.5 s after the Enter.
+        Some("desktop-files-behind-home-boot-test") => {
+            vec!["files-app", "files-open-with-lock-test", "editor-app"]
         }
         Some("desktop-apps-hang-boot-test") => vec!["probe-app-hang-reply"],
         Some("desktop-apps-stall-boot-test") => vec!["probe-app-stall-handshake"],
@@ -11215,6 +11324,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-windows-oracle-boot-test")
         | Some("desktop-windows-drag-death-boot-test")
         | Some("desktop-apps-fault-boot-test")
+        | Some("desktop-behind-home-boot-test")
         | Some("desktop-apps-hang-boot-test")
         | Some("desktop-apps-stall-boot-test")
         | Some("desktop-apps-drop-boot-test")
@@ -11248,7 +11358,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "atrium-editor",
         ],
         // OT-88 F1b: Home's Arthur, whose `files` intent opens Files.
-        Some("desktop-files-boot-test") | Some("desktop-files-open-with-boot-test") => vec![
+        Some("desktop-files-boot-test")
+        | Some("desktop-files-open-with-boot-test")
+        | Some("desktop-files-behind-home-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-files",
@@ -20384,6 +20496,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         // OT-88 F1b: the volume Files browses.
         || scenario.name == "desktop_files_boot"
         || scenario.name == "desktop_files_open_with_boot"
+        || scenario.name == "desktop_files_behind_home_boot"
         || scenario.name == "ot90_stuck_disk"
         || scenario.name == "ot90_stuck_sink_off"
         || scenario.name == "ot90_stuck_sink_restart"
@@ -20966,6 +21079,7 @@ fn prepare_storage_disk(scenario_name: &str) -> Result<PathBuf, String> {
             || scenario_name == "desktop_editor_refusals_boot"
             || scenario_name == "desktop_files_boot"
             || scenario_name == "desktop_files_open_with_boot"
+            || scenario_name == "desktop_files_behind_home_boot"
         {
             let files = editor_fixture_files(scenario_name)?;
             let files: Vec<(&str, &Path)> = files
@@ -21406,6 +21520,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "neofs_file_replace" => Some("normal"),
         "desktop_editor_boot" | "desktop_editor_refusals_boot" => Some("normal"),
         "desktop_files_boot" | "desktop_files_open_with_boot" => Some("normal"),
+        "desktop_files_behind_home_boot" => Some("normal"),
         "neofs_dir_ops" | "neofs_dir_ops_arthur" => Some("normal"),
         "neofs_read_recheck" => Some("normal"),
         "neofs_truncate" => Some("normal"),
@@ -24870,6 +24985,12 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     if scenario.name == "desktop_windows_minimise_boot" {
         windows_minimise_checks(scenario, observed)?;
     }
+    if scenario.name == "desktop_behind_home_boot" {
+        behind_home_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_files_behind_home_boot" {
+        files_behind_home_checks(scenario, observed)?;
+    }
     if scenario.name == "desktop_apps_boot" || scenario.name == "desktop_apps_fault_boot" {
         let fault = scenario.name == "desktop_apps_fault_boot";
         let ended = if fault {
@@ -28306,6 +28427,109 @@ fn yield_front_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
             "DESKTOP home hold client=arthur",
         ],
         "the front is made Arthur's at his Yield, before Home holds",
+    )
+}
+
+/// Park audit H2: while Home holds Arthur, the probe app's 12 commits are
+/// answered and its exit is reaped, both before Home's resume (the serve
+/// side). Between the hold and the resume, no front change and no key
+/// reaches the probe app; Home's own keys do (the hold side).
+fn behind_home_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP apps front client=1 via=launch",
+            "PROBEAPP behind waiting ms=3000",
+            "DESKTOP apps front client=0 via=sak-tab",
+            "DESKTOP home hold client=arthur",
+            "PROBEAPP behind commits n=12 replied=1",
+            "DESKTOP apps client ended client=1",
+            "DESKTOP home resume client=arthur",
+            "DESKTOP session end client=arthur",
+        ],
+        "park audit H2: the clients are served while Home holds Arthur: the probe app's commits are answered and its exit reaped before the resume",
+    )?;
+    let serial = read_serial(observed)?;
+    let hold = serial
+        .find("DESKTOP home hold client=arthur")
+        .ok_or_else(|| format!("`{}`: no hold", scenario.name))?;
+    let resume = hold
+        + serial[hold..]
+            .find("DESKTOP home resume client=arthur")
+            .ok_or_else(|| format!("`{}`: no resume", scenario.name))?;
+    let held = &serial[hold..resume];
+    for line in held.lines() {
+        let changed = line.contains("DESKTOP apps front client=")
+            || line.contains("PROBEAPP key ")
+            || line.contains("DESKTOP apps chip look ");
+        if changed {
+            return Err(format!(
+                "`{}`: behind Home, something the user sees changed: `{line}`; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            ));
+        }
+    }
+    for key in [
+        "DESKTOP home keystroke ascii=97",
+        "DESKTOP home keystroke ascii=98",
+    ] {
+        if !held.contains(key) {
+            return Err(format!(
+                "`{}`: Home's own key (`{key}`) didn't reach Home during the hold; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Park audit H2: Files' "open with", sent while Home holds Arthur, is
+/// refused before the WM's READY (Files grants only after READY): no grant,
+/// no launch, behind Home or after it.
+fn files_behind_home_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    // What the user sees first: no grant and no launch from an ask made
+    // behind Home, then or after the resume.
+    let serial = read_serial(observed)?;
+    for never in [
+        "FILES open-with ready",
+        "DESKTOP apps open-with granted",
+        "FILES open-with status=0",
+    ] {
+        if let Some(line) = serial.lines().find(|l| l.contains(never)) {
+            return Err(format!(
+                "`{}`: the \"open with\" asked behind Home went on to a grant or a launch: `{line}`; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            ));
+        }
+    }
+    // Files is answered while Home holds Arthur, not after the resume.
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP apps front client=0 via=sak-tab",
+            "DESKTOP home hold client=arthur",
+            "DESKTOP apps open-with ask module=",
+            "FILES open-with status=44",
+            "DESKTOP home resume client=arthur",
+            "DESKTOP session end client=arthur",
+        ],
+        "park audit H2: Files' \"open with\", sent while Home holds Arthur, is answered (refused) while Home holds him, not served after the resume",
+    )?;
+    // Why: refused before READY, behind Home.
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP apps open-with ask module=",
+            "DESKTOP apps open-with refused why=behind-home",
+            "FILES open-with status=44",
+        ],
+        "park audit H2: the ask is refused behind Home, before READY",
     )
 }
 

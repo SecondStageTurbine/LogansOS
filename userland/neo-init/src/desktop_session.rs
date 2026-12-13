@@ -1498,7 +1498,7 @@ pub fn run() -> i32 {
         allow(clippy::never_loop)
     )]
     loop {
-        let intent = match home::read_intent(&mut scene, &home_focus) {
+        let intent = match home::read_intent(&mut scene, &home_focus, &mut home::Nothing) {
             Ok(intent) => intent,
             Err(code) => return code,
         };
@@ -2573,6 +2573,7 @@ fn arthur_session_turns(
         start: 0,
         generation: [0; MAX_CLIENTS - 1],
         arthur_gone: false,
+        behind_home: false,
         #[cfg(all(
             feature = "atrium-open-with",
             feature = "atrium-windows",
@@ -3465,16 +3466,35 @@ fn arthur_session_turns(
                 if let Err(code) = home::hold(scene, home_focus) {
                     return code;
                 }
-                // DS-1c: Home's choice may be the Lens's chip: the WM shows
-                // the Lens selected until the keyboard goes back to Arthur
-                // (the empty intent) or to Home.
-                #[cfg(feature = "desktop-lens")]
-                let intent = match lens::choose(scene, home_focus) {
-                    Ok(intent) => intent,
-                    Err(code) => return code,
+                // Park audit H2: from here to the resume the clients are
+                // served behind Home, every pass of Home's loops, with
+                // nothing the user sees or grants changing.
+                #[cfg(feature = "atrium-apps")]
+                let held = {
+                    apps.behind_home = true;
+                    let mut behind = apps::BehindHome {
+                        apps: &mut apps,
+                        arthur_activator: activator,
+                        arthur_pixels: client,
+                    };
+                    #[cfg(feature = "desktop-lens")]
+                    let intent = lens::choose(scene, home_focus, &mut behind);
+                    #[cfg(not(feature = "desktop-lens"))]
+                    let intent = home::read_intent(scene, home_focus, &mut behind);
+                    intent
                 };
-                #[cfg(not(feature = "desktop-lens"))]
-                let intent = match home::read_intent(scene, home_focus) {
+                #[cfg(not(feature = "atrium-apps"))]
+                let held = {
+                    // DS-1c: Home's choice may be the Lens's chip: the WM
+                    // shows the Lens selected until the keyboard goes back to
+                    // Arthur (the empty intent) or to Home.
+                    #[cfg(feature = "desktop-lens")]
+                    let intent = lens::choose(scene, home_focus, &mut home::Nothing);
+                    #[cfg(not(feature = "desktop-lens"))]
+                    let intent = home::read_intent(scene, home_focus, &mut home::Nothing);
+                    intent
+                };
+                let intent = match held {
                     Ok(intent) => intent,
                     Err(code) => return code,
                 };
@@ -3491,12 +3511,17 @@ fn arthur_session_turns(
                     Err(code) => return code,
                 }
                 // The resume gave Arthur the route; nothing behind Home moves
-                // the front, so it is still his from the Yield.
+                // the front, so it is still his from the Yield. H2: the
+                // clients are back to the session loop's turns, whose first
+                // thaws the window set.
                 #[cfg(feature = "atrium-apps")]
-                debug_assert!(
-                    apps.front == ARTHUR,
-                    "the front after Home's resume is Arthur"
-                );
+                {
+                    debug_assert!(
+                        apps.front == ARTHUR,
+                        "the front after Home's resume is Arthur"
+                    );
+                    apps.behind_home = false;
+                }
                 #[cfg(feature = "desktop-pointer")]
                 {
                     escaped = false;
@@ -4874,6 +4899,12 @@ mod apps {
         /// PR #15 re-check item 3: Arthur failed and was ended alone
         /// ([`contain_arthur`]); the front never goes back to him.
         pub arthur_gone: bool,
+        /// Park audit H2: Home has the screen and holds Arthur (from his
+        /// Yield to Home's resume). The clients are served behind it
+        /// ([`BehindHome`]), but nothing the user sees or grants changes:
+        /// the window set is frozen, no switch, launch or grant runs, and
+        /// the front stays Arthur's.
+        pub behind_home: bool,
         /// A1b (relay 668 item 3): an "open with" Files asked for as the
         /// session locked, held until unlock: Files' slot, its client's
         /// generation, the request id and what was taken. Files waits in its
@@ -5784,14 +5815,26 @@ mod apps {
             }
             return Ok(());
         }
+        // Park audit H2: behind Home the front is Arthur's (his Yield made it
+        // so), and stays so until Home's resume.
+        debug_assert!(
+            !apps.behind_home || apps.front == ARTHUR,
+            "behind Home the front is Arthur"
+        );
         #[cfg(all(feature = "atrium-windows", feature = "login"))]
         let locking = super::lock::locking();
+        // H2: frozen behind Home too: a commit is taken and answered, and the
+        // set is thawed (repainted whole) at the first turn after the resume.
         #[cfg(all(feature = "atrium-windows", feature = "login"))]
-        scene.win_hold(locking)?;
+        scene.win_hold(locking || apps.behind_home)?;
+        #[cfg(all(feature = "atrium-windows", not(feature = "login")))]
+        scene.win_hold(apps.behind_home)?;
         #[cfg(feature = "windows-tick-test")]
         tick_others(apps);
+        // H2: the unlock's return of the route to a client is Home's resume's
+        // to do behind Home; the flag is left for the turn after it.
         #[cfg(all(feature = "atrium-terminal", feature = "login"))]
-        if super::lock::take_resumed() && apps.front != ARTHUR {
+        if !apps.behind_home && super::lock::take_resumed() && apps.front != ARTHUR {
             // A1b (relay 668 item 3): Files with an "open with" held over
             // the lock waits in its receive for that reply, not for a `K`;
             // the release below answers it (and the launch moves the front).
@@ -5829,6 +5872,15 @@ mod apps {
             .is_some_and(|i| apps.others[i - 1].is_some() || apps.dying[i - 1].is_some());
         let n = apps.others.len();
         apps.start = (apps.start + 1) % n.max(1);
+        // H2: behind Home, at most BEHIND_HOME_REQUESTS requests in all this
+        // pass (one per client, as always), so a client flooding requests
+        // slows only the clients; Home reads its own input every pass.
+        let mut budget = if apps.behind_home {
+            BEHIND_HOME_REQUESTS
+        } else {
+            usize::MAX
+        };
+        let behind_home = apps.behind_home;
         for k in 0..n {
             let slot = (apps.start + k) % n;
             let index = slot + 1;
@@ -5851,12 +5903,13 @@ mod apps {
                 }
             }
             for _ in 0..TURN_REQUESTS {
-                if ended.is_some() || apps.pending[slot].is_some() {
+                if ended.is_some() || apps.pending[slot].is_some() || budget == 0 {
                     break;
                 }
                 let (opcode, request_id, status) = match try_recv_request(client.surface) {
                     Ok(None) => break,
                     Ok(Some(Incoming::Request(header, request))) => {
+                        budget = budget.saturating_sub(1);
                         let status = match request {
                             Request::Commit(_) | Request::CommitDamage(_) => {
                                 match super::commit(
@@ -5889,7 +5942,8 @@ mod apps {
                             Request::OpenWith(ask)
                                 if Some(index) == index_of(libneo::atrium_launch::MODULE_FILES) =>
                             {
-                                match open_with::take(client.surface, ask, editor_busy) {
+                                match open_with::take(client.surface, ask, editor_busy, behind_home)
+                                {
                                     Ok(taken) => {
                                         // Its reply comes after the launch.
                                         open_with_taken = Some((slot, header.request_id, taken));
@@ -5995,6 +6049,12 @@ mod apps {
         // engages it) is dropped, not run after unlock: the user's last act
         // was the lock, and unlock gives the front back to the client that
         // had it.
+        // H2: nothing behind Home switches the front. Super+Tab and the
+        // clicks were dropped at the Yield (H1); one taken since is dropped.
+        if behind_home {
+            drop_behind_home(scene);
+            return Ok(());
+        }
         #[cfg(feature = "login")]
         if super::lock::locking()
             && let Some(via) = scene.next_client.take()
@@ -6068,6 +6128,68 @@ mod apps {
         }
         refresh_chips(scene, apps).map_err(|c| 100 + c)?;
         Ok(())
+    }
+
+    /// Park audit H2: the requests served behind Home in one pass, in all
+    /// (each client's own cap, [`TURN_REQUESTS`], holds as always).
+    pub const BEHIND_HOME_REQUESTS: usize = 4;
+
+    /// H2: a switch, chip or window click found behind Home is dropped,
+    /// never run on the resume (as at the Yield, H1). The Spine's chips
+    /// aren't refreshed behind Home either: Home's view has none, and the
+    /// resume's view is repainted whole.
+    fn drop_behind_home(scene: &mut Scene) {
+        let mut what: Option<&[u8]> = None;
+        if scene.next_client.take().is_some() {
+            what = Some(b"switch");
+        }
+        if scene.chip_click.take().is_some() {
+            what = Some(b"chip");
+        }
+        #[cfg(feature = "atrium-windows")]
+        if scene.window_click.take().is_some() {
+            what = Some(b"window-click");
+        }
+        if let Some(what) = what {
+            Line::new()
+                .s(b"DESKTOP apps behind-home held what=")
+                .s(what)
+                .s(b" dropped=1\n")
+                .emit();
+        }
+    }
+
+    /// Park audit H2: the client table, served while Home holds Arthur
+    /// (Home's loops run one bounded turn of it every pass, before Home's
+    /// own input). Made at the Yield; `apps.behind_home` is set for its life.
+    pub struct BehindHome<'a, 'b> {
+        pub apps: &'a mut Apps<'b>,
+        pub arthur_activator: Handle,
+        pub arthur_pixels: &'a SharedPixels,
+    }
+
+    impl super::home::Behind for BehindHome<'_, '_> {
+        fn turn(&mut self, scene: &mut Scene) -> Result<(), i32> {
+            turns(scene, self.apps, self.arthur_activator, self.arthur_pixels)
+        }
+
+        fn wait_items(&self, out: &mut [libneo::WaitItem]) -> usize {
+            #[cfg(feature = "desktop-park")]
+            return wait_items(self.apps, out);
+            #[cfg(not(feature = "desktop-park"))]
+            {
+                let _ = out;
+                0
+            }
+        }
+
+        fn deadline(&self, deadline_ns: u64) -> u64 {
+            #[cfg(feature = "desktop-park")]
+            if needs_tick(self.apps) {
+                return deadline_ns.min(monotonic_ns().saturating_add(PARK_TICK_NS));
+            }
+            deadline_ns
+        }
     }
 
     /// A2: the Spine chips' indices (the pointer's `Ctx::app_chips`).
@@ -6785,7 +6907,12 @@ mod apps {
 
         /// Steps 1-3. `Err` is the reply's status; nothing is kept.
         #[cfg(feature = "atrium-open-with")]
-        pub fn take(surface: Handle, ask: OpenWith, editor_busy: bool) -> Result<Taken, u32> {
+        pub fn take(
+            surface: Handle,
+            ask: OpenWith,
+            editor_busy: bool,
+            behind_home: bool,
+        ) -> Result<Taken, u32> {
             let link = Link::within(DISCARD_NS);
             let mut name = [0u8; OPEN_WITH_NAME_MAX];
             let mut buf = [0u8; OPEN_WITH_NAME_MAX + 1];
@@ -6814,6 +6941,15 @@ mod apps {
                     .map_err(refused)?;
             if editor_busy {
                 return Err(refused(STATUS_OPEN_WITH_RUNNING));
+            }
+            // Park audit H2: behind Home, refused before READY, so Files
+            // grants nothing (it grants only after READY) and nothing is
+            // launched behind Home. The user asks again after the resume.
+            if behind_home {
+                Line::new()
+                    .s(b"DESKTOP apps open-with refused why=behind-home\n")
+                    .emit();
+                return Err(refused(libneo::atrium_protocol::STATUS_OPEN_WITH_LAUNCH));
             }
             if !link.send(None, surface, &[OPEN_WITH_READY]) {
                 return Err(refused(STATUS_OPEN_WITH_HANDLE));
@@ -8750,7 +8886,53 @@ mod home {
     /// the Spine chip (Tab moves the keyboard between field and chip, Esc
     /// returns it to the field). Returns the intent; empty means "the chip":
     /// resume the held Arthur, or launch one with no intent.
-    pub fn read_intent(scene: &mut Scene, focus: &HomeFocus) -> Result<Line<MAX_INTENT>, i32> {
+    /// Park audit H2: work served while Home has the screen. With the
+    /// client table, the clients behind Home (`apps::BehindHome`); before a
+    /// session, or in a build without one, [`Nothing`].
+    pub trait Behind {
+        /// One bounded pass of it. Home's loops run it every pass, before
+        /// Home reads its own input.
+        fn turn(&mut self, scene: &mut Scene) -> Result<(), i32>;
+        /// Its wait items, written to `out`; how many.
+        fn wait_items(&self, out: &mut [libneo::WaitItem]) -> usize;
+        /// Its bound on the park's deadline (absolute monotonic ns).
+        fn deadline(&self, deadline_ns: u64) -> u64;
+    }
+
+    /// No work behind Home.
+    pub struct Nothing;
+
+    impl Behind for Nothing {
+        fn turn(&mut self, _scene: &mut Scene) -> Result<(), i32> {
+            Ok(())
+        }
+        fn wait_items(&self, _out: &mut [libneo::WaitItem]) -> usize {
+            0
+        }
+        fn deadline(&self, deadline_ns: u64) -> u64 {
+            deadline_ns
+        }
+    }
+
+    /// H2: park on Home's focus and what's behind it, until `deadline_ns`
+    /// (bounded by the work behind).
+    #[cfg(feature = "desktop-park")]
+    pub fn park_with(scene: &Scene, focus: &HomeFocus, behind: &dyn Behind, deadline_ns: u64) {
+        let mut items = [libneo::WaitItem::default(); libneo::WAIT_ITEMS_MAX];
+        items[0] = libneo::WaitItem {
+            handle: focus.events.0,
+            kind: libneo::WAIT_KIND_INPUT,
+        };
+        // `Scene::park` adds the route and the SAK item after these.
+        let n = 1 + behind.wait_items(&mut items[1..libneo::WAIT_ITEMS_MAX - 2]);
+        scene.park(&items[..n], behind.deadline(deadline_ns));
+    }
+
+    pub fn read_intent(
+        scene: &mut Scene,
+        focus: &HomeFocus,
+        behind: &mut dyn Behind,
+    ) -> Result<Line<MAX_INTENT>, i32> {
         let field = rect(scene.chrome.layout.field);
         let field_glow = rect(scene.chrome.layout.field_glow);
         let spine = rect(scene.chrome.layout.spine);
@@ -8764,6 +8946,8 @@ mod home {
                 }
                 continue;
             }
+            // H2: the clients behind Home get their turn every pass.
+            behind.turn(scene)?;
             let mut event = [0u8; INPUT_EVENT_V1_LEN];
             match sys_input_focus_recv(focus.events, &mut event) {
                 0 => {}
@@ -8791,14 +8975,14 @@ mod home {
                     // intro card's time row) and nothing else.
                     #[cfg(feature = "desktop-clock")]
                     super::clock::tick(scene)?;
-                    // OT-22: park on the WM's focus, the route and SAK; with
-                    // the clock, until the next minute boundary at the latest.
+                    // OT-22: park on the WM's focus, the route and SAK (H2:
+                    // and the clients behind Home); with the clock, until the
+                    // next minute boundary at the latest.
                     #[cfg(feature = "desktop-park")]
-                    scene.park(
-                        &[libneo::WaitItem {
-                            handle: focus.events.0,
-                            kind: libneo::WAIT_KIND_INPUT,
-                        }],
+                    park_with(
+                        scene,
+                        focus,
+                        &*behind,
                         #[cfg(feature = "desktop-clock")]
                         scene.clock.deadline(),
                         #[cfg(not(feature = "desktop-clock"))]
@@ -11226,16 +11410,17 @@ mod lens {
     pub fn choose(
         scene: &mut Scene,
         focus: &home::HomeFocus,
+        behind: &mut dyn home::Behind,
     ) -> Result<neo_atrium::keys::Line<{ home::MAX_INTENT }>, i32> {
         loop {
-            let intent = home::read_intent(scene, focus)?;
+            let intent = home::read_intent(scene, focus, behind)?;
             // Only Enter on the Lens's chip (the empty intent) switches to the
             // Lens; a typed intent always goes to Arthur (AAG: never lose it
             // to a stale selection).
             if !intent.is_empty() || !scene.chrome.lens_selected() {
                 return Ok(intent);
             }
-            if view(scene, focus)? {
+            if view(scene, focus, behind)? {
                 return Ok(neo_atrium::keys::Line::default());
             }
             home::hold(scene, focus)?;
@@ -11243,7 +11428,11 @@ mod lens {
     }
 
     /// The Lens view; `Ok(true)`: on to Arthur, `Ok(false)`: back to Home.
-    fn view(scene: &mut Scene, focus: &home::HomeFocus) -> Result<bool, i32> {
+    fn view(
+        scene: &mut Scene,
+        focus: &home::HomeFocus,
+        behind: &mut dyn home::Behind,
+    ) -> Result<bool, i32> {
         scene.show_window();
         scene.view_transition(Kind::View, true)?;
         #[cfg(feature = "desktop-session-boot-test")]
@@ -11267,21 +11456,18 @@ mod lens {
             if super::lock::service(scene)? {
                 continue;
             }
+            // H2: the clients behind Home (and the Lens view) every pass.
+            behind.turn(scene)?;
             let mut event = [0u8; INPUT_EVENT_V1_LEN];
             match sys_input_focus_recv(focus.events, &mut event) {
                 0 => {}
                 EAGAIN => {
                     #[cfg(feature = "desktop-pointer")]
                     scene.pointer_idle();
-                    // OT-22: park on the WM's focus, the route and SAK.
+                    // OT-22: park on the WM's focus, the route and SAK (H2:
+                    // and the clients behind).
                     #[cfg(feature = "desktop-park")]
-                    scene.park(
-                        &[libneo::WaitItem {
-                            handle: focus.events.0,
-                            kind: libneo::WAIT_KIND_INPUT,
-                        }],
-                        u64::MAX,
-                    );
+                    home::park_with(scene, focus, &*behind, u64::MAX);
                     #[cfg(not(feature = "desktop-park"))]
                     core::hint::spin_loop();
                     continue;

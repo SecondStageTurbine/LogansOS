@@ -638,6 +638,8 @@ const SCENARIO: &str = "desktop_windows_oracle_boot";
 const SCENARIO: &str = "desktop_browser_boot";
 #[cfg(feature = "neo-test-desktop-apps-fault-boot")]
 const SCENARIO: &str = "desktop_apps_fault_boot";
+#[cfg(feature = "neo-test-desktop-behind-home-boot")]
+const SCENARIO: &str = "desktop_behind_home_boot";
 /// L1a.3: the pointer session with the terminal window as a second client.
 #[cfg(feature = "neo-test-desktop-terminal-shell-boot")]
 const SCENARIO: &str = "desktop_terminal_shell_boot";
@@ -662,6 +664,8 @@ const SCENARIO: &str = "desktop_editor_refusals_boot";
 /// editor) as clients.
 #[cfg(feature = "neo-test-desktop-files-boot")]
 const SCENARIO: &str = "desktop_files_boot";
+#[cfg(feature = "neo-test-desktop-files-behind-home-boot")]
+const SCENARIO: &str = "desktop_files_behind_home_boot";
 #[cfg(feature = "neo-test-desktop-files-open-with-boot")]
 const SCENARIO: &str = "desktop_files_open_with_boot";
 #[cfg(feature = "neo-test-desktop-apps-hang-boot")]
@@ -796,10 +800,14 @@ const DESKTOP_PASS: &str = "desktop_terminal_flood_boot=ok view=home clients=art
 const DESKTOP_PASS: &str = "desktop_editor_boot=ok view=home clients=arthur,editor file=handed_at_launch save=w1_file_replace prompt=cancel_dontsave_save reopen=bytes_and_window_digest editor_end=exit_0";
 #[cfg(feature = "neo-test-desktop-files-boot")]
 const DESKTOP_PASS: &str = "desktop_files_boot=ok view=home clients=arthur,files root=one_scope ops=new_folder,rename,copy,delete stale=nearest_ancestor files_end=exit_0";
+#[cfg(feature = "neo-test-desktop-files-behind-home-boot")]
+const DESKTOP_PASS: &str = "desktop_files_behind_home_boot=ok view=home clients=arthur,files open_with=refused_behind_home grant=none launch=none";
 #[cfg(feature = "neo-test-desktop-files-open-with-boot")]
 const DESKTOP_PASS: &str = "desktop_files_open_with_boot=ok view=home clients=arthur,files,editor open_with=one_file_handle refusals=rights,module save=seen_in_listing files_end=exit_0";
 #[cfg(feature = "neo-test-desktop-editor-refusals-boot")]
 const DESKTOP_PASS: &str = "desktop_editor_refusals_boot=ok view=home clients=arthur,editor not_text=refused read_only=view_save_unavailable cap=edit_refused_whole file_unchanged=readback";
+#[cfg(feature = "neo-test-desktop-behind-home-boot")]
+const DESKTOP_PASS: &str = "desktop_behind_home_boot=ok view=home clients=arthur,probe_app behind_home=served front=arthur";
 #[cfg(feature = "neo-test-desktop-apps-fault-boot")]
 const DESKTOP_PASS: &str = "desktop_apps_fault_boot=ok view=home clients=arthur,probe_app probe_app_exit=7 fault=ends_that_client_only front=back_to_arthur";
 #[cfg(feature = "neo-test-desktop-apps-hang-boot")]

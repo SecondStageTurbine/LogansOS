@@ -306,6 +306,30 @@ pub fn run() -> i32 {
                 if cfg!(feature = "probe-app-key-fnv") {
                     log_fnv(b"PROBEAPP key frame n=", keys, fnv(pixels));
                 }
+                // Park audit H2 (test only): commits and an exit while Home
+                // holds Arthur, which the WM must serve behind Home.
+                if cfg!(feature = "probe-app-behind-home") {
+                    log_line(b"PROBEAPP behind waiting ms=3000\n");
+                    idle_ns(3_000_000_000);
+                    for n in 1..=BEHIND_COMMITS {
+                        if draw(pixels, keys, 2000 + n as u16).is_err() {
+                            return 41;
+                        }
+                        serial += 1;
+                        if commit(surface, buffer, identity, next_id(), serial).is_err() {
+                            return 42;
+                        }
+                    }
+                    log_count(
+                        b"PROBEAPP behind commits n=",
+                        BEHIND_COMMITS,
+                        b" replied=",
+                        1,
+                    );
+                    idle_ns(1_000_000_000);
+                    log_line(b"PROBEAPP behind exiting\n");
+                    return 0;
+                }
                 if cfg!(feature = "probe-app-exit-after-key") {
                     // A3p CP-61 (test only): idle first, so the WM, with
                     // nothing to serve, parks over this client's channels
@@ -327,6 +351,9 @@ pub fn run() -> i32 {
         libneo::sys_sched_yield();
     }
 }
+
+/// `probe-app-behind-home`: the commits sent behind Home.
+const BEHIND_COMMITS: u64 = 12;
 
 /// `probe-app-tick`: how many frames the WM's `T`s draw.
 const TICK_FRAMES: u64 = 6;

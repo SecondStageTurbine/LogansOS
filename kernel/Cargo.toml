@@ -1389,6 +1389,8 @@ neo-test-desktop-windows-minimise-boot = ["neo-test-desktop-pointer", "neo-test-
 # bounded frame account (SYS_SPAWN_BUDGETED, 256 MiB, neo-init).
 neo-test-desktop-browser-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "browser-runtime", "kernel-rng", "mem-quota"]
 neo-test-desktop-apps-fault-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
+# Park audit H2: the probe app served while Home holds Arthur.
+neo-test-desktop-behind-home-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles"]
 # L1a.3: the DS-1 session with the terminal window as a second client
 # (docs/THINK-2026-10-31-l1a-terminal-window.md §8): the apps kernel plus the
 # kernel pipe and the stdio chosen at spawn (L1a.1). Only the userland differs
@@ -1421,6 +1423,8 @@ neo-test-desktop-editor-refusals-boot = ["neo-test-desktop-pointer", "neo-test-a
 # unlink, rename and stat at a directory handle).
 neo-test-desktop-files-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "neofs-file-replace", "cap-rooted-open", "neofs-dir-ops"]
 neo-test-desktop-files-open-with-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "neofs-file-replace", "cap-rooted-open", "neofs-dir-ops"]
+# Park audit H2: Files' "open with" while Home holds Arthur, refused.
+neo-test-desktop-files-behind-home-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "neofs-file-replace", "cap-rooted-open", "neofs-dir-ops"]
 # The WM-liveness legs (app-model THINK §2.3 items 7, 8): a probe app that
 # never receives its reply, one that never finishes its handshake, and one
 # that exits between a request and the reply. A0k's tries keep

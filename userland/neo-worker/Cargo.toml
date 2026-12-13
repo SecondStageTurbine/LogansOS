@@ -132,6 +132,11 @@ probe-app-drop-reply = ["probe-app"]
 # PR #15 review item 2: the probe app exits on the handoff's `K`, before its
 # `D` (a failed activation with the route already swapped to it).
 probe-app-die-on-discard = ["probe-app"]
+# Park audit H2 (test only, `desktop_behind_home_boot`): after its first key
+# the probe app waits 3 s (the scenario puts Arthur in front and Home holds
+# him meanwhile), sends 12 commits back to back, each waiting for its reply,
+# waits 1 s and exits 0: all of it while Home has the screen.
+probe-app-behind-home = ["probe-app"]
 atrium-input-routing = []
 dw1-desktop-wm = []
 dw2-scene-policy = ["libneo/dw2-scene-policy"]
