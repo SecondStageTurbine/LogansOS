@@ -1,13 +1,22 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: serial phase B0, a panic path that never waits for the serial lock, in non-console builds (r2)
+# THINK: serial phase B0, a panic path that never waits for the serial lock, in non-console builds (r3)
 
 **Seat:** J. **Date:** 2026-12-13. **Base:** `main` plus phase A (`claude/serial-phase-a`,
-`docs/THINK-2026-12-13-serial-phase-a.md`), which B0 is built on; line numbers are phase A's tip unless marked
-`main`. **Status:** design, revision 2. **Class:** core (panic path, cross-CPU). **Gating:** `full-alone`.
+`docs/THINK-2026-12-13-serial-phase-a.md`, PR #250), which B0 is built on; line numbers are phase A's tip unless
+marked `main`. **Status:** design, revision 3. **Class:** core (panic path, cross-CPU). **Gating:** `full-alone`.
 **Review:** cross-family.
 
 **r2** answers relay 970 (`Plans/RETURN-2026-12-13-serial-phase-b0-note-atlas.md`, which read r1 at `60fa1948c`).
-The map is in section 8. **The one structural change: the claim word is the routing state.** r1 claimed with one
+The map is in section 8.
+
+**r3** answers relay 976 (`Plans/RETURN-2026-12-13-serial-phase-b0-note-r2-atlas.md`), whose one open finding was
+the admission bound: a gate at the top of a writer runs before its interrupt mask, so an interrupt-context print can
+be admitted inside an already-admitted outer print, and both write after the claim. **r3 moves every gate inside
+its writer's IF-off section, immediately before the lock acquisition (or, for the lock-free writers, the first
+byte).** Section 2.2 states the bound that gives, and proves it; section 5 adds the deterministic nested leg. The map
+is in section 9.
+
+**r2's structural change:** the claim word is the routing state.** r1 claimed with one
 store and routed on a second (`PANICKING`); an NMI between them deadlocked. In r2 every UART entry point reads the
 claim word itself, so there is no second publication and no window.
 
@@ -45,7 +54,8 @@ build the console path.
   1's initial APIC id). No GS, no per-CPU slot, no LAPIC mapping. `progress_logic` is built under
   `any(console, serial_b0)`.
 - **A loser halts** before any print: a second CPU's panic, or a recursive panic on the winner.
-- **`gate()`**, called at the top of every UART entry point (section 2.2), reads `PANIC_CPU` once (`Acquire`):
+- **`gate()`**, called in every UART entry point **inside its IF-off section, immediately before the lock
+  acquisition or the first byte** (section 2.2), reads `PANIC_CPU` once (`Acquire`):
   - `NO_PANIC`: the entry point runs as on main;
   - this CPU's id: the **owner** path (section 2.3);
   - another id: **halt** (`arch::halt_forever`: interrupts off, `hlt` loop).
@@ -78,13 +88,42 @@ then each hit's enclosing function. Numeric hits in `ai/ops` and test vectors ar
 | test only: `panic_holding_lock_for_test`, `hold_forever_for_test`, `gp_holding_lock_for_test` | take `SERIAL` and keep it | scenario features | none: they are the fixtures |
 | test only: the trap-in-trap writer (`test_harness.rs:11540`) | lock-free, once, then exits | `neo-test` | none: it never takes `SERIAL`, writes only under `uart_present()` (`serial_verdict`) and ends the run |
 
-**What a non-owner CPU can still emit after the claim** (relay 970 item 2, narrowed):
-- **at most one outstanding call per CPU:** the call it had already admitted (read `NO_PANIC`) before the CAS.
-  That includes a call still **waiting** for `SERIAL`, and its log-sink tail (main `serial.rs:202`, `:277`);
-- every later entry, through any writer above, reads the claim and halts;
-- **no promise that the outstanding call finishes:** a holder that is itself broken may never release, and a
-  waiter on a lock the owner keeps (the owner never takes `SERIAL` with a wait, but a CPU that panicked holding it
-  never releases it) spins forever. Neither stops the owner, which never waits for `SERIAL`.
+**Where the gate sits** (r3, relay 976 item 2). Each writer's UART work is already one `without_interrupts`
+section (main `serial.rs:190`, `:250`, `:265`, `:285`; phase A's timed variant and `write_uart_only`; the
+stopped-world print). The gate is the **first statement inside that section**, before `SERIAL.lock()` (or, for
+`print_stopped`, before the lock-free handle's first byte). Call the stretch from the gate's load to the end of
+the section a **UART section**. In the owner case the section is abandoned and the owner's path runs instead; in
+the halt case the CPU halts inside it.
+
+**The bound, stated in two parts** (relay 976 asked that UART operations and sink tails be bounded separately):
+
+1. **COM1 writes by a non-owner CPU after the claim: at most one UART section per CPU,** the one whose gate load
+   read `NO_PANIC` before the CAS. Proof:
+   - a UART section runs with IF=0, so no maskable interrupt (timer, IPI, device) can start a second UART section
+     on that CPU until it ends; a thread switch can't happen inside it either;
+   - an **NMI** inside it runs `dump`, whose `_print` reaches its own gate. If the claim is already visible, that
+     gate halts the CPU (zero further writes, and the interrupted section never resumes). If not, the NMI's section
+     either is the CPU's one residual section (the interrupted one never resumes, because `nmi` halts) or waits on
+     a `SERIAL` this CPU holds, which is the excluded P11 deadlock (no further writes);
+   - when the section ends, every later UART section on that CPU begins with a gate load after the claim, and
+     halts. A section that is **waiting** for `SERIAL` at the claim counts as its one section;
+   - **nothing promises the section finishes:** a broken holder may never release, and a waiter on a lock a
+     panicked CPU never releases spins forever. Neither stops the owner, which never waits for `SERIAL`.
+2. **IF-on tails, which write no COM1.** A call admitted before the claim can still run its IF-on tail after its
+   UART section: the log sink's try-only `write_fmt` (main `serial.rs:202`, `:277`), and on the same CPU an outer
+   call's tail can be suspended under an interrupt whose own call is admitted. So **sink tails are bounded per
+   nesting level, not per CPU**: at most one per active call frame on that CPU at the claim (the outer call, plus
+   one per nested interrupt or NMI frame, at most the interrupt-nesting depth, which IF=0 in every ISR prologue
+   keeps to one maskable level plus NMI and #DF). They touch only the sink, through `try_lock`, and never COM1.
+   The owner's panic staging retries each sink lock for at most `PANIC_LOCK_SPINS` (section 2.3), so a tail holding
+   the sink at the claim costs the owner at most that wait, and the line is dropped and counted if it doesn't
+   free. **The panic output survives it:** the UART copy never touches the sink, and the sink copy degrades to a
+   counted drop.
+
+**The test-only trap-in-trap failure writer** (`test_harness.rs:11540`) is a terminal, lock-free escape: it runs
+once per boot, writes one failure line only under `uart_present()`, and exits QEMU. It is **not** one of B0's
+gated writers and B0 makes no admission promise for it; it exists only in `neo-test` builds, and it ends the run,
+so it can't add an unbounded tail.
 
 ### 2.3 The owner's path
 
@@ -154,7 +193,7 @@ about exception delivery**: a fault there has no IDT and the CPU shuts down.
 | CP-3 | IF-off long hold | **Retained, stated:** panic lines go out with IF=0 at UART speed; no time bound | none (stated) |
 | CP-44 | GS read before the kernel GS | **Guarded:** the claim and the gate read CPUID only | `panic_holding_serial_early` (after SSE, before trap init) |
 | CP-10 | Hand-rolled lock-free ordering | **State argument, section 2.1:** one word is both claim and route; the CAS is `AcqRel`, the gate's load `Acquire`; `READY` is `Release`/`Acquire`; the marker flag a `swap` | `panic_serial_nmi_window` and its control |
-| (new) | A lock-free panic writer racing a live holder on one UART | **Accepted, narrowed:** bytes can interleave with each other CPU's one outstanding call (section 2.2); after it, that CPU halts at its next entry. A UART's transmit is one `outb` after an LSR read, and neither writer touches DLAB, divisor or FIFO control after init, so text can garble but no software ownership cycle forms. Assumes working hardware (section 2.3) | `panic_serial_other_cpu_halts` (live writer, halt witness per entry point); `panic_serial_wedged_other` (silent holder, intact text) |
+| (new) | A lock-free panic writer racing a live holder on one UART | **Accepted, narrowed:** bytes can interleave with each other CPU's **one residual UART section** (section 2.2, part 1: the gate sits inside the IF-off section, so no interrupt can admit a second); after it, that CPU halts at its next section. Sink tails write no COM1 (part 2). A UART's transmit is one `outb` after an LSR read, and neither writer touches DLAB, divisor or FIFO control after init, so text can garble but no software ownership cycle forms. Assumes working hardware (section 2.3) | `panic_serial_nested_admission` (the interrupt-before-mask schedule: exactly one residual section, then a halt; its control, the gate at function entry, writes two); `panic_serial_other_cpu_halts*` (a live writer per entry point); `panic_serial_wedged_other` (silent holder, intact text) |
 
 The new row is added to the bank with the build.
 
@@ -181,9 +220,10 @@ counts.
 | `panic_holding_serial_early` | the same, after SSE and before `arch::init_traps` (no GS); its verdict uses only CPUID, the UART and the debug exit | the same | — |
 | `panic_serial_before_init` | a panic before `serial::init`; transcript on QEMU's debug console | zero COM1 writes (counted in both owner branches); one banner on debugcon | — |
 | `panic_serial_absent` | `-serial none`; the probe says absent; a sink installed; then a panic | the premise; no forced write; zero COM1 writes after the probe; the panic message read back from the sink after `panic_flush` | — |
-| `panic_serial_other_cpu_halts` | CPU 1 loops over `_print`, `_print_isr` and `write_bytes`; CPU 0 panics | CPU 1 reaches the gate's halt (a test witness records which entry point); its print count stops; at most one CPU-1 line after the banner; text may be corrupt during the overlap, so only counts are checked | — |
+| `panic_serial_other_cpu_halts`, `…_isr`, `…_bytes` | one boot per entry point (relay 976: one CPU reaches one terminal halt per boot): CPU 1 loops on `_print`, `_print_isr` or `write_bytes`; it signals, then CPU 0 panics | CPU 1 halts at that entry point's gate (the per-entry witness); memory counters: its UART sections completed after the claim ≤ 1; at most one CPU-1 line after the banner; text may be corrupt, so only counts are checked | — |
+| `panic_serial_nested_admission` | relay 976's schedule, forced: CPU 1 enters `_print` (IF=1, before its UART section); a test hook there calls the interrupt-context print `_print_isr` at that instruction boundary, as a timer interrupt would; inside that call's UART section, after its gate read `NO_PANIC`, the hook signals CPU 0 and holds until the claim is visible; CPU 0 panics | CPU 1's post-claim UART sections = **1** (the nested one); CPU 1 then halts at the **outer `_print`'s** gate (witness `Print`); the outer call writes nothing | `-control`: the gate at function entry (r2): the outer `_print` was admitted before the nested call, so it writes too; must FAIL `post_claim_sections=2` |
 | `panic_serial_wedged_other` | CPU 1 takes `SERIAL` and spins; CPU 0 panics; its verdict then sends CPU 1 an NMI | marker; the panic message whole; CPU 1's NMI reaches the gate's halt (witness) within a bounded wait | `serial-panic-blocking`: times out |
-| `panic_serial_nmi_window` | CPU 0 panics holding `SERIAL`; a test hook sends **itself** an NMI right after the CAS, before any panic print | the NMI's trap line on the transcript after the marker, and a PASS from the NMI path | `-control`: routing on a separate later flag (r1's design) must time out |
+| `panic_serial_nmi_window` | CPU 0 panics holding `SERIAL`; a test hook sends **itself** an NMI right after the CAS and **holds there until it is delivered** (the NMI's verdict exits the run; a bounded hold that ends without it fails `nmi_not_delivered`), before any panic print | the NMI's trap line on the transcript after the marker, and a PASS from the NMI path | `-control`: routing on a separate later flag (r1's design), stored only after the hook: the NMI's `dump` waits on `SERIAL` and the run must time out |
 | `panic_serial_second_cpu` | both CPUs released by one flag to panic | exactly one banner and one message; **the loser's witness** (it lost the CAS and halted) seen by the winner before it exits, within a bounded wait, else FAIL `no_loser_witness` | — |
 | `fb_panic_holding_serial` (console) | unchanged | unchanged | unchanged |
 
@@ -212,3 +252,14 @@ configuration and adds no outside code.
 | 6: off mode, measurements | PASS | §4: one pinned main-plus-phase-A baseline, ELF hashes; the estimate labelled |
 | 7: tests don't discriminate (wrong build, absent leg, second-CPU false pass, wedged AP, early leg) | FAIL | §5: the `compile_error!`; a non-console absent leg with sink readback; a before-init leg; the loser witness; an active-writer leg with halt witnesses per entry point; the wedged leg's NMI halt witness; the early hook after SSE with a GS-free verdict |
 | 8: CP-37 analogy, CP-109 missing, new row overclaims, CP-10 needs the state argument | FAIL | §3 |
+
+## 9. Relay 976, item by item
+
+| Item | Verdict | Answer |
+|---|---|---|
+| 1: exclusive claim, CPU identity | PASS | unchanged |
+| 2: writer omissions | CLOSED | unchanged; the test-only trap-in-trap writer is named in §2.2 as a terminal test escape with no admission promise |
+| 2: one outstanding call per CPU is false (an interrupt admitted before the outer call's mask) | OPEN | §2.1/§2.2: the gate moves inside each writer's IF-off section, before the lock or first byte; the bound is now one residual UART section per non-owner CPU, proved for maskable interrupts, thread switches and NMI; sink tails bounded separately, per nesting level, writing no COM1, and the panic output survives them |
+| 3, 4, 5, 6 | CLOSED / PASS | unchanged |
+| 7: per-entry coverage needs separate boots; nested schedule not forced; NMI hold | OPEN | §5: three `other_cpu_halts` boots, one per entry point, with post-claim section counters; `panic_serial_nested_admission` forces the schedule, with a function-entry-gate control that must write twice; the NMI hook holds until delivery |
+| 8: the new row's bound | OPEN | §3: the row states the section bound and names the nested leg |
