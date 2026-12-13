@@ -45,6 +45,8 @@ pub mod cdc_ecm;
 pub mod ehci;
 #[cfg(feature = "usb-ehci")]
 pub mod ehci_logic;
+#[cfg(feature = "usb-halt-recovery")]
+pub mod halt_logic;
 #[cfg(feature = "usb-hid")]
 pub mod hid_keyboard;
 #[cfg(feature = "usb-hid")]
