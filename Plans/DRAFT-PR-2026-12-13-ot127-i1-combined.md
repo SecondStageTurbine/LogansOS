@@ -24,7 +24,7 @@ The three PRs are merged in unchanged, so every reviewed commit keeps its SHA.
 | Commit | What |
 |---|---|
 | `b4aded70f` (from `6693be982`) | The WM's grants view: Super+G, once served, opens `grants_panel` modal in the WM's focus. Up and Down select, Backspace asks to revoke, Esc closes; the lock closes it. Scenario `login_grants_view`. |
-| `<as rebased>` (from `8b8f58c84`) | The view draws the three revoke results Seat L's A0b-2 defines (revoked, already gone, failed closed), over the base plane. |
+| `aa8e6581a` (from `8b8f58c84`) | The view draws the three revoke results Seat L's A0b-2 defines (revoked, already gone, failed closed), over the base plane. |
 | `e6933a915` | A fix to `b4aded70f`: `mod grants_view` had been placed between `mod permission`'s cfg and the module, so `permission` lost its `arthur-actions` gate (images without it failed to build) and the view gained a second gate. |
 
 The view's list and revoke are a stub seam: an empty list, and nothing to revoke. Seat L's A0b-2 revoke replaces the
