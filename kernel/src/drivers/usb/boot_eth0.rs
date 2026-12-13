@@ -229,7 +229,9 @@ pub fn debug_status() -> BootEth0Status {
 
 /// Keep the outcome for `evidence_summary` (counts only: no addresses).
 fn record(status: BootEth0Status, attempts: u32, stats: &PumpStats) {
-    let tx_complete = super::cdc_ecm::debug_primary_io().map_or(0, |io| io.tx_completions);
+    let io = super::cdc_ecm::debug_primary_io();
+    let tx_complete = io.as_ref().map_or(0, |io| io.tx_completions);
+    let ep_errors = io.as_ref().map_or(0, |io| io.ep_errors);
     *EVIDENCE.lock() = boot_eth0_logic::Evidence {
         status,
         attempts,
@@ -239,6 +241,7 @@ fn record(status: BootEth0Status, attempts: u32, stats: &PumpStats) {
         acks: stats.dhcp_ack,
         tx_complete,
         fence_refusals: crate::drivers::dma_arena::fence_refusals(),
+        ep_errors,
     };
 }
 

@@ -224,6 +224,8 @@ The counters after it are the evidence for the next build:
   means an offer arrived without a matching ack, whatever the cause;
 - `tx_complete=`: frames the adapter confirmed it sent;
 - `fence_refusals=`: DMA addresses the fence refused, which must be 0.
+- `ep_errors=`: error completions on the adapter's USB pipes. Above 0 with `no-lease` usually means a pipe halted
+  (B-23: not recovered yet); a second boot or a replug may clear it.
 
 The lines carry only these fields: decimal counts of at most ten digits (a larger count prints as `9999999999+`), the 4-digit `vid`/`pid`, the 2-digit `class`, the bus position,
 and words from fixed lists. A host test (`tools/boot-eth0-logic-tests`) holds every line to those shapes, and checks
