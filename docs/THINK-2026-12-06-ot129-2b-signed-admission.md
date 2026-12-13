@@ -16,7 +16,7 @@ checked before placement, selection and boot; a missing one fails; the gates are
 replay, an interrupted write, root rotation, release revocation and recovery; the kill-switch is "disable new update
 admission and retain last verified deployment"; and the AND of the two signatures is never turned into an OR.
 
-Three limits are stated up front, because the design can't remove them:
+Four limits are stated up front, because the design can't remove them:
 
 - **The chain starts at our kernel, not at the firmware.** Firmware and Limine have no post-quantum check. The
   kernel that runs the admission check was itself loaded unchecked by anything we sign. 2b protects what the running
@@ -27,6 +27,11 @@ Three limits are stated up front, because the design can't remove them:
 - **There is no update system yet.** The installer writes slot A only (`kernel/src/installer.rs:22-28`); slot B, the
   activation flip, tries counting and "boot good" are OT-51 slice 1 and survey steps S13 and S14, and no design for
   S13 or S14 exists on `main`. 2b can build and gate its own half without them, up to a named point (section 7).
+- **Whoever holds the release key can stop updates under that key, and only the root can undo it** (relay 884,
+  2026-12-13). A release signer can sign a release at the largest sequence; once a device marks it good, no later
+  release under the same release key version is admitted. The signer cannot do the same to the policy epoch,
+  which the root sets (section 19), and cannot reach across a key change: a root-authorised change of release key
+  starts a new sequence numbering. So the recovery is a root rotation to a new release key, and nothing less.
 
 ## 2. What exists
 
