@@ -819,19 +819,21 @@ fn load_crate(
     dir: &Path,
     features: &BTreeSet<String>,
     problems: &mut Vec<String>,
+    entries: &[&str],
 ) -> Result<Vec<SourceFile>, String> {
     let rel = |p: &Path| p.strip_prefix(root).unwrap_or(p).display().to_string();
     let mut files = Vec::new();
     // (file, the directory its `mod x;` children are in, its module name)
     let mut queue: Vec<(PathBuf, PathBuf, Option<String>)> = Vec::new();
-    for entry in ["main.rs", "lib.rs"] {
-        let p = dir.join("src").join(entry);
+    for entry in entries {
+        let p = dir.join(entry);
         if p.exists() {
-            queue.push((p, dir.join("src"), None));
+            let mod_dir = p.parent().expect("file in a directory").to_path_buf();
+            queue.push((p, mod_dir, None));
         }
     }
     if queue.is_empty() {
-        return Err(format!("{}: no src/main.rs or src/lib.rs", rel(dir)));
+        return Err(format!("{}: none of {entries:?} exists", rel(dir)));
     }
     let mut seen = BTreeSet::new();
     while let Some((path, mod_dir, module)) = queue.pop() {
@@ -1207,10 +1209,13 @@ pub(crate) struct UserCall {
 }
 
 /// The syscalls `program` (a crate directory) may call when built with
-/// `features`. See the module comment for what "may" means.
+/// `features`. See the module comment for what "may" means. `bin` is the
+/// binary's root file in a crate with several (`src/bin/ud.rs`); the crate's
+/// own `src/lib.rs` is then a library to it.
 pub(crate) fn user_calls(
     root: &Path,
     program: &Path,
+    bin: Option<&str>,
     features: &[&str],
     problems: &mut Vec<String>,
 ) -> Result<Vec<UserCall>, String> {
@@ -1226,17 +1231,36 @@ pub(crate) fn user_calls(
     let mut first_use: BTreeMap<String, String> = BTreeMap::new();
     let mut lib_items: BTreeSet<String> = BTreeSet::new();
     let mut literals: Vec<(u64, String)> = Vec::new();
+    // Each crate's files, and whether they are the program's own.
+    let mut units: Vec<(Vec<SourceFile>, bool)> = Vec::new();
     for (dir, feats) in &resolved {
-        let files = load_crate(root, dir, feats, problems)?;
-        let uncalled = if *dir == program {
-            drop_uncalled(&files)
+        match bin.filter(|_| *dir == program) {
+            Some(bin) => {
+                units.push((load_crate(root, dir, feats, problems, &[bin])?, true));
+                if dir.join("src/lib.rs").exists() {
+                    units.push((
+                        load_crate(root, dir, feats, problems, &["src/lib.rs"])?,
+                        false,
+                    ));
+                }
+            }
+            None => units.push((
+                load_crate(root, dir, feats, problems, &["src/main.rs", "src/lib.rs"])?,
+                *dir == program,
+            )),
+        }
+    }
+    for (files, is_program) in &units {
+        let is_program = *is_program;
+        let uncalled = if is_program {
+            drop_uncalled(files)
         } else {
             Vec::new()
         };
         for (fi, file) in files.iter().enumerate() {
             syscall_consts(&file.toks, &mut consts);
             literal_syscall_numbers(root, file, problems, &mut literals);
-            if *dir == program {
+            if is_program {
                 let rel = file
                     .path
                     .strip_prefix(root)
@@ -1873,8 +1897,9 @@ pub(crate) struct ScenarioBuild {
     /// The kernel's features as the harness passes them (before closure).
     pub kernel_features: Vec<String>,
     /// Each program: its name, its crate directory, the features it is built
-    /// with for this scenario.
-    pub programs: Vec<(String, PathBuf, Vec<String>)>,
+    /// with for this scenario, and its root file where the crate has several
+    /// binaries.
+    pub programs: Vec<(String, PathBuf, Vec<String>, Option<String>)>,
 }
 
 #[derive(Debug, Default)]
@@ -1925,7 +1950,7 @@ pub(crate) fn check(
     let mut problems = BTreeSet::new();
     let mut traps = BTreeSet::new();
     // Each distinct (program, features) build is analysed once.
-    type Build = (PathBuf, Vec<String>);
+    type Build = (PathBuf, Vec<String>, Option<String>);
     let mut calls_cache: BTreeMap<Build, (Vec<UserCall>, BTreeSet<String>)> = BTreeMap::new();
     let mut kernel_cache: BTreeMap<Vec<String>, BTreeSet<u64>> = BTreeMap::new();
     // (syscall name, number, program, path) -> scenarios it is absent in.
@@ -1944,12 +1969,12 @@ pub(crate) fn check(
             kernel_cache.insert(s.kernel_features.clone(), numbers);
         }
         let compiled = &kernel_cache[&s.kernel_features];
-        for (program, dir, features) in &s.programs {
-            let key = (dir.clone(), features.clone());
+        for (program, dir, features, bin) in &s.programs {
+            let key = (dir.clone(), features.clone(), bin.clone());
             if !calls_cache.contains_key(&key) {
                 let list: Vec<&str> = features.iter().map(String::as_str).collect();
                 let mut p = Vec::new();
-                let calls = user_calls(root, dir, &list, &mut p)
+                let calls = user_calls(root, dir, bin.as_deref(), &list, &mut p)
                     .map_err(|e| format!("scenario `{}`, {program}: {e}", s.name))?;
                 problems.extend(p);
                 let own = resolve_features(dir, &list)?
