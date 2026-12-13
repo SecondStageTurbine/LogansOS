@@ -146,9 +146,47 @@ Seat D's commit, or mine with Seat D's agreement.
   The libneo macro touches userland, so that PR is kernel-adjacent and takes a cross-family review of the reader's
   soundness: the question to put is "can it say accepted for a kind the kernel refuses".
 
-## 6. Open points for the PM
+## 6. The PM's answers (2026-12-13) and the migration list
 
-1. Macro only, or macro plus typed wrappers in libneo (recommended: both, wrappers for the five kinds above).
-2. Whether the cast warning (a `FileHandle` built from another handle type) should be a failure once the wrappers
-   exist.
-3. Who adds the declaration to K1's T9 for the known answer.
+1. **Both**: the macro, and typed wrappers in libneo, which is where the declaration becomes automatic.
+2. **The cast** (a `FileHandle` built from another handle type's field) is a **warning** in the first version. It
+   becomes a failure in a later commit, once the wrappers exist and the legs below have moved to them.
+3. **Seat D** adds the declaration to K1's T9, on this macro, after K1 lands. Until then the known answer uses a
+   fixture copy of the leg, as the controls do.
+
+Build order: after the retry-visibility change. The review's first question: can the check say "accepted" for a
+kind the kernel refuses.
+
+**Closes that go through the cast today.** `sys_close` takes a `FileHandle`; each line below wraps something else,
+or a bare number, as one. Found with `grep -rnE "FileHandle\(" userland/*/src | grep close`, leaving out the plain
+`FileHandle(fd)` forms; on main at `b989a75db`, and on #235's head `d5000293e` for K1.
+
+Result **checked** (these are the ones the check is for):
+
+| Where | What is closed | Checked how |
+|---|---|---|
+| `userland/fetch-broker/src/main.rs:124` | `ROOT_DIAL`, the broker's root dial capability | `!= 0` fails |
+| `userland/neo-init/src/main.rs:10542` | a handle index in a refusal sweep | must be `EBADF` |
+| `userland/neo-worker/src/stdio_probe.rs:120`, `:161` | slots 1 and 2 (pipe ends) | `!= 0` fails |
+| K1, `userland/neo-init/src/main.rs:9178` at `d5000293e` | the dial capability `z` (T9) | `!= 0` fails: the miss |
+| K1, `main.rs:11277` at `d5000293e` | a handle index in a refusal sweep | must be `EBADF` |
+
+Result **ignored** (`let _ =`): not a failure today, but each is a handle that stays open if the kernel refuses the
+kind, so they move to the wrappers too:
+
+| Where | What is closed |
+|---|---|
+| `userland/libneo/src/lib.rs:1285`, `:1346` | a scope handle |
+| `userland/neo-arthur/src/main.rs:2865` | a grantable handle |
+| `userland/neo-init/src/desktop_session.rs:5068` | a handle unpacked from a word |
+| `userland/neo-init/src/desktop_session.rs:5161`, `:6596`, `:6685` | a file-like field of another type |
+| `userland/neo-init/src/desktop_session.rs:5382` | a runtime handle |
+| `userland/neo-init/src/desktop_session/editor_launch.rs:147` | a launch handle |
+| `userland/neo-init/src/main.rs:6011`, `:6340` | `memory_child` |
+| `userland/neo-shell/src/main.rs:642` | a table entry's handle |
+| K1, `main.rs:9158` | the dial capability `y4` |
+| K1, `main.rs:9197`, `:9242`, `:9275` | TCP listeners (Seat D: never closable by `SYS_CLOSE`, in any kernel) |
+| K1, `main.rs:9489`, `:9490` | the two ends of a channel |
+
+I have not checked the kind of each ignored one beyond what the name says; the migration reads each as it moves it.
+
