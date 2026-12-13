@@ -11,7 +11,7 @@ as written. This note adds what the scan layer's step 3 needs to decide, plus th
 **Sources.** All read raw (`curl` of `raw.githubusercontent.com`) from `torvalds/linux` at `09a36f3815fa`, the
 commit Seat K's THINK uses: `drivers/net/wireless/ath/ath9k/` `ar9003_mac.h`, `ar9003_mac.c`, `mac.h`, `reg.h`,
 `hw.h`, `hw.c`, `recv.c`, `common.c`, `calib.c`, `ar9003_calib.c`, `ar9003_eeprom.c`, `btcoex.c`, `btcoex.h`,
-`init.c`, `pci.c`. Every one carries the ISC notice (THINK §2.1). Line numbers below are at that commit. Nothing is
+`init.c`, `pci.c`, `main.c`, `ar9003_phy.c`. Every one carries the ISC notice (THINK §2.1). Line numbers below are at that commit. Nothing is
 copied here; the facts are restated in our words.
 
 ## 1. How the AR9565 reports received frames and signal strength
@@ -106,6 +106,38 @@ block may be compressed (`ar9300_read_eeprom` `ar9003_eeprom.c:3042`, `ar9300_re
 `:3143-3221`). The base addresses tried, in order, are at `:3301-3331`. THINK trap N4 covers which source was
 used. The parse is host-testable with a byte oracle.
 
+## 2a. Changing channel during a scan
+
+Step 3's `tune(channel)` is called once per channel of the scan plan, so its cost and failure modes set the
+dwell. ath9k has two ways to change channel:
+- **Fast channel change** (`ath9k_hw_do_fastcc`, `hw.c:1788-1843`, then `ath9k_hw_channel_change`,
+  `hw.c:1543-1609`). The driver asks for it only for an off-channel hop, which is what a scan is
+  (`ath_reset_internal`, `main.c:283-326`): a return to the operating channel always takes the full reset with
+  the saved calibration. The fast path:
+  1. refuses (and falls back to the full reset) when the chip is in full sleep, there is no current channel, the
+     channel is the same, half or quarter rate is in use, the band or mode differs on a chip without cross-band
+     support, or the chip isn't alive (`hw.c:1796-1818`; on revisions after the AR9285 the alive check is only
+     "`AR_CFG` doesn't read `0xdeadbeef`", `hw.c:1641-1655`);
+  2. also refuses when **any transmit queue still has frames pending** (`hw.c:1559-1565`), or the baseband
+     doesn't grant the RF bus (`ar9003_hw_rfbus_req`, `ar9003_phy.c:1042-1047`);
+  3. otherwise sets the channel registers and synthesizer, applies TX power, delta slope and spur mitigation,
+     re-inits the baseband, waits the synthesizer settle time the chip reports (`ar9003_hw_rfbus_done`,
+     `ar9003_phy.c:1053-1060`), then loads the noise-floor history and starts a new noise-floor calibration
+     (`hw.c:1835-1837`).
+- **Full reset** (the rest of `ath9k_hw_reset`, §2): every time it is used for a hop, the queues and the RX
+  descriptors are set up again.
+
+**What this means for the AR9565 driver:**
+- A scan hop is a fast change, and a refused fast change costs a full reset. The driver counts both per scan,
+  so a dwell that is all reset shows up as a number, not as a slow scan.
+- The scan sends probe requests. One still queued at the hop refuses the fast change, so the driver waits for
+  its TX completion (or drops it) before `tune` returns.
+- The noise floor restarts on every hop. Until the new calibration completes, the RSSI is relative to the
+  loaded history, not to this channel's floor. The sink gets `None` for frames received before the first
+  completed calibration on that channel (§1's rule: dBm or `None`).
+- RX buffers posted before the hop stay posted across a fast change. Frames already completed belong to the old
+  channel: the driver drains them, and tags them with the old channel, before reprogramming.
+
 ## 3. Bluetooth coexistence (THINK §1.1, trap N14)
 
 What the sources say, as Linux ships it by default:
@@ -145,6 +177,8 @@ Seat K's N1-N15 (THINK §5) stand and aren't repeated. These are the receive and
 | W7 | A frame split across buffers (`AR_RxMore`) is parsed as a whole beacon | `ar9003_mac.c` (`rs_more`) | Drop and count frames with `AR_RxMore`. A beacon fits in one buffer; a nonzero count during a scan is worth a line |
 | W8 | The wrong calibration path for the silicon revision (PCOEM against SOC) | `ar9003_calib.c:1686-1689`; `reg.h:913` | Log the silicon revision and the calibration path taken. Log each calibration step's completion poll result |
 | W9 | RX before calibration completes: poor sensitivity, so only the strongest AP or none is heard | `ar9003_calib.c:1389` onward | Scan only after the calibration poll reports done, and log the noise floor per channel. An unusually high noise floor points here |
+| W11 | Every scan hop silently takes the full reset (the fast change refused), so dwells are short or RX setup races the hop | `hw.c:1796-1818`, `hw.c:1559-1565` | Count fast changes and full resets per scan, and log the first refusal's reason (TX pending, RF bus not granted, chip not alive). A scan with zero fast changes is this trap |
+| W12 | Frames completed on the old channel are tagged with the new one after the hop | `hw.c:1543` onward (the hop doesn't flush RX) | Drain completed buffers before `tune` reprograms, and count frames drained at the hop. The scan layer's DS-channel rule (step 1) then catches any beacon still mis-tagged: log beacons whose DS channel differs from the tuned one |
 | W10 | The high/low-priority queue split is unknown (§1), and beacons land on a queue that isn't serviced | `ar9003_mac.c:258-262` | Rung 1 posts to and drains both queues, and counts completions per queue. That count answers the open question on the first run |
 
 ## 5. What the build THINK still has to decide
@@ -154,7 +188,9 @@ Seat K's N1-N15 (THINK §5) stand and aren't repeated. These are the receive and
 - ANI (adaptive noise immunity): Linux caches its registers in reset (`hw.c`, after the queues). Whether rung 1 runs
   without ANI.
 - Whether the noise-floor calibration's first value is good enough for `Order::ByRssi`, or the AR9565 keeps the
-  MT7601U's "by channel" order at first.
+  MT7601U's "by channel" order at first. §2a adds that the floor restarts on every hop, so a short dwell may never
+  complete one; the dwell length and this question are decided together.
+- The hop's TX rule: wait for pending probe requests to complete, or drop them (§2a).
 - Everything after the scan: association with our MLME, the AR9003 TX status ring (THINK N5), keys (THINK N8).
 
 ## 6. Licences
