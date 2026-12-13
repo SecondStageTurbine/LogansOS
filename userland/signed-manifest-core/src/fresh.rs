@@ -18,6 +18,8 @@
 //! Neither can tell whether a disk is fresh. That is the installer's own
 //! classification, and nothing here may stand in for it.
 
+use alloc::vec::Vec;
+
 use pq_core::mldsa87::StackBounds;
 
 use crate::Error;
@@ -136,10 +138,17 @@ pub enum InventoryError {
 /// right length and SHA-512, no two items are the same artifact, and every
 /// artifact of the manifest is one of the items. Nothing else may be
 /// installed, and nothing named may be left out.
+///
+/// The names are settled before anything is hashed, so a list that does
+/// not match is refused without reading a file; then the items are hashed
+/// smallest first, so one altered small file is found without hashing the
+/// large ones. When several things are wrong, the first found in that
+/// order is the one reported.
 pub fn check_inventory(
     release: &VerifiedRelease,
     items: &[Item<'_>],
 ) -> Result<(), InventoryError> {
+    let manifest = release.manifest();
     for (index, item) in items.iter().enumerate() {
         if items[..index]
             .iter()
@@ -147,18 +156,26 @@ pub fn check_inventory(
         {
             return Err(InventoryError::Duplicate { index });
         }
-        match release.check_artifact(item.kind, item.name, item.bytes) {
-            Ok(()) => {}
-            Err(Error::UnknownArtifact) => return Err(InventoryError::NotInManifest { index }),
-            Err(_) => return Err(InventoryError::Mismatch { index }),
+        if manifest.artifact(item.kind, item.name).is_none() {
+            return Err(InventoryError::NotInManifest { index });
         }
     }
-    for (index, artifact) in release.manifest().artifacts.iter().enumerate() {
+    for (index, artifact) in manifest.artifacts.iter().enumerate() {
         if !items
             .iter()
             .any(|item| item.kind == artifact.kind && item.name == artifact.name.as_slice())
         {
             return Err(InventoryError::NotPresent { index });
+        }
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&index| items[index].bytes.len());
+    for index in order {
+        let item = &items[index];
+        match release.check_artifact(item.kind, item.name, item.bytes) {
+            Ok(()) => {}
+            // The name was found above; anything else is the content.
+            Err(_) => return Err(InventoryError::Mismatch { index }),
         }
     }
     Ok(())

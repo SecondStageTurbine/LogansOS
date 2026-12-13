@@ -278,18 +278,10 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sponge-cursor]
 opt-level = 3
-# OT-129 rung 2b.3: the kernel runs one dual-signature check (Ed25519 and
-# ML-DSA-87) with interrupts off, and a masked section may last 10 ms
-# (mm/verify_stack.rs). Unoptimized, the check takes about 70 ms on a 2 GHz
-# CPU (CP-74 in small); optimized, about a millisecond. The post-quantum half
-# is listed above; this is the Ed25519 half and the verifier itself.
+# OT-129 rung 2b.3: the signed-manifest verifier's own crate. It holds the
+# verifier's glue and the SHA-512 loop over every file an install medium
+# carries; no other image links it.
 [profile.dev.package.signed-manifest-core]
-opt-level = 3
-[profile.dev.package.ed25519-dalek]
-opt-level = 3
-[profile.dev.package.ed25519]
-opt-level = 3
-[profile.dev.package.curve25519-dalek]
 opt-level = 3
 [profile.dev.package.core]
 opt-level = 3

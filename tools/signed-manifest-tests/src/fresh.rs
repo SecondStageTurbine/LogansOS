@@ -396,13 +396,58 @@ fn the_inventory_matches_in_both_directions() {
                 Err(InventoryError::Mismatch { index: 3 })
             );
         }
-        // Two items swapped under each other's names.
+        // Two items swapped under each other's names. Both are wrong; the
+        // smaller one is hashed first, so it is the one reported.
         let mut swapped = all.clone();
         swapped[0].bytes = TABLE;
         swapped[1].bytes = ESP;
+        assert!(ESP.len() < TABLE.len());
         assert_eq!(
             check_inventory(&release, &swapped),
-            Err(InventoryError::Mismatch { index: 0 })
+            Err(InventoryError::Mismatch { index: 1 })
+        );
+
+        // Names are settled before anything is hashed: with a wrong file
+        // and a list that does not match, the list is what is reported,
+        // wherever the wrong file is.
+        let mut both = all.clone();
+        both[0].bytes = b"not the ESP";
+        both.push(Item {
+            kind: ArtifactKind::Model,
+            name: b"vocab",
+            bytes: b"x",
+        });
+        assert_eq!(
+            check_inventory(&release, &both),
+            Err(InventoryError::NotInManifest { index: 4 })
+        );
+        let mut both = all.clone();
+        both[0].bytes = b"not the ESP";
+        both.remove(3);
+        assert_eq!(
+            check_inventory(&release, &both),
+            Err(InventoryError::NotPresent { index: 3 })
+        );
+        let mut both = all.clone();
+        both[0].bytes = b"not the ESP";
+        both.push(all[2]);
+        assert_eq!(
+            check_inventory(&release, &both),
+            Err(InventoryError::Duplicate { index: 4 })
+        );
+        // The smallest wrong file is the one reported, whatever the order
+        // the items are given in.
+        let mut two = all.clone();
+        two[2].bytes = b"a longer wrong kernel, hashed second";
+        two[3].bytes = b"short";
+        assert_eq!(
+            check_inventory(&release, &two),
+            Err(InventoryError::Mismatch { index: 3 })
+        );
+        two.swap(2, 3);
+        assert_eq!(
+            check_inventory(&release, &two),
+            Err(InventoryError::Mismatch { index: 2 })
         );
 
         // The same artifact twice, in place of one that is then missing

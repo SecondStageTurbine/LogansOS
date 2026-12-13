@@ -13143,6 +13143,20 @@ fn build_member_at_opt_level(
                     install_manifest::test_anchor_path(),
                 );
             }
+            // Any other `signed-install` kernel (a product image) is built
+            // against the anchor its caller names, and never the test root:
+            // its keys are in the repository.
+            None if features.contains(&"signed-install") => {
+                let path = env::var(install_manifest::ANCHOR_ENV).map_err(|_| {
+                    format!(
+                        "a `signed-install` kernel needs its trust anchor: set {} to the \
+                         root metadata object it is built against",
+                        install_manifest::ANCHOR_ENV
+                    )
+                })?;
+                let anchor = fs::read(&path).map_err(|e| format!("read {path}: {e}"))?;
+                install_manifest::refuse_test_anchor_in_product(&anchor)?;
+            }
             None => {
                 cmd.env_remove(install_manifest::ANCHOR_ENV);
             }
