@@ -1112,6 +1112,9 @@ jobs:
       # F11 S2: the settings record with the setup menu's keys (6, 7).
       - name: cargo test -p settings-core --features setup-keys (blocking)
         run: cargo test -p settings-core --features setup-keys
+      # OT-128 T0c: the tier keys and the cut test of every T0c transition.
+      - name: cargo test -p settings-core --features tier-keys (blocking)
+        run: cargo test -p settings-core --features tier-keys
       # F11 S5: the keyboard layouts' host KATs, with the feature on (the
       # off build's are the default workspace run).
       - name: cargo test, the keyboard layouts (keyboard-layouts, blocking)

@@ -64,6 +64,10 @@ pub enum Type {
     Choice = 2,
     /// Minutes, one of a fixed list.
     Minutes = 3,
+    /// OT-128 T0c: any `u32`, never shown as an editable control. The tier
+    /// picker's stored facts; their meaning is `tier-core::facts`'s.
+    #[cfg(feature = "tier-keys")]
+    Raw32 = 4,
 }
 
 /// The keys (§5.1). Ids are never reused.
@@ -91,6 +95,38 @@ pub enum Key {
     /// password impossible to type again (§4.4).
     #[cfg(feature = "setup-keys")]
     KeyboardLayout = 7,
+    /// OT-128 T0c: `Choice`, the owner's model tier (`tier-core::Choice`:
+    /// 0 `Auto`, `1 + tier` a pin); WM-only, so no client (Arthur's own
+    /// process included) can change which model runs.
+    #[cfg(feature = "tier-keys")]
+    TierChoice = 8,
+    /// `Raw32`: A in bits 0-15, the stored maximum B in bits 16-31; 0 = no
+    /// facts stored (`tier-core::facts`, THINK 2026-12-07 §2.4-2.5).
+    #[cfg(feature = "tier-keys")]
+    FactsCpus = 9,
+    /// `Raw32`: the features every admitted CPU had.
+    #[cfg(feature = "tier-keys")]
+    FactsFeatures = 10,
+    /// `Raw32`: usable GPU memory, whole GiB.
+    #[cfg(feature = "tier-keys")]
+    FactsGpuGib = 11,
+    /// `Raw32`: the larger tier's decode speed on these facts, ms per token;
+    /// 0 = not measured.
+    #[cfg(feature = "tier-keys")]
+    MeasuredMsPerToken = 12,
+    /// `Raw32`: the pending notice's changed fields in bits 0-7, its "from" A
+    /// in bits 16-31; 0 = none pending (§3.4).
+    #[cfg(feature = "tier-keys")]
+    Notice = 13,
+    /// `Raw32`: the pending notice's "from" features.
+    #[cfg(feature = "tier-keys")]
+    NoticeFromFeatures = 14,
+    /// `Raw32`: the pending notice's "from" GPU GiB.
+    #[cfg(feature = "tier-keys")]
+    NoticeFromGpuGib = 15,
+    /// `Raw32`: the core-count question's state (`tier-core::facts::CoreRun`).
+    #[cfg(feature = "tier-keys")]
+    CoreRun = 16,
 }
 
 #[cfg(not(feature = "setup-keys"))]
@@ -101,7 +137,7 @@ pub const KEYS: [Key; 5] = [
     Key::TimeZone,
     Key::RtcLocal,
 ];
-#[cfg(feature = "setup-keys")]
+#[cfg(all(feature = "setup-keys", not(feature = "tier-keys")))]
 pub const KEYS: [Key; 7] = [
     Key::ReduceTransparency,
     Key::ReduceMotion,
@@ -110,6 +146,27 @@ pub const KEYS: [Key; 7] = [
     Key::RtcLocal,
     Key::Language,
     Key::KeyboardLayout,
+];
+/// OT-128 T0c: sixteen keys, the record's limit ([`MAX_ENTRIES`]); the
+/// picker's facts are packed into nine of them so the limit holds.
+#[cfg(feature = "tier-keys")]
+pub const KEYS: [Key; 16] = [
+    Key::ReduceTransparency,
+    Key::ReduceMotion,
+    Key::IdleLockMinutes,
+    Key::TimeZone,
+    Key::RtcLocal,
+    Key::Language,
+    Key::KeyboardLayout,
+    Key::TierChoice,
+    Key::FactsCpus,
+    Key::FactsFeatures,
+    Key::FactsGpuGib,
+    Key::MeasuredMsPerToken,
+    Key::Notice,
+    Key::NoticeFromFeatures,
+    Key::NoticeFromGpuGib,
+    Key::CoreRun,
 ];
 
 #[cfg(feature = "setup-keys")]
@@ -135,6 +192,24 @@ impl Key {
             6 => Some(Self::Language),
             #[cfg(feature = "setup-keys")]
             7 => Some(Self::KeyboardLayout),
+            #[cfg(feature = "tier-keys")]
+            8 => Some(Self::TierChoice),
+            #[cfg(feature = "tier-keys")]
+            9 => Some(Self::FactsCpus),
+            #[cfg(feature = "tier-keys")]
+            10 => Some(Self::FactsFeatures),
+            #[cfg(feature = "tier-keys")]
+            11 => Some(Self::FactsGpuGib),
+            #[cfg(feature = "tier-keys")]
+            12 => Some(Self::MeasuredMsPerToken),
+            #[cfg(feature = "tier-keys")]
+            13 => Some(Self::Notice),
+            #[cfg(feature = "tier-keys")]
+            14 => Some(Self::NoticeFromFeatures),
+            #[cfg(feature = "tier-keys")]
+            15 => Some(Self::NoticeFromGpuGib),
+            #[cfg(feature = "tier-keys")]
+            16 => Some(Self::CoreRun),
             _ => None,
         }
     }
@@ -150,6 +225,17 @@ impl Key {
             #[cfg(feature = "setup-keys")]
             Self::Language | Self::KeyboardLayout => Type::Choice,
             Self::IdleLockMinutes => Type::Minutes,
+            #[cfg(feature = "tier-keys")]
+            Self::TierChoice => Type::Choice,
+            #[cfg(feature = "tier-keys")]
+            Self::FactsCpus
+            | Self::FactsFeatures
+            | Self::FactsGpuGib
+            | Self::MeasuredMsPerToken
+            | Self::Notice
+            | Self::NoticeFromFeatures
+            | Self::NoticeFromGpuGib
+            | Self::CoreRun => Type::Raw32,
         }
     }
 
@@ -165,6 +251,18 @@ impl Key {
             Self::Language => value < LANGUAGE_COUNT,
             #[cfg(feature = "setup-keys")]
             Self::KeyboardLayout => value < LAYOUT_COUNT,
+            // `tier-core::Choice::from_setting`'s range: 0 and 1..=6.
+            #[cfg(feature = "tier-keys")]
+            Self::TierChoice => value <= 6,
+            #[cfg(feature = "tier-keys")]
+            Self::FactsCpus
+            | Self::FactsFeatures
+            | Self::FactsGpuGib
+            | Self::MeasuredMsPerToken
+            | Self::Notice
+            | Self::NoticeFromFeatures
+            | Self::NoticeFromGpuGib
+            | Self::CoreRun => true,
         }
     }
 
@@ -178,6 +276,18 @@ impl Key {
             Self::IdleLockMinutes | Self::TimeZone | Self::RtcLocal => false,
             #[cfg(feature = "setup-keys")]
             Self::Language | Self::KeyboardLayout => false,
+            // OT-128 T0c: the tier choice and the picker's facts are the WM's
+            // alone (THINK 2026-12-07 §4).
+            #[cfg(feature = "tier-keys")]
+            Self::TierChoice
+            | Self::FactsCpus
+            | Self::FactsFeatures
+            | Self::FactsGpuGib
+            | Self::MeasuredMsPerToken
+            | Self::Notice
+            | Self::NoticeFromFeatures
+            | Self::NoticeFromGpuGib
+            | Self::CoreRun => false,
         }
     }
 
@@ -186,6 +296,16 @@ impl Key {
             Self::ReduceTransparency | Self::ReduceMotion | Self::TimeZone => 0,
             #[cfg(feature = "setup-keys")]
             Self::Language | Self::KeyboardLayout => 0,
+            #[cfg(feature = "tier-keys")]
+            Self::TierChoice
+            | Self::FactsCpus
+            | Self::FactsFeatures
+            | Self::FactsGpuGib
+            | Self::MeasuredMsPerToken
+            | Self::Notice
+            | Self::NoticeFromFeatures
+            | Self::NoticeFromGpuGib
+            | Self::CoreRun => 0,
             Self::IdleLockMinutes => 10,
             Self::RtcLocal => 1,
         }
@@ -235,7 +355,15 @@ pub struct Settings {
     /// A keyboard layout id (0: US).
     #[cfg(feature = "setup-keys")]
     pub keyboard_layout: u16,
+    /// OT-128 T0c: the tier keys' values, by key id 8 to 16 in order
+    /// ([`Key::TierChoice`] … [`Key::CoreRun`]).
+    #[cfg(feature = "tier-keys")]
+    pub tier: [u32; TIER_KEYS],
 }
+
+/// OT-128 T0c: how many tier keys there are (ids 8 to 16).
+#[cfg(feature = "tier-keys")]
+pub const TIER_KEYS: usize = 9;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -249,6 +377,8 @@ impl Default for Settings {
             language: 0,
             #[cfg(feature = "setup-keys")]
             keyboard_layout: 0,
+            #[cfg(feature = "tier-keys")]
+            tier: [0; TIER_KEYS],
         }
     }
 }
@@ -274,6 +404,16 @@ impl Settings {
             Key::Language => self.language as u32,
             #[cfg(feature = "setup-keys")]
             Key::KeyboardLayout => self.keyboard_layout as u32,
+            #[cfg(feature = "tier-keys")]
+            Key::TierChoice
+            | Key::FactsCpus
+            | Key::FactsFeatures
+            | Key::FactsGpuGib
+            | Key::MeasuredMsPerToken
+            | Key::Notice
+            | Key::NoticeFromFeatures
+            | Key::NoticeFromGpuGib
+            | Key::CoreRun => self.tier[(key as usize) - 8],
         }
     }
 
@@ -294,6 +434,16 @@ impl Settings {
             Key::Language => next.language = value as u16,
             #[cfg(feature = "setup-keys")]
             Key::KeyboardLayout => next.keyboard_layout = value as u16,
+            #[cfg(feature = "tier-keys")]
+            Key::TierChoice
+            | Key::FactsCpus
+            | Key::FactsFeatures
+            | Key::FactsGpuGib
+            | Key::MeasuredMsPerToken
+            | Key::Notice
+            | Key::NoticeFromFeatures
+            | Key::NoticeFromGpuGib
+            | Key::CoreRun => next.tier[(key as usize) - 8] = value,
         }
         Ok(next)
     }
@@ -493,7 +643,9 @@ pub fn migrate(reduce_transparency: bool, reduce_motion: bool) -> Settings {
 }
 
 // The byte oracles: today's record, and with the setup menu's keys.
-#[cfg(all(test, feature = "setup-keys"))]
+#[cfg(all(test, feature = "setup-keys", not(feature = "tier-keys")))]
 mod setup_keys_tests;
 #[cfg(all(test, not(feature = "setup-keys")))]
 mod tests;
+#[cfg(all(test, feature = "tier-keys"))]
+mod tier_keys_tests;

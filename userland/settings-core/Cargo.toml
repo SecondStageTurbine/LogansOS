@@ -16,6 +16,14 @@ setup-keys = []
 # F11 S5: two keyboard layouts (US, Spanish), so `KeyboardLayout` accepts 0 and 1.
 # Off: one layout, as S2 left it.
 keyboard-layouts = ["setup-keys"]
+# OT-128 T0c: keys 8 to 16, the tier choice and the picker's stored facts
+# (`tier-core::facts`), all WM-only. Off: the record is byte-identical to
+# setup-keys' (or today's).
+tier-keys = ["setup-keys"]
 # F11 S6b: the catalog's languages (English, Spanish), so `Language` accepts 0
 # and 1 (`i18n-core`'s `LANGUAGE_COUNT`). Off: one language, as S2 left it.
 i18n-catalog = ["setup-keys", "dep:i18n-core"]
+
+[dev-dependencies]
+# OT-128 T0c: the cut test computes its transitions with the real logic.
+tier-core = { path = "../tier-core" }
