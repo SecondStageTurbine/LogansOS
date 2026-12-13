@@ -144,6 +144,9 @@ pub enum InventoryError {
 /// smallest first, so one altered small file is found without hashing the
 /// large ones. When several things are wrong, the first found in that
 /// order is the one reported.
+// Not inlined: `cargo xtask stack-depth` bounds the hashing's call chain
+// from this symbol in every code generation.
+#[inline(never)]
 pub fn check_inventory(
     release: &VerifiedRelease,
     items: &[Item<'_>],
@@ -168,8 +171,18 @@ pub fn check_inventory(
             return Err(InventoryError::NotPresent { index });
         }
     }
+    // Smallest first, equal lengths in the caller's order. An insertion
+    // sort by hand: there are at most `MAX_ARTIFACTS` items by now, and the
+    // library's sorts recurse, which would leave this function's call chain
+    // without a bound (`cargo xtask stack-depth`).
     let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_by_key(|&index| items[index].bytes.len());
+    for sorted in 1..order.len() {
+        let mut at = sorted;
+        while at > 0 && items[order[at - 1]].bytes.len() > items[order[at]].bytes.len() {
+            order.swap(at - 1, at);
+            at -= 1;
+        }
+    }
     for index in order {
         let item = &items[index];
         match release.check_artifact(item.kind, item.name, item.bytes) {

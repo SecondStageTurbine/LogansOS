@@ -449,6 +449,24 @@ fn the_inventory_matches_in_both_directions() {
             check_inventory(&release, &two),
             Err(InventoryError::Mismatch { index: 2 })
         );
+        // Equal lengths keep the order the items were given in.
+        let mut ties = all.clone();
+        ties[1].bytes = b"same!";
+        ties[3].bytes = b"same?";
+        assert_eq!(
+            check_inventory(&release, &ties),
+            Err(InventoryError::Mismatch { index: 1 })
+        );
+        // Every item wrong, largest first: the last one given is smallest.
+        let wrong: [&[u8]; 4] = [b"dddd", b"ccc", b"bb", b"a"];
+        let mut every = all.clone();
+        for (item, bytes) in every.iter_mut().zip(wrong) {
+            item.bytes = bytes;
+        }
+        assert_eq!(
+            check_inventory(&release, &every),
+            Err(InventoryError::Mismatch { index: 3 })
+        );
 
         // The same artifact twice, in place of one that is then missing
         // and as an addition.

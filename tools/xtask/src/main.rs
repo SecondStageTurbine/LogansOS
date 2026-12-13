@@ -81,6 +81,7 @@ mod install_manifest;
 #[path = "../../../kernel/src/install_manifest_logic.rs"]
 #[allow(dead_code)]
 mod install_manifest_logic;
+mod stack_depth;
 /// OT-61: vendored crates still match what crates.io published.
 mod vendor_verify;
 use gate_plan::{cmd_gate_plan, git_diff_added_lines};
@@ -9286,6 +9287,7 @@ fn main() -> ExitCode {
         "ot61-swgl-build" => cmd_ot61_swgl_build(&args[1..]),
         "shard-coverage" => cmd_shard_coverage(&args[1..]),
         "gate-plan" => cmd_gate_plan(&args[1..]),
+        "stack-depth" => cmd_stack_depth(&args[1..]),
         "log-sink-header" => cmd_log_sink_header(&args[1..]),
         "vocab-bin" => cmd_vocab_bin(&args[1..]),
         "icons" => cmd_icons(&args[1..]),
@@ -9482,6 +9484,9 @@ fn print_help() {
     );
     println!(
         "    ot61-swgl-build     build the OT-61 rung-4 SWGL S1 smoke, or with --webrender S2 (overlay std, clang, A4 checks)"
+    );
+    println!(
+        "    stack-depth    bound what the signature checks use of the inference stack (OT-129 2b.3)"
     );
     println!(
         "    shard-coverage prove an N-way neo-test shard partition is complete + disjoint (CI: N = {CI_QEMU_SHARDS})"
@@ -9766,6 +9771,120 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
 fn cmd_image_kernel_build(args: &[String]) -> Result<(), String> {
     parse_image_flags(args, "image-kernel-build")?;
     build_product_image_kernel()
+}
+
+/// `cargo xtask stack-depth [--elf <kernel>] [--code dev|product]`: the
+/// static bound on what the signature checks use of the inference stack
+/// (`stack_depth`). Without `--elf` it builds a `signed-install` kernel
+/// with frame sizes recorded, in a target directory of its own
+/// (`target/stack-depth/<code>`), for each code generation named (both by
+/// default): the gate's (`dev`) and the product image's (its features,
+/// optimisation level and flags, plus `signed-install`).
+fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
+    let mut elf = None;
+    let mut codes: Vec<&str> = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--elf" => elf = Some(iter.next().ok_or("--elf needs a path")?.clone()),
+            "--code" => match iter.next().map(String::as_str) {
+                Some(code @ ("dev" | "product")) => codes.push(code),
+                _ => return Err("--code needs `dev` or `product`".to_string()),
+            },
+            other => return Err(format!("stack-depth: unknown option `{other}`")),
+        }
+    }
+    let mut kernels: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(elf) = elf {
+        kernels.push((elf.clone(), PathBuf::from(elf)));
+    } else {
+        if codes.is_empty() {
+            codes = vec!["dev", "product"];
+        }
+        for code in codes {
+            kernels.push((code.to_string(), build_stack_depth_kernel(code)?));
+        }
+    }
+    let mut failed = Vec::new();
+    for (label, elf) in kernels {
+        let report = stack_depth::check_elf(&elf)?;
+        println!("stack-depth [{label}] {}", elf.display());
+        for line in &report.lines {
+            println!("  {line}");
+        }
+        for failure in &report.failures {
+            println!("  FAIL: {failure}");
+        }
+        if report.failures.is_empty() {
+            println!("stack-depth [{label}] OK");
+        } else {
+            failed.push(label);
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "stack-depth: not bounded for {}",
+            failed.join(", ")
+        ))
+    }
+}
+
+/// A `signed-install` kernel with `-Z emit-stack-sizes`, as the gate
+/// builds it (`dev`) or as the product image would (`product`). The trust
+/// anchor is the test root: only code generation is read from this kernel,
+/// and no image is made from it.
+fn build_stack_depth_kernel(code: &str) -> Result<PathBuf, String> {
+    let target_dir = workspace_root().join("target/stack-depth").join(code);
+    let mut features: Vec<&str> = vec!["signed-install"];
+    let mut flags = String::from("-Zemit-stack-sizes");
+    let mut cmd = Command::new(env!("CARGO"));
+    if code == "product" {
+        features.extend(PRODUCT_IMAGE_KERNEL_FEATURES.iter().copied());
+        cmd.env(
+            "CARGO_PROFILE_DEV_OPT_LEVEL",
+            PRODUCT_IMAGE_KERNEL_OPT_LEVEL,
+        );
+        cmd.env(
+            "CARGO_PROFILE_DEV_CODEGEN_UNITS",
+            PRODUCT_IMAGE_KERNEL_CODEGEN_UNITS,
+        );
+        flags.push(' ');
+        flags.push_str(PRODUCT_IMAGE_UB_CHECKS_OFF);
+    }
+    eprintln!(
+        "[xtask] stack-depth: building the {code} kernel (features {}, flags {flags})",
+        features.join(",")
+    );
+    let status = cmd
+        .args(["build", "-Zjson-target-spec", "--package", KERNEL_PACKAGE])
+        .args(["--bin", KERNEL_BIN, "--features", &features.join(",")])
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env(
+            format!(
+                "CARGO_TARGET_{}_RUSTFLAGS",
+                KERNEL_TARGET.to_ascii_uppercase().replace(['-', '.'], "_")
+            ),
+            flags,
+        )
+        .env(
+            install_manifest::ANCHOR_ENV,
+            install_manifest::test_anchor_path(),
+        )
+        // Some pin: without one the installer refuses before the signed
+        // check, which an optimised build then removes as dead code.
+        .env(install_bundle::PIN_ENV, "0".repeat(64))
+        .current_dir(workspace_root().join("kernel"))
+        .status()
+        .map_err(|e| format!("failed to invoke cargo for the stack-depth kernel: {e}"))?;
+    if !status.success() {
+        return Err(format!("the {code} stack-depth kernel did not build"));
+    }
+    Ok(target_dir
+        .join(KERNEL_TARGET)
+        .join("debug")
+        .join(KERNEL_BIN))
 }
 
 /// One measurement (measured vs. ceiling) from `tools/size-budget.toml`.
