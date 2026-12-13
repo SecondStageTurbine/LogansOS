@@ -1182,6 +1182,33 @@ fn a_stale_landing_folder_is_refused() {
     fs::remove_dir_all(dir.join("scripts")).unwrap();
     let (code, out) = runs.land_from_here(7, Some(&base));
     assert_eq!(code, LAND, "{out}");
+    // A `git status` that fails is not read as "no change" (Atlas, relay
+    // 848): with a stand-in git that fails for `status`, the same folder is
+    // refused, and nothing is assembled.
+    git(&dir, &["checkout", "-q", "--detach", &base]);
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .expect("find git");
+    let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+    let stand_in = runs.dir.join("git");
+    fs::write(
+        &stand_in,
+        format!(
+            "#!/usr/bin/env bash\nfor a in \"$@\"; do [ \"$a\" = status ] && exit 1; done\nexec '{real}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(&stand_in)
+        .status()
+        .unwrap();
+    let (code, out) = runs.land_from_here(7, Some(&base));
+    fs::remove_file(&stand_in).unwrap();
+    assert_eq!(code, STALE, "{out}");
+    assert!(out.contains("uncommitted or untracked"), "{out}");
+    assert!(!out.contains("commit="), "{out}");
     let _ = fs::remove_dir_all(&dir);
 }
 
