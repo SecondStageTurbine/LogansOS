@@ -208,7 +208,10 @@ pub fn verify_release(
     check_signatures(&envelope, Role::Release, &trusted.release, stack)?;
 
     // From here on the manifest is authentic; these are policy.
-    if manifest.policy_epoch < device.policy_epoch || manifest.policy_epoch < trusted.policy_epoch {
+    // The policy epoch is the root's to set: a manifest's must equal the
+    // epoch of the root it is verified under, so the release signer cannot
+    // raise it. The root's is never below what the device has reached.
+    if manifest.policy_epoch != trusted.policy_epoch || trusted.policy_epoch < device.policy_epoch {
         return Err(Error::PolicyEpoch);
     }
     // The kernel's compiled anchor can't be a root this one hasn't reached.

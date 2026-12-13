@@ -87,7 +87,8 @@ pub enum Error {
     /// or the release is the first under a new release key version and
     /// names a release it must be applied over, which it may not.
     TooOldToUpgrade,
-    /// The policy epoch is below the installed one or the root's.
+    /// The manifest's policy epoch is not its root's, or the root's is
+    /// below the one the device has reached.
     PolicyEpoch,
     /// The release's kernel was built against a root newer than the one the
     /// manifest is verified under.
