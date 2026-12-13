@@ -1,74 +1,98 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: MAP_REGION with interrupt windows — publication (2026-12-13)
+# THINK: MAP_REGION with interrupt windows — publication (2026-12-13, r2)
 
 Seat L. Design only; docs. This is the separate design read that `THINK-2026-12-13-long-if0-syscalls.md` r3 §6 asks
 for before `SYS_MAP_REGION` / `SYS_VM_MAP` gets interrupt windows. That note's primitive (`irq_window`, the held-lock
-count) and its rules B1–B6 are assumed. Core memory: it changes how `pmap` publishes a user region. Source
-references are to main `b51c04631`.
+count) and its rules B1–B6 are assumed. Core memory: it changes how `pmap` publishes a user region. Line references
+are to main `c19375d40` (relay 956's base). `pmap.rs` and the region syscalls are unchanged from `b51c04631`, which r1
+cited.
+
+**r2 (relay 956, Jarvis, FAIL).** What r1 got wrong, and where r2 answers it:
+- r1 checked and published span by span. A conflict or allocation failure in a later span left an earlier span
+  mapped after the call had failed, and freeing only the private part can't undo that. r2 has one locked **preflight**
+  of every target entry, which publishes nothing and can refuse. Then comes a **publish** phase that can't fail: every
+  table it might need is allocated before the lock is taken (§3, §4).
+- r1 said nothing in the range is mapped before the commit, but an ELF segment inside the heap window breaks that.
+  The loader fix (B-22) is now a **prerequisite**, not a side note. Preflight also checks the whole range, so a broken
+  premise is refused and leaves existing mappings alone (§2).
+- r1 said the commit's length doesn't depend on the region's size. That was false: it grows with the number of full
+  2 MiB spans, and r1 left out the preflight reads, walks, per-frame ownership and lock waits. r2 states a bound from
+  the syscall cap and makes no microsecond claim; the service leg measures it (§3).
+- r1's test controls couldn't tell right from wrong on several legs. r2's legs use forced schedules, with one control
+  for each leg and a matrix of the expected results (§6).
+- r1's pitfall table claimed more than its tests show (§8), and its Linux row named the wrong file (§7).
 
 ## 1. The schedule it must answer (relay 935 item 5)
 
-r2 reserved the range under the pmap lock, then mapped it in batches of 64 pages with a window between batches. Janus's
-schedule: A reserves 128 pages, maps the first 64, drops the lock and opens a window. B, a thread in the same process,
-knows the base (the cursor is deterministic), so it can:
+r2 of the long-IF=0 note reserved the range under the pmap lock, then mapped it in batches of 64 pages with a window
+between batches. Janus's schedule: A reserves 128 pages, maps the first 64, drops the lock and opens a window. B, a
+thread in the same process, knows the base (the cursor is deterministic), so it can:
 - **see the prefix:** pages 0–63 are present and zeroed, 64–127 absent;
 - **unmap the prefix:** `SYS_VM_UNMAP(base, 64 pages)`. The syscall checks only that the pages are mapped
-  (`pmap.rs`, `unmap_user_range`'s first pass), not who was given them. A then maps 64–127 and returns a range with a
-  hole;
-- **reprotect the prefix:** `SYS_VM_PROTECT` likewise;
+  (`pmap.rs:943–953`), not who was given them. A then maps 64–127 and returns a range with a hole;
+- **reprotect the prefix:** `SYS_VM_PROTECT` likewise (`:1010–1021`);
 - **force a double free:** on an out-of-memory failure after B's unmap, A's rollback must not free frames B already
   freed.
 
-Today none of this can happen, because the whole loop runs under one pmap-lock hold
-(`allocate_user_region[_guarded]`).
+Today none of this can happen, because the whole loop runs under one pmap-lock hold (`:806–866`, `:874–927`).
 
-## 2. Choice: the range stays unmapped until one short commit
+## 2. Choice: the range stays absent until one commit that can't fail once it publishes
 
 **Whole-range invisibility.** The call populates **private page tables** that no PML4 walk reaches, with windows
-between batches. It then **links** them under one short pmap-lock hold, with no window during it. Until the commit,
-not one page of the range is mapped. So:
-- B's unmap and protect of any part of the range fail as they do today for an unmapped range: `NotMapped`, which is
-  `EINVAL` (`unmap_user_range` and `protect_user` both refuse a range containing an unmapped page);
-- B's read faults, as on any unmapped address;
-- after the commit, the range is complete.
+between batches. Then, under one pmap-lock hold with no window, it **preflights** every entry it will write and
+**publishes** them. Until the publish, no page this call allocates is reachable. So, for a range that was absent:
+- B's unmap and protect of any part of it fail as they do today for an unmapped range: `NotMapped`, which is `EINVAL`
+  (`syscall.rs:8557`, `:8589`);
+- B's read faults, and the software walk finds no leaf (`pmap.rs:1415`);
+- after the publish, the range is complete.
 
-What the commit guarantees about visibility is exactly today's: within one lock hold, with no window, the leaves
-appear in order. A hardware walker never sees many stores at once, today or here, and this note doesn't claim it does.
+**The premise: the reserved range is absent.** Three users take addresses from the cursor `next_mmap_va`, under the
+pmap lock: `allocate_user_region` (`:820`), `_guarded` (`:884`) and the borrowed-buffer mapper (`:1211`, `:1235`). The
+cursor only moves forward (`:821–828`), so an address it hands out was never handed out before. An unmap of an earlier
+region leaves those addresses below the cursor, and they are never reissued. The one other way into the heap window is
+the ELF loader: it checks the user-half boundary and W^X, not the window (`loader/elf.rs:172`, `:181`, `:245`). So:
+- **B-22 is a prerequisite.** The loader refuses a `PT_LOAD` that overlaps `[USER_HEAP_BASE, USER_HEAP_LIMIT)`. With
+  it, an address the cursor hands out was never mapped, so it also has no translation still being invalidated, and the
+  no-shootdown argument (§3) holds without an outstanding-shootdown case. This design is admitted only after B-22.
+- **Preflight checks the whole range anyway**, guard page included, as defence in depth. An occupied target, an
+  occupied middle-span PD entry or an entry of an unexpected type makes the call **refuse** (`ENOMEM`, the cursor
+  burned). It leaves every existing mapping as it was. It never erases one as rollback.
+- The guarded variant's guard page (`:885–898`) is part of the reserved interval. Preflight checks it is absent; it is
+  never published.
 
-**Why not incremental publication** (FreeBSD's way, §7): a reservation that unmap and protect respect, marked "in
-transition" so they wait or refuse. That changes `unmap_user_range` and `protect_user`, which are shared with every
-mapping kind. It adds a reservation table and its lifetime, and a waiter (blocking or `EBUSY`) on paths that are
-fail-closed today. Invisibility changes none of them. Their existing refusal of an unmapped range is already the
-reservation. The cost (§3) is local to the two allocators.
+What the publish guarantees about visibility is no more than today's. Other CPUs' hardware walkers aren't excluded by
+the lock or by IF=0, today (`:676–700`, `:843–851`) or here. A walker during the publish may see some of the range's
+leaves and not others. That is safe here because every frame stays owned and the publish can't fail (§4). It is not a
+claim that the range appears at once.
+
+**Why not incremental publication** (FreeBSD's wiring path, §7): a reservation that unmap and protect respect, marked
+"in transition" so they wait or refuse. That changes `unmap_user_range` and `protect_user`, which every mapping kind
+shares. It adds a reservation table and its lifetime, and a waiter (blocking or `EBUSY`) on paths that are fail-closed
+today. Invisibility changes none of them. Their existing refusal of an absent range already acts as the reservation.
+The cost (§3) stays inside the two allocators.
 
 ## 3. How
 
-The range `[base, base + bytes)` is reserved by advancing `next_mmap_va` under the lock, as today. The guarded
-variant keeps its guard page below `base`. Every user of the heap window takes addresses from that cursor under the
-same lock: `allocate_user_region`, `_guarded`, and the borrowed-buffer mapper (`pmap.rs`, the shared-buffer map).
-The other `map_user` callers map at chosen addresses:
-- the test fixtures (`ABI_PROBE_VA`, `ADMISSION_KILL_VA`), outside the window;
-- the ELF loader (`loader/elf.rs`), at its segments' addresses.
+**Size.** The windowed path takes at most **4096 pages**, the syscall's cap (`syscall.rs:8456`, `:8467`, `:8512`). The
+public pmap functions have no cap of their own (`pmap.rs:806`, `:874`). The build lists every in-kernel caller and its
+largest request. A caller above 4096 pages is a stop-and-ask, not a silent size-dependent commit. Within the cap, the
+span geometry has these maxima, enumerated by relay 956 for every page count 1–4096 and every starting index:
+- 8 middle spans (whole 2 MiB, one PD entry each);
+- 2 edge spans (head and tail, partial, sharing a PT with what lies before or after), with at most 1022 leaves
+  between them;
+- 9 private span PTs: 8 middle ones plus edge scratch PTs, never more than 9 together.
 
-The loader runs on a fresh pmap before the process has any thread, so it can't race a population. But it doesn't
-check its segments against the window, so an ELF that places a segment inside the window could already own a page
-there. That is a pre-existing hazard: today's loop would overwrite it, caught only by a `debug_assert`. The commit's
-checks (§4: every PD entry and leaf it writes must be unused) turn it into a refusal. Refusing such segments in the
-loader is a separate item (§9). With that, the range is this call's alone.
+Across an upper-level boundary, at most **6 upper tables** can be missing: 2 PDPTs, 2 PDs and 2 real edge PTs.
 
-Split the range at 2 MiB boundaries, the span one page table (PT) covers:
-- **middle spans**, each a whole 2 MiB inside the range: no other call can have, or later get, a page in them, so
-  their PT can be **built privately and linked whole** (one PD-entry store publishes 512 pages);
-- **the head and tail spans**, partial: they share a PT with the region before or after, which another call may
-  create or fill meanwhile. Their pages are prepared privately in a **scratch PT** and copied into the real PT at the
-  commit.
-
-**Population** (no lock held; a window every 64 pages):
-1. for each span, take a PT frame (quota-charged, zeroed): the span's own for a middle span, a scratch one for the
-   head and tail;
-2. for each page: allocate the frame (`alloc_user_frame`, quota-charged), zero it, and write its leaf into the span's
-   private PT;
-3. after every 64 pages, `irq_window()`. Rules B1–B6 hold there:
+**Population** (no pmap lock; a window every 64 pages):
+1. compute the geometry from `base` and the page count. Allocate (quota-charged, zeroed) one private PT per middle
+   span, one scratch PT per edge span, and the **spares**: one frame for each upper table the geometry *could* need,
+   at most 6. The geometry can't say which tables exist (another thread may create one meanwhile), so it allocates for
+   the worst case;
+2. for each page: allocate the leaf frame (`alloc_user_frame`, quota-charged), zero it, and hand it to the
+   **transaction owner** (§4) before its `UnmappedFrame` guard goes out of scope. Write its leaf into the span's private
+   PT;
+3. every 64 pages, `irq_window()`. B1–B6 hold there:
    - no lock is held (the frame allocator's lock is taken and released per frame);
    - nothing is published;
    - nothing is invalidated;
@@ -76,117 +100,242 @@ Split the range at 2 MiB boundaries, the span one page table (PT) covers:
    - there is no CPU-local state;
    - a kill is checked (§5).
 
-**Commit** (pmap lock held, no window):
-1. walk to each span's PD, creating any missing upper table (PML4 or PDPT entry, or PD) as `map_user_locked` does
-   today;
-2. for a middle span, assert the PD entry is unused, then store it pointing at the private PT (one store, 512 pages);
-3. for the head and tail, walk to the shared PT, creating it if absent. Copy the scratch PT's leaves into it (at most
-   511 each), asserting each target leaf is unused. Then free the scratch PT frame;
-4. mark every frame and PT frame as owned by the tables (the quota guards' `mapped()`);
+**Commit** (pmap lock held, IF=0, no window). There are two phases.
+
+*Preflight.* It reads, writes nothing, and may refuse:
+1. walk to each span's position in the **live** hierarchy as it is now, not as the call saw it earlier. A sibling
+   may have created a PDPT, a PD or an edge PT during a window (`map_user_locked`, `:666–693`). For each missing table,
+   assign a spare;
+2. check that every target is absent: each edge-span target leaf, each middle-span PD entry, the guard page, and the
+   type of every entry on the way. A sibling's leaf in a shared edge PT, outside this call's range, is legitimate, and
+   the call keeps it;
+3. on any conflict: drop the lock and roll back (§4). Nothing was published.
+
+*Publish.* It cannot fail; there is no allocation and no check that refuses:
+1. initialize each assigned spare (zeroed when allocated) and its entries before the store that links it into its
+   parent;
+2. for each middle span, store its PD entry pointing at the private PT. One aligned 64-bit store publishes 512 pages;
+3. for each edge span, copy the scratch PT's leaves into the live PT, one aligned 64-bit store per leaf. No bulk copy
+   that could tear an entry;
+4. move ownership in one step (§4);
 5. drop the lock.
 
-No shootdown is owed, for the same reason as today: every leaf and table entry was non-present before, and x86
-caches no non-present entries.
+On x86 those stores become visible in program order. Each store goes through a volatile write, so the compiler can't
+reorder an entry's initialization after the store that publishes it.
 
-**The commit's IF=0 length is bounded independent of the region's size:**
-- at most two partial-span copies (≤ 1022 stores);
-- one PD-entry store per 2 MiB (≤ 8 for 16 MiB);
-- at most a few upper-table allocations.
+**After the commit** (lock released, IF restored): free the scratch PTs and any unused spares, then release their
+charges. None of them was ever reachable. The local flush that main does after a successful region syscall stays
+(`syscall.rs:8476`, `:8525`).
+
+**No shootdown is owed.** Every entry the publish writes was absent, and preflight checked it. With B-22, it was
+never present (§2). A not-present-to-present change needs no remote invalidation: x86 caches no translation for an
+absent entry. Upper-level entries other CPUs have cached still point at the same live tables, since the publish only
+adds entries below them (Intel SDM vol. 3A §5.10, as relay 956 checked). This matches main's own new-region argument
+(`pmap.rs:854–863`, `:917–924`).
+
+**The commit's length.** It grows with the number of spans, which the 4096-page cap bounds:
+- preflight: the walks, at most 4 levels for each of at most 10 span positions; reads of at most 1022 edge-target
+  leaves, 8 middle PD entries and the guard page;
+- publish: at most 6 table links, 8 PD stores and 1022 leaf stores, plus one ownership handoff;
+- **the lock wait**, which spins at IF=0 (`irqsafe_mutex.rs:45–48`). It is bounded by the longest hold of the pmap
+  lock by anyone else. Those holds are other rows' business (unmap and protect hold it for their whole range today),
+  and the service leg counts any wait inside its gap.
+
+None of this is claimed in microseconds. The service leg (§6) measures the commit's tail, the rollback's tail and the
+lock wait against the fixed 5 ms bound.
 
 **Cost in the common single-threaded case.**
-- The same frames and the same PT frames as today. The PTs that today's loop creates lazily are created here up front.
-- Two extra scratch PT frames at most, freed at the commit.
-- No heap allocation: the private PTs themselves record which frames the call owns.
-- The work is the same plus ≤ 1022 leaf copies.
-- The calling thread's latency is about the same. Other threads on the BSP stop waiting the whole body for a tick.
+- The same leaf frames and the same PT frames as today. The PTs that today's loop creates lazily are made here up
+  front.
+- Transient extras, charged to the process's quota and freed after the commit: at most 2 scratch PTs, plus the unused
+  spares (at most 6). A process near its quota can therefore be refused a request that fits today. That is a real
+  change of behaviour, and the build states it.
+- No heap allocation. The owner's metadata is a fixed-size record within the cap: at most 9 span PTs and 6 spares. The
+  private PTs record the leaf frames.
+- At most 1022 extra leaf copies, plus preflight reads and the ownership handoff. Whether the caller's latency changes
+  is unmeasured. The service leg records it, and r2 makes no claim about it.
 
-## 4. Out-of-memory rollback, and frame identity across the windows
+## 4. Ownership, rollback, and frame identity
 
-**Before the commit**, nothing is published, so the rollback owns exactly what it made:
-- it walks each private PT (middle and scratch), frees every leaf frame there, then the PT frame itself;
-- it releases the quota charge for each (`release_frames`), after the frees, as `unmap_user_range` orders them.
+**One transaction owner.** A single owner, held on the syscall's stack across every window, owns:
+- every private PT and scratch PT, and through them every leaf frame;
+- every spare.
 
-No other path can reach these frames, so a double free is impossible. An upper table created at the commit is the only
-thing that can outlive a failure. It is reachable and empty, and the pmap's `Drop` walk frees it, as today.
+A leaf frame enters the owner as it is allocated: its `UnmappedFrame` guard is disarmed into the owner, so the
+guard's drop doesn't free it (`pmap.rs:1497`, `:1503–1508`). Writing its address into a private PT alone doesn't
+disarm the guard. The quota charge goes with the frame. Every early return (refusal, OOM, kill) passes through the
+owner's rollback.
 
-**Every allocation that can fail happens before the commit**, except the upper tables, which are allocated under the
-lock as today. A failure there rolls back everything private, and the range is left unmapped. Today, by contrast, an
-OOM midway leaves the mapped prefix in the address space until the process ends.
+**The handoff at publish** happens once, for the whole set, not frame by frame. The leaf frames' charges are already
+held, and the owner is told they now belong to the reachable tables, which `unmap_user_range` and the pmap's `Drop`
+will free (`:972–989`, `:1544–1589`). There is no per-frame `mapped()` call in the commit. If the build keeps one,
+those 4096 calls go in the commit's bound, and the service leg measures them.
 
-The cursor isn't wound back on failure, as today: the reservation stays burned. That is bounded by
-`USER_HEAP_LIMIT`, and the returned error is `ENOMEM`, as today.
+**Rollback** (any failure before publish: a population OOM, a preflight refusal, a kill at a window). It runs
+outside the lock, with interrupts on as the caller had them:
+- free every leaf frame through the owner, then the private and scratch PTs, then the spares;
+- release each charge *after* its free, in the order `unmap_user_range` uses (`:984–989`) and the ledger requires
+  (`mem_account_logic.rs:303–324`);
+- an `irq_window()` every 64 frees, so a large rollback doesn't become its own IF=0 stretch.
+
+Nothing published is ever freed by this path, because a failure can only happen before publish. So a refusal or an
+OOM leaves the quota ledger and the free-frame census exactly as they were before the call. The one exception is the
+burned cursor, as today: it isn't wound back (`:828`), and the guard stays reserved. That costs address space only
+and is bounded by `USER_HEAP_LIMIT`. The error is `ENOMEM`, as today (`syscall.rs:8479`, `:8529`).
+
+**There is no failure after publish.** The publish phase has no allocation and no refusing check. There is no
+cancellation and no rollback of published entries, so the unmap protocol's clear, shootdown, then free order
+(`pmap.rs:954–989`) is never needed here.
 
 **Frame identity.**
-- **Across a window:** a frame is referenced only from a private PT. Unmap, protect and the `Drop` walk follow only
-  tables reachable from the PML4, so nothing can free, remap or reprotect it. After the window, the call continues
-  from its private PTs; it never re-reads anything another thread could change.
-- **At the commit:** the asserts that the PD entry and each copied leaf were unused catch a broken premise (some
-  other path mapped into the reserved range). Release builds treat that as an error: roll back what's still private
-  and return `ENOMEM`, never overwrite a live entry.
+- **Across a window:** a frame is referenced only from the owner's private tables. Unmap, protect and the `Drop` walk
+  follow only tables reachable from the PML4 (`:1073`, `:1544–1557`), so nothing else can free, remap or reprotect
+  it. After the window, the call continues from its private tables. The only shared state it reads again is the live
+  hierarchy at preflight, under the lock.
+- **The pmap's lifetime:** the caller holds an `Arc<Pmap>` across the allocator call (`syscall.rs:6714–6717`,
+  `:8470–8474`, `:8519–8523`), and every schedulable thread holds one (`sched/thread.rs:99`). A sibling's exit can't
+  drop the pmap under A, and teardown's `release_all` (`pmap.rs:1588`) can't race A's private frees.
+- **Allocator OOM** doesn't search live frames to reclaim (`frame.rs:468–475`, `:633–636`). A private frame is never
+  taken back from under the owner.
 
 ## 5. Kill, the off mode, and review class
 
-- **Kill.** At each window the call checks the thread's force-kill flag. If set, it rolls back (§4) and returns. The
-  thread then ends at its syscall boundary (OT-93). A kill during the commit can't interleave: the lock is held at
-  `IF=0`.
-- **Off** (`syscall-irq-windows` disabled): `allocate_user_region` and `allocate_user_region_guarded` are today's
-  single-guard loops, verbatim, failure behaviour included (the prefix left mapped on OOM). The private-PT path
-  exists only in the on build. Disabled ≡ today's bodies.
+- **Kill at a window.** At each window during population (and during rollback), the call checks the process's
+  force-kill flag. If it is set, the call rolls back (§4) and returns normally to `leave_syscall`. It never calls a
+  raw exit while the owner holds frames. The thread ends at its syscall boundary. OT-93 keeps a thread that is Ready
+  inside a syscall out of the raw kill (`scheduler.rs:1655–1665`, `:1716–1729`), so A's stack survives to run the
+  rollback.
+- **Kill during the commit.** A remote killer can set the flag while A is in the commit
+  (`sched/process.rs:6345`): IF=0 stops local scheduling, not another CPU's store. The policy: the commit finishes.
+  The range is then published and owned by the pmap, and the thread ends at its syscall boundary. Teardown frees the
+  range with the rest of the address space. There is no cancellation after preflight.
+- **Off** (`syscall-irq-windows` disabled): both complete existing bodies, verbatim (`pmap.rs:806–866`, `:874–927`):
+  reservation before the loop, zero before map, the `?` exits, the debug-only replacement asserts, the guard placement,
+  and today's failure behaviour. With quota on, a failed leaf's guard frees that leaf, but earlier leaves and created
+  tables stay; without quota, likewise today's. The private-PT path exists only in the on build. Off doesn't equal the
+  new rollback, and isn't claimed to.
 - **Review class:** core memory (pmap publication and teardown), with the cross-family lens.
 
 ## 6. Tests
 
-Every leg runs both builds. "On" must pass. "Off" must fail the service legs (the body has no window) and pass the
-safety legs. A third build, the **r2 control** (`map-region-batch-publish-control`), maps each batch as it is made,
-r2's design. It must fail the safety legs: that is how each safety leg shows it would catch a wrong publication.
+Every leg uses a forced schedule. Test hooks (test build only) park A at a named window and release it on a signal.
+Each leg names the control that must fail it. The matrix at the end gives every build's expected result, so no single
+control is claimed to catch every bug.
 
-| Leg | What it does | Pass (on) | The control that must fail |
-|---|---|---|---|
-| prefix unmap | a sibling thread, given the base by a test hook at the body-start marker, calls `SYS_VM_UNMAP(base, 64 pages)` in a loop while A populates 16 MiB | every unmap before A returns fails `EINVAL`; A returns success; all 4096 pages present and zero | r2 control: an unmap succeeds, and A's range has a hole |
-| prefix protect | the same with `SYS_VM_PROTECT(base, 64 pages, PROT_READ)` | every protect fails `EINVAL`; every page RW after return | r2 control: a protect succeeds; pages read-only after return |
-| unmapped until commit | the window hook, test build only, counts mapped pages of the reserved range from inside the call at each window | zero at every window, all after the commit | r2 control: a growing count |
-| OOM midway | the process's quota set to fail at page 2000 | `ENOMEM`; zero pages of the range mapped; the quota ledger and the free-frame count equal their values before the call; no scratch or private PT left | off build: the prefix stays mapped (today's behaviour, stated, not a pass condition for off) |
-| concurrent mapper | a sibling maps 4 KiB regions in a loop while A populates (so its regions share A's tail PT) | both succeed; ranges disjoint; every page of both present and zero; no commit assert fires | a control that commits the tail span without the re-walk (writes into a stale PT pointer) must lose the sibling's pages |
-| kill midway | A is force-killed at a window | A's process ends; zero pages of the range mapped; the ledger and the free-frame count restored | — |
-| service (the shared contract, r3 §7) | the body on the BSP; CPU 1 sends shootdowns spread across it, with the BSP in the target set | every ACK; the largest service gap, body ends included, ≤ **5 ms** on TCG (fixed here; the batch size is tuned on the off build so one batch's allocate-and-zero is under 2 ms); BSP ticks inside the markers | off build: the gap is the whole body |
+Builds:
+- **on**, and **off**;
+- **r2 control** (`map-region-batch-publish-control`): publishes each batch as it is made, r2's original design;
+- **span-wise commit control** (`map-region-spanwise-commit-control`): checks and publishes span by span, r1's
+  commit;
+- **cached-tail control** (`map-region-cached-tail-control`): at commit, links its scratch PT as the tail PT using the
+  absence it saw during population, instead of re-walking. A table a sibling installed meanwhile is replaced, and the
+  sibling's leaf is lost;
+- **no-rollback control** (`map-region-no-rollback-control`): on a kill at a window, returns without the rollback.
 
-A retained-translation oracle (r3 §7) isn't needed here. Nothing that was ever published is freed or remapped by this
-change: the rollback frees only frames that no walk ever reached. B3 is not introduced, and the note says why rather
-than adding an oracle with nothing to catch.
+Legs:
+1. **Prefix unmap.** A maps 16 MiB. The hook parks A at window 2, after two batches are populated. B, on another
+   CPU, calls `SYS_VM_UNMAP(base, 64 pages)` and the leg records its result *before* A is released. B then parks
+   until A has returned, and the leg checks all 4096 pages are present and zero before B may continue.
+   - on: B's call fails `EINVAL`.
+   - r2 control: B's call succeeds, and A's range has a hole. This result is forced by the schedule, not left to
+     timing.
+2. **Prefix protect.** The same schedule with `SYS_VM_PROTECT(base, 64 pages, PROT_READ)`.
+   - on: B's call fails `EINVAL`, and every page is writable after A returns.
+   - r2 control: the protect succeeds, and those pages are read-only.
+3. **Absent at every window.** At each window, the hook counts the mapped pages of the whole reserved interval,
+   guard included. Run it for an aligned range, a partial (skewed) range and a guarded range.
+   - on: zero at every window, the number of windows taken is at least `pages / 64`, and every page is present after
+     the commit.
+   - r2 control: a growing nonzero count.
+   - off: no windows, so the leg doesn't apply to it. That is not evidence for this property.
+4. **OOM in population.** A hook fails the 2000th **leaf** allocation (counted apart from PT and spare
+   allocations).
+   - on: `ENOMEM`; no page of the range mapped. While A's pmap is still pinned and other allocation is quiesced, the
+     quota ledger and the free-frame census equal their pre-call values. The census compares allocation identities
+     (the PFNs allocated and freed by the call), not only a net count.
+   - off: the prefix stays mapped. That is today's behaviour, stated as off's expected result.
+5. **Refusal at preflight.**
+   - (a) A test-build hook maps a page in A's *later* edge span while A is parked at a window. B-22 forbids an ELF
+     doing this, so only the hook can.
+   - (b) The same at a middle-span PD entry.
+   - on: `ENOMEM`; the hook's page untouched; nothing of A's range mapped; ledger and census equal as in leg 4.
+   - span-wise commit control: A's earlier span stays mapped after the failure.
+6. **Shared tail.** First, skew the cursor (a 3-page region) so A's 16 MiB range ends partway through a PT. A
+   populates and parks at a window. The leg records that A's tail PT is still absent from the live hierarchy. B then
+   maps a 4 KiB region, which creates that PT and puts a leaf at an index past A's tail. A is released to commit.
+   - on: preflight finds B's PT, A's leaves are copied into it, and B's leaf survives. Both ranges are present and
+     zero.
+   - cached-tail control: B's leaf is lost.
+   A pointer to a table that was already present when A first looked is not stale: today's unmap clears leaves, not
+   tables. So the control is the newly installed table, not a cached older one.
+7. **Kill at a window.** A parks at window 10, after it owns private frames. CPU 1 force-kills A's process. The leg
+   confirms A is Ready inside the syscall (OT-93) and resumes. Before the pmap's teardown, an observer pin on A's pmap
+   holds it while the leg takes the census.
+   - on: rollback done; ledger and census equal their pre-call values.
+   - no-rollback control: leaked frames show in the census.
+   Then the leg lets the process die and compares the final reap with a baseline taken before the process existed.
+   A second variant has a sibling thread exit while A is parked.
+8. **Service** (the shared contract, r3 §7). The body runs on the BSP. CPU 1 sends shootdowns spread across it, with
+   the BSP in their target set.
+   - on: every ACK; the largest service gap, the body's ends included, is at most **5 ms** on TCG, with batches of
+     **64** pages (fixed; the bound stays fixed too); BSP ticks inside the markers; the calibrated TSC and zero skips
+     (r3 §7). The leg covers a successful commit, a preflight refusal (leg 5's hook) and a 4000-page OOM rollback.
+   - off: the gap must exceed the same bound, with IPIs observed inside the body. If the off body finishes under
+     5 ms, or no IPI lands inside it, the run is inconclusive, not a pass.
+9. **Cursor and guard.** After each failure leg, the next region starts past the burned reservation, and the guard
+   page is absent. After every leg, each frame of the range is distinct and belongs to exactly one mapping.
+
+| Leg | on | off | r2 | span-wise | cached-tail | no-rollback |
+|---|---|---|---|---|---|---|
+| 1 prefix unmap | pass | pass (no window) | **fail** | pass | pass | pass |
+| 2 prefix protect | pass | pass (no window) | **fail** | pass | pass | pass |
+| 3 absent at every window | pass | n/a | **fail** | pass | pass | pass |
+| 4 OOM in population | pass | prefix mapped (today) | prefix mapped | pass | pass | pass |
+| 5 refusal at preflight | pass | today's assert/overwrite | — | **fail** | pass | pass |
+| 6 shared tail | pass | pass (one hold) | pass | pass | **fail** | pass |
+| 7 kill at a window | pass | n/a (no window) | — | pass | pass | **fail** |
+| 8 service | pass | **exceeds bound** | — | — | — | — |
+| 9 cursor and guard | pass | pass | — | pass | pass | pass |
+
+A retained-translation oracle (r3 §7) isn't needed. The rollback frees only frames that were never reachable, and
+the publish can't fail, so nothing that was published is freed or remapped by this change. If a later revision ever
+withdraws a published entry, it needs the delayed-ACK reuse oracle and a wrong-order control, against main's
+flush-before-free at `pmap.rs:979–985`.
 
 ## 7. Prior art (principle only; nothing vendored), checked 2026-12-13
 
 | Source (pinned, fetched raw) | Licence | How it publishes a large populated mapping |
 |---|---|---|
-| Linux `09a36f3815fa2b8b490d085bd52abe1817fe9b25` (head 2026-12-13): `mm/mmap.c` calls `mm_populate` after the mapping exists (`MAP_POPULATE`); `mm/gup.c` `__mm_populate` faults the range in under `mmap_read_lock`, dropping and retaking it, and re-finds the VMA each time (`find_vma_intersection`) | GPL-2.0-only (both files) | **incremental**: the VMA is visible first and filled afterwards. A concurrent `munmap` (write lock) can run between chunks; population simply stops at what is gone, and errors are ignored for `MAP_POPULATE`. Linux accepts a partly populated, partly unmapped result |
-| FreeBSD `fc71b89d21ee2ef577faf1854315ed46e490c81a` (head 2026-12-13): `sys/vm/vm_map.h` `MAP_ENTRY_IN_TRANSITION` / `MAP_ENTRY_NEEDS_WAKEUP`; `sys/vm/vm_map.c` `vm_map_wire_locked` marks entries in transition, and `vm_map_delete` and `vm_map_protect` wait on that flag (`vm_map_unlock_and_wait`) | BSD-3-Clause AND MIT-CMU (both files) | **a reservation the mutators respect**: the entry is visible, but delete and protect sleep until the transition ends |
+| Linux `09a36f3815fa2b8b490d085bd52abe1817fe9b25` (head 2026-12-13): the user mmap wrapper `mm/util.c:581–586` installs the VMA under the write lock, unlocks, then populates; `mm/gup.c:1943–1994` (`__mm_populate`) retakes the read lock, re-finds VMAs, **skips holes**, and with `ignore_errors` (`include/linux/mm.h:4510`) ignores population failures. `mm/mmap.c` holds other populate callers | GPL-2.0-only (`mm/mmap.c`, `mm/gup.c`) | **incremental**: the VMA is visible first and filled afterwards. A concurrent `munmap` can run between chunks; population skips what is gone. Linux accepts a partly populated, partly unmapped result. This is not private all-range publication |
+| FreeBSD `fc71b89d21ee2ef577faf1854315ed46e490c81a` (head 2026-12-13): `sys/vm/vm_map.h:133` (`MAP_ENTRY_IN_TRANSITION`, `MAP_ENTRY_NEEDS_WAKEUP`); `sys/vm/vm_map.c:3579–3625` marks a wiring entry in transition before dropping the lock to fault pages in; protect waits at `:2867–2870`, delete at `:4006–4016` | BSD-3-Clause AND MIT-CMU (both files) | **a reservation the mutators respect**, on the wiring path: the entry is visible, but delete and protect wait until the transition ends. Not every FreeBSD mmap is wired eagerly |
 
-Read for principle only, from the raw files above; nothing is copied, and no upstream contribution is proposed. Both
-make the mapping visible before it is populated: neither has our property that a mapping refuses mutation while
-absent. Our `unmap_user_range` and `protect_user` already refuse an unmapped range, so keeping the range unmapped until
-it is complete gets FreeBSD's "mutators can't touch it" without its flag and waiter, and avoids Linux's partly
-populated result.
+Pins, licences and line ranges are as relay 956 fetched and checked them. Read for principle only; nothing is copied,
+and no upstream contribution is proposed. Both make the mapping visible before it is populated. Neither has our
+property that a mutator refuses an absent range. Main's `unmap_user_range` and `protect_user` already refuse it
+(`pmap.rs:948`, `:1013`), so for a range that is genuinely fresh (B-22), keeping it absent until a commit that can't
+fail gets FreeBSD's "mutators can't touch it" without its flag and waiter, and avoids Linux's partial result.
 
 ## 8. Pitfall classes
 
 | CP / rule | Exposure | Discriminator |
 |---|---|---|
-| B2 (half-published) | **guarded**: nothing is published before the commit, and the commit has no window | the prefix-unmap, prefix-protect and unmapped-until-commit legs, with the r2 control |
-| B3 (invalidation order) | **not introduced**: nothing published is freed or remapped | — (stated in §6) |
-| CP-64 (long `IF=0`) | **guarded**: the body's `IF=0` stretches are one batch and the bounded commit | the service leg |
-| CP-37 (a pmap guard held across an IPI wait) | **unchanged**: no shootdown at all, as today | code reading |
-| CP-12 (slot reuse) | **guarded**: a frame is never reachable by two owners; the commit asserts each target entry is unused | the concurrent-mapper leg and its stale-pointer control |
-| CP-53 (an authority with no recovery owner) | **guarded**: the rollback owns every private frame and table | the OOM and kill legs, with ledger equality |
-| quota accounting (OT-61 C2.2) | **relied on**: every frame charged before allocation, released after its free | ledger equality in the OOM and kill legs |
+| B2 (half-published) | **guarded, given B-22:** nothing is reachable before publish; preflight checks the whole range before the first store; publish can't fail | legs 1–3 (r2 control), leg 5 (span-wise control) |
+| B3 (invalidation order) | **not introduced:** the rollback frees only frames that were never reachable, and nothing published is withdrawn | none needed (§6); a revision that withdraws published entries must add the oracle |
+| CP-64 (long `IF=0`) | **guarded, by measurement:** batches of 64; the commit is bounded by the cap's geometry; the rollback is windowed. The lock wait is outside this design's control | leg 8, covering commit, refusal and rollback tails |
+| CP-37 (a pmap guard held across an IPI wait) | **unchanged:** no shootdown, and no allocation under the lock (the spares are made before it) | code reading |
+| CP-12 (slot reuse) | **guarded:** a frame belongs to the owner or to the reachable tables, never both; preflight re-walks the live hierarchy | leg 6 (cached-tail control), leg 9 |
+| CP-53 (an authority with no recovery owner) | **guarded:** one owner holds every private frame, PT and spare until publish or rollback | legs 4, 5 and 7, with identity census and the no-rollback control |
+| quota accounting (OT-61 C2.2) | **relied on:** every frame charged before allocation, released after its free; spares and scratch PTs included | ledger equality in legs 4, 5 and 7 |
 
 ## 9. For the PM
 
-- **Recommended:** whole-range invisibility (§2). It changes only the two allocators, and its cost is two scratch page
-  tables and ≤ 1022 leaf copies.
-- **Builds after** the primitive and its equivalence acceptance (r3 §11).
+- **Prerequisite:** B-22 (the loader refuses a segment in the heap window) builds first. Without it, "the reserved
+  range is absent" is not true of every process, and this design isn't admitted.
+- **Then** the primitive and its equivalence acceptance (r3 §11), then this.
+- **Recommended:** whole-range invisibility, with a read-only preflight and a publish that can't fail. It changes only
+  the two allocators. Its costs are up to 2 scratch PTs and 6 spare tables, held only during the call, and up to 1022
+  leaf copies.
+- **Behaviour changes to state in the build's PR:**
+  - an OOM or a refusal leaves nothing mapped, where today the prefix stays mapped;
+  - a process near its quota can be refused a request that fits today, because of the transient frames.
 - **Review class:** core memory, with the cross-family lens.
-- **A side effect worth stating:** on an out-of-memory failure, the on build leaves nothing mapped. Today leaves the
-  prefix mapped until the process ends. The off build keeps today's behaviour.
-- **A separate item, found while checking §3's premise:** the ELF loader accepts a segment inside the heap window
-  `[USER_HEAP_BASE, USER_HEAP_LIMIT)`. A later region could then be mapped over it, and today only a `debug_assert`
-  catches that. It needs a backlog number from you if you want it recorded: the loader would refuse such a segment.
