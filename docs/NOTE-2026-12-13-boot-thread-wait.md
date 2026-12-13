@@ -139,6 +139,8 @@ turn) changes when they sample.
   - The build makes the verdict event-based instead. Each spawned exit record gets a test-only exit
     sequence number, taken when the exit is recorded, and the verdict compares them: the smoke process
     exited after the OOM twin. Exit order is fixed by the processes alone, not by when the waiter looks.
+  - The sequence number is allocated at the same synchronisation point as the exit record (while the
+    exit-record lock is held), so two concurrent exits can't record out of order (relay 985).
   - The same check runs on main's spinning waiter first, to show the new verdict agrees with the old one
     where the old one was sound.
 
