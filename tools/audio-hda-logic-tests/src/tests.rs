@@ -1569,12 +1569,29 @@ fn the_bring_up_step_is_the_only_thing_its_image_runs() {
     // The repeats loop breaks, never returns, on failure, and a repeat that
     // lost audio is not played again (PM, 2026-12-13: the retry came out).
     let repeats = &inner
-        [inner.find("for _ in 0..REPEATS {").unwrap()..inner.find("RESTARTS.store(").unwrap()];
+        [inner.find("for n in 1..=REPEATS {").unwrap()..inner.find("RESTARTS.store(").unwrap()];
     let repeats = code(repeats);
     assert!(!repeats.contains("return") && !repeats.contains('?'));
     assert!(!repeats.contains("LOST_AUDIO") && !repeats.contains("continue"));
     // A repeat counts only when every frame completed.
-    let play = &module[module.find("fn play_once(cap: u32)").unwrap()..];
+    let play = &module[module.find("fn play_inner(s: u32)").unwrap()..];
     assert!(play.contains("if done >= fixture::FRAMES as i64 {\n                break;"));
-    assert!(play.contains("if sys_audio_control(s, abi::ACTION_STOP) != 0 {"));
+    // Every repeat is stopped and closed by `play_once`, whatever
+    // `play_inner` returned, and a failed STOP or close fails a repeat that
+    // had passed (relay 880 item 4; the driver's counters are read between).
+    let once = &module[module.find("fn play_once(cap: u32, n: u32)").unwrap()
+        ..module.find("fn play_inner(s: u32)").unwrap()];
+    let stop = once
+        .find("let stopped = sys_audio_control(s, abi::ACTION_STOP) == 0;")
+        .unwrap();
+    let read = once.find("evidence(s, \"playback\")").unwrap();
+    let close = once
+        .find("let closed = sys_close(FileHandle(s)) == 0;")
+        .unwrap();
+    assert!(stop < read && read < close);
+    assert!(once.contains("Ok(_) if !stopped => Err(22),"));
+    assert!(once.contains("Ok(_) if !closed => Err(15),"));
+    // `play_inner` never closes the stream itself.
+    let inner_play = &play[..play.find("fn run_inner()").unwrap()];
+    assert!(!code(inner_play).contains("sys_close"));
 }
