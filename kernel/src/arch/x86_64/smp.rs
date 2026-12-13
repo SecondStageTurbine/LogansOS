@@ -7,7 +7,7 @@
 use limine::mp::MpInfo;
 use limine::request::MpRequest;
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::halt_forever;
 use crate::arch::x86_64::{self, apic, per_cpu};
@@ -47,8 +47,64 @@ static BSP_APIC_INITIALIZED: AtomicBool = AtomicBool::new(false);
 static APS_READY: AtomicU32 = AtomicU32::new(0);
 
 /// APs that could not run under the boot CPU's FPU save policy and stayed
-/// offline (#52 review, item 1).
+/// offline (#52 review, item 1). A census only: bringup decides from each
+/// AP's own [`AP_REJECTED`] slot.
 static APS_REJECTED: AtomicU32 = AtomicU32::new(0);
+
+/// Per AP: set by that AP alone when it can't run under the FPU save policy
+/// (relay 872 item 3). The BSP reads only the slot of the AP it launched, so
+/// a rejection that lands after the BSP timed its AP out never touches the
+/// next one's registration.
+static AP_REJECTED: [AtomicBool; per_cpu::MAX_CPUS] =
+    [const { AtomicBool::new(false) }; per_cpu::MAX_CPUS];
+
+/// The rejection's verdict, for the BSP's line: kind, then its two values,
+/// written before the flag (plain atomics: no lock before admission).
+#[cfg(feature = "xsave-fpu")]
+static AP_REJECTION: [[AtomicU64; 3]; per_cpu::MAX_CPUS] =
+    [const { [const { AtomicU64::new(0) }; 3] }; per_cpu::MAX_CPUS];
+
+/// This AP can't run under the FPU save policy: its own slot only.
+fn record_rejection(cpu_id: u32, rejection: x86_64::Rejection) {
+    #[cfg(feature = "xsave-fpu")]
+    {
+        use x86_64::fpu_logic::ApVerdict;
+        let (kind, a, b) = match rejection {
+            ApVerdict::Admit => (0, 0, 0),
+            ApVerdict::NoXsave => (1, 0, 0),
+            ApVerdict::Xcr0Mismatch { xcr0 } => (2, xcr0, 0),
+            ApVerdict::AreaTooSmall { need, area } => (3, need as u64, area as u64),
+        };
+        let slot = &AP_REJECTION[cpu_id as usize];
+        slot[0].store(kind, Ordering::Relaxed);
+        slot[1].store(a, Ordering::Relaxed);
+        slot[2].store(b, Ordering::Relaxed);
+    }
+    #[cfg(not(feature = "xsave-fpu"))]
+    match rejection {}
+    #[cfg_attr(not(feature = "xsave-fpu"), allow(unreachable_code))]
+    AP_REJECTED[cpu_id as usize].store(true, Ordering::Release);
+}
+
+/// The verdict `record_rejection` stored for `cpu_id` (after its flag).
+#[cfg(feature = "xsave-fpu")]
+fn recorded_rejection(cpu_id: u32) -> x86_64::Rejection {
+    use x86_64::fpu_logic::ApVerdict;
+    let slot = &AP_REJECTION[cpu_id as usize];
+    let (a, b) = (
+        slot[1].load(Ordering::Relaxed),
+        slot[2].load(Ordering::Relaxed),
+    );
+    match slot[0].load(Ordering::Relaxed) {
+        1 => ApVerdict::NoXsave,
+        2 => ApVerdict::Xcr0Mismatch { xcr0: a },
+        3 => ApVerdict::AreaTooSmall {
+            need: a as usize,
+            area: b as usize,
+        },
+        _ => ApVerdict::Admit,
+    }
+}
 
 /// `xsave_ap_policy`: how many APs bringup counted as started.
 #[cfg(feature = "neo-test-xsave-ap-policy")]
@@ -228,51 +284,71 @@ pub fn bring_up_aps() {
         // rather than spend minutes of TCG time on it. Production unchanged.
         const AP_READY_SPIN_LIMIT: u64 = if cfg!(any(
             feature = "neo-test-machine-report-late",
-            feature = "neo-test-machine-report-delayed"
+            feature = "neo-test-machine-report-delayed",
+            feature = "neo-test-xsave-ap-policy-late-reject"
         )) {
             50_000_000
         } else {
             4_000_000_000
         };
         let expected = started + 1;
-        // The rejection baseline is read BEFORE `bootstrap` publishes the AP's
-        // entry: a rejecting AP increments APS_REJECTED as its first act, which
-        // can land before any load the BSP makes after `bootstrap`. Read late,
-        // the rejection is lost: the BSP waits out the spin limit and counts
-        // the AP as started (#57 re-check, relay 274). Serialized bringup means
-        // no other AP is in flight, so the next increment is this AP's.
-        let rejected_at_launch = APS_REJECTED.load(Ordering::Acquire);
+        // Relay 872 item 3: the rejection is read from this AP's own slot,
+        // never from the global count, so an earlier AP that was timed out
+        // and rejects late can't be taken for this one (and unregister it).
+        // A slot is written once, by its AP; the BSP launches each CPU once.
+        // The late-reject control: the old global count, its baseline read
+        // before `bootstrap`.
+        #[cfg(feature = "neo-test-xsave-ap-policy-global-count")]
+        let rejected_before = APS_REJECTED.load(Ordering::Acquire);
         cpu.bootstrap(ap_entry, cpu_id as u64);
         started += 1;
         // `xsave_ap_policy`: hold the BSP here until this AP has decided, so
-        // the window the late read loses is always open (deterministic).
+        // the late-sample control's window is always open (deterministic).
         #[cfg(feature = "neo-test-xsave-ap-policy")]
         for _ in 0..AP_READY_SPIN_LIMIT {
-            if APS_REJECTED.load(Ordering::Acquire) != rejected_at_launch
+            if AP_REJECTED[cpu_id as usize].load(Ordering::Acquire)
                 || APS_READY.load(Ordering::Acquire) >= expected
             {
                 break;
             }
             core::hint::spin_loop();
         }
-        #[cfg(not(feature = "neo-test-xsave-ap-policy-late-sample"))]
-        let rejected_before = rejected_at_launch;
-        // The revert-check: the baseline read after `bootstrap`, as before.
+        // The revert-check (#57 re-check, relay 274): the old global count
+        // with its baseline read after `bootstrap`, so this AP's rejection
+        // is already in it and is lost; the BSP times out instead.
         #[cfg(feature = "neo-test-xsave-ap-policy-late-sample")]
         let rejected_before = APS_REJECTED.load(Ordering::Acquire);
+        let rejected = || {
+            #[cfg(not(any(
+                feature = "neo-test-xsave-ap-policy-late-sample",
+                feature = "neo-test-xsave-ap-policy-global-count"
+            )))]
+            {
+                AP_REJECTED[cpu_id as usize].load(Ordering::Acquire)
+            }
+            #[cfg(any(
+                feature = "neo-test-xsave-ap-policy-late-sample",
+                feature = "neo-test-xsave-ap-policy-global-count"
+            ))]
+            {
+                APS_REJECTED.load(Ordering::Acquire) != rejected_before
+            }
+        };
         let mut spins: u64 = 0;
         while APS_READY.load(Ordering::Acquire) < expected
-            && APS_REJECTED.load(Ordering::Acquire) == rejected_before
+            && !rejected()
             && spins < AP_READY_SPIN_LIMIT
         {
             core::hint::spin_loop();
             spins += 1;
         }
-        if APS_REJECTED.load(Ordering::Acquire) != rejected_before {
+        if rejected() {
             // It halted in `ap_entry` and never signals ready: not started,
             // and no longer a CPU anything may send an IPI or NMI to.
             started -= 1;
             apic::unregister_lapic_id(cpu_id);
+            #[cfg(feature = "xsave-fpu")]
+            x86_64::report_rejection(recorded_rejection(cpu_id));
             serial_println!(
                 "[ kernel ] smp: cpu_id={} lapic_id={} left offline - it cannot run under the FPU save policy",
                 cpu_id,
@@ -300,7 +376,8 @@ pub fn bring_up_aps() {
     let mut spins: u64 = 0;
     const BARRIER_LIMIT: u64 = if cfg!(any(
         feature = "neo-test-machine-report-late",
-        feature = "neo-test-machine-report-delayed"
+        feature = "neo-test-machine-report-delayed",
+        feature = "neo-test-xsave-ap-policy-late-reject"
     )) {
         50_000_000
     } else {
@@ -326,6 +403,25 @@ pub fn bring_up_aps() {
     }
 }
 
+/// `neo-test-xsave-ap-policy-late-reject`: the rejected AP (the first
+/// checked) waits until a second AP has been checked, which needs the BSP to
+/// have timed it out; every admitted AP waits until that rejection is
+/// counted. Both waits are bounded.
+#[cfg(feature = "neo-test-xsave-ap-policy-late-reject")]
+fn late_reject_hold(rejected: bool) {
+    for _ in 0..4_000_000_000u64 {
+        let done = if rejected {
+            x86_64::fpu::ap_policy_for_test().1 >= 2
+        } else {
+            APS_REJECTED.load(Ordering::Acquire) >= 1
+        };
+        if done {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Limine AP handoff target. Must never return.
 unsafe extern "C" fn ap_entry(info: &MpInfo) -> ! {
     // CR0/CR4 are CPU-local. Enable SSE/SMEP/SMAP before this AP executes any
@@ -334,20 +430,28 @@ unsafe extern "C" fn ap_entry(info: &MpInfo) -> ! {
     // #52 review item 1: an AP that cannot run under the boot CPU's FPU save
     // policy stays offline (it never changes the policy). It halts before it
     // touches any shared state, and the bringup loop moves on.
+    // OT-128 T0c, relay 872 item 1: only the CPU-local half here. Until this
+    // AP is admitted it takes no lock, prints nothing and writes no shared
+    // state but its own rejection slot; `publish_cpu_setup` (the diagnostic
+    // lines, SMAP_ACTIVE, the feature censuses) runs after admission.
     // SAFETY: this AP owns its CR0/CR4; nothing else runs on it yet.
-    if !unsafe { x86_64::enable_sse() } {
-        APS_REJECTED.fetch_add(1, Ordering::Release);
-        halt_forever();
-    }
+    let local = unsafe { x86_64::enable_sse_local() };
 
     let cpu_id = info.extra_argument() as u32;
     if cpu_id as usize >= per_cpu::MAX_CPUS {
-        serial_println!(
-            "[ kernel ] smp: AP invalid cpu_id={} (lapic_id={}, processor_id={}) - halting",
-            cpu_id,
-            info.lapic_id,
-            info.processor_id
-        );
+        // Silent: the BSP set this id, so it can't happen; if it did, the
+        // BSP's wait times out and says so.
+        halt_forever();
+    }
+    // Relay 872 item 3's sequence: the rejected AP waits until the BSP has
+    // timed it out and the next AP has been checked; that AP waits for this
+    // rejection to land.
+    #[cfg(feature = "neo-test-xsave-ap-policy-late-reject")]
+    late_reject_hold(local.is_err());
+    if let Err(rejection) = local {
+        // Its own slot; the BSP prints the line.
+        record_rejection(cpu_id, rejection);
+        APS_REJECTED.fetch_add(1, Ordering::Release);
         halt_forever();
     }
 
@@ -358,6 +462,7 @@ unsafe extern "C" fn ap_entry(info: &MpInfo) -> ! {
     if !crate::machine_report::admit_this_ap(cpu_id) {
         halt_forever();
     }
+    x86_64::publish_cpu_setup();
 
     per_cpu::init_ap(cpu_id);
 

@@ -147,9 +147,57 @@ pub fn halt_forever() -> ! {
 /// Returns whether this CPU may come online. The boot CPU always may: it
 /// publishes the FPU save policy. An AP may only if it can run under that
 /// policy (#52 review, item 1); one that cannot must stay offline.
+///
+/// This is [`enable_sse_local`] then [`publish_cpu_setup`] (or the rejection
+/// line). An AP calls the two halves itself, with its admission between them
+/// (relay 872 item 1).
 #[inline(always)]
 #[must_use]
 pub unsafe fn enable_sse() -> bool {
+    // SAFETY: the caller's guarantee, passed through.
+    match unsafe { enable_sse_local() } {
+        Ok(()) => {
+            publish_cpu_setup();
+            true
+        }
+        Err(rejection) => {
+            report_rejection(rejection);
+            false
+        }
+    }
+}
+
+/// Why a CPU can't come online: it can't run under the FPU save policy.
+#[cfg(feature = "xsave-fpu")]
+pub type Rejection = fpu_logic::ApVerdict;
+/// Without `xsave-fpu` every CPU can.
+#[cfg(not(feature = "xsave-fpu"))]
+pub type Rejection = core::convert::Infallible;
+
+/// The rejection's diagnostic line. The boot CPU prints an AP's (OT-128
+/// T0c, relay 872 item 1): an AP stays silent until it is admitted.
+pub fn report_rejection(rejection: Rejection) {
+    #[cfg(feature = "xsave-fpu")]
+    crate::serial_println!(
+        "[ kernel ] cpu: FPU save policy (area={} mask=0x{:x}) not supported here: {:?} - this CPU stays offline",
+        fpu::save_area_size(),
+        fpu::xstate_mask(),
+        rejection
+    );
+    #[cfg(not(feature = "xsave-fpu"))]
+    match rejection {}
+}
+
+/// The CPU-local half of [`enable_sse`]: CR0, CR4, XCR0, the x87/MXCSR
+/// control words and CLAC, all this CPU's own. No lock, no print and no
+/// store to shared memory (relay 872 item 1), so an AP can run it before it
+/// knows whether it will be admitted. `Err` when this CPU can't run under the
+/// FPU save policy.
+///
+/// # Safety
+/// The caller owns this CPU's CR0/CR4 (early, single-threaded on this CPU).
+#[inline(always)]
+pub unsafe fn enable_sse_local() -> Result<(), Rejection> {
     let mut cr0: u64;
     // SAFETY: caller guarantees early single-CPU boot ownership of CR0/CR4.
     unsafe {
@@ -202,13 +250,7 @@ pub unsafe fn enable_sse() -> bool {
     {
         let verdict = fpu::finish_xsave_init(xsave_requested);
         if verdict != fpu_logic::ApVerdict::Admit {
-            crate::serial_println!(
-                "[ kernel ] cpu: FPU save policy (area={} mask=0x{:x}) not supported here: {:?} - this CPU stays offline",
-                fpu::save_area_size(),
-                fpu::xstate_mask(),
-                verdict
-            );
-            return false;
+            return Err(verdict);
         }
     }
 
@@ -221,6 +263,15 @@ pub unsafe fn enable_sse() -> bool {
 
     if cr4 & CR4_SMAP != 0 {
         clac();
+    }
+    Ok(())
+}
+
+/// The shared half of [`enable_sse`], after [`enable_sse_local`] admitted
+/// this CPU (and, for an AP, after its admission): SMAP_ACTIVE, the
+/// diagnostic lines, the feature censuses and HWP.
+pub fn publish_cpu_setup() {
+    if smap_enabled() {
         SMAP_ACTIVE.store(true, Ordering::Release);
     }
 
@@ -264,7 +315,6 @@ pub unsafe fn enable_sse() -> bool {
     // CPU). Off ⇒ not compiled, and the kernel never writes a power MSR.
     #[cfg(feature = "hwp-performance")]
     cpufreq::hwp_performance();
-    true
 }
 
 #[inline]

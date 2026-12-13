@@ -7935,15 +7935,25 @@ fn run_xsave_ymm_context_switch() -> ! {
             started,
             ready
         );
-        if started != ready {
-            fail("reason=rejected_ap_counted_as_started");
-        }
-        // The rejected AP (the first launched, cpu_id 1) has no kernel IDT, so
-        // it must be out of the registry `cpu_stop::stop_others` targets; the
-        // admitted ones stay in it.
         use crate::arch::x86_64::smp::cpu_registered_for_test as registered;
-        if registered(1) || !registered(2) {
-            fail("reason=rejected_ap_still_registered");
+        // Relay 872 item 3: CPU 1 rejected only after it was timed out (so it
+        // was counted as started, a degraded AP), while CPU 2 waited on that
+        // rejection. CPU 2 must be neither unregistered nor left out.
+        #[cfg(feature = "neo-test-xsave-ap-policy-late-reject")]
+        if !registered(2) || !crate::arch::x86_64::per_cpu::tlb_shootdown_ready(2) {
+            fail("reason=successor_unregistered");
+        }
+        #[cfg(not(feature = "neo-test-xsave-ap-policy-late-reject"))]
+        {
+            if started != ready {
+                fail("reason=rejected_ap_counted_as_started");
+            }
+            // The rejected AP (the first launched, cpu_id 1) has no kernel IDT,
+            // so it must be out of the registry `cpu_stop::stop_others`
+            // targets; the admitted ones stay in it.
+            if registered(1) || !registered(2) {
+                fail("reason=rejected_ap_still_registered");
+            }
         }
     }
     serial_println!(
@@ -38283,6 +38293,11 @@ fn boot_time_copyout_legs(record: &[u8]) -> &'static str {
 #[cfg(feature = "neo-test-machine-report")]
 fn run_machine_report() -> ! {
     use crate::machine_report_logic::{FEATURES_ALL, MACHINE_REPORT_V1_LEN, decode, encode};
+    // Relay 872 item 7: the held AP settles (halts late, or, in the open
+    // control, comes up) before any measurement, so the CPUs up can't change
+    // between the generic checks and the open control fails only its own.
+    #[cfg(feature = "neo-test-machine-report-late")]
+    machine_report_settle_late_ap();
     let r = crate::machine_report::snapshot();
     // The CPUs up are a snapshot of the ready bits, so the check is a range,
     // not a recount: at least this CPU, never more than Limine reported.
@@ -38416,6 +38431,22 @@ fn run_machine_report() -> ! {
     debug_exit(EXIT_SUCCESS);
 }
 
+/// The late scenarios: the held AP was released at the freeze; wait
+/// (bounded) for it to halt late, or, in the open-admission control, to come
+/// up.
+#[cfg(feature = "neo-test-machine-report-late")]
+fn machine_report_settle_late_ap() {
+    let h = crate::machine_report::held_cpu();
+    let mut spins = 0u64;
+    while crate::machine_report::admission_for_test().1 == 0
+        && !crate::arch::x86_64::per_cpu::tlb_shootdown_ready(h)
+        && spins < 4_000_000_000
+    {
+        core::hint::spin_loop();
+        spins += 1;
+    }
+}
+
 /// OT-128 T0c: the frozen facts (THINK 2026-12-07 §2.3, §2.7) and the AP
 /// admission lifecycle (relay 852). Without a hold feature every reported AP
 /// is admitted; with `-late` the last AP arrives after the freeze and must
@@ -38467,16 +38498,7 @@ fn machine_report_frozen_legs(r: &crate::machine_report_logic::MachineReport) ->
     {
         use crate::arch::x86_64::per_cpu::tlb_shootdown_ready;
         let h = crate::machine_report::held_cpu();
-        // The held AP was released at the freeze: wait (bounded) for it to
-        // halt, or, in the open-admission control, to come up.
-        let mut spins = 0u64;
-        while crate::machine_report::admission_for_test().1 == 0
-            && !tlb_shootdown_ready(h)
-            && spins < 4_000_000_000
-        {
-            core::hint::spin_loop();
-            spins += 1;
-        }
+        // Settled before the first measurement (`run_machine_report`).
         if tlb_shootdown_ready(h) {
             fail("reason=machine_report_late_ap_ready");
         }

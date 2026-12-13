@@ -803,6 +803,14 @@ neo-test-xsave-ap-policy-control = ["neo-test-xsave-ap-policy"]
 # will never signal: must FAIL (times out; rejected_ap_counted_as_started if
 # it ever got there).
 neo-test-xsave-ap-policy-late-sample = ["neo-test-xsave-ap-policy"]
+# Relay 872 item 3 (CP-108's fourth trap): the rejected AP records its
+# rejection only after the BSP timed it out and launched the next AP, which is
+# held until it lands. That next AP must stay registered and come up.
+# NEO_TEST_EXTRA_FEATURES=neo-test-xsave-ap-policy-late-reject cargo neo-test
+# xsave_ap_policy; control: neo-test-xsave-ap-policy-global-count (bringup
+# attributes by the global count, as before: must FAIL successor_unregistered).
+neo-test-xsave-ap-policy-late-reject = ["neo-test-xsave-ap-policy"]
+neo-test-xsave-ap-policy-global-count = ["neo-test-xsave-ap-policy-late-reject"]
 # Regression for interrupt-entry state: a test-only vector (swapgs_irq_entry)
 # and the timer stub, entered with AC=1/DF=1 and a hostile MXCSR, must
 # preserve the interrupted xmm0-15/flags/MXCSR and run their bodies with DF=0
