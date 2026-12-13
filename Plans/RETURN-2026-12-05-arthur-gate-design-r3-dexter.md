@@ -11,7 +11,7 @@ I give below are current-main ones; the design's own `spawn_arthur` range is sta
 is the Files listing behaviour, which is #155's branch
 (`claude/f1b-files-app`), not `main`: #155 is not merged, so I checked that branch for the design's "Files does
 this since #155" claim. Previous read: relay 478, `Plans/RETURN-2026-12-04-arthur-gate-design-reread-dexter.md`
-(4 pass, 6 fail).
+(7 pass, 3 fail; the three narrow fails were items 2, 5 and 9).
 
 **Verdicts on the four items and the folded notes:**
 

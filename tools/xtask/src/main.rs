@@ -67,6 +67,8 @@ mod login_scenarios;
 mod esp_template;
 #[cfg(test)]
 mod esp_template_tests;
+/// OT-58: `gate-plan`, the tier a diff needs.
+mod gate_plan;
 mod install_bundle;
 /// OT-87 R4.2: the install bundle (`NEOINST1`), one source of truth with the
 /// kernel's reader, its ESP templates (vendored `fatfs`), and its pin.
@@ -75,6 +77,7 @@ mod install_bundle;
 mod install_bundle_logic;
 /// OT-61: vendored crates still match what crates.io published.
 mod vendor_verify;
+use gate_plan::{cmd_gate_plan, git_diff_added_lines};
 
 #[cfg(test)]
 mod batch_scripts_tests;
@@ -282,6 +285,34 @@ const INSTALL_ATRIUM_BAD_PIN_MID_REL: &str = "target/neo-test/install_atrium_bad
 const INSTALL_ATRIUM_BAD_PIN_CAPTURE_REL: &str = "target/neo-test/install_atrium_bad_pin.ppm";
 const DESKTOP_CLOCK_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_clock_boot.ppm";
 const DESKTOP_APPS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_boot.ppm";
+/// OT-88 A1b: Arthur's window and the probe app's, both on screen.
+const DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_two_boot.ppm";
+const DESKTOP_WINDOWS_TWO_BOOT_END_REL: &str = "target/neo-test/desktop_windows_two_boot_end.ppm";
+/// The probe app's line once its second key's frame is presented
+/// (`probe-app-key-fnv`).
+const DESKTOP_WINDOWS_TWO_KEY_FRAME_PROMPT: &[u8] = b"PROBEAPP key frame n=2 fnv1a64=";
+const DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_move_boot.ppm";
+/// The same scenario's end (Home back), not checked beyond its presence.
+const DESKTOP_WINDOWS_MOVE_BOOT_END_REL: &str = "target/neo-test/desktop_windows_move_boot_end.ppm";
+const DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_raise_boot.ppm";
+/// OT-88 A1b step 6: the probe app restored (its client rect is checked
+/// against its own last frame), and the end view.
+const DESKTOP_WINDOWS_ORACLE_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_oracle_boot.ppm";
+const DESKTOP_WINDOWS_ORACLE_BOOT_END_REL: &str =
+    "target/neo-test/desktop_windows_oracle_boot_end.ppm";
+/// OT-88 A1b step 6: the perf witness's end view, not checked beyond its
+/// presence.
+const DESKTOP_WINDOWS_PERF_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_windows_perf_boot.ppm";
+/// OT-88 A1b step 4: the terminal minimised (Arthur's window alone), then
+/// restored; the end view is Home, not checked beyond its presence.
+const DESKTOP_WINDOWS_MINIMISE_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_minimise_boot.ppm";
+const DESKTOP_WINDOWS_MINIMISE_BOOT_RESTORED_REL: &str =
+    "target/neo-test/desktop_windows_minimise_boot_restored.ppm";
+const DESKTOP_WINDOWS_MINIMISE_BOOT_END_REL: &str =
+    "target/neo-test/desktop_windows_minimise_boot_end.ppm";
 /// OT-61 L5: the end view (Home, after Arthur's second line) and the capture
 /// with the browser in front, which the pixel check reads.
 const DESKTOP_BROWSER_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_browser_boot.ppm";
@@ -315,6 +346,11 @@ const DESKTOP_APPS_FLOOD_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_
 const DESKTOP_APPS_GRAB_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_grab_boot.ppm";
 const DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_apps_arthur_hang_boot.ppm";
+const DESKTOP_PARK_LATCH_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_park_latch_boot.ppm";
+const DESKTOP_WINDOWS_DRAG_DEATH_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_drag_death_boot.ppm";
+const DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL: &str =
+    "target/neo-test/desktop_windows_arthur_hang_boot.ppm";
 const DESKTOP_APPS_ARTHUR_YIELD_HANG_BOOT_CAPTURE_REL: &str =
     "target/neo-test/desktop_apps_arthur_yield_hang_boot.ppm";
 const DESKTOP_CLOCK_BOOT_MID_REL: &str = "target/neo-test/desktop_clock_boot_mid.ppm";
@@ -580,6 +616,32 @@ const DESKTOP_WHEEL_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     AGAIN_ENTER,
 ];
 
+/// Audit H1 (`desktop_park_latch_boot`): Arthur answers, Esc yields to Home,
+/// and the WM (`park-latch-test`) latches a Terminal chip click in that same
+/// pass, as a click read with Arthur's Yield would be. Home holds Arthur for
+/// three seconds; then `again` resumes him, and his answer ends the session.
+/// Home's park must sleep (its parks are counted), and the stale click must
+/// not launch the terminal on resume.
+const DESKTOP_PARK_LATCH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(b"DESKTOP arthur answer composited round=1", b"\x1b"),
+    step(
+        b"DESKTOP home hold client=arthur",
+        &[
+            HMP_PAUSE_1S,
+            HMP_PAUSE_1S,
+            HMP_PAUSE_1S,
+            b'a',
+            b'g',
+            b'a',
+            b'i',
+            b'n',
+        ],
+    ),
+    AGAIN_ENTER,
+];
+
 const DESKTOP_HOME_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -720,6 +782,25 @@ const DESKTOP_APPS_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     ),
     step(b"DESKTOP apps front client=1 via=launch", b"ab"),
     step(b"PROBEAPP key code=5 count=2", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
+];
+/// OT-88 A1b `desktop_windows_two_boot`: `desktop_apps_boot`'s script with
+/// every shown window on screen. The pointer leaves the windows before `ab`
+/// (so the capture of the probe app's client rect holds only its pixels);
+/// the capture is taken once its second key's frame is presented, then
+/// Super+Tab raises Arthur's window and gives him the keyboard back.
+const DESKTOP_WINDOWS_TWO_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[HMP_POINTER_OFF_WINDOW, HMP_PAUSE_1S, b'a', b'b'],
+    ),
+    step(DESKTOP_WINDOWS_TWO_KEY_FRAME_PROMPT, &[HMP_SUPER_TAB]),
     step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
 ];
 /// OT-61 L5: Arthur's line `open browser` launches the browser; once it is in
@@ -1220,6 +1301,289 @@ const DESKTOP_APPS_FLOOD_BOOT_HID_STEPS: &[SerialScriptStep] = &[
 /// a press in Arthur's client held while he opens the probe app (the move
 /// after the switch is consumed), then a press held on the probe app while
 /// its key ends it (the move after its death is consumed). Then `again`.
+/// OT-88 A1b (THINK §2.4, §7): a click on the unfocused window raises and
+/// focuses it, and the app doesn't receive that click. The pointer starts at
+/// the screen's centre (960, 540) on a 1920 x 1080 screen; Arthur's frame is
+/// (674, 337, 656, 442), client (682, 371, 640, 400); the probe app's frame
+/// (706, 369, 656, 442), client (714, 403, 640, 400), on top.
+/// 1. Left 280 to (680, 540), Arthur's left border (the probe's frame starts
+///    at 706): a click raises Arthur, forwarding nothing.
+/// 2. Right 6 to (686, 540), in Arthur's client: a click forwards local
+///    (4, 169).
+/// 3. Right 650 and down 15 to (1336, 555): past Arthur's right edge (1330),
+///    in the probe's client: a click raises the probe, forwarding nothing.
+/// 4. The same place again: forwarded at local (622, 152).
+/// 5. A key reaches the probe (in front); Super+Tab gives Arthur the front.
+const DESKTOP_WINDOWS_RAISE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[0x17, 0x17, 0x19, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP apps front client=0 via=click",
+        &[0x12, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down local=4,169",
+        &[0x10, 0x10, 0x10, 0x10, 0x10, 0x13, 0x03, 0x04],
+    ),
+    step(b"DESKTOP apps front client=1 via=click", &[0x03, 0x04]),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down local=622,152",
+        b"a",
+    ),
+    step(b"PROBEAPP key code=4 count=1", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP apps front client=0 via=sak-tab", b"again\n"),
+];
+/// OT-88 A1b step 6, `desktop_windows_perf_boot` (THINK §3.2): the same
+/// title-band drag of Arthur's window twice, with his window alone and then
+/// with the probe app's shown behind it. Each drag is 40 steps of 6 px right
+/// (measured: 216 px over 36 frames, then 240 px over 40; the clock's 10 ms
+/// tick makes a mean over a few frames meaningless). From the screen's
+/// centre (960, 540):
+/// - up 108, up 50, then left 50 and up 10 twice, to (860, 362) in Arthur's
+///   title band (674, 337, 656, 442: y 337..371); the drag moves him 216 px,
+///   to x 890;
+/// - `open probe app`: its window opens at (706, 369) over his, and the
+///   pointer at (1100, 362) is in his title band, above the probe's frame; a
+///   click raises him (consumed);
+/// - the same drag moves him to x 1130, the probe's window behind him.
+const DESKTOP_WINDOWS_PERF_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        &[
+            0x14, 0x1c, 0x0b, 0x0b, 0x03, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP,
+            PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, PERF_STEP, 0x04,
+        ],
+    ),
+    step(
+        b"DESKTOP windows moved client=0 frame=890,337",
+        b"open probe app\n",
+    ),
+    step(b"DESKTOP apps front client=1 via=launch", &[0x03, 0x04]),
+    step(
+        b"DESKTOP apps front client=0 via=click",
+        &[
+            HMP_PAUSE_1S,
+            0x03,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            PERF_STEP,
+            0x04,
+        ],
+    ),
+    step(b"DESKTOP windows moved client=0 frame=1130,337", b"again\n"),
+];
+/// One perf drag step: 6 px right.
+const PERF_STEP: u8 = 0x12;
+/// OT-88 A1b step 6, `desktop_windows_oracle_boot` (THINK §7: "a minimised
+/// app's commits are not presented"; the per-client FNV oracle). Test only,
+/// Files' chip is the probe app's, and the WM paces a `T` to it while it
+/// isn't in front (`probe-app-tick` commits a new frame on each):
+/// - `open probe app`: in front, its window over Arthur's;
+/// - a click on Files' chip minimises it; the WM's `T`s draw its six frames,
+///   each committed while minimised;
+/// - once the sixth is logged, Super+Tab: with one window shown (Arthur's)
+///   there is nothing to switch to (review item 3: the stack's order, not
+///   the slots', which would restore the probe app);
+/// - a click on the chip restores it (captured: its client rect is its last
+///   frame);
+/// - Arthur's chip, and his `again` ends the session.
+const DESKTOP_WINDOWS_ORACLE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[
+            HMP_PAUSE_1S,
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_FILES_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(b"PROBEAPP frames done n=6", &[HMP_PAUSE_1S, HMP_SUPER_TAB]),
+    step(
+        b"DESKTOP apps switch none via=sak-tab",
+        &[HMP_PAUSE_1S, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP windows restored client=1",
+        &[
+            HMP_PAUSE_1S,
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_ARTHUR_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(b"DESKTOP apps front client=0 via=chip", b"again\n"),
+];
+/// OT-88 A1b step 4, `desktop_windows_minimise_boot` (THINK §2.4, PM
+/// decision 2: the focused app's chip toggles minimise). Arthur's second line
+/// ends the session, so every switch is by a chip:
+/// - a click on Terminal's chip launches it, in front;
+/// - a second click on its chip minimises it: the focus falls to Arthur
+///   (captured, the cursor still on the chip);
+/// - a third click restores it, on top and in front (captured);
+/// - a click on Arthur's chip, and his `again` ends the session.
+const DESKTOP_WINDOWS_MINIMISE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        &[
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_TERMINAL_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(
+        b"DESKTOP apps chip look app=terminal look=front",
+        &[HMP_PAUSE_1S, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP apps chip look app=terminal look=background",
+        &[HMP_PAUSE_1S, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP windows restored client=3",
+        &[
+            HMP_PAUSE_1S,
+            HMP_TO_ORIGIN,
+            HMP_PAUSE_1S,
+            HMP_ORIGIN_TO_ARTHUR_CHIP,
+            HMP_PAUSE_1S,
+            0x03,
+            0x04,
+        ],
+    ),
+    step(b"DESKTOP apps front client=0 via=chip", b"again\n"),
+];
+/// OT-88 A1b step 3 (THINK §3.5): each window moves by its title band, and
+/// two windows end side by side. From the screen's centre (960, 540), with
+/// the probe app's frame at (706, 369, 656, 442) on top of Arthur's
+/// (674, 337, 656, 442):
+/// 1. Up 158 to (960, 382), the probe's title band; a drag right 496 moves
+///    it to x 1202.
+/// 2. Left 100, up 20, left 250 to (1106, 362): Arthur's title band (y 337..
+///    371), clear of the probe's frame (now x 1202..); a click raises Arthur.
+/// 3. A drag left 500 from there moves Arthur to x 174: Arthur 174..830 and
+///    the probe 1202..1858, apart. Captured there.
+const DESKTOP_WINDOWS_MOVE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(
+        b"DESKTOP apps front client=1 via=launch",
+        &[0x14, 0x1c, 0x03, 0x10, 0x10, 0x10, 0x10, 0x04],
+    ),
+    step(
+        b"DESKTOP windows moved client=1 frame=1202,369",
+        &[0x0b, 0x0b, 0x17, 0x17, 0x03, 0x04],
+    ),
+    step(
+        b"DESKTOP apps front client=0 via=click",
+        &[0x03, 0x17, 0x17, 0x17, 0x17, 0x04],
+    ),
+    step(b"DESKTOP windows moved client=0 frame=174,337", b"again\n"),
+];
+/// OT-88 A1b `desktop_windows_drag_death_boot` (THINK §7, §2.5): the probe
+/// app dies (its key, `probe-app-exit-after-key`) while its window is being
+/// dragged by the title band, with Arthur's shown under it. From (967, 543),
+/// up 158 to the probe's title band (y 369..403); the press starts the drag,
+/// held moves of 6 px carry it, then the key ends the probe. Its window
+/// leaves the set and the focus goes to Arthur; the next held move resets
+/// the drag (relay 668 item 5), so the release moves no window, Arthur's
+/// least of all. A fresh press then reaches Arthur.
+const DESKTOP_WINDOWS_DRAG_DEATH_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(b"DESKTOP arthur answer composited round=1", &[0x03]),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down",
+        b"open probe app\n",
+    ),
+    step(b"DESKTOP apps front client=1 via=launch", &[0x05]),
+    step(
+        b"DESKTOP pointer grab consumed reason=front-changed",
+        &[0x04, 0x14, 0x1c, 0x03, 0x12, 0x12, 0x12, b'a'],
+    ),
+    step(
+        b"DESKTOP apps front client=0 via=client-ended",
+        &[0x12, 0x12],
+    ),
+    step(
+        b"DESKTOP pointer grab reset kind=move reason=front-changed",
+        &[0x04, HMP_PAUSE_1S, 0x03],
+    ),
+    step(
+        b"DESKTOP pointer forward client=arthur phase=down",
+        b"\x04again\n",
+    ),
+];
 const DESKTOP_APPS_GRAB_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
@@ -1414,7 +1778,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -1464,6 +1828,14 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
             b"\n",
         )
     },
+    // Audit H1: a chip click latched at Arthur's Yield; Home sleeps, and the
+    // click is dropped, not run on resume.
+    desktop(
+        "desktop_park_latch_boot",
+        DESKTOP_PARK_LATCH_BOOT_HID_STEPS,
+        DESKTOP_PARK_LATCH_BOOT_CAPTURE_REL,
+        b"\n",
+    ),
     // OT-66 K1b: Home's script, Arthur holding only his scopes.
     DesktopScenario {
         band: Some(true),
@@ -1580,6 +1952,85 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
         DESKTOP_APPS_BOOT_CAPTURE_REL,
         b"again\n",
     ),
+    // OT-88 A1b: the same, every shown window on screen; captured with the
+    // probe app on top of Arthur's, once its second key's frame is presented
+    // (relay 668 item 5: the per-window FNV), and at the end.
+    DesktopScenario {
+        captures: &[(
+            4,
+            DESKTOP_WINDOWS_TWO_KEY_FRAME_PROMPT,
+            DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL,
+        )],
+        ..desktop(
+            "desktop_windows_two_boot",
+            DESKTOP_WINDOWS_TWO_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_TWO_BOOT_END_REL,
+            b"again\n",
+        )
+    },
+    desktop(
+        "desktop_windows_raise_boot",
+        DESKTOP_WINDOWS_RAISE_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL,
+        b"a",
+    ),
+    // Captured when Arthur's move is presented (step 6), before the line
+    // that ends the session.
+    DesktopScenario {
+        captures: &[(
+            6,
+            b"DESKTOP windows moved client=0 frame=174,337",
+            DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL,
+        )],
+        ..desktop(
+            "desktop_windows_move_boot",
+            DESKTOP_WINDOWS_MOVE_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_MOVE_BOOT_END_REL,
+            b"again\n",
+        )
+    },
+    // Captured when the restore is logged (step 6).
+    DesktopScenario {
+        captures: &[(
+            6,
+            b"DESKTOP windows restored client=1",
+            DESKTOP_WINDOWS_ORACLE_BOOT_CAPTURE_REL,
+        )],
+        ..desktop(
+            "desktop_windows_oracle_boot",
+            DESKTOP_WINDOWS_ORACLE_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_ORACLE_BOOT_END_REL,
+            b"again\n",
+        )
+    },
+    desktop(
+        "desktop_windows_perf_boot",
+        DESKTOP_WINDOWS_PERF_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_PERF_BOOT_CAPTURE_REL,
+        b"again\n",
+    ),
+    // Captured with the terminal minimised (step 4), and when the restore
+    // is logged (step 5).
+    DesktopScenario {
+        captures: &[
+            (
+                4,
+                b"DESKTOP apps chip look app=terminal look=background",
+                DESKTOP_WINDOWS_MINIMISE_BOOT_CAPTURE_REL,
+            ),
+            (
+                5,
+                b"DESKTOP windows restored client=3",
+                DESKTOP_WINDOWS_MINIMISE_BOOT_RESTORED_REL,
+            ),
+        ],
+        ..desktop(
+            "desktop_windows_minimise_boot",
+            DESKTOP_WINDOWS_MINIMISE_BOOT_HID_STEPS,
+            DESKTOP_WINDOWS_MINIMISE_BOOT_END_REL,
+            b"again\n",
+        )
+    },
     desktop(
         "desktop_apps_fault_boot",
         DESKTOP_APPS_FAULT_BOOT_HID_STEPS,
@@ -1723,6 +2174,20 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 63] = [
         "desktop_apps_arthur_hang_boot",
         DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS,
         DESKTOP_APPS_ARTHUR_HANG_BOOT_CAPTURE_REL,
+        b"a",
+    ),
+    // A1b: a held press when the window under it dies.
+    desktop(
+        "desktop_windows_drag_death_boot",
+        DESKTOP_WINDOWS_DRAG_DEATH_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_DRAG_DEATH_BOOT_CAPTURE_REL,
+        b"\x04again\n",
+    ),
+    // A1b review item 5: the same, every shown window on screen.
+    desktop(
+        "desktop_windows_arthur_hang_boot",
+        DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL,
         b"a",
     ),
     // PR #15 re-check 2: input served while his reply is settled.
@@ -3306,6 +3771,8 @@ fn scenario_timeout(name: &str) -> Duration {
         | "login_lock_stall"
         | "login_lock_park"
         | "login_terminal_lock"
+        | "login_windows_lock"
+        | "login_windows_open_with_lock"
         | "login_switch_lock"
         | "login_settings_store"
         | "login_settings_refused"
@@ -4808,6 +5275,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-88 A1b step 5: the same boot with every shown window on screen;
+        // the window set is frozen while locked, thawed at each unlock.
+        name: login_scenarios::LOGIN_WINDOWS_LOCK_SCENARIO,
+        feature: "neo-test-windows-lock",
+        user_feature: Some("lock-windows-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // A1b relay 668 item 3: Files' "open with" arrives as the session
+        // locks; it is held, and the editor opens only after the unlock.
+        name: login_scenarios::LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO,
+        feature: "neo-test-windows-open-with-lock",
+        user_feature: Some("lock-open-with-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // A2 (Muse, #98): a Super+Tab taken with Super+L is dropped once the
         // lock is up; no client is signalled while the session is locked.
         name: login_scenarios::LOGIN_SWITCH_LOCK_SCENARIO,
@@ -4979,11 +5464,85 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-88 A1b: the probe app dies with a press held on its window.
+        name: "desktop_windows_drag_death_boot",
+        feature: "neo-test-desktop-windows-drag-death-boot",
+        user_feature: Some("desktop-windows-drag-death-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b review item 5: a hung Arthur's window leaves the set.
+        name: "desktop_windows_arthur_hang_boot",
+        feature: "neo-test-desktop-windows-arthur-hang-boot",
+        user_feature: Some("desktop-windows-arthur-hang-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 6: a minimised app's commits are not presented, and
+        // the restored window is the app's own last frame (FNV).
+        name: "desktop_windows_oracle_boot",
+        feature: "neo-test-desktop-windows-oracle-boot",
+        user_feature: Some("desktop-windows-oracle-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 6: the frame-time witness, two windows against one.
+        name: "desktop_windows_perf_boot",
+        feature: "neo-test-desktop-windows-perf-boot",
+        user_feature: Some("desktop-windows-perf-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 4: the focused app's chip minimises its window.
+        name: "desktop_windows_minimise_boot",
+        feature: "neo-test-desktop-windows-minimise-boot",
+        user_feature: Some("desktop-windows-minimise-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b step 3: each window moves by its title band.
+        name: "desktop_windows_move_boot",
+        feature: "neo-test-desktop-windows-move-boot",
+        user_feature: Some("desktop-windows-move-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b: click to raise and focus, the click consumed.
+        name: "desktop_windows_raise_boot",
+        feature: "neo-test-desktop-windows-raise-boot",
+        user_feature: Some("desktop-windows-raise-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-88 A1b: desktop_apps_boot with every shown window on screen.
+        name: "desktop_windows_two_boot",
+        feature: "neo-test-desktop-windows-two-boot",
+        user_feature: Some("desktop-windows-two-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // A2: the Spine's chips launch and switch (Terminal), say "not yet"
         // (Files), and show each app's look.
         name: "desktop_launch_chip_boot",
         feature: "neo-test-desktop-launch-chip-boot",
         user_feature: Some("desktop-launch-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Audit H1: a chip click latched at Arthur's Yield neither spins
+        // Home's park nor runs on resume.
+        name: "desktop_park_latch_boot",
+        feature: "neo-test-desktop-park-latch-boot",
+        user_feature: Some("desktop-park-latch-boot-test"),
         ignored: false,
         limine_kaslr: None,
     },
@@ -9098,6 +9657,9 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
     if boot_time_image() {
         kernel_features.push("boot-time".to_string());
     }
+    if usb_ehci_image() {
+        kernel_features.push("usb-ehci".to_string());
+    }
     let ub_checks_on = product_image_ub_checks_on();
     eprintln!(
         "[xtask] product image kernel: opt-level={} ub-checks={} ({}=on keeps them)",
@@ -9477,13 +10039,28 @@ fn boot_time_image() -> bool {
     BOOT_TIME_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// OT-123: `--usb-ehci` adds the EHCI host driver (`usb-ehci`) to the product
+/// image, for the Lenovo 80E3 run (`docs/runbook-baremetal-lenovo-80e3.md`):
+/// its USB 2.0 sockets sit behind EHCI. Off by default until the 80E3 proves
+/// it on silicon (the acceptance bar); image A without it is unchanged.
+const USB_EHCI_FLAG: &str = "--usb-ehci";
+static USB_EHCI_IMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn usb_ehci_image() -> bool {
+    USB_EHCI_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The product-image flags: `--boot-time` (L7.1), and the old
 /// `--hwp-performance` and `--perf-probes`, both no-ops now (each feature is
 /// in image A).
 fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
     BOOT_TIME_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
+    USB_EHCI_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     for arg in args {
-        if arg == BOOT_TIME_FLAG {
+        if arg == USB_EHCI_FLAG {
+            USB_EHCI_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[xtask] {command}: {USB_EHCI_FLAG}: image A with the EHCI host driver");
+        } else if arg == BOOT_TIME_FLAG {
             BOOT_TIME_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
             eprintln!("[xtask] {command}: {BOOT_TIME_FLAG}: image A with the boot-time numbers");
         } else if arg == HWP_PERFORMANCE_FLAG {
@@ -9496,7 +10073,7 @@ fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
             );
         } else {
             return Err(format!(
-                "{command} takes only {BOOT_TIME_FLAG} (got {args:?}); it builds the product image"
+                "{command} takes only {BOOT_TIME_FLAG} and {USB_EHCI_FLAG} (got {args:?}); it builds the product image"
             ));
         }
     }
@@ -10067,6 +10644,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("lock-terminal-test") => {
             vec!["lock-terminal-test", "desktop-busy", "wm-stack-watermark"]
         }
+        Some("lock-windows-test") => vec!["lock-terminal-test", "desktop-busy", "atrium-windows"],
+        Some("lock-open-with-test") => {
+            vec!["lock-open-with-test", "desktop-busy", "atrium-windows"]
+        }
         Some("lock-switch-test") => vec!["lock-switch-test", "desktop-busy"],
         Some("settings-boot-test") => vec!["settings-boot-test", "desktop-busy"],
         Some("settings-refused-test") => vec!["settings-refused-test", "desktop-busy"],
@@ -10148,6 +10729,29 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // the client table's wait set.
             vec!["atrium-apps", "desktop-home-boot-test", "desktop-park"]
         }
+        // OT-88 A1b: the same WM with every shown window on screen.
+        Some("desktop-windows-two-boot-test")
+        | Some("desktop-windows-raise-boot-test")
+        | Some("desktop-windows-move-boot-test")
+        | Some("desktop-windows-perf-boot-test")
+        | Some("desktop-windows-arthur-hang-boot-test")
+        | Some("desktop-windows-drag-death-boot-test") => {
+            vec!["atrium-windows", "desktop-home-boot-test", "desktop-park"]
+        }
+        // OT-88 A1b step 6: and the WM's tick pacing, the commit log and the
+        // probe app's chip.
+        Some("desktop-windows-oracle-boot-test") => vec![
+            "windows-tick-test",
+            "desktop-home-boot-test",
+            "desktop-park",
+        ],
+        // OT-88 A1b step 4: and the terminal, whose chip toggles minimise.
+        Some("desktop-windows-minimise-boot-test") => vec![
+            "atrium-windows",
+            "atrium-terminal",
+            "desktop-home-boot-test",
+            "desktop-park",
+        ],
         // A3p CP-61: parked, with the park witness (its oracle reads the
         // park's client set and the wakes the clients' items caused).
         Some("desktop-apps-reuse-boot-test") => vec![
@@ -10166,6 +10770,14 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-terminal-flood-boot-test")
         | Some("desktop-launch-boot-test") => {
             vec!["atrium-terminal", "desktop-home-boot-test"]
+        }
+        // Audit H1: and the latch at Yield, and Home's parks counted.
+        Some("desktop-park-latch-boot-test") => {
+            vec![
+                "atrium-terminal",
+                "desktop-home-boot-test",
+                "park-latch-test",
+            ]
         }
         // OT-67 E2: Home's WM with the editor in its client table, and the
         // scenario's launch table (`editor_launch`).
@@ -10328,22 +10940,37 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         | Some("desktop-spin-boot-test")
         | None => Vec::new(),
         // OT-88 A1a: the worker is the probe app (with no handles, DS-1b's
-        // probe, as the Lens is).
+        // probe, as the Lens is). A1b relay 668 item 5: and, for the two
+        // windows' check, the FNV of each key's frame.
+        Some("desktop-windows-two-boot-test") => vec!["probe-app-key-fnv"],
         Some("desktop-apps-boot-test")
+        | Some("desktop-windows-raise-boot-test")
+        | Some("desktop-windows-move-boot-test")
+        | Some("desktop-windows-perf-boot-test")
         | Some("desktop-drag-cross-boot-test")
         | Some("desktop-drag-cross-control-boot-test") => vec!["probe-app"],
         Some("desktop-apps-fault-boot-test") => vec!["probe-app-exit-after-key"],
+        // OT-88 A1b step 6: the probe app draws a frame on each WM `T`.
+        Some("desktop-windows-oracle-boot-test") => vec!["probe-app-tick"],
         // L1a.3: the worker is the terminal (and, spawned by it with a stdio,
         // its test child).
-        Some("desktop-terminal-shell-boot-test") | Some("desktop-launch-boot-test") => {
-            vec!["terminal-app"]
-        }
+        Some("desktop-terminal-shell-boot-test")
+        | Some("desktop-launch-boot-test")
+        | Some("desktop-park-latch-boot-test")
+        | Some("desktop-windows-minimise-boot-test") => vec!["terminal-app"],
         Some("desktop-terminal-echo-boot-test") => vec!["terminal-test-echo"],
         // The login VM's WM has `desktop-resize` (`desktop-full`), so the
         // terminal's buffer is the size it imports.
-        Some("lock-terminal-test") | Some("lock-switch-test") => {
+        Some("lock-terminal-test") | Some("lock-switch-test") | Some("lock-windows-test") => {
             vec!["terminal-test-echo", "desktop-resize"]
         }
+        // A1b relay 668 item 3: Files and the editor, at the login VM's size;
+        // Files' "open with" waits until the session has locked.
+        Some("lock-open-with-test") => vec![
+            "files-desktop-resize",
+            "editor-desktop-resize",
+            "files-open-with-lock-test",
+        ],
         Some("desktop-terminal-flood-boot-test") => vec!["terminal-test-flood"],
         // OT-67 E2: the worker is the editor.
         Some("desktop-editor-boot-test") | Some("desktop-editor-refusals-boot-test") => {
@@ -10364,6 +10991,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-apps-reuse-boot-test") => vec!["probe-app-exit-idle"],
         Some("desktop-apps-grab-boot-test")
         | Some("desktop-apps-arthur-hang-boot-test")
+        | Some("desktop-windows-arthur-hang-boot-test")
+        | Some("desktop-windows-drag-death-boot-test")
         | Some("desktop-apps-arthur-yield-hang-boot-test") => vec!["probe-app-exit-after-key"],
         Some("desktop-apps-flood-boot-test") => vec!["probe-app"],
         // DS-1c: the worker is the Lens (and, with no handles, DS-1b's probe).
@@ -10526,6 +11155,12 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         }
         // OT-88 A1a: Home's Arthur, who opens the probe app on its line.
         Some("desktop-apps-boot-test")
+        | Some("desktop-windows-two-boot-test")
+        | Some("desktop-windows-raise-boot-test")
+        | Some("desktop-windows-move-boot-test")
+        | Some("desktop-windows-perf-boot-test")
+        | Some("desktop-windows-oracle-boot-test")
+        | Some("desktop-windows-drag-death-boot-test")
         | Some("desktop-apps-fault-boot-test")
         | Some("desktop-apps-hang-boot-test")
         | Some("desktop-apps-stall-boot-test")
@@ -10566,7 +11201,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "atrium-files",
         ],
         // A2: and Files' and Settings' "not available yet".
-        Some("desktop-launch-boot-test") => vec![
+        Some("desktop-launch-boot-test")
+        | Some("desktop-park-latch-boot-test")
+        | Some("desktop-windows-minimise-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-terminal",
@@ -10577,7 +11214,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-home",
             "atrium-apps-arthur-flood",
         ],
-        Some("desktop-apps-arthur-hang-boot-test") => vec![
+        Some("desktop-apps-arthur-hang-boot-test")
+        | Some("desktop-windows-arthur-hang-boot-test") => vec![
             "desktop-session-boot-test",
             "desktop-home",
             "atrium-apps-arthur-hang",
@@ -10636,7 +11274,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // L1a.3: the lock's Arthur (the same build as the other lock tests',
         // which the login image's WM expects: its buffer import is refused
         // without `desktop-resize`), who opens the terminal on `open terminal`.
-        Some("lock-terminal-test") | Some("lock-switch-test") => vec![
+        Some("lock-terminal-test") | Some("lock-switch-test") | Some("lock-windows-test") => vec![
             "desktop-session",
             "desktop-home",
             "desktop-lens",
@@ -10644,6 +11282,18 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "arthur-busy-emblem",
             "arthur-scrollback",
             "atrium-terminal",
+        ],
+        // A1b relay 668 item 3: the same Arthur, whose `files` intent opens
+        // Files.
+        Some("lock-open-with-test") => vec![
+            "desktop-session",
+            "desktop-home",
+            "desktop-lens",
+            "desktop-resize",
+            "arthur-busy-emblem",
+            "arthur-scrollback",
+            "atrium-terminal",
+            "atrium-files",
         ],
         Some("settings-boot-test") | Some("settings-wm-only-control") => vec![
             "desktop-session",
@@ -14751,12 +15401,6 @@ const FULL_TIER_ONLY_EXCLUDED: &[(&str, &str)] = &[
     ),
 ];
 
-/// THINK 2.3.1: a diff that only adds a new scenario (its feature in
-/// kernel/Cargo.toml, its TestScenario block, and harness code gated on its
-/// feature) keeps the quick tier. Off: any change to the harness or xtask is
-/// full-alone.
-const SCENARIO_ONLY_EXCEPTION: bool = true;
-
 fn hosted_wall_s(name: &str) -> Option<f64> {
     HOSTED_TIMINGS_TSV
         .lines()
@@ -14833,576 +15477,6 @@ fn contains_token(line: &str, token: &str) -> bool {
         from = at + 1;
     }
     false
-}
-
-/// What a diff needs (THINK section 2.3).
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum GateTier {
-    Quick,
-    /// The full tier on this change alone, with the reasons.
-    FullAlone(Vec<String>),
-}
-
-/// Paths that take the full tier alone (THINK 2.3 items 1-7). An entry ending
-/// in `/` is a directory. The longest matching entry across this list and
-/// NON_CORE_PATHS decides, so a non-core file inside a core directory (or a
-/// core file inside a non-core directory) is named exactly.
-const CORE_PATHS: &[&str] = &[
-    // 1. Scheduler, threads, kill, futex, wait.
-    "kernel/src/sched/",
-    // 2. Locks.
-    "kernel/src/sync/",
-    // 3. Memory: buddy/frame (CP-29), slab, heap, TLB shootdown, pmap.
-    "kernel/src/mm/",
-    // 4. Per-CPU, AP bring-up, entry paths, IPIs, timers, SMAP window, FPU.
-    "kernel/src/arch/",
-    "kernel/src/main.rs",
-    "kernel/src/panic.rs",
-    // 5. Cross-CPU work in other directories.
-    "kernel/src/ai/par_matmul.rs",
-    "kernel/src/ipc/",
-    "kernel/src/watchdog.rs",
-    "kernel/src/drivers/block/virtio_blk.rs",
-    // 6. Build configuration (kernel/Cargo.toml is special-cased).
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain.toml",
-    "Dockerfile",
-    "docker-compose.yml",
-    ".cargo/",
-    "kernel/.cargo/",
-    "kernel/build.rs",
-    "kernel/linker.ld",
-    "kernel/x86_64-neoplutarch.json",
-    // 7. The test machinery and the workflow.
-    "kernel/src/test_harness.rs",
-    "kernel/src/test_harness_latency_oracle.rs",
-    "kernel/src/test_harness_pipe.rs",
-    "tools/xtask/",
-    "scripts/",
-    ".github/workflows/",
-];
-
-/// Paths under `kernel/` that may take the quick tier. Together with
-/// CORE_PATHS this covers every file under `kernel/` (a host test checks); a
-/// `kernel/` path on neither list is full-alone.
-const NON_CORE_PATHS: &[&str] = &[
-    "kernel/assets/",
-    "kernel/src/acpi/",
-    "kernel/src/ai/",
-    "kernel/src/atrium/",
-    "kernel/src/drivers/",
-    "kernel/src/fs/",
-    "kernel/src/init/",
-    "kernel/src/loader/",
-    "kernel/src/log/",
-    "kernel/src/net/",
-    "kernel/src/rng/",
-    "kernel/src/scenario/",
-    "kernel/src/boot_medium.rs",
-    "kernel/src/boot_model_logic.rs",
-    "kernel/src/boot_modules.rs",
-    // #16 (L7.1): write-once TSC stamps and firmware-table reads; no lock,
-    // scheduler or per-CPU state.
-    "kernel/src/boot_time.rs",
-    "kernel/src/boot_time_logic.rs",
-    "kernel/src/errno.rs",
-    "kernel/src/install_bundle_logic.rs",
-    "kernel/src/install_ui_logic.rs",
-    "kernel/src/installer.rs",
-    "kernel/src/installer_ui.rs",
-    "kernel/src/limine_file_logic.rs",
-    "kernel/src/neofs_model.rs",
-    "kernel/src/observability.rs",
-    // OT-100 R3: the persistence area's pure decisions (host-tested).
-    "kernel/src/persist_logic.rs",
-    "kernel/src/user_fault_logic.rs",
-    "kernel/src/watchdog_timeline_logic.rs",
-    // Pure logic helpers inside the core directories.
-    "kernel/src/sched/cap_graph_logic.rs",
-    "kernel/src/sched/file_cap_logic.rs",
-    "kernel/src/sched/gpu_compute_cap_logic.rs",
-    "kernel/src/sched/gpu_submit_cap_logic.rs",
-    "kernel/src/sched/handle_info_logic.rs",
-    "kernel/src/sched/net_dial_cap_logic.rs",
-    "kernel/src/sched/wait_any_logic.rs",
-    "kernel/src/mm/hhdm_requirements.rs",
-    "kernel/src/mm/inference_stack_logic.rs",
-    "kernel/src/mm/mem_account_logic.rs",
-    "kernel/src/mm/module_reclaim_logic.rs",
-    "kernel/src/arch/x86_64/cpufreq.rs",
-    "kernel/src/arch/x86_64/cpufreq_logic.rs",
-    "kernel/src/arch/x86_64/ioapic_logic.rs",
-    "kernel/src/arch/x86_64/lapic_timer_logic.rs",
-    "kernel/src/arch/x86_64/pit.rs",
-    "kernel/src/arch/x86_64/refclock.rs",
-    "kernel/src/arch/x86_64/rtc.rs",
-    "kernel/src/arch/x86_64/rtc_logic.rs",
-];
-
-/// How one path classifies: `Some(true)` core, `Some(false)` non-core, `None`
-/// on neither list.
-fn path_is_core(path: &str) -> Option<bool> {
-    let longest = |list: &[&str]| {
-        list.iter()
-            .filter(|entry| {
-                if entry.ends_with('/') {
-                    path.starts_with(**entry)
-                } else {
-                    path == **entry
-                }
-            })
-            .map(|e| e.len())
-            .max()
-    };
-    let core = longest(CORE_PATHS);
-    let non_core = longest(NON_CORE_PATHS);
-    match (core, non_core) {
-        (None, None) => None,
-        (Some(_), None) => Some(true),
-        (None, Some(_)) => Some(false),
-        (Some(c), Some(n)) => Some(c > n),
-    }
-}
-
-/// One file's part of a `git diff -U0`: its path and its added and removed
-/// lines (without the `+`/`-`), grouped by hunk.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct FileDiff {
-    path: String,
-    hunks: Vec<Hunk>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Hunk {
-    added: Vec<String>,
-    removed: Vec<String>,
-}
-
-impl FileDiff {
-    fn added(&self) -> impl Iterator<Item = &String> {
-        self.hunks.iter().flat_map(|h| h.added.iter())
-    }
-    fn removes_anything(&self) -> bool {
-        self.hunks.iter().any(|h| !h.removed.is_empty())
-    }
-}
-
-/// Parse `git diff --no-color -U0 --no-renames` output. `---`/`+++` are file
-/// headers only between `diff --git` and the file's first `@@`, so a removed
-/// line whose text starts with `-- ` is not taken for one. A deleted file's
-/// path is its old path; every other file's is its new path. Header paths are
-/// decoded from git's quoting (`header_path`); one that can't be is kept raw,
-/// and `git_diff_files_in` then refuses the diff.
-fn parse_unified_diff(diff: &str) -> Vec<FileDiff> {
-    let mut files: Vec<FileDiff> = Vec::new();
-    let mut in_header = false;
-    let mut old_path = String::new();
-    for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            in_header = true;
-            old_path.clear();
-            // Fallback for a binary or mode-only change, which has no `+++`.
-            let path = match rest.rfind(" \"b/") {
-                Some(i) if rest.ends_with('"') => header_path(&rest[i + 1..], "b/"),
-                _ => rest.rsplit(" b/").next().unwrap_or_default().to_string(),
-            };
-            files.push(FileDiff {
-                path,
-                hunks: Vec::new(),
-            });
-            continue;
-        }
-        let Some(file) = files.last_mut() else {
-            continue;
-        };
-        if line.starts_with("@@") {
-            in_header = false;
-            file.hunks.push(Hunk::default());
-        } else if in_header {
-            if let Some(p) = line.strip_prefix("--- ") {
-                old_path = header_path(p, "a/");
-            } else if let Some(p) = line.strip_prefix("+++ ") {
-                file.path = if p == "/dev/null" {
-                    old_path.clone()
-                } else {
-                    header_path(p, "b/")
-                };
-            }
-        } else if let Some(hunk) = file.hunks.last_mut() {
-            if let Some(a) = line.strip_prefix('+') {
-                hunk.added.push(a.to_string());
-            } else if let Some(r) = line.strip_prefix('-') {
-                hunk.removed.push(r.to_string());
-            }
-        }
-    }
-    files
-}
-
-/// A `---`/`+++` (or `diff --git`) path as git wrote it, without its `a/` or
-/// `b/` prefix. git ends a path that holds a space with a tab, and C-quotes a
-/// path with a byte outside printable ASCII (`"b/caf\303\251.rs"`). A quoted
-/// path that doesn't decode to UTF-8 is returned as written.
-fn header_path(p: &str, prefix: &str) -> String {
-    let p = p.strip_suffix('\t').unwrap_or(p);
-    let p = match p.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
-        Some(q) => match c_unquote(q) {
-            Some(u) => u,
-            None => return p.to_string(),
-        },
-        None => p.to_string(),
-    };
-    match p.strip_prefix(prefix) {
-        Some(rest) => rest.to_string(),
-        None => p,
-    }
-}
-
-/// The inside of a git C-quoted path: `\\`, `\"`, `\a \b \t \n \v \f \r`
-/// and three-digit octal bytes. `None` for an escape git doesn't write, or bytes
-/// that aren't UTF-8.
-fn c_unquote(q: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(q.len());
-    let mut bytes = q.bytes();
-    while let Some(b) = bytes.next() {
-        if b != b'\\' {
-            out.push(b);
-            continue;
-        }
-        let e = bytes.next()?;
-        out.push(match e {
-            b'\\' => b'\\',
-            b'"' => b'"',
-            b'a' => 0x07,
-            b'b' => 0x08,
-            b't' => b'\t',
-            b'n' => b'\n',
-            b'v' => 0x0b,
-            b'f' => 0x0c,
-            b'r' => b'\r',
-            b'0'..=b'3' => {
-                let mut v = u32::from(e - b'0');
-                for _ in 0..2 {
-                    let d = bytes.next()?;
-                    if !(b'0'..=b'7').contains(&d) {
-                        return None;
-                    }
-                    v = v * 8 + u32::from(d - b'0');
-                }
-                u8::try_from(v).ok()?
-            }
-            _ => return None,
-        });
-    }
-    String::from_utf8(out).ok()
-}
-
-fn is_comment_or_blank(line: &str) -> bool {
-    let t = line.trim();
-    t.is_empty() || t.starts_with("//") || t.starts_with('#') && !t.starts_with("#[")
-}
-
-/// The `neo-test-*` features a kernel/Cargo.toml diff adds, if every changed
-/// line there is such an addition (or a comment); `None` otherwise.
-fn cargo_toml_test_feature_additions(file: &FileDiff) -> Option<Vec<String>> {
-    if file.removes_anything() {
-        return None;
-    }
-    let mut features = Vec::new();
-    for line in file.added() {
-        if is_comment_or_blank(line) {
-            continue;
-        }
-        let (name, rest) = line.split_once('=')?;
-        let name = name.trim();
-        if !name.starts_with("neo-test-")
-            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-            || !rest.trim().starts_with('[')
-        {
-            return None;
-        }
-        features.push(name.to_string());
-    }
-    Some(features)
-}
-
-/// THINK 2.3.1 for test_harness.rs: only added lines, each a feature-list arm
-/// for a new feature, a comment, or inside an item opened by
-/// `#[cfg(feature = "<new>")]` (tracked by brace depth within each hunk).
-fn harness_diff_is_scenario_only(file: &FileDiff, new_features: &[String]) -> bool {
-    if file.removes_anything() || new_features.is_empty() {
-        return false;
-    }
-    let is_new = |line: &str, prefix: &str, suffix: &str| {
-        new_features
-            .iter()
-            .any(|f| line == format!("{prefix}{f}{suffix}"))
-    };
-    for hunk in &file.hunks {
-        let mut gated = false;
-        let mut depth: i64 = 0;
-        for line in &hunk.added {
-            let t = line.trim();
-            if gated {
-                depth += t.matches('{').count() as i64 - t.matches('}').count() as i64;
-                if depth <= 0 && (t.ends_with(';') || t.ends_with('}') || t.ends_with(',')) {
-                    gated = false;
-                    depth = 0;
-                }
-                continue;
-            }
-            if is_comment_or_blank(t) || is_new(t, "feature = \"", "\",") {
-                continue;
-            }
-            if is_new(t, "#[cfg(feature = \"", "\")]") {
-                gated = true;
-                depth = 0;
-                continue;
-            }
-            return false;
-        }
-        if gated {
-            return false;
-        }
-    }
-    true
-}
-
-/// THINK 2.3.1 for xtask's main.rs: only added lines, forming whole
-/// `TestScenario { … }` blocks (in any alignment the diff picked) whose
-/// feature is a new one.
-fn xtask_diff_is_scenario_only(file: &FileDiff, new_features: &[String]) -> bool {
-    if file.removes_anything() || new_features.is_empty() {
-        return false;
-    }
-    let mut opens = 0;
-    let mut closes = 0;
-    let mut new_feature_lines = 0;
-    for line in file.added() {
-        let t = line.trim();
-        if is_comment_or_blank(t) {
-            continue;
-        }
-        if t == "TestScenario {" {
-            opens += 1;
-        } else if t == "}," {
-            closes += 1;
-        } else if let Some(f) = t
-            .strip_prefix("feature: \"")
-            .and_then(|r| r.strip_suffix("\","))
-        {
-            if !new_features.iter().any(|n| n == f) {
-                return false;
-            }
-            new_feature_lines += 1;
-        } else if !(t.starts_with("name: \"")
-            || t.starts_with("user_feature: ")
-            || t.starts_with("ignored: ")
-            || t.starts_with("limine_kaslr: "))
-        {
-            return false;
-        }
-    }
-    opens > 0 && opens == closes && new_feature_lines == opens
-}
-
-/// Decide the tier from a parsed diff (THINK 2.3). Fail safe: a `kernel/` path
-/// on neither list is full-alone.
-fn classify_gate_tier(files: &[FileDiff]) -> GateTier {
-    let new_features = files
-        .iter()
-        .find(|f| f.path == "kernel/Cargo.toml")
-        .map(cargo_toml_test_feature_additions);
-    let mut reasons = Vec::new();
-    for file in files {
-        let path = file.path.as_str();
-        if path == "kernel/Cargo.toml" {
-            if !matches!(new_features, Some(Some(_))) {
-                reasons.push(format!(
-                    "build configuration {path} (changes beyond adding neo-test-* features)"
-                ));
-            }
-            continue;
-        }
-        let scenario_only = SCENARIO_ONLY_EXCEPTION
-            && match (&new_features, path) {
-                (Some(Some(new)), "kernel/src/test_harness.rs") => {
-                    harness_diff_is_scenario_only(file, new)
-                }
-                (Some(Some(new)), "tools/xtask/src/main.rs") => {
-                    xtask_diff_is_scenario_only(file, new)
-                }
-                _ => false,
-            };
-        if scenario_only {
-            continue;
-        }
-        match path_is_core(path) {
-            Some(true) => reasons.push(format!("core path {path}")),
-            Some(false) => {}
-            None if path.starts_with("kernel/") => {
-                reasons.push(format!("unclassified path {path}"))
-            }
-            None => {}
-        }
-    }
-    if reasons.is_empty() {
-        GateTier::Quick
-    } else {
-        GateTier::FullAlone(reasons)
-    }
-}
-
-/// `git <args>` in `dir`; its stdout as bytes.
-fn git_bytes_in(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(out.stdout)
-}
-
-/// `base...head`, parsed.
-fn git_diff_files(base: &str, head: &str) -> Result<Vec<FileDiff>, String> {
-    git_diff_files_in(&workspace_root(), base, head)
-}
-
-/// `base...head` in the repository at `dir`, parsed.
-///
-/// Paths and content are read apart, so that only content is ever lossy:
-/// - **Paths** come from `git diff --name-only -z`, NUL-separated and never
-///   quoted. A path that isn't UTF-8 is an error, which `gate-plan` turns into
-///   full-alone. Each parsed file's header path must equal its path there, in
-///   order, or the diff is refused the same way, so a path the header parser
-///   misreads can never be classified.
-/// - **Content** is the `-U0` diff with `core.quotePath` forced on, so every
-///   header line is ASCII. It's decoded lossily (`diff_text`): a vendored file
-///   need not be UTF-8, and a strict decode sent every such PR to full-alone
-///   ("invalid utf-8 sequence"; OT-61 S0, #123).
-fn git_diff_files_in(dir: &Path, base: &str, head: &str) -> Result<Vec<FileDiff>, String> {
-    let range = format!("{base}...{head}");
-    let quoted = ["-c", "core.quotePath=true"];
-    let names = git_bytes_in(
-        dir,
-        &[
-            &quoted[..],
-            &["diff", "--no-renames", "--name-only", "-z", &range],
-        ]
-        .concat(),
-    )?;
-    let paths = names
-        .split(|&b| b == 0)
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            String::from_utf8(p.to_vec())
-                .map_err(|_| format!("path isn't UTF-8: {}", String::from_utf8_lossy(p)))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let diff = git_bytes_in(
-        dir,
-        &[
-            &quoted[..],
-            &["diff", "--no-color", "-U0", "--no-renames", &range],
-        ]
-        .concat(),
-    )?;
-    let files = parse_unified_diff(&diff_text(&diff));
-    if files.len() != paths.len() {
-        return Err(format!(
-            "the diff has {} files, --name-only lists {}",
-            files.len(),
-            paths.len()
-        ));
-    }
-    for (f, p) in files.iter().zip(&paths) {
-        if &f.path != p {
-            return Err(format!("header path {:?} isn't {p:?}", f.path));
-        }
-    }
-    Ok(files)
-}
-
-/// A diff's bytes as text. Bytes that aren't UTF-8 become U+FFFD in that
-/// line's text only. Header lines are ASCII (`core.quotePath` is on), and the
-/// plan reads added lines only for scenario and feature names, which are ASCII.
-fn diff_text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// The added lines of `base...HEAD`.
-fn git_diff_added_lines(base: &str) -> Result<Vec<String>, String> {
-    Ok(git_diff_files(base, "HEAD")?
-        .iter()
-        .flat_map(|f| f.added().cloned().collect::<Vec<_>>())
-        .collect())
-}
-
-/// `cargo xtask gate-plan --base REF [--head REF]`: print `tier=quick` or `tier=full-alone`
-/// with its reasons, the non-smoke scenarios the quick tier adds, and those the
-/// diff names that go to the full tier only, as one-line `key=value` lines for
-/// `$GITHUB_OUTPUT`. Any git failure (no merge base, a shallow fetch) gives
-/// `full-alone`, never `quick`.
-fn cmd_gate_plan(args: &[String]) -> Result<(), String> {
-    let usage = || "usage: cargo xtask gate-plan --base REF [--head REF]".to_string();
-    let (base, head) = match args {
-        [b, base] if b == "--base" => (base.clone(), "HEAD".to_string()),
-        [b, base, h, head] if b == "--base" && h == "--head" => (base.clone(), head.clone()),
-        _ => return Err(usage()),
-    };
-    let (tier, changed, full_only) = match git_diff_files(&base, &head) {
-        Ok(files) => {
-            let added: Vec<String> = files.iter().flat_map(|f| f.added().cloned()).collect();
-            let suite = select_test_scenarios(&[], false, false)?;
-            let (quick, full_only) = quick_tier_scenarios(&suite, &added);
-            let changed: Vec<&str> = quick
-                .iter()
-                .map(|s| s.name)
-                .filter(|n| !SMOKE_SCENARIOS.contains(n))
-                .collect();
-            (classify_gate_tier(&files), changed, full_only)
-        }
-        Err(e) => (
-            GateTier::FullAlone(vec![format!("diff unavailable: {e}")]),
-            Vec::new(),
-            Vec::new(),
-        ),
-    };
-    print!("{}", gate_plan_output(&tier, &changed, &full_only));
-    if let GateTier::FullAlone(reasons) = &tier {
-        for r in reasons {
-            eprintln!("[xtask] gate-plan: {r}");
-        }
-    }
-    Ok(())
-}
-
-/// `key=value` lines for `$GITHUB_OUTPUT`, one line each: any newline in a
-/// reason (a git error) is flattened.
-fn gate_plan_output(tier: &GateTier, changed: &[&str], full_only: &[&str]) -> String {
-    let mut out = String::new();
-    match tier {
-        GateTier::Quick => out.push_str("tier=quick\n"),
-        GateTier::FullAlone(reasons) => {
-            let flat: Vec<String> = reasons
-                .iter()
-                .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
-                .collect();
-            out.push_str("tier=full-alone\n");
-            out.push_str(&format!("reasons={}\n", flat.join("; ")));
-        }
-    }
-    out.push_str(&format!("changed_scenarios={}\n", changed.join(" ")));
-    out.push_str(&format!("changed_full_only={}\n", full_only.join(" ")));
-    out
 }
 
 /// `cargo xtask shard-coverage N` — the sharding analog of a byte-oracle.
@@ -24534,6 +24608,29 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         }
     }
     // PR #15 re-check item 3: Arthur's failure is his alone.
+    // A1b review item 5: Arthur's containment removes his window; the
+    // session's end removes the probe app's (already ended) and leaves the
+    // set empty for the next session.
+    if scenario.name == "desktop_windows_arthur_hang_boot" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "DESKTOP windows open client=0 frame=",
+                "DESKTOP windows open client=1 frame=706,369,656,442",
+                "DESKTOP apps front client=1 via=launch",
+                "DESKTOP apps client hung client=0",
+                "DESKTOP apps arthur failed code=24 wait=",
+                "DESKTOP windows removed client=0 n=0",
+                "PROBEAPP key code=4 count=1",
+                "DESKTOP windows removed client=1 n=0",
+                "DESKTOP apps client ended client=1 value=7",
+                "DESKTOP session end client=arthur contained=24",
+                "DESKTOP home return client=arthur exit=0",
+            ],
+            "A1b review item 5: a hung Arthur's window leaves the set; the probe app's goes when it ends",
+        )?;
+    }
     if scenario.name == "desktop_apps_arthur_hang_boot" {
         require_serial_sequence(
             scenario,
@@ -24600,6 +24697,41 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         )?;
     }
     // PR #15 review item 4: a grab follows the front, not its press.
+    if scenario.name == "desktop_park_latch_boot" {
+        park_latch_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_drag_death_boot" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "DESKTOP windows open client=1 frame=706,369,656,442",
+                "DESKTOP apps front client=1 via=launch",
+                "DESKTOP pointer grab consumed reason=front-changed",
+                "PROBEAPP key code=4 count=1",
+                // Its window leaves the set before the focus moves; the set
+                // focused Arthur's, the next shown window down.
+                "DESKTOP windows removed client=1 n=0",
+                "DESKTOP apps front client=0 via=client-ended",
+                // The drag in progress resets at the next held move (only a
+                // title-band press makes a move grab, so this line is also
+                // the proof that the press started a drag).
+                "DESKTOP pointer grab reset kind=move reason=front-changed",
+                // The next press reaches Arthur.
+                "DESKTOP pointer forward client=arthur phase=down",
+                "DESKTOP arthur line=again\n",
+            ],
+            "A1b: the window being dragged dies; the drag resets, no window moves, and the next press reaches Arthur",
+        )?;
+        let serial = read_serial(observed)?;
+        if let Some(line) = serial.lines().find(|l| l.contains("DESKTOP windows moved")) {
+            return Err(format!(
+                "`{}`: the dead window's drag moved a window: `{line}`; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            ));
+        }
+    }
     if scenario.name == "desktop_apps_grab_boot" {
         require_serial_sequence(
             scenario,
@@ -24658,6 +24790,24 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         let serial = read_serial(observed)?;
         check_browser_capture(scenario, &serial)?;
         require_framebuffer_capture(scenario, DESKTOP_BROWSER_BOOT_CAPTURE_REL)?;
+    }
+    if scenario.name == "desktop_windows_two_boot" {
+        windows_two_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_raise_boot" {
+        windows_raise_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_move_boot" {
+        windows_move_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_oracle_boot" {
+        windows_oracle_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_perf_boot" {
+        windows_perf_checks(scenario, observed)?;
+    }
+    if scenario.name == "desktop_windows_minimise_boot" {
+        windows_minimise_checks(scenario, observed)?;
     }
     if scenario.name == "desktop_apps_boot" || scenario.name == "desktop_apps_fault_boot" {
         let fault = scenario.name == "desktop_apps_fault_boot";
@@ -31375,6 +31525,367 @@ fn check_arthur_boot_module_serial(
     Ok(())
 }
 
+/// OT-88 A1b step 3 `desktop_windows_move_boot` (THINK §3.5): the probe
+/// app's window moves by its title band, Arthur's is raised by a click and
+/// moves by his, and they end apart. Every frame is the geometry's (the
+/// scenario's comment). The capture holds both windows whole: Arthur's frame
+/// at x 174..830 and the probe's at 1202..1858.
+/// OT-88 A1b step 6 (THINK §7): every commit the probe app made while its
+/// window was minimised presented no rect, and the restored window's client
+/// rect (714, 403, 640, 400: the cascade's second frame, by hand) is the
+/// probe app's own last frame, by its FNV.
+fn windows_oracle_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            // Review item 1: the probe app's handshake commit is held, not
+            // copied into Arthur's window, until its own window opens.
+            "DESKTOP windows handshake commit held",
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP windows minimised client=1",
+            "DESKTOP apps front client=0 via=minimise",
+            "PROBEAPP frame n=1 fnv1a64=",
+            "PROBEAPP frames done n=6 fnv1a64=",
+            // Review item 3: the minimised window is not Super+Tab's next.
+            "DESKTOP apps switch none via=sak-tab",
+            "DESKTOP windows restored client=1",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP apps front client=0 via=chip",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 6: the probe app minimised, committing, then restored",
+    )?;
+    let serial = read_serial(observed)?;
+    let fail = |what: String| {
+        Err(format!(
+            "`{}`: {what}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ))
+    };
+    let (Some(from), Some(to)) = (
+        serial.find("DESKTOP windows minimised client=1"),
+        serial.find("DESKTOP windows restored client=1"),
+    ) else {
+        return fail("no minimise, or no restore".into());
+    };
+    let commits: Vec<&str> = serial[from..to]
+        .lines()
+        .filter_map(|l| l.strip_prefix("DESKTOP windows commit client=1 rects="))
+        .collect();
+    if commits.len() != 6 || commits.iter().any(|n| *n != "0") {
+        return fail(format!(
+            "while minimised, the probe app's six commits must present no rect: {commits:?}"
+        ));
+    }
+    let Some(last) = serial
+        .lines()
+        .find_map(|l| l.strip_prefix("PROBEAPP frames done n=6 fnv1a64="))
+        .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+    else {
+        return fail("no last-frame FNV".into());
+    };
+    let path = workspace_root().join(DESKTOP_WINDOWS_ORACLE_BOOT_CAPTURE_REL);
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let Some((CAPTURE_W, CAPTURE_H, raster)) = ppm_raster(&bytes) else {
+        return fail(format!("{} is not a 1920x1080 capture", path.display()));
+    };
+    let shown = rect_fnv(raster, 714, 403, 640, 400);
+    if shown != last {
+        return fail(format!(
+            "the restored window shows FNV {shown:016x}, the probe app's last frame is {last:016x}"
+        ));
+    }
+    Ok(())
+}
+
+/// FNV-1a over a rect of a 1920x1080 capture, each pixel's `0x00RRGGBB` as
+/// four little-endian bytes, row-major (the clients' own frame digest).
+fn rect_fnv(raster: &[u8], x: usize, y: usize, w: usize, h: usize) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for row in y..y + h {
+        for col in x..x + w {
+            for b in rgb(raster, col, row).to_le_bytes() {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+    }
+    hash
+}
+
+/// OT-88 A1b step 6 (THINK §3.2): the frame-time ceiling of the same drag
+/// with two windows shown against one. A budget, not a tolerance: the mean
+/// drag frame with the probe app's window behind Arthur's is at most 1.5x
+/// the mean with his alone. Both means go to the job log.
+const WINDOWS_PERF_CEILING: (u64, u64) = (3, 2);
+
+fn windows_perf_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows moved client=0 frame=890,337,656,442",
+            "DESKTOP drag perf frames=",
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP windows raised client=0",
+            "DESKTOP windows moved client=0 frame=1130,337,656,442",
+            "DESKTOP drag perf frames=",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 6: the same drag with one window, then two",
+    )?;
+    let serial = read_serial(observed)?;
+    let means: Vec<(u64, u64)> = serial
+        .lines()
+        .filter_map(|l| l.strip_prefix("DESKTOP drag perf frames="))
+        .filter_map(|rest| {
+            let (frames, rest) = rest.split_once(' ')?;
+            let mean = rest.strip_prefix("frame_us_mean=")?.split(' ').next()?;
+            Some((frames.parse().ok()?, mean.parse().ok()?))
+        })
+        .collect();
+    let [(one_frames, one), (two_frames, two)] = means[..] else {
+        return Err(format!(
+            "`{}`: expected two drag perf lines, got {means:?}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    };
+    eprintln!(
+        "[xtask] {} drag frame_us_mean: one window {one} ({one_frames} frames), two windows {two} ({two_frames} frames), ceiling {}/{}x",
+        scenario.name, WINDOWS_PERF_CEILING.0, WINDOWS_PERF_CEILING.1
+    );
+    if one_frames == 0 || two_frames == 0 {
+        return Err(format!(
+            "`{}`: a drag with no frames measured ({one_frames}, {two_frames}); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    if two * WINDOWS_PERF_CEILING.1 > one * WINDOWS_PERF_CEILING.0 {
+        return Err(format!(
+            "`{}`: two windows' mean drag frame {two} us exceeds 1.5x one window's {one} us; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    Ok(())
+}
+
+/// OT-88 A1b step 4 `desktop_windows_minimise_boot` (THINK §2.4, §2.6): the
+/// focused terminal's chip minimises it and the focus falls to Arthur; the
+/// chip restores it on top, in front; Arthur's chip, and his line is `again`; one terminal is
+/// spawned (the chip toggles, it never launches a second).
+fn windows_minimise_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=3 frame=",
+            "DESKTOP apps front client=3 via=launch",
+            "DESKTOP apps chip look app=terminal look=front",
+            "DESKTOP windows minimised client=3",
+            "DESKTOP apps front client=0 via=minimise",
+            "DESKTOP apps chip look app=terminal look=background",
+            "DESKTOP windows restored client=3",
+            "DESKTOP apps front client=3 via=launch",
+            "DESKTOP apps front client=0 via=chip",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 4: the focused app's chip minimises and restores its window",
+    )?;
+    let serial = read_serial(observed)?;
+    let spawned = serial.matches("DESKTOP apps client connected").count();
+    if spawned != 1 || serial.contains("DESKTOP windows minimise refused") {
+        return Err(format!(
+            "`{}`: {spawned} clients connected (one terminal), or a minimise refused: serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_MINIMISE_BOOT_CAPTURE_REL)?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_MINIMISE_BOOT_RESTORED_REL)
+}
+
+fn windows_move_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP windows moved client=1 frame=1202,369,656,442",
+            "DESKTOP windows click client=0",
+            "DESKTOP apps front client=0 via=click",
+            "DESKTOP windows moved client=0 frame=174,337,656,442",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b step 3: each window moves by its title band; the two end apart",
+    )?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_MOVE_BOOT_CAPTURE_REL)
+}
+
+/// OT-88 A1b `desktop_windows_raise_boot` (THINK §7: "a click on the
+/// unfocused window focuses and raises it, and the app does not receive that
+/// click"; "keys reach only the focused window"). The raising clicks forward
+/// nothing: the WM forwards exactly the two clicks made inside the focused
+/// window's client, at the local points the geometry gives.
+fn windows_raise_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=1 frame=706,369,656,442",
+            "DESKTOP apps front client=1 via=launch",
+            "DESKTOP windows click client=0",
+            "DESKTOP windows raised client=0",
+            "DESKTOP apps front client=0 via=click",
+            "DESKTOP pointer forward client=arthur phase=down local=4,169",
+            "DESKTOP windows click client=1",
+            "DESKTOP windows raised client=1",
+            // Review item 2: raised and presented before the handoff's `K`
+            // (the probe app logs its turn on it).
+            "PROBEAPP turn n=2",
+            "DESKTOP apps front client=1 via=click",
+            "DESKTOP pointer forward client=arthur phase=down local=622,152",
+            "PROBEAPP key code=4 count=1",
+            "DESKTOP apps front client=0 via=sak-tab",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b: a click raises and focuses its window; in front, the next click is the window's",
+    )?;
+    let serial = read_serial(observed)?;
+    let forwards = serial
+        .lines()
+        .filter(|l| l.contains("DESKTOP pointer forward"))
+        .count();
+    if forwards != 2 {
+        return Err(format!(
+            "`{}`: {forwards} pointer forwards; exactly the two clicks inside the focused window's client are forwarded (the two raising clicks are consumed)",
+            scenario.name
+        ));
+    }
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_RAISE_BOOT_CAPTURE_REL)
+}
+
+/// OT-88 A1b `desktop_windows_two_boot`: desktop_apps_boot's legs (the probe
+/// app takes the front and its keys, Super+Tab gives Arthur his), with each
+/// client's window opened in the window set, Arthur's raised back over the
+/// probe app's, and the capture taken with both on screen.
+fn windows_two_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP windows open client=0 frame=",
+            "DESKTOP arthur line=open probe app",
+            "DESKTOP windows open client=1 frame=",
+            "DESKTOP apps front client=1 via=launch",
+            "PROBEAPP key code=4 count=1",
+            "DESKTOP windows raised client=0",
+            "DESKTOP apps front client=0",
+            "DESKTOP arthur line=again\n",
+        ],
+        "OT-88 A1b: both windows open (a new one on top); Arthur's is raised before he takes the keyboard back",
+    )?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL)?;
+    require_framebuffer_capture(scenario, DESKTOP_WINDOWS_TWO_BOOT_END_REL)?;
+    // Relay 668 item 5 (THINK §7): the probe app's client rect in the
+    // capture is its own last frame. Arthur has no FNV of his frame (a
+    // stated gap), so only the probe app's window is checked.
+    let fail = |why: String| {
+        Err(format!(
+            "`{}`: {why}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ))
+    };
+    let serial = read_serial(observed)?;
+    let Some(last) = serial
+        .lines()
+        .find_map(|l| l.strip_prefix("PROBEAPP key frame n=2 fnv1a64="))
+        .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+    else {
+        return fail("no FNV of the probe app's second key frame".into());
+    };
+    let path = workspace_root().join(DESKTOP_WINDOWS_TWO_BOOT_CAPTURE_REL);
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let Some((CAPTURE_W, CAPTURE_H, raster)) = ppm_raster(&bytes) else {
+        return fail(format!("{} is not a 1920x1080 capture", path.display()));
+    };
+    // The cascade's place (706, 369), the client inside the frame's border
+    // and title band, as `desktop_windows_oracle_boot` reads it.
+    let shown = rect_fnv(raster, 714, 403, 640, 400);
+    if shown != last {
+        return fail(format!(
+            "the probe app's window shows FNV {shown:016x}, its last frame is {last:016x}"
+        ));
+    }
+    Ok(())
+}
+
+/// Audit H1: Home's parks while it held Arthur (about four seconds, keys
+/// typed) are a few dozen when it sleeps; a park at deadline 0 on a stale
+/// latch counts thousands.
+const PARK_LATCH_HOME_PARKS_MAX: u64 = 200;
+
+fn park_latch_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP arthur answer composited round=1",
+            "DESKTOP park test latched chip=terminal",
+            // The fix: the session loop drops its latches as Arthur yields.
+            "DESKTOP apps latched dropped why=yield",
+            "DESKTOP home hold client=arthur",
+            "DESKTOP park test home parks=",
+            "DESKTOP arthur line=again\n",
+            // Not run on resume, and not left set to run on a later one.
+            "DESKTOP park test latch at end=clear",
+        ],
+        "audit H1: a chip click latched at Arthur's Yield; Home holds him, and the session ends on his answer",
+    )?;
+    let serial = read_serial(observed)?;
+    let fail = |why: String| {
+        Err(format!(
+            "`{}`: {why}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ))
+    };
+    let Some(parks) = serial
+        .lines()
+        .find_map(|l| l.strip_prefix("DESKTOP park test home parks="))
+        .and_then(|n| n.trim().parse::<u64>().ok())
+    else {
+        return fail("no `DESKTOP park test home parks=` count".into());
+    };
+    eprintln!(
+        "[xtask] {}: Home parked {parks} times while it held Arthur",
+        scenario.name
+    );
+    if parks > PARK_LATCH_HOME_PARKS_MAX {
+        return fail(format!(
+            "Home's park ran {parks} times while it held Arthur (at most {PARK_LATCH_HOME_PARKS_MAX}): it spun on the latched click"
+        ));
+    }
+    let after = serial
+        .find("DESKTOP park test latched chip=terminal")
+        .map_or("", |at| &serial[at..]);
+    if let Some(line) = after.lines().find(|l| {
+        l.contains("DESKTOP apps chip app=terminal") || l.contains("DESKTOP apps front client=3")
+    }) {
+        return fail(format!(
+            "the click latched before Home ran after it: `{line}`"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     /// PR #58 re-check: the witness line for a raster, digested as the WM's
@@ -31753,493 +32264,6 @@ mod tests {
         assert_eq!(hosted_wall_s("no_such_scenario"), None);
     }
 
-    /// OT-58 S1 fail-safe (THINK 2.3, "totality"): every file under `kernel/`
-    /// classifies as core or non-core, and every listed path exists.
-    #[test]
-    fn gate_plan_classifies_every_kernel_file() {
-        let root = workspace_root();
-        let mut stack = vec![root.join("kernel")];
-        let mut seen = 0;
-        while let Some(dir) = stack.pop() {
-            for entry in fs::read_dir(&dir).unwrap() {
-                let entry = entry.unwrap();
-                let path = entry.path();
-                if entry.file_type().unwrap().is_dir() {
-                    if path.file_name().is_some_and(|n| n == "target") {
-                        continue;
-                    }
-                    stack.push(path);
-                    continue;
-                }
-                let rel = path
-                    .strip_prefix(&root)
-                    .unwrap()
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if rel == "kernel/Cargo.toml" {
-                    continue; // special-cased by classify_gate_tier
-                }
-                assert!(
-                    path_is_core(&rel).is_some(),
-                    "`{rel}` is on neither CORE_PATHS nor NON_CORE_PATHS: classify it"
-                );
-                seen += 1;
-            }
-        }
-        assert!(seen > 250, "walked only {seen} files");
-        for path in CORE_PATHS.iter().chain(NON_CORE_PATHS) {
-            assert!(
-                root.join(path).exists(),
-                "listed path `{path}` does not exist"
-            );
-        }
-    }
-
-    #[test]
-    fn gate_plan_path_classes() {
-        // Core directories, with longer non-core entries inside them.
-        assert_eq!(path_is_core("kernel/src/sched/scheduler.rs"), Some(true));
-        assert_eq!(path_is_core("kernel/src/sched/wake_trace.rs"), Some(true));
-        assert_eq!(
-            path_is_core("kernel/src/sched/wait_any_logic.rs"),
-            Some(false)
-        );
-        assert_eq!(path_is_core("kernel/src/mm/frame.rs"), Some(true));
-        assert_eq!(
-            path_is_core("kernel/src/mm/mem_account_logic.rs"),
-            Some(false)
-        );
-        assert_eq!(path_is_core("kernel/src/arch/x86_64/gdt.rs"), Some(true));
-        assert_eq!(path_is_core("kernel/src/arch/x86_64/rtc.rs"), Some(false));
-        // A core file inside a non-core directory.
-        assert_eq!(
-            path_is_core("kernel/src/drivers/block/virtio_blk.rs"),
-            Some(true)
-        );
-        assert_eq!(
-            path_is_core("kernel/src/drivers/block/nvme.rs"),
-            Some(false)
-        );
-        assert_eq!(path_is_core("kernel/src/ai/par_matmul.rs"), Some(true));
-        assert_eq!(path_is_core("kernel/src/ai/generate.rs"), Some(false));
-        // Build configuration and test machinery.
-        assert_eq!(path_is_core("Cargo.lock"), Some(true));
-        assert_eq!(path_is_core("rust-toolchain.toml"), Some(true));
-        assert_eq!(path_is_core("scripts/worker-close-gate.sh"), Some(true));
-        assert_eq!(path_is_core("tools/xtask/src/vendor_verify.rs"), Some(true));
-        // Outside kernel/, unlisted is quick; inside, unlisted is unknown.
-        assert_eq!(path_is_core("userland/neo-init/src/main.rs"), None);
-        assert_eq!(path_is_core("kernel/src/brand_new_dir/x.rs"), None);
-    }
-
-    fn file(path: &str, added: &[&str], removed: &[&str]) -> FileDiff {
-        FileDiff {
-            path: path.to_string(),
-            hunks: vec![Hunk {
-                added: added.iter().map(|s| s.to_string()).collect(),
-                removed: removed.iter().map(|s| s.to_string()).collect(),
-            }],
-        }
-    }
-
-    #[test]
-    fn parse_unified_diff_reads_paths_hunks_and_dash_lines() {
-        let diff = "diff --git a/docs/a.md b/docs/a.md\n\
-                    index 1..2 100644\n\
-                    --- a/docs/a.md\n\
-                    +++ b/docs/a.md\n\
-                    @@ -3 +3 @@\n\
-                    --- an old line that began with two dashes\n\
-                    ++++ a new line that began with three pluses\n\
-                    @@ -9,0 +10 @@\n\
-                    +x\n\
-                    diff --git a/kernel/src/gone.rs b/kernel/src/gone.rs\n\
-                    deleted file mode 100644\n\
-                    --- a/kernel/src/gone.rs\n\
-                    +++ /dev/null\n\
-                    @@ -1 +0,0 @@\n\
-                    -fn f() {}\n\
-                    diff --git a/blob.png b/blob.png\n\
-                    Binary files a/blob.png and b/blob.png differ\n";
-        let files = parse_unified_diff(diff);
-        assert_eq!(
-            files,
-            vec![
-                FileDiff {
-                    path: "docs/a.md".into(),
-                    hunks: vec![
-                        Hunk {
-                            added: vec!["+++ a new line that began with three pluses".into()],
-                            removed: vec!["-- an old line that began with two dashes".into()],
-                        },
-                        Hunk {
-                            added: vec!["x".into()],
-                            removed: vec![]
-                        },
-                    ],
-                },
-                FileDiff {
-                    path: "kernel/src/gone.rs".into(),
-                    hunks: vec![Hunk {
-                        added: vec![],
-                        removed: vec!["fn f() {}".into()]
-                    }],
-                },
-                FileDiff {
-                    path: "blob.png".into(),
-                    hunks: vec![]
-                },
-            ]
-        );
-    }
-
-    /// A hunk that isn't UTF-8 (a vendored binary-ish file) doesn't lose the
-    /// diff: the files around it are read, and only its own line changes
-    /// (U+FFFD for the bad bytes).
-    #[test]
-    fn parse_unified_diff_reads_past_a_non_utf8_hunk() {
-        let mut bytes = b"diff --git a/third_party/x/data.bin b/third_party/x/data.bin\n\
-                          --- a/third_party/x/data.bin\n\
-                          +++ b/third_party/x/data.bin\n\
-                          @@ -0,0 +1 @@\n\
-                          +ok "
-            .to_vec();
-        bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
-        bytes.extend_from_slice(
-            b"diff --git a/kernel/src/k.rs b/kernel/src/k.rs\n\
-              --- a/kernel/src/k.rs\n\
-              +++ b/kernel/src/k.rs\n\
-              @@ -0,0 +1 @@\n\
-              +fn k() {}\n",
-        );
-        assert!(
-            String::from_utf8(bytes.clone()).is_err(),
-            "the fixture isn't UTF-8"
-        );
-        let files = parse_unified_diff(&diff_text(&bytes));
-        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["third_party/x/data.bin", "kernel/src/k.rs"]);
-        assert_eq!(
-            files[0].hunks[0].added,
-            vec!["ok \u{fffd}\u{fffd}".to_string()]
-        );
-        assert_eq!(files[1].hunks[0].added, vec!["fn k() {}".to_string()]);
-    }
-
-    /// A throwaway git repository with one base commit; `commit` adds files
-    /// (path bytes, content bytes) on top and returns the base.
-    struct TempRepo(PathBuf);
-
-    impl TempRepo {
-        fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "gate-plan-{tag}-{}-{:?}",
-                std::process::id(),
-                std::thread::current().id()
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            let r = TempRepo(dir);
-            r.git(&["init", "-q"]);
-            fs::write(r.0.join("README.md"), "base\n").unwrap();
-            r.git(&["add", "."]);
-            r.git(&["commit", "-q", "-m", "base"]);
-            r
-        }
-
-        fn git(&self, args: &[&str]) -> String {
-            let st = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-                .args(["-c", "commit.gpgsign=false"])
-                .args(args)
-                .current_dir(&self.0)
-                .output()
-                .unwrap();
-            assert!(
-                st.status.success(),
-                "git {args:?}: {}",
-                String::from_utf8_lossy(&st.stderr)
-            );
-            String::from_utf8_lossy(&st.stdout).trim().to_string()
-        }
-
-        #[cfg(unix)]
-        fn commit(&self, files: &[(&[u8], &[u8])]) -> String {
-            use std::os::unix::ffi::OsStrExt;
-            let base = self.git(&["rev-parse", "HEAD"]);
-            for (path, content) in files {
-                let p = self.0.join(std::ffi::OsStr::from_bytes(path));
-                fs::create_dir_all(p.parent().unwrap()).unwrap();
-                fs::write(p, content).unwrap();
-            }
-            self.git(&["add", "-A"]);
-            self.git(&["commit", "-q", "-m", "change"]);
-            base
-        }
-
-        fn diff(&self, base: &str) -> Result<Vec<FileDiff>, String> {
-            git_diff_files_in(&self.0, base, "HEAD")
-        }
-    }
-
-    impl Drop for TempRepo {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    /// The failure itself, end to end: a real `git diff` over a commit that
-    /// adds a file that isn't UTF-8. Before, `gate-plan` read this as "diff
-    /// unavailable: ... invalid utf-8 sequence" and went full-alone.
-    #[cfg(unix)]
-    #[test]
-    fn git_diff_files_reads_a_commit_that_adds_non_utf8_bytes() {
-        let repo = TempRepo::new("latin1");
-        let base = repo.commit(&[
-            (b"third_party/x/latin1.txt", b"caf\xe9\n"),
-            (b"README.md", b"base\nmore\n"),
-        ]);
-        let files = repo.diff(&base).expect("the diff is read");
-        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(paths, ["README.md", "third_party/x/latin1.txt"]);
-    }
-
-    /// #124's review, item 2: a core file with a non-ASCII name (git quotes
-    /// it) beside a Latin-1 vendored file. Before the path fix, the quoted
-    /// path matched no core directory and the plan said Quick.
-    #[cfg(unix)]
-    #[test]
-    fn a_quoted_core_path_beside_non_utf8_content_is_full_alone() {
-        let repo = TempRepo::new("mixed");
-        let base = repo.commit(&[
-            (
-                "kernel/src/sched/café.rs".as_bytes(),
-                b"pub fn scheduling_change() {}\n",
-            ),
-            (b"third_party/x/latin1.txt", b"caf\xe9\n"),
-        ]);
-        let files = repo.diff(&base).expect("the diff is read");
-        assert_eq!(files[0].path, "kernel/src/sched/café.rs");
-        assert_eq!(
-            classify_gate_tier(&files),
-            GateTier::FullAlone(vec!["core path kernel/src/sched/café.rs".into()])
-        );
-    }
-
-    /// Exact paths: one with a space (git ends its header path with a tab),
-    /// one non-ASCII, and one with a quote and a backslash (C-escaped), each
-    /// with content that isn't UTF-8.
-    #[cfg(unix)]
-    #[test]
-    fn git_diff_files_returns_exact_spaced_and_quoted_paths() {
-        let repo = TempRepo::new("paths");
-        let names = [
-            "kernel/src/sched/name space.rs",
-            "kernel/src/sched/naïve.rs",
-            "docs/a \"q\" b\\c.md",
-        ];
-        let files: Vec<(&[u8], &[u8])> = names
-            .iter()
-            .map(|n| (n.as_bytes(), &b"// caf\xe9\n"[..]))
-            .collect();
-        let base = repo.commit(&files);
-        let got = repo.diff(&base).expect("the diff is read");
-        let mut paths: Vec<&str> = got.iter().map(|f| f.path.as_str()).collect();
-        paths.sort();
-        let mut want = names.to_vec();
-        want.sort();
-        assert_eq!(paths, want);
-        assert!(got.iter().all(|f| f.hunks[0].added == ["// caf\u{fffd}"]));
-    }
-
-    /// A path whose bytes aren't UTF-8 can't be named exactly, so the diff is
-    /// refused, and `gate-plan` takes full-alone ("diff unavailable").
-    #[cfg(unix)]
-    #[test]
-    fn a_non_utf8_path_refuses_the_diff() {
-        let repo = TempRepo::new("badpath");
-        let base = repo.commit(&[(b"kernel/src/sched/caf\xe9.rs", b"// x\n")]);
-        let err = repo.diff(&base).expect_err("a non-UTF-8 path is refused");
-        assert!(err.contains("isn't UTF-8"), "{err}");
-    }
-
-    /// git's C-quoting, decoded; escapes git doesn't write, and octal bytes
-    /// that aren't UTF-8, are refused.
-    #[test]
-    fn header_path_decodes_git_quoting() {
-        assert_eq!(header_path("b/plain.rs", "b/"), "plain.rs");
-        assert_eq!(header_path("b/name space.rs\t", "b/"), "name space.rs");
-        assert_eq!(header_path(r#""b/caf\303\251.rs""#, "b/"), "café.rs");
-        assert_eq!(
-            header_path(r#""a/x \"q\" \\ \t.rs""#, "a/"),
-            "x \"q\" \\ \t.rs"
-        );
-        assert_eq!(c_unquote(r"caf\351"), None);
-        assert_eq!(c_unquote(r"\q"), None);
-        assert_eq!(c_unquote(r"\40"), None);
-    }
-
-    /// THINK 2.3: the tier for fixture diffs, including the scenario-only
-    /// exception (2.3.1) and its near-misses.
-    #[test]
-    fn gate_plan_tier_for_fixture_diffs() {
-        let quick = |files: &[FileDiff]| classify_gate_tier(files) == GateTier::Quick;
-        // Non-core kernel, userland, docs.
-        assert!(quick(&[
-            file("kernel/src/fs/mod.rs", &["x"], &["y"]),
-            file("userland/neo-init/src/main.rs", &["x"], &[]),
-            file("docs/x.md", &["x"], &[]),
-        ]));
-        // Core paths, unknown kernel paths, build configuration.
-        assert_eq!(
-            classify_gate_tier(&[file("kernel/src/arch/x86_64/syscall.rs", &["x"], &[])]),
-            GateTier::FullAlone(vec!["core path kernel/src/arch/x86_64/syscall.rs".into()])
-        );
-        assert_eq!(
-            classify_gate_tier(&[file("kernel/src/brand_new/x.rs", &["x"], &[])]),
-            GateTier::FullAlone(vec!["unclassified path kernel/src/brand_new/x.rs".into()])
-        );
-        assert!(!quick(&[file(
-            "kernel/Cargo.toml",
-            &["default = [\"a\"]"],
-            &["default = []"]
-        )]));
-        assert!(!quick(&[file(
-            "kernel/Cargo.toml",
-            &["lapic-timer = []"],
-            &[]
-        )]));
-
-        // A #13-shaped new scenario: the feature, the xtask block, gated harness code.
-        let cargo = file(
-            "kernel/Cargo.toml",
-            &[
-                "# a comment",
-                "neo-test-shiny = [\"neo-test\", \"browser-runtime\"]",
-            ],
-            &[],
-        );
-        let xtask = file(
-            "tools/xtask/src/main.rs",
-            &[
-                "    TestScenario {",
-                "        // what it proves",
-                "        name: \"shiny\",",
-                "        feature: \"neo-test-shiny\",",
-                "        user_feature: Some(\"shiny-test\"),",
-                "        ignored: false,",
-                "        limine_kaslr: None,",
-                "    },",
-            ],
-            &[],
-        );
-        // The same block as git may align it: starting inside the previous one.
-        let xtask_shifted = file(
-            "tools/xtask/src/main.rs",
-            &[
-                "        name: \"shiny\",",
-                "        feature: \"neo-test-shiny\",",
-                "        user_feature: None,",
-                "        ignored: false,",
-                "        limine_kaslr: None,",
-                "    },",
-                "    TestScenario {",
-            ],
-            &[],
-        );
-        let harness = FileDiff {
-            path: "kernel/src/test_harness.rs".into(),
-            hunks: vec![
-                Hunk {
-                    added: vec![
-                        "#[cfg(feature = \"neo-test-shiny\")]".into(),
-                        "const SCENARIO: &str = \"shiny\";".into(),
-                    ],
-                    removed: vec![],
-                },
-                Hunk {
-                    added: vec!["    feature = \"neo-test-shiny\",".into()],
-                    removed: vec![],
-                },
-                Hunk {
-                    added: vec![
-                        "    // shiny: neo-init's legs.".into(),
-                        "    #[cfg(feature = \"neo-test-shiny\")]".into(),
-                        "    {".into(),
-                        "        let exit_code = _ipc_smoke();".into(),
-                        "        if exit_code == 0 {".into(),
-                        "            pass(\"shiny=ok\");".into(),
-                        "        }".into(),
-                        "        debug_exit(EXIT_FAILURE);".into(),
-                        "    }".into(),
-                    ],
-                    removed: vec![],
-                },
-            ],
-        };
-        let userland = file(
-            "userland/neo-init/src/main.rs",
-            &["mod shiny_tests {}"],
-            &[],
-        );
-        assert!(quick(&[
-            cargo.clone(),
-            harness.clone(),
-            xtask.clone(),
-            userland.clone()
-        ]));
-        assert!(quick(&[
-            cargo.clone(),
-            harness.clone(),
-            xtask_shifted.clone()
-        ]));
-
-        // Near-misses: a removed harness line; an ungated harness line; a block
-        // gated on an existing feature; an xtask line outside a block; no new
-        // feature at all.
-        let mut removed = harness.clone();
-        removed.hunks[0].removed.push("const OLD: u8 = 0;".into());
-        assert!(!quick(&[cargo.clone(), removed, xtask.clone()]));
-        let mut ungated = harness.clone();
-        ungated.hunks[1]
-            .added
-            .push("static EVERYONE: u8 = 1;".into());
-        assert!(!quick(&[cargo.clone(), ungated, xtask.clone()]));
-        let mut old_feature = harness.clone();
-        old_feature.hunks[2].added[1] =
-            "    #[cfg(feature = \"neo-test-user-copy-bounds\")]".into();
-        assert!(!quick(&[cargo.clone(), old_feature, xtask.clone()]));
-        let mut xtask_extra = xtask.clone();
-        xtask_extra.hunks[0]
-            .added
-            .push("        \"shiny\" => Duration::from_secs(900),".into());
-        assert!(!quick(&[cargo.clone(), harness.clone(), xtask_extra]));
-        assert!(!quick(&[harness.clone(), xtask.clone()]));
-        // An unterminated gated block (the hunk ends inside it).
-        let mut open = harness.clone();
-        open.hunks[2].added.truncate(5);
-        assert!(!quick(&[cargo, open, xtask]));
-    }
-
-    #[test]
-    fn gate_plan_output_is_one_line_per_key() {
-        assert_eq!(
-            gate_plan_output(&GateTier::Quick, &["a", "b"], &["c"]),
-            "tier=quick\nchanged_scenarios=a b\nchanged_full_only=c\n"
-        );
-        assert_eq!(
-            gate_plan_output(
-                &GateTier::FullAlone(vec![
-                    "diff unavailable: fatal:\nline two\n".to_string(),
-                    "core path x".to_string()
-                ]),
-                &[],
-                &[]
-            ),
-            "tier=full-alone\nreasons=diff unavailable: fatal: line two; core path x\nchanged_scenarios=\nchanged_full_only=\n"
-        );
-    }
-
     /// THINK 2.2.1: a scenario a diff names joins the quick tier only within
     /// the budget; `-control` features don't match their base feature.
     #[test]
@@ -32532,6 +32556,21 @@ mod tests {
             assert!(notice.contains(&format!("/licenses/{name}")));
             assert!(notice.contains(BOOT_MODEL_NEOM));
         }
+    }
+
+    /// OT-123: `--usb-ehci` adds `usb-ehci` to the product image; each parse
+    /// starts from off; anything else is refused. (The only test that parses
+    /// image flags, so the global flags don't race another test.)
+    #[test]
+    fn usb_ehci_image_flag() {
+        parse_image_flags(&["--usb-ehci".to_string()], "t").unwrap();
+        assert!(usb_ehci_image());
+        assert!(!boot_time_image());
+        parse_image_flags(&[], "t").unwrap();
+        assert!(!usb_ehci_image());
+        let err = parse_image_flags(&["--features".to_string()], "t").unwrap_err();
+        assert!(err.contains("--usb-ehci"), "{err}");
+        parse_image_flags(&[], "t").unwrap();
     }
 
     /// B1c: `iso --with-model` parsing and the size guard.

@@ -51,6 +51,8 @@ pub mod hid_keyboard;
 pub mod hid_logic;
 #[cfg(feature = "usb-hid-mouse")]
 pub mod hid_mouse;
+// OT-123 E2: the USB 2.0 hub class, pure (shared by the xHCI and EHCI hub drivers).
+pub mod hub_logic;
 // OT-123 E0: the host-controller-neutral seam the class drivers program against.
 pub mod host;
 // L3u: USB mass storage (Bulk-Only Transport + SCSI), read-only.

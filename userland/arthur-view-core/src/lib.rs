@@ -267,4 +267,9 @@ pub enum VaultState {
 }
 
 #[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+mod properties;
+#[cfg(test)]
 mod tests;

@@ -1,0 +1,9 @@
+# RETURN: relay 694, #158 shared full batches narrow re-check
+
+Reviewed PR #158 head `d664cb976` (full SHA `d664cb976`), the fix commit on top of the rebase onto `c0878e378`.
+
+1. **CLOSED — four-shard evidence is accepted only for pre-reshard runs.** `scripts/batch-plan.sh:162-165` names `RESHARD_AT="2026-12-06T03:14:09Z"`, when the 8-shard suite's push run was created. It checks a run's four-shard set at `:215-225`; only then does it read that run's `.created_at` from the Actions run API at `:219`. The value must match the full UTC timestamp pattern and compare earlier than the cutoff (`:220-222`). An API read error is converted to an empty value (`|| true`), and missing, malformed, equal-to-cutoff, or later timestamps do not set `green_run`; the plan eventually exits with the no-successful-CI error (`:228-230`). Therefore a successful run whose jobs are exactly shards 1/4 through 4/4 is refused after the cutoff, while one created before it remains eligible.
+
+2. **PASS — fixtures cover the boundary and fail-closed cases.** `tools/xtask/src/batch_scripts_tests.rs:503-508,520-535` now gives the legacy `OldShards(4)` fixture a concrete `2026-12-05T21:00:00Z` date (`:236-247`). `OldShardsAt` fixtures cover just before the cutoff (`:523-525`), exactly at and after it (`:527-533`), unreadable time and malformed time (`:534-535`); the shared evidence test checks the rejected cases and accepts the prior-dated run (`:542-565`).
+
+3. **PASS — rebase preserves the other four relay-659 items.** `git range-diff 7f4258631^..6879a0904 c0878e378..d664cb976^` maps each of the seven prior series commits to the rebased series with `=` (no patch changes). The four previously passing items remain: per-landing alone rule and four-member cap; three-tier assignment and stack tier re-check; stack-plan test cases; and #191's exact landing and chain re-read guarantees. The comparison reports no changed patches in that prior series.

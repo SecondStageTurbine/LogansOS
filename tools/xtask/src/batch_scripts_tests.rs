@@ -102,6 +102,66 @@ fn batch_assemble_is_deterministic() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// The first stacked landing was void because the landing worktree signed its
+/// commits and the runner did not: same tree, different commit. The assembly
+/// gives the same commit under a configuration that signs every commit,
+/// appends a merge log, sets an encoding header and has a hook that edits the
+/// message.
+#[test]
+fn batch_assemble_ignores_the_local_git_configuration() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_repo("assemble-config");
+    fs::write(dir.join("base"), "base").unwrap();
+    git(&dir, &["add", "base"]);
+    git(&dir, &["commit", "-q", "-m", "base"]);
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    let a = side_commit(&dir, &base, "a", "a");
+    let b = side_commit(&dir, &base, "b", "b");
+    let plain = assemble(&dir, &base, &[&a, &b]);
+
+    // A signer that always "succeeds" with a fixed signature block.
+    let tools = dir.join(".git").join("fake-tools");
+    fs::create_dir_all(tools.join("hooks")).unwrap();
+    let exe = |path: &Path, body: &str| {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let signer = tools.join("signer");
+    exe(
+        &signer,
+        "#!/bin/sh\ncat >/dev/null\nprintf '\\n[GNUPG:] SIG_CREATED D\\n' >&2\n\
+         printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'\n",
+    );
+    exe(
+        &tools.join("hooks").join("prepare-commit-msg"),
+        "#!/bin/sh\necho 'added by a hook' >> \"$1\"\n",
+    );
+    for (key, value) in [
+        ("commit.gpgsign", "true"),
+        ("gpg.format", "openpgp"),
+        ("gpg.program", signer.to_str().unwrap()),
+        ("user.signingkey", "seat"),
+        ("merge.log", "true"),
+        ("i18n.commitEncoding", "ISO-8859-1"),
+        ("core.hooksPath", tools.join("hooks").to_str().unwrap()),
+    ] {
+        git(&dir, &["config", key, value]);
+    }
+
+    // The configuration does change an ordinary merge here: it is signed.
+    git(&dir, &["checkout", "-q", "--detach", &base]);
+    git(&dir, &["merge", "-q", "--no-ff", "-m", "ordinary", &a]);
+    let ordinary = git(&dir, &["cat-file", "commit", "HEAD"]);
+    assert!(ordinary.contains("gpgsig "), "{ordinary}");
+    assert!(ordinary.contains("added by a hook"), "{ordinary}");
+
+    let configured = assemble(&dir, &base, &[&a, &b]);
+    assert_eq!(plain, configured);
+    let tip = git(&dir, &["cat-file", "commit", &configured.1]);
+    assert!(!tip.contains("gpgsig "), "{tip}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// Dexter #47 item 2.6: the revert takes the batch's own merges and nothing
 /// else. `main` here is: base, an unrelated PR's merge, the batch (members 1
 /// and 2), a second batch (member 1), a docs commit. Reverting the first
@@ -156,6 +216,468 @@ fn revert_batch_reverts_only_the_batch() {
     let (ok, _) = script(&dir, "revert-batch.sh", &["HEAD"]);
     assert!(!ok);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// What a member's own CI run passed, on its head.
+#[derive(Clone, Copy)]
+enum Evidence {
+    /// The quick tier's smoke job.
+    Smoke,
+    /// This many of the eight QEMU shards.
+    Shards(usize),
+    /// This many of the four shards the suite had, in a run created before
+    /// the 8-shard suite reached `main`.
+    OldShards(usize),
+    /// All four of those shards, in a run created at this time (`""`: the
+    /// time can't be read).
+    OldShardsAt(&'static str),
+}
+
+/// A fixture batch for `batch-plan.sh`: an `origin` with `main` and one
+/// `refs/pull/N/head` per member, a clone to run in, and stand-ins for `gh`
+/// and `cargo` that answer from files. `gh` returns what its `--jq` filter
+/// would (a head SHA, run ids, passed job names); `cargo` returns the tier
+/// `gate-plan` would print, or fails when a member has none. Everything else
+/// is the real script, with the real `batch-assemble.sh` and real git.
+struct PlanFixture {
+    dir: PathBuf,
+    base: String,
+    heads: Vec<String>,
+}
+
+impl PlanFixture {
+    /// One member per entry, numbered from 1: its `gate-plan` tier (`None`: the
+    /// plan fails) and the evidence on its head.
+    fn new(tag: &str, members: &[(Option<&str>, Evidence)]) -> Self {
+        let dir = scratch_repo(&format!("plan-{tag}"));
+        let origin = dir.join("origin");
+        fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(
+            &origin,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        fs::write(origin.join("base"), "base").unwrap();
+        git(&origin, &["add", "base"]);
+        git(&origin, &["commit", "-q", "-m", "base"]);
+        let base = git(&origin, &["rev-parse", "HEAD"]);
+        let fixtures = dir.join("fixtures");
+        let bin = dir.join("bin");
+        fs::create_dir_all(&fixtures).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        let mut heads = Vec::new();
+        for (i, (tier, evidence)) in members.iter().enumerate() {
+            let pr = i + 1;
+            let name = format!("m{pr}");
+            let sha = side_commit(&origin, &base, &name, &name);
+            git(
+                &origin,
+                &["update-ref", &format!("refs/pull/{pr}/head"), &sha],
+            );
+            fs::write(fixtures.join(format!("pull-{pr}")), format!("{sha}\n")).unwrap();
+            if let Some(tier) = tier {
+                fs::write(
+                    fixtures.join(format!("tier-{sha}")),
+                    format!("tier={tier}\n"),
+                )
+                .unwrap();
+            }
+            // Run 100+pr is the member's own green CI run.
+            let run = 100 + pr;
+            fs::write(fixtures.join(format!("runs-{sha}")), format!("{run}\n")).unwrap();
+            let mut jobs = String::from("Host Tests, Format & Lint\nBuild Checks\n");
+            match evidence {
+                Evidence::Smoke => jobs.push_str("QEMU smoke (quick tier)\n"),
+                Evidence::Shards(n) => {
+                    for shard in 1..=*n {
+                        jobs.push_str(&format!("QEMU Integration Tests (shard {shard}/8)\n"));
+                    }
+                }
+                Evidence::OldShards(_) | Evidence::OldShardsAt(_) => {
+                    let (n, created) = match evidence {
+                        Evidence::OldShards(n) => (*n, "2026-12-05T21:00:00Z"),
+                        Evidence::OldShardsAt(at) => (4, *at),
+                        _ => unreachable!(),
+                    };
+                    for shard in 1..=n {
+                        jobs.push_str(&format!("QEMU Integration Tests (shard {shard}/4)\n"));
+                    }
+                    if !created.is_empty() {
+                        fs::write(fixtures.join(format!("run-{run}")), format!("{created}\n"))
+                            .unwrap();
+                    }
+                }
+            }
+            fs::write(fixtures.join(format!("jobs-{run}")), jobs).unwrap();
+            heads.push(sha);
+        }
+        git(&origin, &["checkout", "-q", "main"]);
+        git(&dir, &["clone", "-q", "origin", "work"]);
+        fs::write(
+            bin.join("gh"),
+            r#"#!/usr/bin/env bash
+set -eu
+[[ "$1" == api ]] || { echo "fake gh: $*" >&2; exit 1; }
+shift
+[[ "$1" == --paginate ]] && shift
+url="$1"
+case "$url" in
+  repos/*/actions/runs\?head_sha=*) s="${url#*head_sha=}"; f="runs-${s%%&*}" ;;
+  repos/*/actions/runs/*/jobs*) s="${url#*/actions/runs/}"; f="jobs-${s%%/*}" ;;
+  repos/*/pulls/*) f="pull-${url##*/}" ;;
+  repos/*/check-runs/*/annotations*) s="${url#*/check-runs/}"; f="record-${s%%/*}" ;;
+  repos/*/actions/runs/*) f="run-${url##*/}" ;;
+  *) echo "fake gh: $url" >&2; exit 1 ;;
+esac
+cat "$FIXTURES/$f"
+"#,
+        )
+        .unwrap();
+        // `cargo run -q -p xtask -- gate-plan --base B --head SHA`.
+        fs::write(
+            bin.join("cargo"),
+            "#!/usr/bin/env bash\nset -eu\n[[ \"$6\" == gate-plan ]] || exit 1\ncat \"$FIXTURES/tier-${!#}\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for tool in ["gh", "cargo"] {
+                fs::set_permissions(bin.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        PlanFixture { dir, base, heads }
+    }
+
+    /// A batch run on `main` (at the base) that gated `landing` on `lands_on`,
+    /// stacked on nothing, and ended with `conclusion`.
+    fn batch_run(&self, run: u32, conclusion: &str, lands_on: &str, landing: &str) {
+        let fixtures = self.dir.join("fixtures");
+        fs::write(
+            fixtures.join(format!("run-{run}")),
+            format!(
+                "completed\t{conclusion}\tworkflow_dispatch\tmain\t{}\t1\t.github/workflows/ci.yml\n",
+                self.base
+            ),
+        )
+        .unwrap();
+        // The plan job's ID, then its `batch-record` notice.
+        fs::write(fixtures.join(format!("jobs-{run}")), format!("{run}\n")).unwrap();
+        fs::write(
+            fixtures.join(format!("record-{run}")),
+            format!(
+                "v1|base={}|stack=|stack_runs=|lands_on={lands_on}|landing={landing}|tree=abc123\n",
+                self.base
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Run the plan over `batch` (PR numbers), optionally as a bisect leg.
+    fn plan(&self, batch: &str, prefix: Option<usize>) -> (bool, String) {
+        self.plan_on(batch, prefix, "", "")
+    }
+
+    /// Run the plan over `batch`, stacked on `stack` (gated by `stack_runs`).
+    fn plan_on(
+        &self,
+        batch: &str,
+        prefix: Option<usize>,
+        stack: &str,
+        stack_runs: &str,
+    ) -> (bool, String) {
+        let path = format!(
+            "{}:{}",
+            self.dir.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut cmd = Command::new("bash");
+        cmd.arg(workspace_root().join("scripts/batch-plan.sh"))
+            .current_dir(self.dir.join("work"))
+            .env("PATH", path)
+            .env("FIXTURES", self.dir.join("fixtures"))
+            .env("BATCH", batch)
+            .env("REPO", "owner/repo")
+            .env("GH_TOKEN", "none")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &self.dir)
+            .env("STACK", stack)
+            .env("STACK_RUNS", stack_runs)
+            .env("BATCH_RECORD_TRIES", "1")
+            .env("BATCH_RECORD_WAIT", "0")
+            .env_remove("BASE_SHA")
+            .env_remove("PREFIX");
+        if let Some(n) = prefix {
+            cmd.env("PREFIX", n.to_string());
+        }
+        let out = cmd.output().expect("run batch-plan.sh");
+        (
+            out.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    }
+
+    /// The `members=` value for the first `n` members.
+    fn members(&self, n: usize) -> String {
+        let pairs: Vec<String> = self.heads[..n]
+            .iter()
+            .enumerate()
+            .map(|(i, sha)| format!("{}:{sha}", i + 1))
+            .collect();
+        format!("members={}", pairs.join(" "))
+    }
+}
+
+impl Drop for PlanFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn has_line(out: &str, line: &str) -> bool {
+    out.lines().any(|l| l == line)
+}
+
+/// Two `full-shared` members, each with 4 green shards on its head, share a
+/// batch: the plan passes, lists both in order, and its tree is the one
+/// `batch-assemble.sh` builds from the same base and heads.
+#[cfg(unix)]
+#[test]
+fn two_full_shared_members_share_a_batch() {
+    let shards = Evidence::Shards(8);
+    let f = PlanFixture::new(
+        "shared2",
+        &[(Some("full-shared"), shards), (Some("full-shared"), shards)],
+    );
+    let (ok, out) = f.plan("1 2", None);
+    assert!(ok, "{out}");
+    assert!(has_line(&out, &format!("base={}", f.base)), "{out}");
+    assert!(has_line(&out, &f.members(2)), "{out}");
+    let heads: Vec<&str> = f.heads.iter().map(String::as_str).collect();
+    let (tree, _) = assemble(&f.dir.join("work"), &f.base, &heads);
+    assert!(has_line(&out, &format!("tree={tree}")), "{out}");
+    assert!(out.contains("PR #1 @") && out.contains("full-shared, green in run 101"));
+}
+
+/// A `full-shared` member in each position of a four-member batch, among
+/// `quick` ones: the plan passes, and so does every bisect leg (prefix 0 to
+/// 4), which plans exactly the first N members.
+#[cfg(unix)]
+#[test]
+fn a_full_shared_member_fits_any_position_and_every_bisect_prefix() {
+    for at in 0..4 {
+        let mut members = [(Some("quick"), Evidence::Smoke); 4];
+        members[at] = (Some("full-shared"), Evidence::Shards(8));
+        let f = PlanFixture::new(&format!("mixed{at}"), &members);
+        let (ok, out) = f.plan("1 2 3 4", None);
+        assert!(ok, "shared at {at}: {out}");
+        assert!(has_line(&out, &f.members(4)), "shared at {at}: {out}");
+        let full_tree = out
+            .lines()
+            .find(|l| l.starts_with("tree="))
+            .unwrap()
+            .to_string();
+        for prefix in 0..=4 {
+            let (ok, out) = f.plan("1 2 3 4", Some(prefix));
+            assert!(ok, "shared at {at}, prefix {prefix}: {out}");
+            assert!(
+                has_line(&out, &f.members(prefix)),
+                "shared at {at}, prefix {prefix}: {out}"
+            );
+            let tree = out.lines().find(|l| l.starts_with("tree=")).unwrap();
+            assert_eq!(tree == full_tree, prefix == 4, "prefix {prefix}: {out}");
+        }
+    }
+}
+
+/// A `full-alone` member is a batch of one. With another member, in either
+/// position, the plan fails and names it; a bisect leg of such a batch fails
+/// too. A failed `gate-plan`, or a tier the script doesn't know, is
+/// full-alone.
+#[cfg(unix)]
+#[test]
+fn a_full_alone_member_is_a_batch_of_one() {
+    let shards = Evidence::Shards(8);
+    let f = PlanFixture::new(
+        "alone",
+        &[
+            (Some("full-alone"), shards),
+            (Some("full-shared"), shards),
+            (Some("quick"), Evidence::Smoke),
+            (None, shards),
+            (Some("full-sharedx"), shards),
+        ],
+    );
+    let (ok, out) = f.plan("1", None);
+    assert!(ok, "{out}");
+    assert!(has_line(&out, &f.members(1)), "{out}");
+    for (batch, pr) in [("1 2", 1), ("2 1", 1), ("3 1", 1), ("2 4", 4), ("5 3", 5)] {
+        let (ok, out) = f.plan(batch, None);
+        assert!(!ok, "batch `{batch}` must fail: {out}");
+        assert!(
+            out.contains(&format!(
+                "PR #{pr} is full-alone by gate-plan: it can only be gated alone"
+            )),
+            "batch `{batch}`: {out}"
+        );
+        assert!(!out.contains("tree="), "batch `{batch}`: {out}");
+    }
+    // The batch as a whole decides, so no prefix of it can be planned.
+    let (ok, out) = f.plan("1 2", Some(1));
+    assert!(!ok, "{out}");
+    let (ok, out) = f.plan("2 1", Some(1));
+    assert!(ok, "the first member alone is full-shared: {out}");
+    // A failed plan and an unknown tier are each fine alone.
+    for batch in ["4", "5"] {
+        let (ok, out) = f.plan(batch, None);
+        assert!(ok, "batch `{batch}`: {out}");
+        assert!(out.contains("full-alone, green in run"), "{out}");
+    }
+}
+
+/// A batch holds at most four members, whatever their tiers.
+#[cfg(unix)]
+#[test]
+fn a_batch_of_five_fails_the_plan() {
+    let mut members = [(Some("quick"), Evidence::Smoke); 5];
+    members[2] = (Some("full-shared"), Evidence::Shards(8));
+    let f = PlanFixture::new("five", &members);
+    let (ok, out) = f.plan("1 2 3 4 5", None);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("a batch holds at most 4 members; this one has 5"),
+        "{out}"
+    );
+    assert!(!out.contains("tree="), "{out}");
+    // Nor does a bisect leg of it, even a short one.
+    let (ok, _) = f.plan("1 2 3 4 5", Some(2));
+    assert!(!ok);
+    let (ok, out) = f.plan("1 2 3 4", None);
+    assert!(ok, "{out}");
+}
+
+/// Each member's evidence follows its tier: a `full-shared` member needs all
+/// eight shards green on its head (a smoke job, or seven shards, is not
+/// enough), and a `quick` member needs the smoke job. A run from before the
+/// suite went to eight shards counts with all four of its shards, not three.
+/// A four-shard run created once the 8-shard suite was on `main` does not
+/// count (Janus, relay 659, item 3), nor does one whose time can't be read.
+#[cfg(unix)]
+#[test]
+fn a_shared_batch_keeps_each_members_evidence_rule() {
+    let f = PlanFixture::new(
+        "evidence",
+        &[
+            (Some("full-shared"), Evidence::Shards(8)),
+            (Some("full-shared"), Evidence::Smoke),
+            (Some("full-shared"), Evidence::Shards(7)),
+            (Some("quick"), Evidence::Shards(8)),
+            (Some("quick"), Evidence::Smoke),
+            (Some("full-shared"), Evidence::OldShards(4)),
+            (Some("full-shared"), Evidence::OldShards(3)),
+            (
+                Some("full-shared"),
+                Evidence::OldShardsAt("2026-12-06T03:14:08Z"),
+            ),
+            (
+                Some("full-shared"),
+                Evidence::OldShardsAt("2026-12-06T03:14:09Z"),
+            ),
+            (
+                Some("full-shared"),
+                Evidence::OldShardsAt("2026-12-07T00:00:00Z"),
+            ),
+            (Some("full-shared"), Evidence::OldShardsAt("")),
+            (Some("full-shared"), Evidence::OldShardsAt("2026-12-05")),
+            (
+                Some("full-alone"),
+                Evidence::OldShardsAt("2026-12-06T12:00:00Z"),
+            ),
+        ],
+    );
+    for (batch, pr, tier) in [
+        ("1 2", 2, "full-shared"),
+        ("3 1", 3, "full-shared"),
+        ("1 4", 4, "quick"),
+        ("1 7", 7, "full-shared"),
+        ("1 9", 9, "full-shared"),
+        ("1 10", 10, "full-shared"),
+        ("1 11", 11, "full-shared"),
+        ("1 12", 12, "full-shared"),
+        ("13", 13, "full-alone"),
+    ] {
+        let (ok, out) = f.plan(batch, None);
+        assert!(!ok, "batch `{batch}` must fail: {out}");
+        assert!(
+            out.contains(&format!("PR #{pr} ({tier}) is not green on its head")),
+            "batch `{batch}`: {out}"
+        );
+    }
+    let (ok, out) = f.plan("5 1", None);
+    assert!(ok, "{out}");
+    let (ok, out) = f.plan("6 1", None);
+    assert!(ok, "{out}");
+    let (ok, out) = f.plan("8 1", None);
+    assert!(ok, "{out}");
+}
+
+/// Shared batches inside a stack: a batch ahead may hold `full-shared`
+/// members together (`1+2`), and the batch behind is planned on the commit
+/// that landing gives. A `full-alone` member is alone in the stack as anywhere,
+/// and nothing is stacked on a batch whose run ended red.
+#[cfg(unix)]
+#[test]
+fn a_shared_batch_can_be_the_batch_ahead_in_a_stack() {
+    let shards = Evidence::Shards(8);
+    let f = PlanFixture::new(
+        "stack-shared",
+        &[
+            (Some("full-shared"), shards),
+            (Some("full-shared"), shards),
+            (Some("quick"), Evidence::Smoke),
+            (Some("full-alone"), shards),
+        ],
+    );
+    let h = &f.heads;
+    let ahead = format!("1:{} 2:{}", h[0], h[1]);
+    f.batch_run(900, "success", &f.base, &ahead);
+    f.batch_run(901, "failure", &f.base, &ahead);
+    let (_, after) = assemble(&f.dir.join("origin"), &f.base, &[&h[0], &h[1]]);
+
+    let (ok, out) = f.plan_on("3", None, "1+2", "900");
+    assert!(ok, "{out}");
+    assert!(
+        out.contains(&format!("stack=1:{}+2:{}\n", h[0], h[1])),
+        "{out}"
+    );
+    assert!(out.contains(&format!("lands_on={after}\n")), "{out}");
+    assert!(out.contains(&format!("landing=3:{}\n", h[2])), "{out}");
+    assert!(out.contains("stack_runs=900.1\n"), "{out}");
+
+    // A full-alone member can't share the batch ahead either.
+    let (ok, out) = f.plan_on("3", None, "1+4", "900");
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("PR #4 is full-alone by gate-plan: it can only be gated alone"),
+        "{out}"
+    );
+
+    // The run named for the batch ahead ended red.
+    let (ok, out) = f.plan_on("3", None, "1+2", "901");
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("nothing is stacked on a run that is not green"),
+        "{out}"
+    );
+
+    // No run named for the batch ahead.
+    let (ok, out) = f.plan_on("3", None, "1+2", "");
+    assert!(!ok, "{out}");
+    assert!(out.contains("stack_runs names 0 run(s)"), "{out}");
 }
 
 fn workflow() -> String {
@@ -246,7 +768,7 @@ fn every_place_that_names_the_shard_count_agrees() {
 
     let plan = fs::read_to_string(workspace_root().join("scripts/batch-plan.sh")).unwrap();
     assert!(plan.contains(&format!(
-        "(shard [1-{n}]/{n}\\\\)$\"))) | unique | length) == {n})"
+        "want='QEMU Integration Tests [(]shard [1-{n}]/{n}[)]'\n    need={n}\n"
     )));
 }
 
@@ -346,7 +868,8 @@ impl Runs {
             r#"#!/usr/bin/env bash
 a="$*"
 case "$a" in
-  *"/jobs"*) id="${a#*actions/runs/}"; echo "${id%%/*}" ;;
+  *"/jobs"*) id="${a#*actions/runs/}"; id="${id%%/*}"; n="${a#*/attempts/}"; n="${n%%/*}"
+    cat "$FAKE_GH/job-${id}-${n}" 2>/dev/null || echo "$id" ;;
   *"check-runs/"*) id="${a#*check-runs/}"; cat "$FAKE_GH/record-${id%%/*}" 2>/dev/null ;;
   *"actions/runs/"*) id="${a#*actions/runs/}"; cat "$FAKE_GH/run-${id%% *}" 2>/dev/null || exit 1 ;;
 esac
@@ -402,6 +925,17 @@ esac
         .unwrap();
     }
 
+    /// The plan job of one attempt of a run gets its own id, as on GitHub,
+    /// where a job copied into a later attempt has a new id and no notices.
+    fn plan_job(&self, id: u32, attempt: u32, job: u32, record: Option<&str>) {
+        fs::write(
+            self.dir.join(format!("job-{id}-{attempt}")),
+            format!("{job}\n"),
+        )
+        .unwrap();
+        fs::write(self.dir.join(format!("record-{job}")), record.unwrap_or("")).unwrap();
+    }
+
     fn forget(&self, id: u32) {
         let _ = fs::remove_file(self.dir.join(format!("run-{id}")));
     }
@@ -455,6 +989,100 @@ const VOID: i32 = 3;
 const NOT_YET: i32 = 4;
 const NOT_GREEN: i32 = 5;
 const NO_RECORD: i32 = 6;
+const CONFLICT: i32 = 7;
+
+/// Re-running a batch's failed jobs gives the run a second attempt. Its plan
+/// job did not run again: GitHub lists a copy with a new id and no notices
+/// (run 47635460766). The record is still read, from the first attempt's plan
+/// job, so the batch can land; and the run now reports attempt 2, so a run
+/// stacked on its first attempt is still void.
+#[test]
+fn a_run_with_only_its_failed_jobs_re_run_keeps_its_record() {
+    let (dir, base) = repo_with_base("rerun");
+    let a = commit_on(&dir, &base, "a", "a.rs");
+    let b = commit_on(&dir, &base, "b", "b.rs");
+    let (a_tree, a_commit) = assemble(&dir, &base, &[&a]);
+    let (b_tree, _) = assemble(&dir, &a_commit, &[&b]);
+    let runs = Runs::new(&dir, &base);
+
+    runs.run(7, "success", 2, "", "", &base, &format!("1:{a}"), &a_tree);
+    let record = fs::read_to_string(runs.dir.join("record-7")).unwrap();
+    fs::remove_file(runs.dir.join("record-7")).unwrap();
+    runs.plan_job(7, 1, 71, Some(&record));
+    runs.plan_job(7, 2, 72, None);
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, LAND, "{out}");
+    assert_eq!(value(&out, "commit="), a_commit);
+
+    // Without a record on any attempt there is still nothing to land.
+    runs.plan_job(7, 1, 71, None);
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, NO_RECORD, "{out}");
+    runs.plan_job(7, 1, 71, Some(&record));
+
+    // Janus, relay 684, item 2: records that disagree are never resolved by
+    // taking the first. Attempt 2's plan ran and recorded another commit to
+    // land on: the run has no usable record, and a run stacked on it is void.
+    let other = record.replace(&format!("lands_on={base}"), &format!("lands_on={a_commit}"));
+    assert_ne!(record, other);
+    runs.plan_job(7, 2, 72, Some(&other));
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, CONFLICT, "{out}");
+    assert!(out.contains("conflicting batch records"), "{out}");
+    assert!(!out.contains("commit="), "{out}");
+    runs.run(
+        6,
+        "success",
+        1,
+        &format!("1:{a}"),
+        "7.2",
+        &a_commit,
+        &format!("2:{b}"),
+        &b_tree,
+    );
+    let (code, out) = runs.land(6, &a_commit);
+    assert_eq!(code, VOID, "{out}");
+    // Two notices on one plan job that disagree, and two plan jobs in one
+    // attempt that disagree, are refused the same way.
+    runs.plan_job(7, 2, 72, None);
+    runs.plan_job(7, 1, 71, Some(&format!("{record}{other}")));
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, CONFLICT, "{out}");
+    runs.plan_job(7, 1, 71, Some(&record));
+    fs::write(runs.dir.join("job-7-1"), "71\n73\n").unwrap();
+    fs::write(runs.dir.join("record-73"), &other).unwrap();
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, CONFLICT, "{out}");
+    // The same record twice (two attempts, or a repeated notice) is one record.
+    fs::write(runs.dir.join("record-73"), format!("{record}{record}")).unwrap();
+    runs.plan_job(7, 2, 72, Some(&record));
+    let (code, out) = runs.land(7, &base);
+    assert_eq!(code, LAND, "{out}");
+    runs.plan_job(7, 1, 71, Some(&record));
+    runs.plan_job(7, 2, 72, None);
+
+    // A batch stacked on attempt 1 of that run is void; re-fired on attempt 2
+    // it lands.
+    let stacked = |id: u32, on: &str| {
+        runs.run(
+            id,
+            "success",
+            1,
+            &format!("1:{a}"),
+            on,
+            &a_commit,
+            &format!("2:{b}"),
+            &b_tree,
+        );
+    };
+    stacked(8, "7.1");
+    let (code, out) = runs.land(8, &a_commit);
+    assert_eq!(code, VOID, "{out}");
+    stacked(9, "7.2");
+    let (code, out) = runs.land(9, &a_commit);
+    assert_eq!(code, LAND, "{out}");
+    let _ = fs::remove_dir_all(&dir);
+}
 
 /// OT-58 stacked batches, the void-and-refire rule in the middle of a stack
 /// (Janus, relay 576, items 4 and 5). A, B and C are stacked: B's run is on
@@ -733,5 +1361,7 @@ fn a_stacked_batch_is_planned_and_reported() {
     assert!(plan.contains("nothing is stacked on a run that is not green"));
     assert!(plan.contains("\"$(field lands_on \"$arec\")\" != \"$under\""));
     // A full-alone PR is alone in its own batch, in the stack as anywhere.
-    assert!(plan.contains("if [[ \"$tier\" != quick && ${batch_size[$i]} -gt 1 ]]; then"));
+    assert!(plan.contains("if [[ \"$tier\" == full-alone && ${batch_size[$i]} -gt 1 ]]; then"));
+    // Each batch ahead is held to the member limit as its own landing.
+    assert!(plan.contains("stack entry '${group}' has ${#group_prs[@]}"));
 }

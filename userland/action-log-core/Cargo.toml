@@ -7,3 +7,10 @@ license.workspace = true
 
 [dependencies]
 blake3 = { version = "1.8.2", default-features = false }
+
+[dev-dependencies]
+# B-9 pilot: property tests (src/properties.rs). proptest's `std` feature is
+# off on purpose: it turns on `num-traits/std` and `rand/std`, and a
+# workspace-wide build (`cargo clippy --workspace --all-targets`) unifies
+# features, so the no_std binaries that share those crates would link `std`.
+proptest = { version = "1", default-features = false, features = ["alloc", "no_std"] }

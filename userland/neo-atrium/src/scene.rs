@@ -200,6 +200,17 @@ pub struct BaseScene {
     front: crate::workfield::Surface,
     #[cfg(any(test, feature = "workfield"))]
     workfield_damage: Vec<Rect>,
+    /// OT-88 A1b (`windows`): the base holds no window. Each window's frame,
+    /// title and client floor are its own layer (`paint_window`), so they
+    /// stack with the others (`docs/THINK-2026-12-06-a1b-n-windows.md`
+    /// §2.2). Off: the window view as before.
+    #[cfg(any(test, feature = "windows"))]
+    bare: bool,
+    /// A1b: the title face, parsed once when the base goes bare (a call near
+    /// the top of the WM's stack), not again for each window painted (a
+    /// parse's frame is large, and a window is painted deep in a commit).
+    #[cfg(any(test, feature = "windows"))]
+    title_font: Option<alloc::boxed::Box<Font<'static>>>,
 }
 
 /// The title band's name and trust cue when Arthur is in front.
@@ -416,6 +427,10 @@ impl BaseScene {
             front: crate::workfield::Surface::client(0, 0),
             #[cfg(any(test, feature = "workfield"))]
             workfield_damage: Vec::new(),
+            #[cfg(any(test, feature = "windows"))]
+            bare: false,
+            #[cfg(any(test, feature = "windows"))]
+            title_font: None,
         })
     }
 
@@ -1053,7 +1068,9 @@ impl BaseScene {
                 CHIP_FROST,
             );
         }
-        if window && l.frame.contains(x, y) {
+        // A1b: a bare base draws no window (each window is its own layer).
+        let window_drawn = window && !self.is_bare();
+        if window_drawn && l.frame.contains(x, y) {
             out = self.apply_panel(
                 out,
                 x,
@@ -1067,7 +1084,11 @@ impl BaseScene {
                 out = widen(ELECTRIC_BLUE);
             }
         }
-        let lens = if window && self.lens { l.lens } else { None };
+        let lens = if window_drawn && self.lens {
+            l.lens
+        } else {
+            None
+        };
         if let Some(lens) = lens {
             if lens.frame.contains(x, y) {
                 out = self.apply_panel(
@@ -1091,7 +1112,7 @@ impl BaseScene {
             let c = self.status_shape.coverage(x, y);
             out = mix(widen(ELECTRIC_BLUE), out, c);
         }
-        if window && l.client.contains(x, y) {
+        if window_drawn && l.client.contains(x, y) {
             out = widen(CONTENT_FLOOR);
         }
         if lens.is_some_and(|lens| lens.client.contains(x, y)) {
@@ -1128,19 +1149,37 @@ impl BaseScene {
         out
     }
 
+    /// A1b: whether the base is bare (`windows`); always false without it.
+    fn is_bare(&self) -> bool {
+        #[cfg(any(test, feature = "windows"))]
+        {
+            self.bare
+        }
+        #[cfg(not(any(test, feature = "windows")))]
+        {
+            false
+        }
+    }
+
     /// Cap-Halo "owned" geometry: an L of Electric Blue hugging each rounded
     /// corner of the window frame (on the edge rows/columns, after the arc).
     fn on_tick(&self, x: usize, y: usize) -> bool {
-        let f = &self.layout.frame;
-        let r = WINDOW_RADIUS;
-        let (dx, dy) = (x - f.x, y - f.y);
-        let (rx, ry) = (f.right() - 1 - x, f.bottom() - 1 - y);
-        let near_x = dx.min(rx);
-        let near_y = dy.min(ry);
-        let along = |d: usize| d >= r && d < r + TICK_LEN;
-        (near_y < TICK_W && along(near_x)) || (near_x < TICK_W && along(near_y))
+        on_tick(&self.layout.frame, x, y)
     }
+}
 
+/// [`BaseScene::on_tick`] for any frame.
+fn on_tick(f: &Rect, x: usize, y: usize) -> bool {
+    let r = WINDOW_RADIUS;
+    let (dx, dy) = (x - f.x, y - f.y);
+    let (rx, ry) = (f.right() - 1 - x, f.bottom() - 1 - y);
+    let near_x = dx.min(rx);
+    let near_y = dy.min(ry);
+    let along = |d: usize| d >= r && d < r + TICK_LEN;
+    (near_y < TICK_W && along(near_x)) || (near_x < TICK_W && along(near_y))
+}
+
+impl BaseScene {
     /// Paint `rect` of the base layer (8-bit) into `dst` (`stride` pixels),
     /// including any label clipped to it. A full repaint passes the screen.
     pub fn paint_rect(&self, dst: &mut [u32], stride: usize, focused: bool, rect: Rect) {
@@ -1357,7 +1396,7 @@ impl BaseScene {
         if let Some((text, home_focused)) = home {
             self.paint_field_text(&mut canvas, &mut font, text, home_focused, to(l.field_text));
         }
-        let title_clip = if home.is_some() {
+        let title_clip = if home.is_some() || self.is_bare() {
             neo_text::Rect::new(0, 0, 0, 0)
         } else {
             to(l.title_label)
@@ -1771,5 +1810,98 @@ impl BaseScene {
         self.lens_blur = lens_blur;
         self.lens_blur_stale = false;
         true
+    }
+}
+
+/// OT-88 A1b (`windows`): each window drawn as its own layer
+/// (`docs/THINK-2026-12-06-a1b-n-windows.md` §2.2).
+#[cfg(any(test, feature = "windows"))]
+impl BaseScene {
+    /// A bare base holds no window: the desktop chrome alone (the bar, the
+    /// Spine and its chips). Each window is then drawn by
+    /// [`Self::paint_window`] and stacked by the WM.
+    pub fn set_bare(&mut self, on: bool) {
+        self.bare = on;
+        if on && self.title_font.is_none() {
+            self.title_font = Font::from_bytes(INTER_REGULAR).map(alloc::boxed::Box::new);
+        }
+    }
+
+    /// One window's frame as a straight-alpha plane, `frame.w` × `frame.h`
+    /// (`dst`'s stride is the frame's width): the frame's glass, its
+    /// hairline and Cap-Halo ticks, the client floor and the title, exactly
+    /// as the window view draws them over the backdrop. The glass samples
+    /// the backdrop only (§3.3), so it is the same wherever other windows
+    /// are. Pixels outside the rounded frame are transparent, and its edge
+    /// carries the shape's coverage as alpha. `layout` is the window's own
+    /// (`Layout::placed` at its frame).
+    pub fn paint_window(&mut self, dst: &mut [u32], layout: &Layout, title: (&str, &str)) {
+        let f = layout.frame;
+        let (sw, sh) = (self.layout.screen.w, self.layout.screen.h);
+        if dst.len() < f.w * f.h {
+            return;
+        }
+        let shape = round_rect(f, WINDOW_RADIUS);
+        let inner = shape.inset1();
+        let frost = (self.mode == Mode::Glass).then(|| {
+            blur_region(
+                |x, y| self.backdrop.pixel(x, y),
+                sw,
+                sh,
+                (f.x, f.y, f.w, f.h),
+            )
+        });
+        let tint = TrustState::Owned.tint();
+        for y in f.y..f.bottom() {
+            let row = (y - f.y) * f.w;
+            for x in f.x..f.right() {
+                let c = shape.coverage(x, y);
+                let i = row + (x - f.x);
+                if c == 0 {
+                    dst[i] = 0;
+                    continue;
+                }
+                let mut px = match &frost {
+                    Some(b) => glass(b.at(x, y), tint.frost, tint.vibrancy, tint.vibrancy_color),
+                    None => widen(RT_PANEL),
+                };
+                let ring = c.saturating_sub(inner.coverage(x, y));
+                if ring > 0 {
+                    px = lighten(px, (HAIRLINE_ALPHA * ring + 127) / 255);
+                }
+                if on_tick(&f, x, y) {
+                    px = widen(ELECTRIC_BLUE);
+                }
+                if layout.client.contains(x, y) {
+                    px = widen(CONTENT_FLOOR);
+                }
+                dst[i] = (dither(px, x, y) & 0x00FF_FFFF) | (c << 24);
+            }
+        }
+        // The title, drawn in the plane's own coordinates; its box lies in
+        // the opaque body, so it is made opaque again after the text.
+        if self.title_font.is_none() {
+            self.title_font = Font::from_bytes(INTER_REGULAR).map(alloc::boxed::Box::new);
+        }
+        let Some(font) = self.title_font.as_mut() else {
+            return;
+        };
+        let Some(mut canvas) = Canvas::new(dst, f.w, f.h, f.w) else {
+            return;
+        };
+        let t = layout.title_label;
+        let local = Rect::new(t.x - f.x, t.y - f.y, t.w, t.h);
+        let clip = neo_text::Rect::new(
+            local.x as i32,
+            local.y as i32,
+            local.w as i32,
+            local.h as i32,
+        );
+        title_text(&mut canvas, font, local, title.0, title.1, clip);
+        for y in local.y..local.bottom().min(f.h) {
+            for x in local.x..local.right().min(f.w) {
+                dst[y * f.w + x] |= 0xFF00_0000;
+            }
+        }
     }
 }

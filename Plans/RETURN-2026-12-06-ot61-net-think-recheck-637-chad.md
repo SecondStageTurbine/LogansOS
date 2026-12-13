@@ -1,0 +1,12 @@
+<!-- SPDX-License-Identifier: CC-BY-4.0 -->
+# RETURN — relay 637, OT-61 networking THINK narrow re-check (Chad)
+
+**Reviewed:** `claude/ot61-net-think`, `7a4ebe0b..16f860fb` (one docs-only commit).
+**Scope:** The relay 634 T5 history discriminator and its consistency with §2 and D1 in `docs/THINK-2026-12-06-ot61-net-pages.md`.
+**Verdict: CLOSED / PASS.** The corrected premise matches the vendored Servo source, and §2, D1, N-4, and T5 agree.
+
+1. **Source correction — PASS (§2).** In vendored `dom/window/history.rs`, `replaceState` sends `SetHistoryState` without waiting for a reply (`:243-298`); `GetState` returns `self.state.get()` directly (`:344-350`). `GetHistoryState` does wait on its receiver (`:115-125`), but that path is reached from `activate_state`, called by `handle_update_history_state_msg` after `UpdateHistoryState` (`event_loop/script_thread.rs:3142-3152`). The host does not initiate a traversal in N1, so this blocking leg is not reachable there. `GetLength` sends `JointSessionHistoryLength` on the constellation channel and waits on `recv` (`history.rs:351-374`); that is the blocking history call N-4 reaches.
+2. **N-4 and T5 discriminator — PASS (§§4–5).** N-4 runs `history.replaceState({probe: 1}, "", "#probe"); const state = history.state; const n = history.length;` and requires `history-state-returned {"probe":1} 1` within the scenario bound. The host answers `JointSessionHistoryLength` with 1; the shim stores the fire-and-forget `SetHistoryState`, while `history.state` reads the cached value. Without the length answer, the required log is not emitted before the bound and N-4 fails. N-3 independently exercises the blocking cookie call and fails without its answer. Together these cover the two blocking calls T5 claims to cover; a `GetHistoryState` traversal leg is explicitly deferred to N2.
+3. **Cross-section agreement — PASS (§2, D1, §4 N-4, §5 T5).** §2 distinguishes the cached state getter and fire-and-forget setter from blocking `history.length`, and explains why traversal does not occur in N1. D1 specifies shim storage and return of history states plus a host answer of 1 to `JointSessionHistoryLength`. N-4 uses those semantics and asserts the exact state and length; T5 names N-3 for the cookie leg and N-4 for the length/state leg, with traversal assigned to N2. No inconsistency found in the reviewed correction.
+
+This re-check is limited to the corrected T5 premise and its §2/D1/N-4 consistency; it does not reopen the other relay 634 findings. No tests were run (docs-only review).

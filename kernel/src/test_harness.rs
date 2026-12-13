@@ -567,6 +567,10 @@ const SCENARIO: &str = "login_lock_stall";
 const SCENARIO: &str = "login_lock_park";
 #[cfg(feature = "neo-test-terminal-lock")]
 const SCENARIO: &str = "login_terminal_lock";
+#[cfg(feature = "neo-test-windows-lock")]
+const SCENARIO: &str = "login_windows_lock";
+#[cfg(feature = "neo-test-windows-open-with-lock")]
+const SCENARIO: &str = "login_windows_open_with_lock";
 #[cfg(feature = "neo-test-switch-lock")]
 const SCENARIO: &str = "login_switch_lock";
 #[cfg(feature = "neo-test-settings-store")]
@@ -614,6 +618,19 @@ const SCENARIO: &str = "desktop_drag_cross_control_boot";
 /// OT-88 A1a: the pointer session with the probe app as a second client.
 #[cfg(feature = "neo-test-desktop-apps-boot")]
 const SCENARIO: &str = "desktop_apps_boot";
+/// OT-88 A1b: the same, with every shown window on screen.
+#[cfg(feature = "neo-test-desktop-windows-two-boot")]
+const SCENARIO: &str = "desktop_windows_two_boot";
+#[cfg(feature = "neo-test-desktop-windows-raise-boot")]
+const SCENARIO: &str = "desktop_windows_raise_boot";
+#[cfg(feature = "neo-test-desktop-windows-move-boot")]
+const SCENARIO: &str = "desktop_windows_move_boot";
+#[cfg(feature = "neo-test-desktop-windows-minimise-boot")]
+const SCENARIO: &str = "desktop_windows_minimise_boot";
+#[cfg(feature = "neo-test-desktop-windows-perf-boot")]
+const SCENARIO: &str = "desktop_windows_perf_boot";
+#[cfg(feature = "neo-test-desktop-windows-oracle-boot")]
+const SCENARIO: &str = "desktop_windows_oracle_boot";
 /// OT-61 L5: the first page in a LogansOS window.
 #[cfg(feature = "neo-test-desktop-browser-boot")]
 const SCENARIO: &str = "desktop_browser_boot";
@@ -624,6 +641,8 @@ const SCENARIO: &str = "desktop_apps_fault_boot";
 const SCENARIO: &str = "desktop_terminal_shell_boot";
 #[cfg(feature = "neo-test-desktop-launch-chip-boot")]
 const SCENARIO: &str = "desktop_launch_chip_boot";
+#[cfg(feature = "neo-test-desktop-park-latch-boot")]
+const SCENARIO: &str = "desktop_park_latch_boot";
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
 const SCENARIO: &str = "desktop_launch_home_boot";
 #[cfg(feature = "neo-test-desktop-terminal-echo-boot")]
@@ -655,6 +674,10 @@ const SCENARIO: &str = "desktop_apps_reuse_boot";
 const SCENARIO: &str = "desktop_apps_flood_boot";
 #[cfg(feature = "neo-test-desktop-apps-arthur-hang-boot")]
 const SCENARIO: &str = "desktop_apps_arthur_hang_boot";
+#[cfg(feature = "neo-test-desktop-windows-arthur-hang-boot")]
+const SCENARIO: &str = "desktop_windows_arthur_hang_boot";
+#[cfg(feature = "neo-test-desktop-windows-drag-death-boot")]
+const SCENARIO: &str = "desktop_windows_drag_death_boot";
 #[cfg(feature = "neo-test-desktop-apps-arthur-yield-hang-boot")]
 const SCENARIO: &str = "desktop_apps_arthur_yield_hang_boot";
 #[cfg(feature = "neo-test-desktop-apps-grab-boot")]
@@ -734,6 +757,23 @@ const DESKTOP_PASS: &str =
 const DESKTOP_PASS: &str = "desktop_browser_boot=ok view=home clients=arthur,browser page=oracle_640x400 screen=hand_derived_frame";
 #[cfg(feature = "neo-test-desktop-apps-boot")]
 const DESKTOP_PASS: &str = "desktop_apps_boot=ok view=home clients=arthur,probe_app front=launch_then_sak_tab keys=front_client_only probe_app_end=with_session";
+#[cfg(feature = "neo-test-desktop-windows-move-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_windows_move_boot=ok view=home clients=arthur,probe_app move=title_band_each apart=1";
+#[cfg(feature = "neo-test-desktop-windows-oracle-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_oracle_boot=ok view=home clients=arthur,probe_app minimised_commits=unpresented restored=fnv";
+#[cfg(feature = "neo-test-desktop-windows-perf-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_windows_perf_boot=ok view=home clients=arthur,probe_app drag=one_then_two_windows";
+#[cfg(feature = "neo-test-desktop-windows-minimise-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_minimise_boot=ok view=home clients=arthur,terminal chip=minimise_restore focus=next_down";
+#[cfg(feature = "neo-test-desktop-windows-raise-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_raise_boot=ok view=home clients=arthur,probe_app raise=click_consumed keys=front_client_only";
+#[cfg(feature = "neo-test-desktop-windows-two-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_two_boot=ok view=home clients=arthur,probe_app windows=both_shown front=launch_then_sak_tab keys=front_client_only";
+#[cfg(feature = "neo-test-desktop-park-latch-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_park_latch_boot=ok view=home clients=arthur latch=not_run_after_yield";
 #[cfg(feature = "neo-test-desktop-launch-chip-boot")]
 const DESKTOP_PASS: &str = "desktop_launch_chip_boot=ok view=home clients=arthur,terminal chips=launch_switch_unavailable looks=capture_digests";
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
@@ -767,6 +807,11 @@ const DESKTOP_PASS: &str = "desktop_apps_handoff_death_boot=ok view=home probe_a
 const DESKTOP_PASS: &str = "desktop_apps_reuse_boot=ok view=home slot=reused generation=new handles=released stale_activator=refused";
 #[cfg(feature = "neo-test-desktop-apps-arthur-yield-hang-boot")]
 const DESKTOP_PASS: &str = "desktop_apps_arthur_yield_hang_boot=ok view=home arthur=yield_unreceived sak_tab=served_during_settle ended=arthur_only";
+#[cfg(feature = "neo-test-desktop-windows-drag-death-boot")]
+const DESKTOP_PASS: &str = "desktop_windows_drag_death_boot=ok view=home clients=arthur,probe_app grab=reset_on_death focus=arthur";
+#[cfg(feature = "neo-test-desktop-windows-arthur-hang-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_windows_arthur_hang_boot=ok view=home arthur=hung ended=arthur_only window=removed";
 #[cfg(feature = "neo-test-desktop-apps-arthur-hang-boot")]
 const DESKTOP_PASS: &str = "desktop_apps_arthur_hang_boot=ok view=home arthur=hung ended=arthur_only probe_app=kept_served wm=live";
 #[cfg(feature = "neo-test-desktop-apps-flood-boot")]
@@ -18668,6 +18713,8 @@ fn run_usb_storage_read() -> ! {
                     reachable,
                     unkept
                 );
+                // The stick's EP0, bulk-in and bulk-out, all async.
+                check_ehci_queue_heads(3, 0);
                 if reachable < 3 || unkept != 0 {
                     serial_println!(
                         "NEO_TEST/1 event=FAIL name={} reason=ehci_reachable_page_not_kept reachable={} unkept={}",
@@ -18913,6 +18960,57 @@ fn run_usb_storage_unplug() -> ! {
 /// key `k`. The reports travel the EHCI periodic schedule's interrupt queues
 /// and the class drivers decode them: motion (7, 3), the button down then
 /// up, and the byte `k`.
+/// Relay 649 B2: the queue heads controller 0 can actually reach, as it reads
+/// them. On these all-high-speed machines every async QH (EP0, bulk) has
+/// capabilities 0x4000_0000 (Mult 1, no masks, no TT), and every periodic QH
+/// (interrupt) 0x4000_0001 (S-mask microframe 0), each with EPS high (2). The
+/// split words (full and low speed) are KAT-only: QEMU puts no full- or
+/// low-speed device behind a high-speed hub on EHCI.
+#[cfg(any(feature = "neo-test-usb-ehci-hs", feature = "neo-test-usb-ehci-hid"))]
+fn check_ehci_queue_heads(min_async: usize, min_periodic: usize) {
+    use crate::drivers::usb::ehci_logic::Schedule;
+    let heads = crate::drivers::usb::ehci::queue_heads(0);
+    let (mut n_async, mut n_periodic, mut bad) = (0, 0, 0);
+    for (schedule, chars, caps) in &heads {
+        let high = (chars >> 12) & 0x3 == 2;
+        let ok = match schedule {
+            Schedule::Async => {
+                n_async += 1;
+                *caps == 0x4000_0000
+            }
+            Schedule::Periodic => {
+                n_periodic += 1;
+                *caps == 0x4000_0001
+            }
+        };
+        if !(ok && high) {
+            bad += 1;
+            serial_println!(
+                "USB_EHCI qh {:?} chars={:#010x} caps={:#010x} - wrong",
+                schedule,
+                chars,
+                caps
+            );
+        }
+    }
+    serial_println!(
+        "USB_EHCI queue_heads async={} periodic={} wrong={}",
+        n_async,
+        n_periodic,
+        bad
+    );
+    if bad != 0 || n_async < min_async || n_periodic < min_periodic {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=ehci_queue_head_words async={} periodic={} wrong={}",
+            SCENARIO,
+            n_async,
+            n_periodic,
+            bad
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+}
+
 #[cfg(feature = "neo-test-usb-ehci-hid")]
 fn run_usb_ehci_hid() -> ! {
     use crate::drivers::usb::{hid_keyboard, hid_mouse};
@@ -18942,6 +19040,8 @@ fn run_usb_ehci_hid() -> ! {
         );
         debug_exit(EXIT_FAILURE);
     }
+    // Two EP0s (async) and two interrupt-IN queues (periodic).
+    check_ehci_queue_heads(2, 2);
     serial_println!("USBEHCI_HID ready");
     let (mut dx, mut dy) = (0i32, 0i32);
     let mut buttons: alloc::vec::Vec<u8> = alloc::vec::Vec::new();

@@ -34,6 +34,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use spin::Lazy;
 
+use super::hub_logic;
 #[cfg(feature = "mt7601u")]
 use super::operation_budget_logic::ChargeKind;
 use x86_64::VirtAddr;
@@ -1631,8 +1632,16 @@ fn enumerate_hub(
     hub.control_no_data(0x00, 9, u16::from(config_value), 0)?;
 
     let mut descriptor = [0u8; 9];
-    hub.control_read(0xA0, 6, 0x2900, 0, 9, &mut descriptor)?;
-    let ports = descriptor[2].min(15);
+    let get = hub_logic::get_hub_descriptor();
+    hub.control_read(
+        get.bm_request_type,
+        get.b_request,
+        get.w_value,
+        get.w_index,
+        get.w_length,
+        &mut descriptor,
+    )?;
+    let ports = hub_logic::HubDescriptor::parse(&descriptor)?.ports;
     #[cfg(not(feature = "xhci-silicon"))]
     mark_slot_as_hub(&mut hub, route, ports)?;
     #[cfg(feature = "xhci-silicon")]
@@ -1654,7 +1663,13 @@ fn enumerate_hub(
     // USB 2 hub class: power every downstream port, then inspect/reset only
     // connected ports. Both loops are bounded; a bad hub degrades USB only.
     for child_port in 1..=ports {
-        if let Err(reason) = hub.control_no_data(0x23, 3, 8, u16::from(child_port)) {
+        let power = hub_logic::set_port_feature(child_port, hub_logic::FEAT_PORT_POWER);
+        if let Err(reason) = hub.control_no_data(
+            power.bm_request_type,
+            power.b_request,
+            power.w_value,
+            power.w_index,
+        ) {
             crate::serial_println!(
                 "xhci: hub slot={} port={} power failed: {}",
                 hub.slot_id,
@@ -1670,37 +1685,37 @@ fn enumerate_hub(
     silicon::hub_power_good_wait(&descriptor);
 
     for child_port in 1..=ports {
-        let mut status = [0u8; 4];
-        if hub
-            .control_read(0xA3, 0, 0, u16::from(child_port), 4, &mut status)
-            .is_err()
-        {
+        let Ok(initial) = hub_port_status(&mut hub, child_port) else {
+            continue;
+        };
+        if !initial.connected() {
             continue;
         }
-        let initial = u16::from_le_bytes([status[0], status[1]]);
-        if initial & 1 == 0 {
-            continue;
-        }
+        let initial = initial.status;
         crate::serial_println!(
             "xhci: hub slot={} port={} connected status={:#06x}; resetting",
             hub.slot_id,
             child_port,
             initial
         );
-        hub.control_no_data(0x23, 3, 4, u16::from(child_port))?;
+        let reset = hub_logic::set_port_feature(child_port, hub_logic::FEAT_PORT_RESET);
+        hub.control_no_data(
+            reset.bm_request_type,
+            reset.b_request,
+            reset.w_value,
+            reset.w_index,
+        )?;
         let mut ready = None;
         for _ in 0..128 {
             for _ in 0..50_000u32 {
                 core::hint::spin_loop();
             }
-            hub.control_read(0xA3, 0, 0, u16::from(child_port), 4, &mut status)?;
-            let current = u16::from_le_bytes([status[0], status[1]]);
-            if current & 1 != 0 && current & (1 << 4) == 0 && current & (1 << 1) != 0 {
-                ready = Some(current);
+            if let Some(speed) = hub_port_status(&mut hub, child_port)?.reset_done() {
+                ready = Some(speed);
                 break;
             }
         }
-        let Some(current) = ready else {
+        let Some(child_speed) = ready else {
             crate::serial_println!(
                 "xhci: hub slot={} port={} reset did not enable child",
                 hub.slot_id,
@@ -1708,12 +1723,10 @@ fn enumerate_hub(
             );
             continue;
         };
-        let child_speed = if current & (1 << 9) != 0 {
-            super::UsbSpeed::Low
-        } else if current & (1 << 10) != 0 {
-            super::UsbSpeed::High
-        } else {
-            super::UsbSpeed::Full
+        let child_speed = match child_speed {
+            hub_logic::ChildSpeed::Low => super::UsbSpeed::Low,
+            hub_logic::ChildSpeed::Full => super::UsbSpeed::Full,
+            hub_logic::ChildSpeed::High => super::UsbSpeed::High,
         };
         let enable = Trb {
             parameter: 0,
@@ -1757,6 +1770,24 @@ fn enumerate_hub(
     hotplug::note_addressed(route.root_port, route.route_string);
     HUBS.lock().push(hub);
     Ok(())
+}
+
+/// GET_STATUS on one hub port (USB 2.0 §11.24.2.7), decoded.
+fn hub_port_status(
+    hub: &mut ClaimedDevice,
+    port: u8,
+) -> Result<hub_logic::PortStatus, &'static str> {
+    let get = hub_logic::get_port_status(port);
+    let mut raw = [0u8; 4];
+    hub.control_read(
+        get.bm_request_type,
+        get.b_request,
+        get.w_value,
+        get.w_index,
+        get.w_length,
+        &mut raw,
+    )?;
+    Ok(hub_logic::PortStatus::from_bytes(raw))
 }
 
 fn append_route(route: u32, port: u8) -> u32 {
