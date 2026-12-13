@@ -1,7 +1,8 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # THINK: OT-128 T0c, the hardware facts behind the tier choice
 
-**Status:** design for T0c, branch-only (`backup/ot128-t0c-think`), written while relay 792 re-reads T0b. It builds on:
+**Status:** design for T0c, branch-only (`backup/ot128-t0c-think`). **Revision 2** answers relay 823 (Janus,
+`Plans/RETURN-2026-12-07-ot128-t0c-think-janus.md`); see "Relay 823, answered" at the end. It builds on:
 - T0a, `userland/tier-core`, cleared at `82a7fa6f8`;
 - T0b, `SYS_MACHINE_REPORT`, under re-check at `be385d446`;
 - `docs/NOTE-2026-12-07-ot128-t0-tier-picker.md`, whose "For T0c" paragraph raised the problem this THINK settles;
@@ -38,7 +39,7 @@ and stops reading it on the boot when it matters.
 
 | | Source | Stable between boots? | Means |
 |---|---|---|---|
-| A | Limine's reported count (`smp::reported_cpu_count`) | Yes, unless firmware or hardware changes | The machine's topology, including any AP our kernel rejects |
+| A | Limine's reported count, **raw** (`smp::reported_cpu_count`, which isn't clamped; T0b's loop clamps only its iteration to `MAX_CPUS`) | Yes, unless firmware or hardware changes | The machine's topology as firmware reports it, including any AP our kernel rejects. CPUs above `MAX_CPUS` (64) are counted in A but can never be admitted or record features; machines beyond 64 CPUs are out of scope for T0c, and A > 64 is stated in the machine page, never silently clamped. |
 | B | CPUs admitted when bring-up finishes: frozen once, right after `bring_up_aps()` returns | Yes on a healthy machine. It drops when an AP fails bring-up, which the boot log already calls degraded. | How many cores this kernel actually got this boot |
 | C | A sticky "ever ready" mask: set at a CPU's first ready, never cleared | Grows during boot; its value depends on when it is read | Nothing stable to hash until bring-up is over, which makes it B |
 | D | T0b's CPUs up (today's) | No (§1) | The instantaneous count; right for sizing work, wrong for identity |
@@ -57,10 +58,12 @@ and stops reading it on the boot when it matters.
   before it first set its ready bit (T0b F3, `machine_report::record_this_cpu`), so the freeze reads only recorded
   values: no CPUID on other CPUs, no IPI and no wait. A quiescing CPU no longer matters: the frozen set doesn't
   change after bring-up.
-- **RAM: compare with a tolerance, rather than hashing floored GiB.** Two readings are the same RAM when they differ
-  by less than 1 GiB. That needs the stored value in MiB, not a hash (§2.4). Installed RAM changes in steps of
-  4 GiB or more on any machine we target, so a 1 GiB band separates firmware jitter from a real change with room on
-  both sides.
+- **But admission can vary between boots** (relay 823 item 1). On a mixed part, if a lower-feature AP misses the
+  bring-up deadline on one boot, that boot's intersection *gains* its feature; the same hardware would then compare
+  as changed. So **the features are identity only on a complete boot** (§2.5); on a degraded boot they are health,
+  like B.
+- **RAM is not identity at all** (relay 823 item 4, §2.6). It is compared only through what it decides: whether a
+  build fits.
 - **GPU memory:** as T0b reports it, compared in whole GiB. Its changes are real (§3.1).
 
 ### 2.3 Where the frozen facts come from: a record v2, not a new syscall
@@ -87,9 +90,12 @@ An AP that becomes ready after the freeze is up (D counts it) but isn't admitted
 
 - **Why not add these to v1 now:** T0b is under review as v1. Changing its ABI now would reopen a review that is
   nearly closed, for fields only T0c reads.
-- **The byte oracle:** v2 gets its own hand-laid 56-byte record in `tools/machine-report-logic-tests`, alongside v1's.
-  - Decoding v1 as v2 is refused (wrong length), and so is the reverse.
-  - A v2 record with the reserved word non-zero is refused.
+- **The byte oracle:** §2.7, hand-laid here, independent of any code; the build copies it into
+  `tools/machine-report-logic-tests` alongside v1's.
+- **Publication** (relay 823 item 2): the freeze writes the three values, then sets one `frozen` flag with
+  `Release`. A v2 read loads the flag `Acquire` first; before the freeze it returns `EAGAIN`, never a partly
+  written set. The v2 record's live fields (offsets 0 to 39: features now, RAM, free bytes, CPUs up) are measured at
+  each call, as v1's are, and can differ between calls; only offsets 40 to 51 are frozen.
 
 ### 2.4 Store the facts, not only their hash
 
@@ -98,19 +104,82 @@ compare RAM with a tolerance. **Recommendation:** T0c stores the facts themselve
 A new pure function in `tier-core` returns what changed:
 
 ```
-pub struct Facts { ram_mib: u32, cpus_reported: u32, features: u32, gpu_gib: u32 }
-pub enum Change { Same, Grew(Fields), Shrank(Fields), Mixed(Fields) }
-pub fn compare(stored: &Facts, now: &Facts) -> Change
+pub struct Facts { cpus_reported: u32, cpus_admitted_max: u32, features: u32, gpu_gib: u32 }
+pub enum Change { Same, Grew(Fields), Shrank(Fields), Mixed(Fields), Degraded }
+pub fn compare(stored: &Facts, now: &Frozen) -> Change
 ```
 
-`Fields` is a bit set: RAM, cores, features, GPU.
-- **RAM:** the same within 1 GiB.
-- **Cores and GPU GiB:** equal or not.
-- **Features:** compared as sets. A gained bit is growth, a lost bit is shrinkage.
+`Fields` is a bit set: cores, features, GPU. RAM is not in it (§2.6).
+- **Cores (A) and GPU GiB:** equal or not.
+- **Features:** compared as sets, a gained bit is growth and a lost bit shrinkage, **only on a complete boot**
+  (§2.5). On a degraded boot `compare` returns `Degraded` and nothing is committed.
+
+### 2.5 Complete and degraded boots (relay 823 item 1)
+
+A boot is **complete** when B, the CPUs admitted at the freeze, is at least the stored `cpus_admitted_max` for the
+same A. It is **degraded** when B is below it.
+- **Rejected APs don't make every boot degraded.** An AP that bring-up rejects (the FPU save policy) is rejected on
+  every boot, so it is missing from B every time, and `cpus_admitted_max` never counted it.
+- **On a complete boot,** the features are the intersection over the same set of CPUs as last time, or a larger one.
+  They are compared, and committed per §3.4.
+- **On a degraded boot** (same A, B below the stored maximum), the features aren't compared and nothing is
+  committed. The boot shows the health notice (§3.3), and the stored facts and speed stay as they are.
+- **When B exceeds the stored maximum** (same A), the stored facts came from a degraded boot (the first one, say).
+  The new B, the new features and the maximum are committed quietly: that isn't a hardware change. The stored speed
+  is discarded, because it was measured on fewer cores; the next load measures again.
+- **When A changes,** that is a hardware change whatever B says, and `cpus_admitted_max` restarts from this boot's B.
+
+### 2.6 RAM: compared by what it decides, never as identity (relay 823 item 4)
+
+Usable RAM is Limine's usable total, and firmware decides it. A firmware update or a graphics-memory setting can
+move it by a gigabyte or more with no hardware change, and we have no stable installed-memory fact (the kernel has no
+SMBIOS parser).
+- **So RAM never says "hardware changed",** and no tolerance band is needed. Revision 1's "within 1 GiB" rule and its
+  boundary question (is exactly 1 GiB the same?) are gone.
+- **RAM matters only through the fit.** Each boot, T0a's fit check runs on today's usable RAM anyway (§3.1).
+  - If the current choice still fits, nothing is said about RAM, and the stored speed stands: decode speed follows
+    bandwidth, cores and the engine, not the RAM total.
+  - If it no longer fits, the boot falls back before loading, and the notice says what is literally true: "Usable
+    memory is now 14.2 GiB; the larger model needs 20 GiB." It never claims a DIMM was removed.
+  - If a larger tier now fits, it is a proposal that needs a measurement (§3.2), as any growth is.
+- **What is lost, deliberately:** a sub-gigabyte RAM loss that doesn't change any fit is invisible. Nothing depends on
+  it.
 
 `fingerprint` stays in T0a as it is. `Decision.fingerprint` remains useful as a compact "same facts" check in logs,
 but T0c's decision no longer depends on it. That is a change to `tier-core`'s `resolve`, so it is a T0c code review
 item, not a change to the cleared T0a.
+
+### 2.7 The v2 record, laid out by hand (relay 823 item 3)
+
+The same machine as v1's oracle (`tools/machine-report-logic-tests` `RECORD`): AVX2 and AVX-VNNI, 31 GiB usable,
+27.5 GiB free, 16 CPUs up now, 90,000 MB/s, no GPU. Frozen: 16 CPUs reported by firmware, 14 admitted at the end of
+bring-up (a degraded boot), frozen features AVX2 only.
+
+```
+offset  bytes                       field
+     0  02 00 00 00                 version 2
+     4  03 00 00 00                 features now: AVX2 | AVX-VNNI
+     8  00 00 00 c0 07 00 00 00     usable RAM 31 GiB = 0x7_C000_0000
+    16  00 00 00 e0 06 00 00 00     free 27.5 GiB = 0x6_E000_0000
+    24  10 00 00 00                 CPUs up now: 16
+    28  90 5f 01 00                 bandwidth 90,000 MB/s = 0x1_5F90
+    32  00 00 00 00 00 00 00 00     usable GPU memory: none
+    40  10 00 00 00                 A, CPUs reported by firmware: 16
+    44  0e 00 00 00                 B, CPUs admitted at the freeze: 14
+    48  01 00 00 00                 frozen features: AVX2
+    52  00 00 00 00                 reserved, 0
+total 56 bytes
+```
+
+Bytes 4 to 39 are v1's oracle's, byte for byte; only the version word differs in that range. Each refusal is its own
+KAT:
+- the 56 bytes with version 1 at offset 0: refused (a v2 length must carry version 2);
+- v1's 40 bytes with version 2 written at offset 0: refused (a v1 length must carry version 1);
+- lengths 55 and 57: refused;
+- reserved word `01 00 00 00`: refused;
+- frozen features with an undefined bit (`10 00 00 00`): refused;
+- B greater than A (`11 00 00 00` at 44): refused;
+- B zero: refused (the BSP is always admitted).
 
 ## 3. When the facts change between boots
 
@@ -121,9 +190,10 @@ changed once.**
 
 | `compare` says | Meaning | This boot runs | Shown to the owner |
 |---|---|---|---|
-| `Same` | Nothing changed (RAM within 1 GiB) | The choice, as today | Nothing |
-| `Grew` | More RAM, more cores, a new feature, a usable GPU | The current choice. Under `auto`, the old proposal if it still holds; a larger tier is proposed but isn't `ready` until it is measured on this machine (§3.2). | "This machine can now run {tier}" once a measurement makes it `ready`. Until then, nothing: there is no proposal to make yet. |
-| `Shrank` | Less RAM, fewer cores, a lost feature, a GPU no longer usable | Whatever still fits. A choice that no longer fits or lacks a feature falls back to Q **this boot**, before loading. A pin is kept as the setting. | What changed and what runs instead: "Memory went from 32 GiB to 16 GiB; Arthur's larger model needs 20 GiB, so Arthur is using the quick model. Your choice is kept." |
+| `Same` | No identity fact changed | The choice, if it still fits today's usable RAM (§2.6) | Nothing, unless the fit changed (§2.6) |
+| `Degraded` | Fewer cores admitted than this machine's maximum (§2.5) | The choice; nothing committed | The health notice (§3.3) |
+| `Grew` | More cores, a new feature, a usable GPU | The current choice. Under `auto`, the old proposal if it still holds; a larger tier is proposed but isn't `ready` until it is measured on this machine (§3.2). | "This machine can now run {tier}" once a measurement makes it `ready`. Until then, nothing: there is no proposal to make yet. |
+| `Shrank` | Fewer cores, a lost feature, a GPU no longer usable | Whatever still fits. A choice that no longer fits or lacks a feature falls back to Q **this boot**, before loading. A pin is kept as the setting. | What changed and what runs instead: "The graphics processor is no longer usable; Arthur's larger model needs it, so Arthur is using the quick model. Your choice is kept." |
 | `Mixed` | Both | As `Shrank` for safety | As `Shrank`, naming every changed field |
 
 Notes:
@@ -153,22 +223,35 @@ That isn't a fingerprint change. The picker states it once per boot where it hap
 It doesn't change the choice. If the tier is too slow this boot, the owner can step down by hand. Arthur stepping
 down on its own, mid-session, is the silent change the vision rules out.
 
-### 3.4 When the new facts are stored
+### 3.4 When the new facts are stored, and when the notice ends (relay 823 item 5)
 
-**Recommendation: store the new facts once the change has been presented to the owner, whatever the owner does next.**
-- **Presented** means shown in Settings or the boot summary, or spoken by Arthur ("Computer, wake up": the owner may
-  never open Settings, so Arthur says it once, in one sentence, when the owner first addresses it that boot).
-- **Not storing until the owner accepts** would repeat the same prompt every boot for an owner who decided to keep
-  their choice. That trains them to ignore it, the failure §1 is about.
-- **Not storing at all until presented** keeps the prompt alive across boots that the owner didn't see: for example,
-  a machine that boots, sits unattended and reboots.
+Revision 1 stored the new facts once the change was "presented". That loses a notice: a changed boot renders its
+summary, stores the facts, and the machine reboots before the owner looks; the next boot compares equal and says
+nothing. **Revision 2 separates the facts from the notice:**
+- **The facts are stored at once,** on the boot that sees the change (a complete boot, §2.5). Later boots compare
+  against the newest facts, so a second change is seen as itself.
+- **The notice is a pending record of its own:** what changed, from what to what. It stays pending, across boots,
+  until the owner **acknowledges** it:
+  - "OK" on the boot summary or the Settings machine page, or opening that page and dismissing it;
+  - or, by voice, a reply to Arthur's one-sentence statement of it ("Got it", "OK"). Arthur says it when the owner
+    first addresses Arthur on a boot with a pending notice, and again on later boots until acknowledged. That is once
+    per boot, never repeated within a session.
+  - Rendering or speaking it is not acknowledgment. Only an owner action ends it.
+- **A further change while one is pending** merges into it: the notice shows the oldest "from" and the newest "to"
+  for each field, so it describes the net change, not a history.
+- **Not waiting for acceptance:** acknowledging means "I've seen it", not "I accept the proposal". An owner who keeps
+  their choice acknowledges once and isn't asked again for the same change.
+- **Store:** one `Raw32` key, `NoticePending`: a bit set of changed fields, 0 = none. The "from" values are the
+  facts' previous values, kept in a second set of keys (`NoticeFrom*`) written only when a notice is created.
 
 ### 3.5 A machine that alternates (a dock, an eGPU)
 
 - **What happens:** a laptop docked to an eGPU and then undocked alternates `Grew` and `Shrank` on every change, and
   each one is stated.
-- **What v1 does:** it keeps one stored fact set, so this will repeat. Shrinkage is still safe, because §3.1 falls
-  back before loading.
+- **What v1 does:** it keeps one stored fact set, so this will repeat. Each transition is a distinct change, and
+  each gets one pending notice until acknowledged (§3.4). If the owner doesn't acknowledge between transitions, the
+  notices merge, and the net change may be none, in which case the pending notice is cleared. Shrinkage is still
+  safe, because §3.1 falls back before loading.
 - **Deferred:** keeping up to two known fact sets, each with its own choice and measured speed, is deferred until
   there's a GPU tier that a dock can add or remove (after G6). Until then no machine we support has hardware that
   comes and goes between boots in a way the facts see. The THINK records this, so it isn't rediscovered.
@@ -182,31 +265,46 @@ down on its own, mid-session, is the silent change the vision rules out.
 
 | Key | Type | Written by |
 |---|---|---|
-| `TierChoice` | `Choice` (`tier-core::Choice::to_setting`, 0..=6) | Settings and setup only (WM-only, like `KeyboardLayout`) |
-| `FactsRamMib`, `FactsCpus`, `FactsFeatures`, `FactsGpuGib` | `Raw32` | The picker, at §3.4's point |
+| `TierChoice` | `Choice` (`tier-core::Choice::to_setting`, 0..=6) | Settings and setup only |
+| `FactsCpus`, `FactsCpusAdmittedMax`, `FactsFeatures`, `FactsGpuGib` | `Raw32` | The picker, per §2.5 and §3.4 |
 | `MeasuredMsPerToken` | `Raw32`, 0 = not measured | The picker, after a measurement on the current facts |
+| `NoticePending`, `NoticeFrom*` | `Raw32` | The picker creates them; an owner acknowledgment clears them (§3.4) |
 
-- **Why WM-only for the choice:** no client, and that includes Arthur's own process, can change which model runs. The
-  vision's "Arthur never changes silently" then rests on a write check, not on a promise.
-- **Why the facts keys are picker-only:** they are the picker's private memory, and an owner gains nothing by editing
-  them by hand.
+**How that is enforced** (relay 823 item 6: the type doesn't do it):
+- **The choice** is enforced by the store's existing write policy, not by the `Choice` type. Every new key is added
+  with `client_writable == false` (`settings-core`'s policy list, as `KeyboardLayout` is). The WM rejects a client
+  write to any key not on the client-writable list, and `OP_SETTING` is accepted only from the Settings app
+  (`neo-init/src/desktop_session/settings.rs`). So no client, Arthur's own process included, can change which model
+  runs, and "Arthur never changes silently" rests on that check.
+- **The picker runs inside that same WM boundary,** in `neo-init`'s desktop session, not as a client. The store has no
+  per-key writer capability, so "picker-only" for the facts and notice keys means "WM-side code only", by the same
+  client-writable check. Nothing outside the WM can write them.
+- **Arthur's voice acknowledgment** reaches the WM as an event (the owner's reply), not as a settings write. The WM
+  clears the notice.
 - **Settings' key ids are never reused,** per `settings-core`. New ids follow the current highest.
 
 ## 5. How each piece is tested
 
 - **`tier-core::compare`** (host KATs, oracles by hand):
   - same facts;
-  - RAM ±1 MiB at a GiB boundary (Same);
-  - RAM +4 GiB (Grew) and −16 GiB (Shrank);
-  - a gained and a lost feature (Mixed);
+  - a gained and a lost feature (Mixed) on a complete boot;
   - cores ± (Grew/Shrank);
-  - GPU 0 → 8 GiB (Grew) and back (Shrank).
+  - GPU 0 → 8 GiB (Grew) and back (Shrank);
+  - **degraded:** same A, B below the stored maximum, with the late AP's features missing from the intersection:
+    `Degraded`, nothing committed (relay 823 item 1's case);
+  - **refined:** same A, B above the stored maximum: committed quietly, speed discarded;
+  - **RAM:** usable RAM down 1.5 GiB with the choice still fitting gives no notice; the same with the choice no longer
+    fitting falls back with the "usable memory" notice (relay 823 item 4's case).
+- **The notice** (host KATs on the pending-notice state):
+  - a change, then a reboot with no acknowledgment: still pending (relay 823 item 5's case);
+  - acknowledged: cleared, and not raised again for the same facts;
+  - two changes merged: oldest "from", newest "to"; a change and its reversal: cleared.
 - **`resolve` with facts:**
   - Shrank under a pin that no longer fits runs Q, keeps the pin, and says why;
   - Grew under `auto` with an unmeasured tier stays on the old choice with `needs_measurement`;
   - Same with a stored speed is `ready`;
   - changed facts discard the stored speed.
-- **The record v2:** the byte oracle in §2.3; v1 unaffected; the kernel's freeze is write-once (a second call
+- **The record v2:** the byte oracle in §2.7; v1 unaffected; the kernel's freeze is write-once (a second call
   changes nothing).
 - **QEMU, the stability discriminator:** boot with 4 CPUs and read v2. Then have one AP quiesce itself and read again.
   - `tlb_shootdown::quiesce_local_cpu` exists, but quiesces only the CPU that calls it. Getting an AP to call it
@@ -224,21 +322,25 @@ down on its own, mid-session, is the silent change the vision rules out.
 
 No survey is claimed here for libraries to borrow from: T0c's pieces are a comparison, four settings keys and a
 write-once freeze, and none needs outside code.
-- **The design question has outside answers worth reading before the T0c dispatch:**
-  - how Windows decides a "significant hardware change" for re-activation (by component, with tolerance, not one
-    hash);
-  - how systemd's `machine-id` deliberately does not derive from hardware.
-- I haven't read either at a raw source for this THINK, so neither is cited as fact here. The T0c dispatch carries
-  the survey table (licences and last-commit dates) per the unfamiliar-feature rule if any code or format is taken.
+- **The design question has outside answers the T0c build dispatch must survey at source** (relay 823 item 8):
+  - Microsoft's "Reactivating Windows after a hardware change" and Activation Troubleshooter documentation: what
+    counts as a significant change (the motherboard example). This is product documentation, not reusable source.
+    Revision 1 said Windows decides "by component, with tolerance"; no primary source read here establishes that,
+    so the claim is withdrawn, and the dispatch tests it rather than repeating it.
+  - systemd's `machine-id(5)` and the code that creates `/etc/machine-id`: that the normal id is installation
+    identity and does not track hardware replacement, and separately its firmware-derived option. Licence and last
+    commit recorded for any code read.
+- Nothing from either is adopted: T0c's comparison is ours. The survey checks that our separation (identity facts,
+  health and a notice) doesn't miss a known failure.
 
 ## 7. The decisions, with recommendations
 
 | # | Decision | Recommendation | Why |
 |---|---|---|---|
-| 1 | Which core count to fingerprint | Firmware-reported (A) | Identity, stable; health (B) reported separately |
+| 1 | Which core count to fingerprint | Firmware-reported (A), raw; features count as identity only on a complete boot (§2.5) | Identity, stable; health (B) reported separately; admission can't flap the features |
 | 2 | How the frozen facts reach userland | `SYS_MACHINE_REPORT` v2 (56 bytes), frozen right after `bring_up_aps()` | No new syscall; T0b's v1 review stays closed |
-| 3 | Hash or fields | Store the fields; compare with a 1 GiB RAM tolerance | A hash can't tolerate jitter or say what changed |
-| 4 | When to store new facts | Once presented, in Settings, the boot summary or Arthur's voice | Never nag; never lose an unseen change |
+| 3 | Hash or fields | Store the fields; RAM isn't identity, only a fit input (§2.6) | A hash can't say what changed; firmware moves usable RAM with no hardware change |
+| 4 | When to store new facts | At once; the notice stays pending until the owner acknowledges it (§3.4) | Never nag after acknowledgment; never lose an unseen change |
 | 5 | Shrinkage | Fall back to Q before loading; keep the setting; say why | Never load what doesn't fit; never change the owner's choice |
 | 6 | Growth | Propose only after measuring on the new facts | No guessing that more hardware is fast enough |
 | 7 | Measured speed | Stored with its facts; discarded when they change | A measurement only holds for its machine |
@@ -247,3 +349,16 @@ write-once freeze, and none needs outside code.
 
 None of these relaxes an invariant, spends money or publishes anything, so all fall under the PM's standing authority
 to take the recommendation (CLAUDE.md, "Decisions the PM takes on the recommendation").
+
+## Relay 823, answered (revision 2)
+
+| Item | Verdict | What changed |
+|---|---|---|
+| 1, identity versus health | FAIL | §2.2 and §2.5: features count as identity only on a complete boot (B at least this machine's stored maximum). A degraded boot compares and commits nothing. A higher B commits quietly and discards the speed. §2.1: A is the raw firmware count, not clamped; above 64 CPUs is out of scope and stated. |
+| 2, freeze | PASS | §2.3: one `Release` flag after the three writes; a v2 read before it returns `EAGAIN`; live and frozen fields kept apart. |
+| 3, v2 byte oracle | FAIL | §2.7: 56 bytes laid out by hand, a degraded-boot example, and seven refusal cases. |
+| 4, the RAM band | FAIL | §2.6: RAM is no longer identity. It is compared only through the fit, with a notice that states usable memory as measured. The band and its boundary question are gone. |
+| 5, presentation | FAIL | §3.4: facts stored at once; a pending notice survives reboots until an owner acknowledgment (a click, or a spoken reply); rendering isn't acknowledgment. §3.5: dock and undock notices merge while pending. |
+| 6, who writes | PASS | §4: the check is `client_writable == false` and the WM's only-writer boundary, not the type; the picker runs inside the WM. |
+| 7, decisions | PASS | Decisions 1, 3 and 4 reworded to the above. |
+| 8, prior art | OPEN for the build | §6: the dispatch surveys Microsoft's activation documentation and systemd's `machine-id(5)` at source. Revision 1's "per-component tolerance" claim about Windows is withdrawn. |
