@@ -9,7 +9,12 @@ marked `main`. **Status:** design, revision 3. **Class:** core (panic path, cros
 **r2** answers relay 970 (`Plans/RETURN-2026-12-13-serial-phase-b0-note-atlas.md`, which read r1 at `60fa1948c`).
 The map is in section 8.
 
-**r3** answers relay 976 (`Plans/RETURN-2026-12-13-serial-phase-b0-note-r2-atlas.md`), whose one open finding was
+**r4** answers relay 982 (`Plans/RETURN-2026-12-13-serial-phase-b0-note-r3-atlas.md`), whose one open item was
+the sink-tail description: §2.2 part 2 now describes the real tail (a waiting inner lock, inline I/O, a serial
+diagnostic that is gated like any print), bounds pending tails per suspended call frame across threads and
+interrupt contexts, says what the owner tolerates, and lists the writers outside the promise. No design change.
+
+**r3** answered relay 976 (`Plans/RETURN-2026-12-13-serial-phase-b0-note-r2-atlas.md`), whose one open finding was
 the admission bound: a gate at the top of a writer runs before its interrupt mask, so an interrupt-context print can
 be admitted inside an already-admitted outer print, and both write after the claim. **r3 moves every gate inside
 its writer's IF-off section, immediately before the lock acquisition (or, for the lock-free writers, the first
@@ -109,16 +114,39 @@ the halt case the CPU halts inside it.
      halts. A section that is **waiting** for `SERIAL` at the claim counts as its one section;
    - **nothing promises the section finishes:** a broken holder may never release, and a waiter on a lock a
      panicked CPU never releases spins forever. Neither stops the owner, which never waits for `SERIAL`.
-2. **IF-on tails, which write no COM1.** A call admitted before the claim can still run its IF-on tail after its
-   UART section: the log sink's try-only `write_fmt` (main `serial.rs:202`, `:277`), and on the same CPU an outer
-   call's tail can be suspended under an interrupt whose own call is admitted. So **sink tails are bounded per
-   nesting level, not per CPU**: at most one per active call frame on that CPU at the claim (the outer call, plus
-   one per nested interrupt or NMI frame, at most the interrupt-nesting depth, which IF=0 in every ISR prologue
-   keeps to one maskable level plus NMI and #DF). They touch only the sink, through `try_lock`, and never COM1.
-   The owner's panic staging retries each sink lock for at most `PANIC_LOCK_SPINS` (section 2.3), so a tail holding
-   the sink at the claim costs the owner at most that wait, and the line is dropped and counted if it doesn't
-   free. **The panic output survives it:** the UART copy never touches the sink, and the sink copy degrades to a
-   counted drop.
+2. **IF-on sink tails: what they really do, and their bound** (r4, relay 982 item 3).
+   - **What a tail is.** After its UART section, `_print` and `write_bytes` call `log::write_fmt` with interrupts on
+     (main `serial.rs:202`, `:277`). Only the outer `SINK` acquire there is a try (`block_sink.rs:547`). The
+     `SinkWriter` then calls `append` (`:762`), which takes **`self.inner.lock()` with a wait** (`:212`), can flush
+     staging inline (`:223`, `:238`) and so do block-device I/O (`:280`), and on a write failure marks the sink
+     degraded, setting `IN_FLUSH` (`:347`), and **prints a diagnostic with `serial_println!`** (`:348`; the other
+     sink diagnostic is `:176`). So a tail is not try-only, not bounded in time, and not sink-only: it can re-enter
+     the UART.
+   - **The diagnostic re-entry is gated like any print.** It goes through `_print`, whose gate is the first
+     statement of its UART section (part 1). After the claim, a non-owner's diagnostic halts at that gate, holding
+     whatever sink locks its tail held and leaving `IN_FLUSH` set. A diagnostic whose gate read `NO_PANIC` before
+     the claim **is** that CPU's one residual UART section, so part 1's bound is unchanged: a tail can't add a
+     second COM1 section on a CPU. The build has no other sink path to COM1 (`block_sink.rs` and `log/mod.rs`
+     print only through `serial_println!`).
+   - **How many tails can be pending at the claim: one per suspended call frame, across threads and interrupt
+     contexts,** with no CPU-wide bound. A thread whose UART section ended can be descheduled before or inside its
+     tail (main documents the preemptible sink context, `block_sink.rs:525-533`), and so can a second and a third
+     thread on the same CPU; interrupt and NMI frames add theirs. B0 promises no limit on that number and no
+     completion for any of them.
+   - **What the owner tolerates.** Any of those tails, or a halted CPU, may keep `SINK` or the sink's inner lock for
+     good and leave `IN_FLUSH` set. The owner never waits on them unbounded: its staging tries each sink lock for at
+     most `PANIC_LOCK_SPINS` (1,000,000) spins (`block_sink.rs:563`, `:567`) and drops the line, counted, on
+     failure (`:589`-`:590` for `SINK`, `:596`-`:597` for inner); a set `IN_FLUSH` drops it, counted (`:585`-`:586`);
+     `panic_flush` gives up on a held lock (`:635`, `:641`), best effort and uncounted. That bounds each attempted
+     lock, not the panic as a whole.
+   - **The panic output survives them:** the owner's UART copy goes out before its sink staging (main `serial.rs:94`,
+     `:115`) and never touches the sink, so a held sink lock costs the owner at most the bounded tries and the
+     sink copy of that line.
+
+**Writers outside the promise, with no gate and no local masking** (relay 982): **startup** `serial::init` and the
+**presence probe** (`presence::probe`) and **report delivery** (`presence::deliver_to_uart`) run on the BSP before
+`SERIAL` is published and before any AP or panic claim can exist, so they need no gate; the **test-only raw escape**
+below ends the run. B0 promises nothing about them beyond section 2.4's absent-port rule.
 
 **The test-only trap-in-trap failure writer** (`test_harness.rs:11540`) is a terminal, lock-free escape: it runs
 once per boot, writes one failure line only under `uart_present()`, and exits QEMU. It is **not** one of B0's
@@ -138,6 +166,9 @@ so it can't add an unbounded tail.
   retries each sink lock for at most `PANIC_LOCK_SPINS` (1,000,000) spins and drops the line, counted, if it fails;
   `panic_flush` makes one bounded attempt to write the staging out. Neither is one try, and neither is wait-free.
   With no UART, the sink is where a B0 panic message goes.
+  **It must tolerate a sink a halted CPU still holds** (section 2.2 part 2): a lock held for good costs each
+  staging attempt its bounded tries and the line (counted); a set `IN_FLUSH` drops the line (counted);
+  `panic_flush`'s lock failures end it, best effort and uncounted. Normal sink policy is unchanged.
 
 **What "never waits" means, narrowed** (relay 970 item 5): **the panic path never waits for `SERIAL`.** It still
 polls the UART: `uart_16550` 0.3.2 sends each byte by retrying until LSR says the transmitter is empty
@@ -193,7 +224,7 @@ about exception delivery**: a fault there has no IDT and the CPU shuts down.
 | CP-3 | IF-off long hold | **Retained, stated:** panic lines go out with IF=0 at UART speed; no time bound | none (stated) |
 | CP-44 | GS read before the kernel GS | **Guarded:** the claim and the gate read CPUID only | `panic_holding_serial_early` (after SSE, before trap init) |
 | CP-10 | Hand-rolled lock-free ordering | **State argument, section 2.1:** one word is both claim and route; the CAS is `AcqRel`, the gate's load `Acquire`; `READY` is `Release`/`Acquire`; the marker flag a `swap` | `panic_serial_nmi_window` and its control |
-| (new) | A lock-free panic writer racing a live holder on one UART | **Accepted, narrowed:** bytes can interleave with each other CPU's **one residual UART section** (section 2.2, part 1: the gate sits inside the IF-off section, so no interrupt can admit a second); after it, that CPU halts at its next section. Sink tails write no COM1 (part 2). A UART's transmit is one `outb` after an LSR read, and neither writer touches DLAB, divisor or FIFO control after init, so text can garble but no software ownership cycle forms. Assumes working hardware (section 2.3) | `panic_serial_nested_admission` (the interrupt-before-mask schedule: exactly one residual section, then a halt; its control, the gate at function entry, writes two); `panic_serial_other_cpu_halts*` (a live writer per entry point); `panic_serial_wedged_other` (silent holder, intact text) |
+| (new) | A lock-free panic writer racing a live holder on one UART | **Accepted, narrowed:** bytes can interleave with each other CPU's **one residual UART section** (section 2.2, part 1: the gate sits inside the IF-off section, so no interrupt can admit a second); after it, that CPU halts at its next section. A sink tail's diagnostic re-entry is a COM1 writer too and passes the same gate, so it is either that one section or a halt (part 2); pending tails are per suspended call frame, unbounded, and the owner only tries their locks, bounded. A UART's transmit is one `outb` after an LSR read, and neither writer touches DLAB, divisor or FIFO control after init, so text can garble but no software ownership cycle forms. Assumes working hardware (section 2.3) | `panic_serial_nested_admission` (the interrupt-before-mask schedule: exactly one residual section, then a halt; its control, the gate at function entry, writes two); `panic_serial_other_cpu_halts*` (a live writer per entry point); `panic_serial_wedged_other` (silent holder, intact text) |
 
 The new row is added to the bank with the build.
 
@@ -263,3 +294,10 @@ configuration and adds no outside code.
 | 3, 4, 5, 6 | CLOSED / PASS | unchanged |
 | 7: per-entry coverage needs separate boots; nested schedule not forced; NMI hold | OPEN | §5: three `other_cpu_halts` boots, one per entry point, with post-claim section counters; `panic_serial_nested_admission` forces the schedule, with a function-entry-gate control that must write twice; the NMI hook holds until delivery |
 | 8: the new row's bound | OPEN | §3: the row states the section bound and names the nested leg |
+
+## 10. Relay 982, item by item
+
+| Item | Verdict | Answer |
+|---|---|---|
+| 1, 2, 4, 5 | CLOSED / PASS | unchanged |
+| 3: sink tails misdescribed (blocking inner lock, inline I/O, serial diagnostic at `:348`; per thread frame, not per nesting level) | OPEN | §2.2 part 2 rewritten: the real tail; its diagnostic re-entry passes the same gate, so part 1's one-section bound stands; pending tails per suspended call frame, no CPU-wide bound, no completion; the owner's bounded tries and counted drops, `IN_FLUSH`, a halted CPU keeping sink locks; §3's row updated; the ungated startup and test writers listed |
