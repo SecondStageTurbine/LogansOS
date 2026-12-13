@@ -380,6 +380,25 @@ pub fn scan_network_devices() -> NetworkScanSummary {
                                 dev.device_id
                             );
                         }
+                        NetworkKind::Other if dev.class_code == CLASS_NETWORK => {
+                            // OT-123: every network-class function we have no
+                            // driver for, with its subsystem ids (which name
+                            // the card's maker), so a photo of the first boot
+                            // identifies the Wi-Fi card and the wired chip.
+                            let subsys = config_read_u32(dev.bus, dev.device, dev.function, 0x2c);
+                            serial_println!(
+                                "[ kernel ] pci: network {:02x}:{:02x}.{} vendor=0x{:04x} device=0x{:04x} subsys=0x{:04x}:0x{:04x} class=0x{:06x} rev=0x{:02x}",
+                                dev.bus,
+                                dev.device,
+                                dev.function,
+                                dev.vendor_id,
+                                dev.device_id,
+                                subsys as u16,
+                                (subsys >> 16) as u16,
+                                dev.class_triplet(),
+                                dev.revision_id
+                            );
+                        }
                         NetworkKind::Other => {}
                     }
                 }
