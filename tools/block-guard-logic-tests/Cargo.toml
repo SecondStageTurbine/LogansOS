@@ -5,12 +5,6 @@ version = "0.0.1"
 edition = "2024"
 license = "MPL-2.0"
 
-[features]
-# OT-129 rung 2b.1a: the guard as a kernel with `trust-store` compiles it,
-# which also counts a type-version-2 superblock as NeoFS's. Off by default:
-# the differential oracle is the guard as kernels without it compile it.
-trust-store = []
-
 [dependencies]
 # The module under test seals its markers with BLAKE3, as the kernel does.
 blake3 = { version = "1.8.2", default-features = false }
