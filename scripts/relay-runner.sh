@@ -263,6 +263,7 @@ prune_outputs() {
 RUNNER_STATUS="${RUNNER_STATUS:-1}"
 STATUS_BRANCH="${STATUS_BRANCH:-runner/status}"
 STATUS_DIR="$STATE/status"; STATUS_QUEUE="$STATE/status-queue"
+MAX_INTERRUPTS="${MAX_INTERRUPTS:-10}"
 STATUS_LINE='^[0-9]+	(gave-up|done|running)	[0-9]+	(-|exit-nonzero|empty-reply|no-commit-in-reply|return-not-on-origin|interrupted|no-folder|unverified-done|unknown)	20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]Z$'
 status_git() { git -c user.name=relay-runner -c user.email=runner@invalid -c commit.gpgsign=false -C "$STATUS_DIR" "$@"; }
 
@@ -366,38 +367,51 @@ relay_outcome() {
   else echo "failed no-commit-in-reply"; fi
 }
 
-# begin_relay ID: a run starts, and that is one of the relay's tries.
+# begin_relay ID: a run starts. If the last run of this relay never finished (the
+# runner was stopped or the box restarted mid-relay), count an interruption: it does
+# not cost a try.
 begin_relay() {
-  local tries
-  tries=$(( $(cat "$STATE/tries-$1" 2>/dev/null || echo 0) + 1 ))
-  echo "$tries" > "$STATE/tries-$1"
-  [ "$tries" -ge "${MAX_TRIES:-3}" ] && log "relay $1: last try ($tries of ${MAX_TRIES:-3})"
-  status_mark "$1" running "$tries" -
+  local n
+  if [ -e "$STATE/started-$1" ]; then
+    n=$(( $(cat "$STATE/interrupts-$1" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$STATE/interrupts-$1"
+    echo interrupted > "$STATE/relay-$1.class"
+    log "relay $1: its last run was interrupted ($n so far); that did not cost a try"
+  fi
+  : > "$STATE/started-$1"
+  status_mark "$1" running "$(cat "$STATE/tries-$1" 2>/dev/null || echo 0)" -
 }
 
-# end_relay ID OUTCOME CLASS: the run finished.
+# end_relay ID OUTCOME CLASS: the run finished. A try is counted here, when a run
+# finishes without a RETURN, not when it starts.
 end_relay() {
   local tries
   tries=$(cat "$STATE/tries-$1" 2>/dev/null || echo 0)
+  rm -f "$STATE/started-$1"
   if [ "$2" = done ]; then
     echo "$1" >> "$STATE/done"
     status_mark "$1" done "$tries" "$3"
   else
+    tries=$((tries + 1)); echo "$tries" > "$STATE/tries-$1"
     echo "$3" > "$STATE/relay-$1.class"
+    [ "$tries" -ge "${MAX_TRIES:-3}" ] && log "relay $1: that was its last try ($tries of ${MAX_TRIES:-3}): $3"
   fi
   return 0
 }
 
 # given_up ID: true when the runner will not run this relay again: its tries are
-# spent. The first time, it says so on the status branch and in the log.
+# spent, or it was interrupted too often. The first time, it says so on the status
+# branch and in the log.
 given_up() {
-  local tries class
+  local tries ints class
   tries=$(cat "$STATE/tries-$1" 2>/dev/null || echo 0)
-  [ "$tries" -ge "${MAX_TRIES:-3}" ] || return 1
-  class=$(cat "$STATE/relay-$1.class" 2>/dev/null || echo unknown)
+  ints=$(cat "$STATE/interrupts-$1" 2>/dev/null || echo 0)
+  if [ "$tries" -ge "${MAX_TRIES:-3}" ]; then class=$(cat "$STATE/relay-$1.class" 2>/dev/null || echo unknown)
+  elif [ "$ints" -ge "$MAX_INTERRUPTS" ] && [ -e "$STATE/started-$1" ]; then class=interrupted
+  else return 1; fi
   if [ ! -e "$STATE/gaveup-$1" ]; then
     : > "$STATE/gaveup-$1"
-    log "relay $1: given up after $tries tries: $class"
+    log "relay $1: given up after $tries tries and $ints interruptions: $class"
     status_mark "$1" gave-up "$tries" "$class"
   fi
   return 0

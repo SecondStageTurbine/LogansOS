@@ -925,3 +925,68 @@ fn a_runner_that_cannot_push_carries_on() {
     );
     let _ = fs::remove_dir_all(&b.root);
 }
+
+/// An interrupted run (the runner stopped, or the box restarted, mid-relay)
+/// does not cost a try: a try is counted when a run finishes without a
+/// RETURN, not when it starts. Interruptions are counted on their own, and
+/// only a relay that is interrupted again and again is given up on, as
+/// `interrupted`.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_run_does_not_cost_a_try() {
+    let b = Scratch::new("interrupted", &["chad"]).with_runner_repo();
+    // Three starts with no finish: the box restarted each time.
+    let (code, log) = b.sh(
+        &[],
+        "begin_relay 5; begin_relay 5; begin_relay 5; given_up 5 && exit 3; exit 0",
+    );
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(
+        b.state("tries-5"),
+        None,
+        "an interrupted run cost a try: {log}"
+    );
+    assert_eq!(b.state("interrupts-5").as_deref(), Some("2"));
+    assert_eq!(
+        log.matches("its last run was interrupted").count(),
+        2,
+        "{log}"
+    );
+
+    // Runs that finish without a RETURN cost one try each; the third is the last.
+    let (code, log) = b.sh(
+        &[],
+        "end_relay 5 failed exit-nonzero; given_up 5 && exit 3\n\
+         begin_relay 5; end_relay 5 failed no-commit-in-reply; given_up 5 && exit 4\n\
+         begin_relay 5; end_relay 5 failed exit-nonzero; given_up 5 || exit 5",
+    );
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(b.state("tries-5").as_deref(), Some("3"));
+    assert_eq!(
+        b.state("interrupts-5").as_deref(),
+        Some("2"),
+        "a finished run is not an interruption"
+    );
+    assert!(b.state("started-5").is_none());
+    let marker = b.state("status-queue/5").unwrap();
+    assert!(
+        marker.starts_with("5\tgave-up\t3\texit-nonzero\t"),
+        "{marker}"
+    );
+
+    // A relay that is interrupted every time is given up on in the end, and
+    // says why. It never spent a try.
+    let (code, log) = b.sh(
+        &[("MAX_INTERRUPTS", "3")],
+        "for n in 1 2 3; do begin_relay 6; given_up 6 && exit 3; done\n\
+         begin_relay 6; given_up 6 || exit 4",
+    );
+    assert_eq!(code, 0, "{log}");
+    assert_eq!(b.state("tries-6"), None);
+    let marker = b.state("status-queue/6").unwrap();
+    assert!(
+        marker.starts_with("6\tgave-up\t0\tinterrupted\t"),
+        "{marker}"
+    );
+    let _ = fs::remove_dir_all(&b.root);
+}
