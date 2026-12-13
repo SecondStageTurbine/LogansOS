@@ -1,0 +1,17 @@
+# RETURN — relay 917
+
+Reviewed `backup/k0-netdial-holders` at the named commit `177659586` (`b7a1f589b..177659586`, one commit). The branch had not moved beyond the named commit when inspected.
+
+1. **CLOSED.** `kernel/src/arch/x86_64/syscall.rs:172-205,1220-1245,8963-8970,9177-9183` gates the syscall numbers, dispatch arms, and implementations on the existing desktop/browser/installer cases plus exactly `neo-test-netdial-holders` and `neo-test-netdial-holders-off`. Supporting handle-info code is likewise gated to those test features in `kernel/src/sched/mod.rs:22-30` and `kernel/src/sched/process.rs:1263-1270`. No product feature set was added or changed; the product kernel configuration is unchanged. Both feature builds completed with `cargo check --manifest-path kernel/Cargo.toml --features neo-test-netdial-holders --target x86_64-unknown-none` and the corresponding `neo-test-netdial-holders-off` command.
+
+2. **CLOSED.** `tools/xtask/src/main.rs:35198-35224` checks that each dispatch arm's nearest `cfg` names both holder kernels. `cargo test -p xtask netdial_holders_kernels_have_their_syscalls` passed. I temporarily removed the on-kernel feature from the `SYS_SCHED_YIELD` arm; the same test failed with “SYS_SCHED_YIELD is not compiled in neo-test-netdial-holders”, then I restored the source. The same assertions cover either syscall and either kernel.
+
+3. **CLOSED.** Handle-info encodes `kind` and `cap_meta` from the handle's actual variant and rights (`kernel/src/sched/process.rs:1279-1280,1307-1320`; record offsets at `kernel/src/sched/handle_info_logic.rs:11-21,66-75`). The role maps `NetDial` with `GRANT` to `grant`, without it to `no_grant` (`userland/neo-worker/src/main.rs:3337-3347`). Therefore R1/R2/X2-X5's grant receipts and the R3/R4 no-grant reports align with `WANT_ON`/`WANT_OFF` and xtask's exact required lines (`userland/neo-init/src/main.rs:11340-11343,11514-11527`; `tools/xtask/src/main.rs:27775-27786`). Handle-info errors map to the explicit `none`/`got:other` output, which cannot satisfy the required summary; grant-receive and grant errors are reported as `err`/`other`, also failing the expected line (`userland/neo-worker/src/main.rs:3352-3368,3400-3408`). `sys_sched_yield`'s wrapper discards its return value, but the compiled kernel implementation calls `yield_now()` and returns 0 (`kernel/src/arch/x86_64/syscall.rs:9184-9186`); the scenario's parked wait is bounded and returns error 62 on exhaustion (`userland/neo-init/src/main.rs:11383-11390`). I found no unexpected error path that silently produces a passing or plausible expected result. **No QEMU boot was run**; this was a source and compile re-check before first boot.
+
+4. **CLOSED.** The range changes only `kernel/src/arch/x86_64/syscall.rs`, `kernel/src/sched/mod.rs`, `kernel/src/sched/process.rs`, and `tools/xtask/src/main.rs`; these changes are the syscall feature gates and the xtask regression test described above. No other change is in the range.
+
+The relay-870 nine earlier passes and relay-879's five CLOSED findings stand. Relay 879's queue record cleared the K0 holder-rule build at `b7a1f589b`; this check does not reopen those findings.
+
+Ran the two kernel feature checks and the targeted xtask test plus its one-arm mutation check. Did not run QEMU or the holder scenario. Semantic search at `http://127.0.0.1:8404/health` was unavailable; direct source inspection was used.
+
+Cleanup: after pushing this RETURN, removed the registered review worktree; its build output was contained there.
