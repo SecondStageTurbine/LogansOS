@@ -337,6 +337,18 @@ impl PipeObject {
         (g.logic.readers(), g.logic.writers(), g.logic.buffered())
     }
 
+    /// Test witness: the tokens parked on `side`, each as (cpu, slot,
+    /// generation, tid), so a test can tell a stale token from a live one.
+    #[cfg(feature = "neo-test")]
+    pub fn parked_tokens_for_test(&self, side: End) -> [Option<(u32, u32, u64, u64)>; PARK_MAX] {
+        let g = self.state.lock();
+        let list = match side {
+            End::Read => &g.readers,
+            End::Write => &g.writers,
+        };
+        core::array::from_fn(|i| list[i].map(|t| (t.cpu_id, t.slot, t.generation, t.tid)))
+    }
+
     /// Test witness: how many tokens are parked on `side` (a killed thread's
     /// stale token counts until a wake or a full list clears it).
     #[cfg(feature = "neo-test")]
