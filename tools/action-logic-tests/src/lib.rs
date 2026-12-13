@@ -833,11 +833,12 @@ mod tests {
 #[cfg(test)]
 mod tcp_close_tests {
     use super::tcp_close_logic::{
-        Action, Send, State, TimeWaitInput, data_after_close_resets, deadline_ends, decide,
-        reserve, time_wait_input, wants_orphan,
+        Action, MAX_ORPHANS, MAX_ORPHANS_PER_OWNER, ORPHAN_MAX_UNACKED, OrphanLedger, Send, State,
+        TimeWaitInput, admits, data_after_close_resets, deadline_ends, decide, time_wait_input,
+        wants_orphan,
     };
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     fn act(send: Send, orphan: bool, next: State) -> Action {
         Action { send, orphan, next }
@@ -904,25 +905,54 @@ mod tcp_close_tests {
     }
 
     #[test]
-    fn reservation_stops_at_the_cap() {
-        let count = AtomicUsize::new(62);
-        assert!(reserve(&count, 64));
-        assert!(reserve(&count, 64));
-        assert!(!reserve(&count, 64));
-        assert_eq!(count.load(Ordering::SeqCst), 64);
+    fn the_ledger_caps_globally_and_per_owner() {
+        let mut l = OrphanLedger::new();
+        for _ in 0..MAX_ORPHANS_PER_OWNER {
+            assert!(l.reserve(7));
+        }
+        assert!(!l.reserve(7), "the owner's share is full");
+        assert_eq!(l.of(7), MAX_ORPHANS_PER_OWNER);
+        let mut owner = 100;
+        while l.total() < MAX_ORPHANS {
+            assert!(l.reserve(owner));
+            owner += 1;
+        }
+        assert!(!l.reserve(9999), "the global cap is full");
+        assert!(l.release(7));
+        assert!(l.reserve(7), "a released slot is reusable");
     }
 
-    /// Many closes racing for the last slots: exactly the cap is admitted.
+    /// Release exactly once: a release without a reservation changes nothing.
+    #[test]
+    fn release_matches_reservations() {
+        let mut l = OrphanLedger::new();
+        assert!(!l.release(1));
+        assert!(l.reserve(1));
+        assert!(l.reserve(1));
+        assert!(l.release(1));
+        assert!(l.release(1));
+        assert!(!l.release(1));
+        assert_eq!((l.total(), l.of(1)), (0, 0));
+    }
+
+    /// Many closes racing for the last slots (one lock, as in the kernel):
+    /// exactly the cap is admitted.
     #[test]
     fn racing_reservations_admit_exactly_the_cap() {
         for _ in 0..50 {
-            let count = Arc::new(AtomicUsize::new(60));
+            let ledger = Arc::new(Mutex::new(OrphanLedger::new()));
+            {
+                let mut l = ledger.lock().unwrap();
+                for owner in 0..60 {
+                    assert!(l.reserve(owner));
+                }
+            }
             let admitted = Arc::new(AtomicUsize::new(0));
             let threads: Vec<_> = (0..8)
-                .map(|_| {
-                    let (count, admitted) = (count.clone(), admitted.clone());
+                .map(|i| {
+                    let (ledger, admitted) = (ledger.clone(), admitted.clone());
                     std::thread::spawn(move || {
-                        if reserve(&count, 64) {
+                        if ledger.lock().unwrap().reserve(1000 + i) {
                             admitted.fetch_add(1, Ordering::SeqCst);
                         }
                     })
@@ -932,8 +962,15 @@ mod tcp_close_tests {
                 t.join().unwrap();
             }
             assert_eq!(admitted.load(Ordering::SeqCst), 4);
-            assert_eq!(count.load(Ordering::SeqCst), 64);
+            assert_eq!(ledger.lock().unwrap().total(), MAX_ORPHANS);
         }
+    }
+
+    #[test]
+    fn the_byte_cap() {
+        assert!(admits(0));
+        assert!(admits(ORPHAN_MAX_UNACKED));
+        assert!(!admits(ORPHAN_MAX_UNACKED + 1));
     }
 
     #[test]
@@ -978,5 +1015,31 @@ mod tcp_close_tests {
             time_wait_input(false, true, true, true),
             TimeWaitInput::Drop
         );
+        // A SYN|ACK answers no SYN of ours: dropped, not refused.
+        assert_eq!(
+            time_wait_input(true, true, false, false),
+            TimeWaitInput::Drop
+        );
+    }
+
+    /// RFC 1122 4.2.2.13: unread data resets even when a slot was reserved
+    /// (the table test can't see this rule: it never reserves for unread).
+    #[test]
+    fn unread_resets_even_with_a_slot() {
+        for state in [
+            State::SynReceived,
+            State::Established,
+            State::CloseWait,
+            State::FinWait1,
+            State::FinWait2,
+            State::Closing,
+            State::LastAck,
+        ] {
+            assert_eq!(
+                decide(state, true, true),
+                act(Send::Rst, false, State::Closed),
+                "{state:?}"
+            );
+        }
     }
 }

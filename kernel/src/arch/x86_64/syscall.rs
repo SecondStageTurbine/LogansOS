@@ -7048,7 +7048,15 @@ fn sys_socket_close_impl(h: u32) -> i64 {
         Some(proc) => proc,
         None => return EINVAL,
     };
-    let removed = match process::close_handle(&proc, h, |h| {
+    socket_close_for(&proc, h)
+}
+
+/// `SYS_SOCKET_CLOSE`'s body for `proc`'s handle `h`. The `tcp_close_fin`
+/// scenario calls it with a registered process, so its explicit-close leg
+/// runs exactly this (relay 874 item 1: the handle's release, then the
+/// object's close).
+pub(crate) fn socket_close_for(proc: &alloc::sync::Arc<process::Process>, h: u32) -> i64 {
+    let removed = match process::close_handle(proc, h, |h| {
         matches!(
             h,
             Handle::Socket { .. } | Handle::TcpSocket { .. } | Handle::TcpListener { .. }

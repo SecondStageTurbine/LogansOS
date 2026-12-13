@@ -284,20 +284,23 @@ expected results (840 §5):
 **Host tests:**
 - **The close decision is a pure function:** (state, unread, reason, a reservation result) → (FIN | RST | nothing,
   orphan | delete). There is one case per row of §2's table, plus the cap-reservation failure.
-- **The orphan reservation:** `fetch_update` admits exactly 64 under contention. The model runs two closes at slot 64.
+- **The orphan reservation:** the ledger admits exactly 64 under contention, at most 16 per owner, and releases each
+  slot once (§9: the build's ledger replaces the `fetch_update` counter).
 
 ## 6. Concurrency (pitfall bank; 840 §4)
 
 | Class | This fix | Discriminator |
 |---|---|---|
-| CP-1, lock order | **The order:** `tx` → `inner` → (release) → `CONNECTIONS` → `OUTBOUND`, and `TIME_WAITS` taken alone. The deadline path takes `inner`, then (released) `CONNECTIONS` and `TIME_WAITS`. Nothing takes `tx` under `inner`, or any lock under `TIME_WAITS` | Review against this list; C3, C6 |
+| CP-1, lock order | **The order:** `tx` → `inner` → `ORPHAN_LEDGER`; then, with `inner` released, `CONNECTIONS` → `TIME_WAITS` (the retirement to TIME-WAIT and `insert_connection`, both under `CONNECTIONS`), and `OUTBOUND` alone. `insert_connection` reads the socket's state before taking `CONNECTIONS`, so there is no `CONNECTIONS` → `inner`. Nothing takes `tx` under `inner`, `inner` under `CONNECTIONS`, or any lock under `TIME_WAITS` or `ORPHAN_LEDGER` | Review against this list; C3, C6, C12 |
 | CP-37, IF-off net locks | The tick runs the deadline with interrupts off, in thread context, like every other net-lock taker. The close runs from `release_net` (IF off) | Unchanged: `net-tick`'s `compile_error!` excludes the IF-on harness scenarios |
-| CP-54, unbounded work | The tick visits orphans within `TICK_BUDGET`, as any connection | C6, C7 |
-| CP-111, object work under a lock | The FIN or RST is queued after `inner` is released. The dropped `rx_queue` and TLS state are dropped after both locks (K1's `ClosedParts`) | The `!cap_graph_held_here()` assertion in `release_net` |
-| A close racing an in-flight send | Serialised by `tx` (§2a) | C3 |
+| CP-54, unbounded work | The tick visits orphans within `TICK_BUDGET`, as any connection. An orphan is admitted only with at most `ORPHAN_MAX_UNACKED` (64 KiB) unacknowledged, so one orphan's retransmit copy and its expiry free are bounded; there are at most 64 orphans. A non-orphan's retransmit cost is unchanged by this build | C6, C7, C7g; host test `the_byte_cap` |
+| CP-111, object work under a lock | The FIN or RST is queued after `inner` is released. A deleted socket's `rx_queue` and TLS state are dropped after both locks (K1's `ClosedParts`); an orphan's are handed out as `Served::Orphaned` and dropped in `finish_served`, after `tx` is released. The connection removed at retirement is dropped after `CONNECTIONS` | The `!cap_graph_held_here()` assertion in `release_net`; review |
+| A close racing an in-flight send | Serialised by `tx` (§2a). C3 doesn't schedule the race (one CPU, by hand); it shows the order a held `tx` gives. K1's `tx` hand-off and its source test cover the race itself | C3; K1's hand-off test |
+| Two closes of one connection (two handles, or close then exit) | Admission is idempotent: a connection already an orphan keeps its slot and its first deadline, and reserves nothing more | C1b; host test `release_matches_reservations` |
+| A retirement to TIME-WAIT racing a new connection on the tuple | Both under `CONNECTIONS`: the retirement adds the entry only if the tuple is no longer in the table; `insert_connection` lets an active open supersede the entry and refuses a passive one | C12; review |
 | A close vs the tick's cloned `Arc` | `unacked` is emptied under `inner` before removal, so a stale retransmit sends nothing | C6 (no retransmit after the RST), host test |
 | Deadline expiry vs the exchange reaching TIME-WAIT | Both under `inner`: one of them ends the orphan | C6, C11 |
-| Two closes racing for orphan slot 64 | Atomic `fetch_update` reservation | C7, host test |
+| Closes racing for the last orphan slots | One `ORPHAN_LEDGER` lock: global cap 64, 16 per owner | C7, C7g; host test `racing_reservations_admit_exactly_the_cap` |
 | Slot release exactly once | The `orphan` swap | Host test; orphans 0 in every leg |
 
 ## 7. I-14, gate, review
@@ -342,12 +345,22 @@ The build is on `backup/tcp-close-fin-build`, on top of K1 (`claude/k1-dial-sock
   is today's close bit for bit.
 - **The orphan's quota (§3's last memory bullet) is not as written.** The connection quota (`obj-quota`) is charged
   per handle and released when the handle goes, so a closed connection's orphan no longer counts toward its former
-  owner's quota. Closing does free quota early. The orphan cap (64, global) is what bounds them.
+  owner's quota. Closing does free quota early. What bounds orphans instead (relay 874):
+  - the `ORPHAN_LEDGER`: 64 globally and **16 per owner**, so one process can't take every slot;
+  - **a byte cap**: a connection becomes an orphan only with at most 64 KiB unacknowledged; above that its close resets;
+  - each slot is released exactly once (`release` refuses an owner with none reserved, host-tested).
+- **A second close of an orphan reserves nothing** (relay 874 item 1). Two handles to one connection, or a close then
+  an exit, used to take two slots and leak one; admission now checks `orphan` first and keeps the first deadline.
+- **Retiring to TIME-WAIT is one step under `CONNECTIONS`** (relay 874 item 4): the connection leaves the table and
+  the entry goes in under the same lock `insert_connection` checks, so a passive open can't take the tuple between
+  the two. A passive open on a tuple in TIME-WAIT is refused (`Busy`); our own active open supersedes the entry.
+- **The refused SYN's reset is RFC 9293's form** for a segment without ACK: `RST|ACK`, SEQ 0, ACK the SYN's SEQ plus
+  its length plus one. A SYN|ACK to a tuple in TIME-WAIT answers no SYN of ours, so it is dropped (host-tested).
+- **The legs run the real paths now** (relay 874 item 7): C1 and C1b close through the syscall body
+  (`socket_close_for`), C4 exits a real process holding the socket, C5 kills one, and C8 revokes a NetDial parent.
+  C7 fills one owner's share and C7g the global cap; C13 fills TIME-WAIT to its cap; C14 times TIME-WAIT.
 - **The TIME-WAIT SYN refusal answers with a RST**, and is counted (`time_wait_syns_refused`).
 - **The scenario is kernel-only**, against an injected peer, with the periodic tick held off and ticked by hand.
-  A close is a drained `HandleTable`, which is the release close, exit and kill all run; C4 drains a two-socket table
-  (a FIN for the clean one, a RST for the one with unread data). C4 and C5 don't run a process's real exit and kill;
-  `socket_teardown` (which keeps its kernel without this feature) covers those paths.
 - **C10's control** uses a listener on the tuple's port, so off the SYN opens (`synack`), as the table says.
 - **`socket_teardown` is unchanged:** its kernel doesn't enable `tcp-close-fin`, so its legs see today's close. Its
   orphan wait (§4) is needed only when the feature joins a set that scenario runs on.

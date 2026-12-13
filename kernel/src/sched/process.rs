@@ -3145,7 +3145,9 @@ pub fn deferred_named_for_test(name: &str) -> usize {
 #[cfg(any(
     feature = "neo-test-cap-graph-revoke",
     feature = "neo-test-mem-quota",
-    feature = "neo-test-arthur-store-gate"
+    feature = "neo-test-arthur-store-gate",
+    feature = "neo-test-tcp-close-fin",
+    feature = "neo-test-tcp-close-fin-off"
 ))]
 pub fn unregister_for_test(pid: ProcessId) {
     unregister_unstarted(pid);

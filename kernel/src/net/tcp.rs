@@ -131,21 +131,25 @@ pub const TIME_WAIT_TICKS: u32 = 60;
 #[cfg(feature = "tcp-close-fin")]
 pub const MAX_TIME_WAITS: usize = 1024;
 /// tcp-close-fin §3: connections closed with no handle, kept for their FIN
-/// exchange, at most this many; a close past the cap resets.
-#[cfg(feature = "tcp-close-fin")]
-pub const MAX_ORPHANS: usize = 64;
+/// exchange, at most this many (and per owner, and in bytes: the ledger's
+/// caps); a close past a cap resets.
+// (The caps live in `tcp_close_logic`: MAX_ORPHANS, MAX_ORPHANS_PER_OWNER,
+// ORPHAN_MAX_UNACKED.)
 /// tcp-close-fin §3: an orphan's deadline (Linux's `tcp_fin_timeout`).
 #[cfg(feature = "tcp-close-fin")]
 pub const ORPHAN_TICKS: u32 = 60;
+/// relay 874 items 2, 8: the orphan slots, globally and per owner, reserved
+/// and released under this one lock (a leaf: nothing is taken under it).
 #[cfg(feature = "tcp-close-fin")]
-static ORPHANS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static ORPHAN_LEDGER: Mutex<crate::net::tcp_close_logic::OrphanLedger> =
+    Mutex::new(crate::net::tcp_close_logic::OrphanLedger::new());
 #[cfg(feature = "tcp-close-fin")]
 static TIME_WAIT_OVERFLOWS: AtomicU64 = AtomicU64::new(0);
 
 /// tcp-close-fin: the orphans now.
 #[cfg(feature = "tcp-close-fin")]
 pub fn orphan_count() -> usize {
-    ORPHANS.load(Ordering::Acquire)
+    ORPHAN_LEDGER.lock().total()
 }
 
 /// tcp-close-fin: closes that skipped TIME-WAIT at the cap.
@@ -604,19 +608,33 @@ impl TcpSocket {
     /// drop what the close took out, after every lock (CP-111).
     #[cfg(feature = "net-socket-lineage")]
     fn finish_served(&self, served: Served) {
-        let Served::Deleted { parts, time_wait } = served else {
-            return;
-        };
-        remove_this_connection(self);
-        #[cfg(feature = "tcp-close-fin")]
-        {
-            self.release_orphan();
-            if time_wait {
-                insert_time_wait(self.tuple, self.owner, parts.seq, parts.ack);
+        let (parts, time_wait) = match served {
+            Served::Nothing => return,
+            // tcp-close-fin (relay 874 item 9, CP-111): an orphan's receive
+            // queue and TLS state drop here, after `tx`.
+            #[cfg(feature = "tcp-close-fin")]
+            Served::Orphaned(dropped) => {
+                drop(dropped);
+                return;
             }
+            Served::Deleted { parts, time_wait } => (parts, time_wait),
+        };
+        #[cfg(feature = "tcp-close-fin")]
+        if time_wait {
+            // relay 874 item 4: the removal and the TIME-WAIT entry are one
+            // step under `CONNECTIONS`, so no new connection can take the
+            // tuple between them (and if one already has, no entry).
+            retire_to_time_wait(self, parts.seq, parts.ack);
+        } else {
+            remove_this_connection(self);
         }
         #[cfg(not(feature = "tcp-close-fin"))]
-        let _ = time_wait;
+        {
+            let _ = time_wait;
+            remove_this_connection(self);
+        }
+        #[cfg(feature = "tcp-close-fin")]
+        self.release_orphan();
         drop(parts);
     }
 
@@ -626,11 +644,17 @@ impl TcpSocket {
     /// delete it (with a RST where the row says).
     #[cfg(feature = "tcp-close-fin")]
     fn close_gracefully_locked(&self) -> Served {
-        use crate::net::tcp_close_logic::{Send, decide, reserve, wants_orphan};
+        use crate::net::tcp_close_logic::{Send, admits, decide, wants_orphan};
         let mut inner = self.inner.lock();
         let state = logic_state(inner.state);
         let unread = !inner.rx_queue.is_empty();
-        let reserved = wants_orphan(state, unread) && reserve(&ORPHANS, MAX_ORPHANS);
+        // relay 874 item 1: idempotent. A connection already an orphan keeps
+        // its one slot: an explicit close closes the object and then its
+        // last handle's release closes it again, and the second takes nothing.
+        let already = self.orphan.load(Ordering::Acquire);
+        let reserved = wants_orphan(state, unread)
+            && (already
+                || (admits(bytes_in_flight(&inner)) && ORPHAN_LEDGER.lock().reserve(self.owner.0)));
         let action = decide(state, unread, reserved);
         if !action.orphan {
             let parts = take_closed(&mut inner);
@@ -643,10 +667,13 @@ impl TcpSocket {
                 time_wait: false,
             };
         }
-        // An orphan: no reader, so its receive queue and TLS state go now;
-        // `unacked` stays, to retransmit.
-        self.orphan.store(true, Ordering::Release);
-        inner.orphan_deadline = now().wrapping_add(ORPHAN_TICKS);
+        // An orphan: no reader, so its receive queue and TLS state go (after
+        // `tx`, in `finish_served`); `unacked` stays, to retransmit. The
+        // deadline is set once, at the first close.
+        if !already {
+            self.orphan.store(true, Ordering::Release);
+            inner.orphan_deadline = now().wrapping_add(ORPHAN_TICKS);
+        }
         let rx = core::mem::take(&mut inner.rx_queue);
         let tls = inner.tls.take();
         let fin = (action.send == Send::Fin).then(|| {
@@ -663,15 +690,15 @@ impl TcpSocket {
                 &[],
             );
         }
-        drop((rx, tls));
-        Served::Nothing
+        Served::Orphaned(OrphanDrops { _rx: rx, _tls: tls })
     }
 
     /// tcp-close-fin §3: release this connection's orphan slot, once.
     #[cfg(feature = "tcp-close-fin")]
     fn release_orphan(&self) {
         if self.orphan.swap(false, Ordering::AcqRel) {
-            ORPHANS.fetch_sub(1, Ordering::AcqRel);
+            let released = ORPHAN_LEDGER.lock().release(self.owner.0);
+            debug_assert!(released, "an orphan slot released without its reservation");
         }
     }
 
@@ -971,7 +998,40 @@ fn take_closed(inner: &mut TcpSocketInner) -> ClosedParts {
 #[cfg(feature = "net-socket-lineage")]
 enum Served {
     Nothing,
-    Deleted { parts: ClosedParts, time_wait: bool },
+    Deleted {
+        parts: ClosedParts,
+        time_wait: bool,
+    },
+    /// tcp-close-fin: kept as an orphan; what the close took out, to drop
+    /// after `tx`.
+    #[cfg(feature = "tcp-close-fin")]
+    Orphaned(OrphanDrops),
+}
+
+#[cfg(feature = "tcp-close-fin")]
+struct OrphanDrops {
+    _rx: VecDeque<u8>,
+    _tls: Option<TlsSocketState>,
+}
+
+/// tcp-close-fin (relay 874 item 4): take `socket` out of `CONNECTIONS` and
+/// hold its tuple in TIME-WAIT, in one step under `CONNECTIONS`
+/// (`CONNECTIONS`, then `TIME_WAITS`). A connection that already took the
+/// tuple (it can't while this one is in the table) gets no entry over it.
+#[cfg(feature = "tcp-close-fin")]
+fn retire_to_time_wait(socket: &TcpSocket, seq: u32, ack: u32) {
+    let removed = {
+        let mut table = CONNECTIONS.lock();
+        let removed = match table.get(&socket.tuple) {
+            Some(entry) if core::ptr::eq(Arc::as_ptr(entry), socket) => table.remove(&socket.tuple),
+            _ => None,
+        };
+        if !table.contains_key(&socket.tuple) {
+            insert_time_wait(socket.tuple, socket.owner, seq, ack);
+        }
+        removed
+    };
+    drop(removed);
 }
 
 #[cfg(feature = "tcp-close-fin")]
@@ -1248,19 +1308,30 @@ pub fn listener_count() -> usize {
 
 pub fn insert_connection(socket: Arc<TcpSocket>) -> Result<(), TcpError> {
     let tuple = socket.tuple();
+    // Read before `CONNECTIONS`, so no lock order `CONNECTIONS` -> `inner`.
+    #[cfg(feature = "tcp-close-fin")]
+    let active_open = socket.state() == TcpState::SynSent;
     let mut table = CONNECTIONS.lock();
     if table.contains_key(&tuple) {
         return Err(TcpError::Busy);
     }
-    table.insert(tuple, socket);
-    drop(table);
-    // tcp-close-fin (relay 869 item 2): a new connection on a tuple still in
-    // TIME-WAIT supersedes the entry, or the input rule would drop its
-    // handshake. A peer's SYN can't get here for such a tuple (the rule
-    // refuses it first); only our own active open, reusing an ephemeral
-    // port, can. `TIME_WAITS` is taken alone, after `CONNECTIONS`.
+    // tcp-close-fin (relays 869 item 2, 874 item 4): a tuple in TIME-WAIT,
+    // checked under `CONNECTIONS` (then `TIME_WAITS`), the same lock a
+    // retirement to TIME-WAIT holds. Our own active open (SYN-SENT, reusing
+    // an ephemeral port) supersedes the entry; a passive open is refused, so
+    // a peer can't take the tuple even if its SYN passed the input rule just
+    // before the entry went in.
     #[cfg(feature = "tcp-close-fin")]
-    TIME_WAITS.lock().remove(&tuple);
+    {
+        let mut waits = TIME_WAITS.lock();
+        if waits.contains_key(&tuple) {
+            if !active_open {
+                return Err(TcpError::Busy);
+            }
+            waits.remove(&tuple);
+        }
+    }
+    table.insert(tuple, socket);
     Ok(())
 }
 
@@ -1356,6 +1427,36 @@ pub fn time_wait_count() -> usize {
 #[cfg(feature = "neo-test")]
 pub fn in_time_wait(tuple: FourTuple) -> bool {
     TIME_WAITS.lock().contains_key(&tuple)
+}
+
+/// tcp-close-fin's cap leg (test-only): fill `TIME_WAITS` to `count` with
+/// entries for `local` and remote ports from 1. Returns the table's size.
+#[cfg(all(feature = "neo-test", feature = "tcp-close-fin"))]
+pub fn fill_time_waits_for_test(local: SocketAddr, remote: SocketAddr, count: usize) -> usize {
+    let mut table = TIME_WAITS.lock();
+    let mut port = 1u16;
+    while table.len() < count && port < u16::MAX {
+        let peer = SocketAddr { port, ..remote };
+        if let Ok(tuple) = FourTuple::new(local, peer) {
+            table.insert(
+                tuple,
+                TimeWaitEntry {
+                    owner: ProcessId(0),
+                    expires_at: now().wrapping_add(TIME_WAIT_TICKS),
+                    seq: 0,
+                    ack: 0,
+                },
+            );
+        }
+        port += 1;
+    }
+    table.len()
+}
+
+/// Remove the entries `fill_time_waits_for_test` made for `local`.
+#[cfg(all(feature = "neo-test", feature = "tcp-close-fin"))]
+pub fn clear_time_waits_for_test(local: SocketAddr) {
+    TIME_WAITS.lock().retain(|tuple, _| tuple.local != local);
 }
 
 pub fn inject_segment(src: SocketAddr, dst: SocketAddr, packet: &[u8]) -> Result<(), TcpError> {
@@ -2158,13 +2259,18 @@ fn time_wait_input(tuple: FourTuple, segment: &TcpSegment<'_>) -> Option<Result<
         TimeWaitInput::AckAndRestart => {
             enqueue_tcp_segment(tuple, TcpFlags::ACK, reply.0, reply.1, &[])
         }
+        // relay 874 item 4: a reset for a bare SYN is RST|ACK, <SEQ=0>
+        // <ACK=SEG.SEQ+SEG.LEN> (RFC 9293 §3.10.7.1); a peer in SYN-SENT
+        // ignores a reset without ACK.
         TimeWaitInput::RefuseSyn => {
             TIME_WAIT_SYNS_REFUSED.fetch_add(1, Ordering::AcqRel);
-            enqueue_reset(
-                tuple.local,
-                tuple.remote,
-                segment.header.sequence,
-                segment.header.acknowledgment,
+            let len = segment.payload.len() as u32 + 1;
+            enqueue_tcp_segment(
+                tuple,
+                TcpFlags::RST.union(TcpFlags::ACK),
+                0,
+                segment.header.sequence.wrapping_add(len),
+                &[],
             )
         }
         TimeWaitInput::Drop => Ok(()),
