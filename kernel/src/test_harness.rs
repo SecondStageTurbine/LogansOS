@@ -32435,11 +32435,19 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
     // a nonzero read means the mask did not take: every read must be 0, and
     // no wait in the protocol may have run out.
     //
-    // Each verb is tied to its own interrupt (Atlas, relay 903 item 6): with
-    // the controller armed, the verb's response interrupts, and the
-    // handler's read-back count must rise before the next verb. The old
-    // outside view (INTCTL read by this thread after the verb) raced the
-    // service's re-arm and is gone.
+    // Each verb is tied to a handler entry that ran after its own response
+    // landed (Atlas, relays 903 item 6 and 920 item 4). With the controller
+    // armed, the verb is sent; under the driver lock its response's RIRB
+    // slot (the write pointer after it) is read. Then a handler entry
+    // recorded after the baseline must have read that same write pointer
+    // (the pointer only advances, so the entry ran after this response was
+    // written) and read INTCTL back as 0 (in the control, nonzero). An older
+    // interrupt handled before the verb read an older write pointer, so it
+    // can't be credited to it; a verb whose response was only polled has no
+    // such entry, and fails. RINTFL is recorded but not required: the
+    // verb's own polling acknowledges it, often before the handler reads
+    // it. The limit: an MSI carries no identity, so this proves an entry
+    // after the response, not which message raised it.
     const VERBS: u32 = 4;
     let control = cfg!(feature = "neo-test-audio-hda-isr-unmasked");
     let mut per_verb = alloc::vec::Vec::new();
@@ -32450,38 +32458,31 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
         if !armed {
             fail("reason=audio_hda_never_rearmed");
         }
-        let (m0, u0, _, _) = hda::isr_mask_readbacks();
-        match hda::debug_read_vendor(0) {
-            Ok(v) if v == AUDIO_HDA_QEMU_CODEC => {}
-            Ok(v) => fail_with_hex("reason=audio_hda_vendor_reread got", v as u64),
+        let baseline = hda::isr_witness_seq();
+        let slot = match hda::debug_read_vendor_slot(0) {
+            Ok((v, slot)) if v == AUDIO_HDA_QEMU_CODEC => slot,
+            Ok((v, _)) => fail_with_hex("reason=audio_hda_vendor_reread got", v as u64),
             Err(stage) => fail(&format!("reason=audio_hda_verb stage={}", stage.label())),
-        }
-        // The response's interrupt may land just after the verb returns;
-        // wait for the handler to read back (bounded: a missing interrupt
-        // fails, never passes).
-        let read_back = audio_hda_wait(|| {
-            let (m, u, _, _) = hda::isr_mask_readbacks();
-            m + u > m0 + u0
-        });
-        let (m1, u1, _, _) = hda::isr_mask_readbacks();
-        per_verb.push((m1 - m0, u1 - u0));
-        if !read_back {
+        };
+        let mine = |w: &(u64, u16, bool, bool)| w.1 == slot;
+        let seen = audio_hda_wait(|| hda::isr_witnesses_since(baseline).iter().any(mine));
+        let entries = hda::isr_witnesses_since(baseline);
+        let ok = seen
+            && entries
+                .iter()
+                .filter(|w| mine(w))
+                .all(|w| if control { !w.3 } else { w.3 });
+        per_verb.push((slot, entries.len()));
+        if !ok {
             fail(&format!(
-                "reason=audio_hda_verb_without_interrupt verb={} per_verb={:?}",
-                verb, per_verb
-            ));
-        }
-        let this_verb_ok = if control { u1 > u0 } else { m1 > m0 };
-        if !this_verb_ok {
-            fail(&format!(
-                "reason=audio_hda_verb_interrupt_not_masked verb={} per_verb={:?}",
-                verb, per_verb
+                "reason=audio_hda_verb_interrupt_not_witnessed verb={} slot={} entries={:?}",
+                verb, slot, entries
             ));
         }
     }
     let (masked, unmasked, retries, timeouts) = hda::isr_mask_readbacks();
     let readback = format!(
-        "masked={} unmasked={} window_retries={} window_timeouts={} irqs={} per_verb(masked,unmasked)={:?}",
+        "masked={} unmasked={} window_retries={} window_timeouts={} irqs={} per_verb(slot,entries)={:?}",
         masked,
         unmasked,
         retries,
@@ -32536,6 +32537,18 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
     let irqs = hda::irqs();
     if hda::stop() != State::Stopped {
         fail(&format!("reason=audio_hda_stop state={:?}", hda::state()));
+    }
+    // The handshake's participants are quiet now: no enabling write runs on
+    // a stopped controller, and a late entry finds MMIO cleared and returns
+    // before the window. So the sticky counts are final; read them again
+    // (relay 920 item 2: a timeout after the snapshot above would otherwise
+    // go unread).
+    let (masked_end, unmasked_end, _, timeouts_end) = hda::isr_mask_readbacks();
+    if timeouts_end != 0 || (!control && unmasked_end != 0) || masked_end < masked {
+        fail(&format!(
+            "reason=audio_hda_window_after_stop masked={} unmasked={} timeouts={}",
+            masked_end, unmasked_end, timeouts_end
+        ));
     }
     if hda::bus_master_set(report.dev) {
         fail("reason=audio_hda_bus_master_after_stop");

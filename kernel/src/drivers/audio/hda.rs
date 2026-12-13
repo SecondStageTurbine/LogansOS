@@ -279,6 +279,11 @@ pub fn isr_mask_readbacks() -> (u64, u64, u64, u64) {
 /// out is counted (and fails the check) and the window is opened anyway.
 #[cfg(feature = "neo-test")]
 fn isr_window_open() {
+    // One budget for the whole open, across retries (Atlas, relay 920 item
+    // 2): a stream of enabling writes can't keep the handler retrying
+    // forever. Running it out is counted (the check fails on it, and
+    // re-reads the count after stop) and the window is opened anyway.
+    let mut spins = 0u32;
     loop {
         ISR_WINDOW.store(true, Ordering::SeqCst);
         if INTCTL_ENABLES.load(Ordering::SeqCst).is_multiple_of(2) {
@@ -286,15 +291,18 @@ fn isr_window_open() {
         }
         ISR_WINDOW.store(false, Ordering::SeqCst);
         ISR_WINDOW_RETRIES.fetch_add(1, Ordering::SeqCst);
-        let mut spins = 0u32;
         while !INTCTL_ENABLES.load(Ordering::SeqCst).is_multiple_of(2) {
             spins += 1;
             if spins >= WINDOW_WAIT_SPINS {
-                WINDOW_WAIT_TIMEOUTS.fetch_add(1, Ordering::SeqCst);
-                ISR_WINDOW.store(true, Ordering::SeqCst);
-                return;
+                break;
             }
             core::hint::spin_loop();
+        }
+        spins += 1;
+        if spins >= WINDOW_WAIT_SPINS {
+            WINDOW_WAIT_TIMEOUTS.fetch_add(1, Ordering::SeqCst);
+            ISR_WINDOW.store(true, Ordering::SeqCst);
+            return;
         }
     }
 }
@@ -302,7 +310,7 @@ fn isr_window_open() {
 /// Test kernels only: the handler's read-back, taken inside the window, then
 /// the window closed.
 #[cfg(feature = "neo-test")]
-fn isr_window_close(read: u32) {
+fn isr_window_close(read: u32) -> bool {
     ISR_WINDOW.store(false, Ordering::SeqCst);
     let counter = if read == 0 {
         &ISR_MASKED_READS
@@ -310,6 +318,72 @@ fn isr_window_close(read: u32) {
         &ISR_UNMASKED_READS
     };
     counter.fetch_add(1, Ordering::SeqCst);
+    read == 0
+}
+
+/// Test kernels only: one record per handler entry that reached the
+/// controller (relay 920 item 4), so the check can tie a verb to the entry
+/// that handled its response. A record: bits 32-63 the entry's sequence
+/// number, bits 16-31 RIRBWP as the handler read it, bit 1 the handler saw
+/// and acknowledged RINTFL (evidence only: a verb's own polling often
+/// acknowledges it first), bit 0 its INTCTL read-back was 0. Kept in a
+/// ring of [`ISR_WITNESS_SLOTS`]; the check only looks at the last few.
+#[cfg(feature = "neo-test")]
+const ISR_WITNESS_SLOTS: usize = 64;
+#[cfg(feature = "neo-test")]
+static ISR_WITNESS: [AtomicU64; ISR_WITNESS_SLOTS] =
+    [const { AtomicU64::new(0) }; ISR_WITNESS_SLOTS];
+#[cfg(feature = "neo-test")]
+static ISR_WITNESS_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "neo-test")]
+fn isr_witness(rirbwp: u16, rintfl: bool, masked: bool) {
+    let seq = ISR_WITNESS_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    let record = ((seq & 0xffff_ffff) << 32)
+        | (u64::from(rirbwp) << 16)
+        | (u64::from(rintfl) << 1)
+        | u64::from(masked);
+    ISR_WITNESS[(seq as usize) % ISR_WITNESS_SLOTS].store(record, Ordering::SeqCst);
+}
+
+/// Test kernels only: entries recorded so far.
+#[cfg(feature = "neo-test")]
+pub fn isr_witness_seq() -> u64 {
+    ISR_WITNESS_SEQ.load(Ordering::SeqCst)
+}
+
+/// Test kernels only: the records of entries `after + 1 ..= now`, as
+/// `(seq, rirbwp, rintfl, masked)` (at most the ring's size).
+#[cfg(feature = "neo-test")]
+pub fn isr_witnesses_since(after: u64) -> alloc::vec::Vec<(u64, u16, bool, bool)> {
+    let now = isr_witness_seq();
+    let from = after.max(now.saturating_sub(ISR_WITNESS_SLOTS as u64)) + 1;
+    (from..=now)
+        .filter_map(|seq| {
+            let r = ISR_WITNESS[(seq as usize) % ISR_WITNESS_SLOTS].load(Ordering::SeqCst);
+            ((r >> 32) == (seq & 0xffff_ffff)).then_some((
+                seq,
+                (r >> 16) as u16,
+                r & 2 != 0,
+                r & 1 != 0,
+            ))
+        })
+        .collect()
+}
+
+/// Test kernels only: read the codec's vendor id, and the RIRB write
+/// pointer after its response (the slot the response landed in), both under
+/// the driver lock.
+#[cfg(feature = "neo-test")]
+pub fn debug_read_vendor_slot(cad: u8) -> Result<(u32, u16), Stage> {
+    let mut guard = CTRL.lock();
+    let Some(ctrl) = guard.as_mut() else {
+        return Err(Stage::NoCodec);
+    };
+    let word = logic::verb12(cad, 0, logic::VERB_GET_PARAMETER, logic::PARAM_VENDOR_ID)
+        .ok_or(Stage::Verb(logic::VerbError::BadField))?;
+    let value = ctrl.verb(word).map_err(Stage::Verb)?;
+    Ok((value, ctrl.regs.r16(reg::RIRBWP) & 0xff))
 }
 
 /// Test kernels only: read-backs of 0 so far (a verb's snapshot).
@@ -1383,7 +1457,11 @@ pub fn handle_interrupt() {
         MASKS.fetch_add(1, Ordering::Relaxed);
     }
     #[cfg(feature = "neo-test")]
-    isr_window_close(regs.r32(reg::INTCTL));
+    let masked = isr_window_close(regs.r32(reg::INTCTL));
+    #[cfg(feature = "neo-test")]
+    let rirbwp = regs.r16(reg::RIRBWP) & 0xff;
+    #[cfg(feature = "neo-test")]
+    let mut rintfl = false;
 
     let plan = logic::isr_plan(intsts, STREAMS.load(Ordering::Acquire));
     let mut streams = plan.streams;
@@ -1399,7 +1477,13 @@ pub fn handle_interrupt() {
         let seen = regs.r8(reg::RIRBSTS) & (bit::RIRBSTS_RINTFL | bit::RIRBSTS_OIS);
         regs.w8(reg::RIRBSTS, seen);
         IRQ_RIRBSTS.fetch_or(seen, Ordering::AcqRel);
+        #[cfg(feature = "neo-test")]
+        {
+            rintfl = seen & bit::RIRBSTS_RINTFL != 0;
+        }
     }
+    #[cfg(feature = "neo-test")]
+    isr_witness(rirbwp, rintfl, masked);
     let _ = PENDING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| {
         Some(logic::pending_add(p))
     });

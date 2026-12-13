@@ -5056,18 +5056,31 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   - All of it is SeqCst: each side stores, then loads the other's variable, so at least one sees the other (Dekker).
     Either the writer waits out the handler's window, or the handler lets the write land before its mask. No enabling
     write can land between the mask and the read-back, so a nonzero read-back means the mask did not take.
-  - Both waits are bounded. A timeout is counted and fails the check: it can't pass one.
+  - **The exclusion holds only while no wait runs out.** A writer whose wait hits its bound writes anyway, and a
+    masking handler can then read nonzero. So both waits are bounded, every timeout is counted, and the check fails
+    on any timeout. The check reads the counts again after the controller is stopped: by then nothing enables
+    INTCTL, and a late interrupt entry returns before the window, so the counts are final (relay 920).
+  - **One budget for the handler, across its retries.** Per-wait bounds alone let a run of enabling writes, each
+    landing just before the handler's next check, keep it retrying forever with no timeout counted (relay 920).
+    The handler's spin count is declared once, spent on every retry, and running it out counts a timeout.
   - In a non-test kernel the bracket expands to the bare write (a macro, so even unoptimised code is unchanged), and
     the handler is the product handler.
 - **Discriminator.**
-  - `tools/audio-hda-logic-tests/src/window_model.rs` walks every interleaving of one handler and one enabling write:
+  - `tools/audio-hda-logic-tests/src/window_model.rs` walks every interleaving of one handler and up to six
+    enabling writes, with every bounded wait able to take its escape at any step:
     - the old classification excuses a handler that never masked;
-    - with the window, a masking handler always reads 0 and a non-masking one always reads nonzero;
-    - removing either half of the protocol breaks it.
+    - every compromised read-back comes with a timeout, so the verdict fails; with no timeout, the read-back is what
+      the handler did;
+    - a writer's timeout with the window open is in the walk, and is caught;
+    - without a total budget the handler's retries grow with the writes, all with no timeout; with it they stay
+      under the budget, and a run that hits it fails;
+    - removing either half of the protocol lets a compromised read through with no timeout.
+  - A host source test rejects the per-retry budget shape and requires the re-read after stop.
   - In QEMU:
-    - `audio_hda_codec_identity` requires every read-back to be 0, no window timeout, and each verb's own interrupt
-      read back as masked;
-    - `audio_hda_isr_unmasked` (a handler that skips its mask) must be caught on every verb.
+    - `audio_hda_codec_identity` requires every read-back 0, no timeout (before and after stop), and for each of 4
+      verbs a handler entry that read the RIRB write pointer at that verb's own response slot. An older interrupt
+      read an older slot and can't be credited.
+    - `audio_hda_isr_unmasked` (a handler that skips its mask) must be caught the same way on every verb.
 - **How to find others.** A handler that reads a counter (or a generation, or a sequence number) that thread context
   bumps around a register access, and then decides what its own read means: `rg -n "fetch_add" kernel/src/drivers`
   next to a register write under a lock, with a load of the same atomic in an interrupt path. Ask: can the value the

@@ -1121,9 +1121,11 @@ fn the_window_protocol_is_test_only_and_its_waits_are_bounded() {
     // exist only in test kernels, and every wait in them is bounded.
     for item in [
         "fn isr_window_open() {",
-        "fn isr_window_close(read: u32) {",
+        "fn isr_window_close(read: u32) -> bool {",
+        "fn isr_witness(",
         "static ISR_WINDOW:",
         "static INTCTL_ENABLES:",
+        "static ISR_WITNESS:",
     ] {
         let at = HDA_RS.find(item).unwrap_or_else(|| panic!("{item}"));
         let before = &HDA_RS[..at];
@@ -1133,27 +1135,55 @@ fn the_window_protocol_is_test_only_and_its_waits_are_bounded() {
             "{item} is not test-only"
         );
     }
+    // One budget across the handler's retries (relay 920 item 2): the spin
+    // count is declared once, before the loop, never reset inside it, and
+    // every way round the loop spends it. The shape the reviewer found
+    // unbounded (a fresh count per retry) fails here.
     let open = fn_body("fn isr_window_open() {");
-    assert_eq!(open.matches("while ").count(), 1);
-    assert!(open.contains("if spins >= WINDOW_WAIT_SPINS {"));
-    // The outer loop only repeats after the inner wait saw the write land.
+    let decl = open.find("let mut spins = 0u32;").expect("one budget");
+    let lp = open.find("loop {").expect("the retry loop");
+    assert!(decl < lp, "the budget is declared before the retry loop");
+    assert_eq!(open.matches("let mut spins").count(), 1);
+    assert!(
+        !open[lp..].contains("spins = 0"),
+        "the budget is never reset"
+    );
     assert_eq!(open.matches("loop {").count(), 1);
-    let close = fn_body("fn isr_window_close(read: u32) {");
+    assert_eq!(open.matches("while ").count(), 1);
+    // The retry path spends the budget even when its wait is short, and the
+    // exhausted budget counts a timeout and returns.
+    let retry = &open[open.find("ISR_WINDOW_RETRIES.fetch_add").unwrap()..];
+    let after_wait = &retry[retry.find("spin_loop();").unwrap()..];
+    assert!(after_wait.contains("spins += 1;"));
+    assert!(after_wait.contains("WINDOW_WAIT_TIMEOUTS.fetch_add(1, Ordering::SeqCst);"));
+    let close = fn_body("fn isr_window_close(read: u32) -> bool {");
     assert!(!close.contains("while ") && !close.contains("loop"));
-    // The handler calls them, test kernels only, around the mask.
+    // The handler calls them, test kernels only, around the mask, and
+    // records its witness after the RIRB acknowledgement.
     let body = fn_body("pub fn handle_interrupt() {");
     let open_at = body.find("isr_window_open();").unwrap();
     let mask = body.find("regs.w32(reg::INTCTL, 0)").unwrap();
     let close_at = body
-        .find("isr_window_close(regs.r32(reg::INTCTL));")
+        .find("let masked = isr_window_close(regs.r32(reg::INTCTL));")
         .unwrap();
-    assert!(open_at < mask && mask < close_at);
+    let rirb_ack = body.find("regs.w8(reg::RIRBSTS, seen);").unwrap();
+    let witness = body.find("isr_witness(rirbwp, rintfl, masked);").unwrap();
+    assert!(open_at < mask && mask < close_at && rirb_ack < witness);
     // The enabling writes' wait.
     let mac = &HDA_RS[HDA_RS.find("macro_rules! intctl_enable {").unwrap()..];
     let mac = &mac[..mac.find("\n}\n").unwrap()];
     assert_eq!(mac.matches("while ").count(), 1);
     assert!(mac.contains("if spins >= WINDOW_WAIT_SPINS {"));
     assert_eq!(mac.matches("#[cfg(feature = \"neo-test\")]").count(), 2);
+    // The check re-reads the sticky counts after stop (relay 920 item 2).
+    let harness = include_str!("../../../kernel/src/test_harness.rs");
+    let stop = harness.find("if hda::stop() != State::Stopped {").unwrap();
+    let after = &harness[stop..];
+    assert!(
+        after[..after.find("bus_master_set").unwrap()].contains(
+            "let (masked_end, unmasked_end, _, timeouts_end) = hda::isr_mask_readbacks();"
+        )
+    );
 }
 
 #[test]
