@@ -80,14 +80,49 @@ log, is a separate item.
 
 ## Weakened anything?
 
-No test, budget, timeout or guard was weakened. One control scenario's script was changed so it follows its pair's
-steps (the same first-try failure and a generic result step); it had hung on a prompt its pair never shows. Its check
-is unchanged.
+No test, budget, timeout or guard was weakened. One control changed: `arthur-actions-revoke-record-control`, the
+control of `login_grants_revoke`. Its first revoke now fails as the scenario's injected fsync failure makes the real
+one fail, and the script's step after the retry accepts any result. Both changes only let the control reach the step
+it is meant to fail on.
 
-## Stacking
+**Why that isn't a weakening:** the control must still fail on the same thing as before. It leaves the read entry in
+the record, so Arthur's next read is lent from the record and the picker the scenario waits for
+(`PERMISSION picker action=read path=/neofs/todo.txt`) never opens. The checks also still require the retry's result
+to be `not-found`, which the control can't produce. Before the change it hung one prompt earlier, which proved
+nothing about the record.
 
-This branch carries Seat M's OT-127 I1 WM integration (`claude/ot127-i1-caps-wm`: Super+G, the grants panel, the
-confirm panel), which the grants view is drawn in. That work isn't on main, and no open PR contains all of it
-(#240, #225 and #226 hold parts). This PR lands after it, or together with it; see the RETURN to the PM.
+## Stacking, and the commits that are this build
+
+This branch also carries Seat M's OT-127 I1 WM integration (`claude/ot127-i1-caps-wm`: Super+G, the grants panel,
+the confirm panel), which the grants view is drawn in. PM decision (2026-12-13): that work lands first, on its own.
+This build is then **rebased onto main by replaying exactly the commits below, in this order**, so its diff is only
+what its reviewers cleared. The PM checks the result against this list by patch-id (`git patch-id --stable`).
+
+Seat M's branch already contains commits 1–5: its merge `6ffc2c7bb` took this branch at `73d3c2f7a`, and
+`398a54490` took `327e66fe7`. If Seat M's PR lands with them, the replay starts at commit 6. If it lands without
+them, all 17 are replayed.
+
+| # | Commit | Title | Already in Seat M's branch | patch-id |
+|---|---|---|---|---|
+| 1 | `3466dab5ee70` | A0b-2 (WIP, stacked on #154): what a hand revoke does, as a host-tested plan | yes | `aed5434bb424` |
+| 2 | `fa89a12cdbb7` | A0b-2 (WIP): the view model's history from the action log | yes | `4a8ebaa7c3d5` |
+| 3 | `1e69004ca877` | A0b-2 THINK: the seam as agreed with Seat M | yes | `c5d4073a5324` |
+| 4 | `73d3c2f7a6a7` | A0b-2: the grants view's rows and the hand revoke (Seat M's seam) | yes | `b4adc6222b3b` |
+| 5 | `327e66fe70f0` | A0b-2: collapse the hand revoke's nested if (clippy::collapsible_if) | yes | `887149b19fc1` |
+| 6 | `c081ae2089d3` | A0b-2 check 4: login_grants_revoke, the owner's revoke from the grants view | no | `0f4bf363c987` |
+| 7 | `d59b0e4455e3` | A0b-2 check 4: the log is listed after the boot test's end line | no | `23eca7e70730` |
+| 8 | `8fd6721e9357` | A0b-2: a refused cap revoke is reported Failed; NAL1 oracle for the revoke records (Janus 720) | no | `35d004d33c06` |
+| 9 | `8d694e406409` | A0b-2: durable removal first, then the cap, then the log (Depak 721 F1, F2) | no | `64959f9f79d4` |
+| 10 | `d1fe2a982061` | A0b-2: power-cut-safe record replace, per-cap pending, own refusal detail (Janus 735, Depak 736) | no | `8ca132b37c6c` |
+| 11 | `03a56e64dd69` | A0b-2 revoke round 3: a mark never skips the record, every revoke clears marks, Busy (Janus 754, Depak 755, Seat M) | no | `dc49b344e389` |
+| 12 | `be4f91e51ac3` | A0b-2 revoke: the cap going is no proof of the record (Atlas 893 F1) | no | `42ff78108692` |
+| 13 | `3d5f87b64811` | THINK A0b-2 §1c: owed revokes as a state model, before the code (Atlas 898) | no | `a3cf3d661e8a` |
+| 14 | `4c1b5bc34d94` | A0b-2 revoke §1c tests first: F1a, F1b, the re-grant (Atlas 898, PM) | no | `3c2355a9bae4` |
+| 15 | `517f32eee9a6` | A0b-2 revoke §1c: obligations per grant, two kinds (Atlas 898, PM) | no | `67b5a1daac7f` |
+| 16 | `beb71f0ddc3d` | A0b-2 revoke: recording a grant is an upsert, one row per grant (Atlas 934 R1) | no | `d81bda91a850` |
+| 17 | `64ce2deca9a1` | A0b-2 revoke: a grant is its exact scope, path and rights (Atlas 951 F1) | no | `6002af7aafc9` |
+
+Not part of the replay: the merges `812c02517` and `398a54490`, and Seat M's commits, which land with Seat M's PR; and
+this file's own commit.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
