@@ -1900,6 +1900,10 @@ pub(crate) struct ScenarioBuild {
     /// with for this scenario, and its root file where the crate has several
     /// binaries.
     pub programs: Vec<(String, PathBuf, Vec<String>, Option<String>)>,
+    /// Programs whose calls are given, not read from source: (name, calls).
+    /// The std-linked programs are one of these: anything above the std
+    /// platform layer can reach every syscall the layer may issue.
+    pub given: Vec<(String, Vec<UserCall>)>,
 }
 
 #[derive(Debug, Default)]
@@ -1969,20 +1973,7 @@ pub(crate) fn check(
             kernel_cache.insert(s.kernel_features.clone(), numbers);
         }
         let compiled = &kernel_cache[&s.kernel_features];
-        for (program, dir, features, bin) in &s.programs {
-            let key = (dir.clone(), features.clone(), bin.clone());
-            if !calls_cache.contains_key(&key) {
-                let list: Vec<&str> = features.iter().map(String::as_str).collect();
-                let mut p = Vec::new();
-                let calls = user_calls(root, dir, bin.as_deref(), &list, &mut p)
-                    .map_err(|e| format!("scenario `{}`, {program}: {e}", s.name))?;
-                problems.extend(p);
-                let own = resolve_features(dir, &list)?
-                    .remove(&normalize(dir))
-                    .unwrap_or_default();
-                calls_cache.insert(key.clone(), (calls, own));
-            }
-            let (calls, own) = &calls_cache[&key];
+        let mut judge = |program: &String, calls: &[UserCall], own: &BTreeSet<String>| {
             for call in calls {
                 if compiled.contains(&call.number) {
                     continue;
@@ -2005,6 +1996,25 @@ pub(crate) fn check(
                     .or_default()
                     .push(s.name.clone());
             }
+        };
+        for (program, dir, features, bin) in &s.programs {
+            let key = (dir.clone(), features.clone(), bin.clone());
+            if !calls_cache.contains_key(&key) {
+                let list: Vec<&str> = features.iter().map(String::as_str).collect();
+                let mut p = Vec::new();
+                let calls = user_calls(root, dir, bin.as_deref(), &list, &mut p)
+                    .map_err(|e| format!("scenario `{}`, {program}: {e}", s.name))?;
+                problems.extend(p);
+                let own = resolve_features(dir, &list)?
+                    .remove(&normalize(dir))
+                    .unwrap_or_default();
+                calls_cache.insert(key.clone(), (calls, own));
+            }
+            let (calls, own) = &calls_cache[&key];
+            judge(program, calls, own);
+        }
+        for (program, calls) in &s.given {
+            judge(program, calls, &BTreeSet::new());
         }
     }
     report.programs = calls_cache.len();
@@ -2040,4 +2050,321 @@ pub(crate) fn check(
         }
     }
     Ok(report)
+}
+
+// ── std-linked programs ──────────────────────────────────────────────────────
+//
+// A std-linked program reaches the kernel only through the std overlay's
+// `neoplutarch_rt` (and the PAL's three calls): the A4 gate and the ELF
+// backstop hold that. So what such a program can call is read from the
+// overlay, not from the program's (mostly third-party) source:
+//
+// - the base: every `neoplutarch_rt` function that std itself uses (threads,
+//   time, files, allocation, ...). Any Rust code can reach those through
+//   ordinary std APIs, so every std-linked program is taken to call them all;
+// - `std::os::neoplutarch`: functions only that module uses. Only first-party
+//   code names that module, so these are read per program, by name, from the
+//   binary's own source and the first-party crates it depends on.
+
+/// The std overlay's platform layer, read once.
+pub(crate) struct StdLayer {
+    /// What every std-linked program is taken to call.
+    pub base: Vec<UserCall>,
+    /// `std::os::neoplutarch`'s functions.
+    os_fns: Vec<LibFn>,
+    /// `neoplutarch_rt`'s functions, by name: every identifier in them.
+    rt_fns: BTreeMap<String, BTreeSet<String>>,
+    /// `neoplutarch_rt` functions only `std::os::neoplutarch` uses.
+    os_only: BTreeSet<String>,
+    consts: BTreeMap<String, BTreeSet<u64>>,
+}
+
+const STD_OVERLAY: &str = "userland/neoplutarch-std-overlay";
+const STD_RT: &str = "std/neoplutarch_rt.rs";
+const STD_OS: &str = "std/os_neoplutarch.rs";
+
+fn raw_file(path: &Path, module: Option<String>) -> Result<SourceFile, String> {
+    let src = fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(SourceFile {
+        path: path.to_path_buf(),
+        module,
+        toks: lex(&src),
+    })
+}
+
+/// Names used as `rt::name` or `neoplutarch_rt::name` in `toks`.
+fn rt_references(toks: &[Tok]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for i in 2..toks.len() {
+        let qualified =
+            toks[i - 1].is("::") && (toks[i - 2].is("rt") || toks[i - 2].is("neoplutarch_rt"));
+        if let (true, Some(id)) = (qualified, toks[i].ident()) {
+            out.insert(id.to_string());
+        }
+    }
+    out
+}
+
+impl StdLayer {
+    /// The `SYS_*` names `from` reach inside `neoplutarch_rt`.
+    fn reach(&self, from: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut stack: Vec<&str> = from.iter().map(String::as_str).collect();
+        let mut out = BTreeSet::new();
+        while let Some(name) = stack.pop() {
+            let Some(idents) = self.rt_fns.get(name) else {
+                continue;
+            };
+            if !seen.insert(name) {
+                continue;
+            }
+            for id in idents {
+                if self.consts.contains_key(id) {
+                    out.insert(id.clone());
+                } else if self.rt_fns.contains_key(id) {
+                    stack.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    fn calls(&self, names: &BTreeSet<String>, path: &str) -> Vec<UserCall> {
+        let mut out = Vec::new();
+        for name in names {
+            for &number in &self.consts[name] {
+                out.push(UserCall {
+                    name: name.clone(),
+                    number,
+                    path: path.to_string(),
+                });
+            }
+        }
+        out
+    }
+
+    pub(crate) fn read(root: &Path) -> Result<Self, String> {
+        let overlay = root.join(STD_OVERLAY);
+        let rt = raw_file(&overlay.join(STD_RT), None)?;
+        let os = raw_file(&overlay.join(STD_OS), None)?;
+        let mut consts = BTreeMap::new();
+        syscall_consts(&rt.toks, &mut consts);
+        let mut rt_fns: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for f in functions(&rt) {
+            rt_fns.entry(f.name).or_default().extend(f.idents);
+        }
+        if consts.is_empty() || rt_fns.is_empty() {
+            return Err(format!(
+                "{STD_OVERLAY}/{STD_RT}: no syscall constants or no functions read"
+            ));
+        }
+        // Every other reference to the layer: the other overlay modules and
+        // the script that patches std's own files.
+        let mut elsewhere = BTreeSet::new();
+        let mut others = Vec::new();
+        collect_overlay_sources(&overlay, &mut others)?;
+        for path in others {
+            if path.ends_with(STD_RT) || path.ends_with(STD_OS) {
+                continue;
+            }
+            let text =
+                fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            elsewhere.extend(rt_references(&lex(&text)));
+        }
+        // Only the os module uses a function when it names it, nothing else
+        // does, and no layer function outside the set calls it.
+        let mut os_only: BTreeSet<String> = rt_references(&os.toks)
+            .into_iter()
+            .filter(|n| rt_fns.contains_key(n) && !elsewhere.contains(n))
+            .collect();
+        loop {
+            let called_from_base: Vec<String> = os_only
+                .iter()
+                .filter(|n| {
+                    rt_fns
+                        .iter()
+                        .any(|(f, idents)| !os_only.contains(f) && f != *n && idents.contains(*n))
+                })
+                .cloned()
+                .collect();
+            if called_from_base.is_empty() {
+                break;
+            }
+            for n in called_from_base {
+                os_only.remove(&n);
+            }
+        }
+        let mut layer = StdLayer {
+            base: Vec::new(),
+            os_fns: functions(&os),
+            rt_fns,
+            os_only,
+            consts,
+        };
+        let base_fns: BTreeSet<String> = layer
+            .rt_fns
+            .keys()
+            .filter(|f| !layer.os_only.contains(*f))
+            .cloned()
+            .collect();
+        let mut names = layer.reach(&base_fns);
+        // The PAL's own calls (the allocator, stdout, exit) are in every one.
+        let pal = raw_file(&root.join("userland/neo-std-pal/src/lib.rs"), None)?;
+        let mut pal_consts = BTreeMap::new();
+        syscall_consts(&pal.toks, &mut pal_consts);
+        for (name, numbers) in pal_consts {
+            layer
+                .consts
+                .entry(name.clone())
+                .or_default()
+                .extend(numbers);
+            names.insert(name);
+        }
+        layer.base = layer.calls(
+            &names,
+            "the std platform layer: any std-linked program can reach it",
+        );
+        Ok(layer)
+    }
+
+    /// The `std::os::neoplutarch` calls of one binary: `bin` is its root file
+    /// in the crate at `dir`. Its own modules and the first-party crates it
+    /// depends on (path dependencies under `userland/`) are read with every
+    /// `#[cfg]` taken as on.
+    pub(crate) fn os_calls(
+        &self,
+        root: &Path,
+        dir: &Path,
+        bin: &str,
+    ) -> Result<Vec<UserCall>, String> {
+        let mut used: BTreeMap<String, String> = BTreeMap::new();
+        let mut note = |file: &SourceFile| {
+            let rel = file
+                .path
+                .strip_prefix(root)
+                .unwrap_or(&file.path)
+                .display()
+                .to_string();
+            for t in &file.toks {
+                if let Some(id) = t.ident() {
+                    used.entry(id.to_string())
+                        .or_insert_with(|| format!("{rel}:{}", t.line));
+                }
+            }
+        };
+        // The binary and its `mod x;` files.
+        let mut queue = vec![normalize(&dir.join(bin))];
+        let mut seen = BTreeSet::new();
+        while let Some(path) = queue.pop() {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let file = raw_file(&path, None)?;
+            let here = path.parent().expect("file in a directory");
+            for i in 0..file.toks.len() {
+                if let (Some("mod"), Some(name), true) = (
+                    file.toks[i].ident(),
+                    file.toks.get(i + 1).and_then(Tok::ident),
+                    file.toks.get(i + 2).is_some_and(|t| t.is(";")),
+                ) {
+                    for child in [
+                        here.join(format!("{name}.rs")),
+                        here.join(name).join("mod.rs"),
+                    ] {
+                        if child.exists() {
+                            queue.push(child);
+                        }
+                    }
+                }
+            }
+            note(&file);
+        }
+        // First-party crates it depends on, whole.
+        let userland = normalize(&root.join("userland"));
+        let mut crates = vec![normalize(dir)];
+        let mut seen_crates = BTreeSet::new();
+        while let Some(krate) = crates.pop() {
+            if !seen_crates.insert(krate.clone()) {
+                continue;
+            }
+            for dep in parse_manifest(&krate)?.deps.values() {
+                if dep.dir.starts_with(&userland) {
+                    crates.push(dep.dir.clone());
+                }
+            }
+            if krate == normalize(dir) {
+                continue;
+            }
+            let mut files = Vec::new();
+            collect_rs(&krate.join("src"), &mut files)?;
+            for path in files {
+                note(&raw_file(&path, None)?);
+            }
+        }
+        if !used.contains_key("neoplutarch") {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for f in &self.os_fns {
+            let in_sight = f.module.as_ref().is_none_or(|m| used.contains_key(m));
+            let (Some(place), true) = (used.get(&f.name), in_sight) else {
+                continue;
+            };
+            let direct: BTreeSet<String> = f
+                .idents
+                .iter()
+                .filter(|i| self.os_only.contains(*i))
+                .cloned()
+                .collect();
+            let module = f
+                .module
+                .as_deref()
+                .map(|m| format!("{m}::"))
+                .unwrap_or_default();
+            out.extend(self.calls(
+                &self.reach(&direct),
+                &format!("{place} -> std::os::neoplutarch::{module}{}", f.name),
+            ));
+        }
+        out.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
+        out.dedup_by(|a, b| a.name == b.name);
+        Ok(out)
+    }
+}
+
+fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("read {}: {e}", dir.display()))?
+            .path();
+        if path.is_dir() {
+            collect_rs(&path, out)?;
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(())
+}
+
+/// The overlay's `.rs` modules and its patch scripts.
+fn collect_overlay_sources(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|e| format!("read {}: {e}", dir.display()))?
+            .path();
+        if path.is_dir() {
+            collect_overlay_sources(&path, out)?;
+        } else if path
+            .extension()
+            .is_some_and(|e| e == "rs" || e == "py" || e == "sh")
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
 }

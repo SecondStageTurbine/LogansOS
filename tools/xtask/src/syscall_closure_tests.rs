@@ -152,6 +152,7 @@ fn scenario(root: &Path, name: &str, kernel: &str, program: &[&str]) -> Scenario
             program.iter().map(|f| (*f).to_string()).collect(),
             None,
         )],
+        given: Vec::new(),
     }
 }
 
@@ -761,5 +762,82 @@ fn every_binary_of_a_staged_crate_is_checked() {
             bins += 1;
         }
         assert!(bins >= 2, "{dir}: {bins} binaries found");
+    }
+}
+
+/// The std layer, read from the overlay: threads and time are in every
+/// std-linked program's reach; the Atrium, channel and input calls are only
+/// in a program that names `std::os::neoplutarch`'s function for them.
+#[test]
+fn std_programs_reach_the_layer_and_only_the_os_calls_they_name() {
+    let root = super::workspace_root();
+    let layer = super::syscall_closure::StdLayer::read(&root).expect("the overlay is read");
+    let base: BTreeSet<&str> = layer.base.iter().map(|c| c.name.as_str()).collect();
+    for name in [
+        "SYS_WRITE",
+        "SYS_EXIT",
+        "SYS_MAP_REGION",
+        "SYS_THREAD_CREATE",
+        "SYS_FUTEX_WAIT",
+        "SYS_CLOCK_GETTIME",
+        "SYS_OPEN",
+        "SYS_GETRANDOM",
+        "SYS_PROCESS_SELF",
+    ] {
+        assert!(
+            base.contains(name),
+            "{name} is in every std program's reach: {base:?}"
+        );
+    }
+    for name in [
+        "SYS_BUFFER_CREATE",
+        "SYS_TRY_RECV",
+        "SYS_INPUT_FOCUS_RECV",
+        "SYS_SEND",
+    ] {
+        assert!(
+            !base.contains(name),
+            "{name} is only behind std::os::neoplutarch: {base:?}"
+        );
+    }
+    let os = |dir: &str, bin: &str| -> BTreeSet<String> {
+        layer
+            .os_calls(&root, &root.join(dir), bin)
+            .expect("the program is read")
+            .into_iter()
+            .map(|c| c.name)
+            .collect()
+    };
+    let io = os("userland/browser-app", "src/io_smoke.rs");
+    assert!(
+        io.contains("SYS_TRY_RECV") && io.contains("SYS_INPUT_FOCUS_CREATE"),
+        "{io:?}"
+    );
+    assert!(!io.contains("SYS_BUFFER_CREATE"), "{io:?}");
+    let atrium = os("userland/swgl-smoke", "src/atrium.rs");
+    assert!(
+        atrium.contains("SYS_BUFFER_CREATE") && atrium.contains("SYS_BUFFER_COMMIT_DAMAGE"),
+        "{atrium:?}"
+    );
+    assert!(os("userland/std-real-smoke", "src/panic.rs").is_empty());
+    // Every syscall the PAL manifest allows is accounted for: in the base or
+    // behind an os function.
+    let manifest =
+        fs::read_to_string(root.join("tools/ot61-pal-manifest.toml")).expect("the manifest");
+    let mut every: BTreeSet<String> = base.iter().map(|n| (*n).to_string()).collect();
+    for (dir, bin) in [
+        ("userland/browser-app", "src/io_smoke.rs"),
+        ("userland/swgl-smoke", "src/atrium.rs"),
+        ("userland/swgl-smoke", "src/grant_client.rs"),
+        ("userland/swgl-smoke", "src/grant_compositor.rs"),
+        ("userland/layout-smoke", "src/browser.rs"),
+    ] {
+        every.extend(os(dir, bin));
+    }
+    for name in super::a4_gate::parse_allowed_syscalls(&manifest) {
+        assert!(
+            every.contains(&name),
+            "{name} is allowed by the manifest and reached by nothing read"
+        );
     }
 }
