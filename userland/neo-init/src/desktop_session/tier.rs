@@ -61,6 +61,14 @@ fn stored(s: &Settings) -> (Option<facts::Facts>, CoreRun, facts::Notice) {
             facts::Notice::default()
         }
     };
+    // Relay 907 item 1: the notice against the facts it describes.
+    let notice = match facts::notice_against_facts(notice, stored_facts.as_ref()) {
+        Ok(n) => n,
+        Err(e) => {
+            refused(b"notice", e);
+            facts::Notice::default()
+        }
+    };
     (
         stored_facts,
         CoreRun::from_raw(s.get(Key::CoreRun)).unwrap_or(CoreRun::Normal),
@@ -299,7 +307,8 @@ pub fn notice_sentence() -> Option<String> {
 }
 
 /// The sign-in screen's rows: the health line, and a short pointer to Home
-/// for a pending notice (the full sentence is the machine card's).
+/// for a pending notice (the full sentence is the machine card's). English
+/// only for now, like every tier string (`docs/BACKLOG.md` B-19).
 pub fn sign_in_rows() -> Vec<String> {
     let mut rows = Vec::new();
     let Some(now) = now() else {

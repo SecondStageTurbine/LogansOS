@@ -9312,7 +9312,8 @@ mod intro {
 
     /// OT-128 T0c-3c: the machine card's rows (`tier::rows`, then what the
     /// owner can type), or `None` when there is nothing to say and `always`
-    /// is false.
+    /// is false. English only for now (`docs/BACKLOG.md` B-19), unlike the
+    /// other cards' `i18n-core` text.
     #[cfg(feature = "tier-picker")]
     fn machine_rows(always: bool) -> Option<alloc::vec::Vec<alloc::string::String>> {
         use alloc::string::String;
@@ -9346,6 +9347,15 @@ mod intro {
             .n(u64::from(p.ask.unwrap_or(0)))
             .s(b"\n")
             .emit();
+        // Relay 907 item 5: the rows the card holds, as drawn (after the
+        // card's own row limit), so a check can see the sentence itself.
+        for row in scene.chrome.card() {
+            Line::new()
+                .s(b"DESKTOP machine card row=\"")
+                .s(row.as_bytes())
+                .s(b"\"\n")
+                .emit();
+        }
     }
 
     /// The `machine` verb, and the card again after an answer.

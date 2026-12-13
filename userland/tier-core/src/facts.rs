@@ -350,6 +350,11 @@ pub enum Malformed {
     NoticeNoFromCpus,
     /// A "from" feature bit no CPU reports.
     NoticeUndefinedFeature,
+    /// A notice pending with no stored facts to compare it against.
+    NoticeWithoutFacts,
+    /// A field named as changed whose "from" equals the stored facts' value
+    /// (relay 907 item 1: "graphics memory from none to none").
+    NoticeUnchangedField,
 }
 
 /// The stored facts from `FactsCpus`, `FactsFeatures` and `FactsGpuGib`:
@@ -431,4 +436,24 @@ pub const fn notice_from_keys(
         from_features,
         from_gpu_gib,
     })
+}
+
+/// A parsed notice against the stored facts it describes a change to (relay
+/// 907 item 1): every field it names must really differ from the facts' value
+/// now, and a pending notice needs stored facts. Applied when the store is
+/// read, after [`notice_from_keys`] and [`facts_from_keys`].
+pub const fn notice_against_facts(n: Notice, f: Option<&Facts>) -> Result<Notice, Malformed> {
+    if n.fields == 0 {
+        return Ok(n);
+    }
+    let Some(f) = f else {
+        return Err(Malformed::NoticeWithoutFacts);
+    };
+    if (n.fields & FIELD_CORES != 0 && n.from_cpus == f.cpus_reported)
+        || (n.fields & FIELD_FEATURES != 0 && n.from_features == f.features)
+        || (n.fields & FIELD_GPU != 0 && n.from_gpu_gib == f.gpu_gib)
+    {
+        return Err(Malformed::NoticeUnchangedField);
+    }
+    Ok(n)
 }

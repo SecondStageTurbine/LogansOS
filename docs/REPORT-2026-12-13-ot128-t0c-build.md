@@ -46,3 +46,11 @@ Everything else that used to run here runs after admission, in `publish_cpu_setu
 | Microsoft, Windows activation after a hardware change (support.microsoft.com) | — | — | **Not read.** The page is blocked from this environment (proxy 403). The PM ruled it stays unread. | Nothing. No claim in the THINK or the build rests on it. |
 
 Nothing was vendored. T0c's code is our own.
+
+## 3. What the owner is told (T0c-3c), and its language
+
+The health line, the pending notice and the core question are `tier-core::words` sentences, shown on the
+sign-in screen ("This machine has changed. Details on Home.") and on Home's machine card; `ok`, `yes` and
+`no` on that card are the window manager's. **These strings are English only for now:** they are not in
+`i18n-core`, so a session in another language shows them in English. Moving them into `i18n-core`, with
+each language's sentences and their tests, is `docs/BACKLOG.md` B-19. Arthur saying the notice is B-18.

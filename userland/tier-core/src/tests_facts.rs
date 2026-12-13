@@ -380,3 +380,55 @@ fn malformed_notice_keys_are_refused() {
     // A GPU-only notice needs no "from" A.
     assert!(notice_from_keys(0x0000_0004, 0, 8).is_ok());
 }
+
+/// Relay 907 item 1: a notice that names a field the stored facts show as
+/// unchanged, or a notice with no facts, is refused; real changes pass.
+#[test]
+fn notice_is_checked_against_the_facts() {
+    use Malformed::*;
+    let facts = Facts {
+        cpus_reported: 16,
+        cpus_admitted_max: 16,
+        features: AVX2,
+        gpu_gib: 0,
+    };
+    let gpu_none_to_none = Notice {
+        fields: FIELD_GPU,
+        from_gpu_gib: 0,
+        ..Notice::default()
+    };
+    assert_eq!(
+        notice_against_facts(gpu_none_to_none, Some(&facts)),
+        Err(NoticeUnchangedField)
+    );
+    let cores_same = Notice {
+        fields: FIELD_CORES,
+        from_cpus: 16,
+        ..Notice::default()
+    };
+    assert_eq!(
+        notice_against_facts(cores_same, Some(&facts)),
+        Err(NoticeUnchangedField)
+    );
+    let features_same = Notice {
+        fields: FIELD_FEATURES,
+        from_features: AVX2,
+        ..Notice::default()
+    };
+    assert_eq!(
+        notice_against_facts(features_same, Some(&facts)),
+        Err(NoticeUnchangedField)
+    );
+    let real = Notice {
+        fields: FIELD_CORES | FIELD_GPU,
+        from_cpus: 8,
+        from_gpu_gib: 8,
+        ..Notice::default()
+    };
+    assert_eq!(notice_against_facts(real, Some(&facts)), Ok(real));
+    assert_eq!(notice_against_facts(real, None), Err(NoticeWithoutFacts));
+    assert_eq!(
+        notice_against_facts(Notice::default(), None),
+        Ok(Notice::default())
+    );
+}

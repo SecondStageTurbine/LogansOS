@@ -3051,6 +3051,10 @@ fn tier_changed(
             "LOGIN machine row=\"This machine has changed. Details on Home.\"",
             "LOGIN session started view=home",
             "DESKTOP machine card shown via=typed ",
+            // Relay 907 item 5: the notice's sentence is on the card (4 to 2
+            // CPUs; tier-core::words' text, one wrapped row at 56 columns).
+            "DESKTOP machine card row=\"This machine has changed: cores from 4 to 2.\"",
+            "DESKTOP machine card row=\"Type ok to dismiss this.\"",
             "DESKTOP machine answer word=ok write=one",
             "DESKTOP machine closed via=answered",
         ],

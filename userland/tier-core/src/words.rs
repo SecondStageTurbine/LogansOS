@@ -4,6 +4,11 @@
 //! words (`docs/THINK-2026-12-07-ot128-t0c-hardware-facts.md` §2.5, §3.3,
 //! §3.4). The WM shows them on the boot summary rows and hands the notice to
 //! Arthur; nothing here decides *when* they show.
+//!
+//! **English only for now.** These sentences, and the window manager's
+//! machine-card and sign-in strings beside them (`neo-init`'s `tier.rs` and
+//! `desktop_session.rs`), aren't in `i18n-core` yet; moving them there is
+//! `docs/BACKLOG.md` B-19.
 
 use crate::CpuFeatures;
 use crate::facts::{FIELD_CORES, FIELD_FEATURES, FIELD_GPU, Facts, Notice, QUESTION_AFTER};
