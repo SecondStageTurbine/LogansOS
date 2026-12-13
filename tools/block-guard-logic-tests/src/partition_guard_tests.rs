@@ -488,3 +488,29 @@ fn metadata_spans_of_the_oracle_disk() {
         }
     }
 }
+
+/// Relay 892, input D, at type version 1, on `main`: the oracle disk's
+/// NeoFS-typed partition holding only a superblock that claims 1,000 blocks
+/// (4,096,000 bytes) at its start. Today the whole partition arms,
+/// including the sector just past the volume the superblock names. This is
+/// the partition rule as designed (the GPT entry's type is the statement of
+/// ownership, and its span is what arms); it is recorded here because the
+/// tightening in `docs/THINK-2026-12-13-write-guard-table-wins.md` has to
+/// say whether one superblock is still enough inside a partition.
+#[test]
+fn today_d_one_superblock_arms_the_whole_typed_partition() {
+    let l = layout(512);
+    let img = disk(&l, Some(1000));
+    assert!(judge(&img).claims.is_empty());
+    let arming = judge_with_partitions(&img);
+    let p = partition_extent(&l);
+    assert_eq!((p.start, p.end), (537_919_488, 4_293_918_720));
+    assert_eq!(arming.claims.len(), 1, "{arming:?}");
+    assert_eq!(arming.claims[0].extent, p);
+    let past_volume = p.start + 4_096_000;
+    assert_eq!(past_volume, 542_015_488);
+    assert!(arming.allows(past_volume, past_volume + 512));
+    // Still bounded by the partition and clear of the GPT's own sectors.
+    assert!(!arming.allows(p.end, p.end + 512));
+    assert!(!arming.allows(512, 1024));
+}

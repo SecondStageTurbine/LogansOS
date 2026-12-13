@@ -1125,4 +1125,173 @@ mod tests {
         }
         assert!(mutants > 2000, "{mutants}");
     }
+
+    // ---------------------------------------------------------------
+    // What the guard does TODAY on the disks of relay 892 (Jarvis,
+    // 2026-12-13), at superblock type version 1, on `main`. Each test
+    // asserts the present behaviour, so that it is on record as real and
+    // so that the tightening in
+    // `docs/THINK-2026-12-13-write-guard-table-wins.md` has to change these
+    // assertions on purpose. A test named `today_*` passing is NOT the
+    // guard being right.
+    // ---------------------------------------------------------------
+
+    /// Input A. A 128 MiB disk holding someone's data at byte 0 and one
+    /// leftover sealed superblock at the 1 MiB copy offset; no other copy,
+    /// no tree. Today that one copy arms `[0, 4,096,000)`: byte 0 included.
+    #[test]
+    fn today_a_lone_secondary_superblock_arms_the_disk_from_byte_zero() {
+        let mut img = Image::new(128 * MIB, 512);
+        img.put(0, b"used data; no live NeoFS metadata");
+        img.put(MIB, &neofs_superblock(1000));
+        let arming = judge(&img);
+        assert_eq!(arming.table, "none");
+        assert_eq!(arming.claims.len(), 1, "{arming:?}");
+        assert_eq!(arming.claims[0].marker, WriteMarker::NeoFs);
+        assert_eq!(
+            arming.claims[0].extent,
+            Extent {
+                start: 0,
+                end: 4_096_000
+            }
+        );
+        assert!(
+            arming.allows(0, 512),
+            "the foreign bytes at 0 may be written"
+        );
+    }
+
+    /// The 512 MiB GPT disk of input B: a valid primary and backup GPT, one
+    /// foreign partition over the whole usable range.
+    fn foreign_gpt_512_mib() -> Image {
+        let mut img = Image::new(512 * MIB, 512);
+        let last_lba = 512 * MIB / 512 - 1;
+        assert_eq!(last_lba, 1_048_575);
+        put_gpt(
+            &mut img,
+            34,
+            last_lba - 33,
+            2,
+            128,
+            &[(2048, last_lba - 33)],
+        );
+        img
+    }
+
+    /// Input B. That disk with a sealed superblock at byte 0. Without the
+    /// superblock the guard sees the GPT and arms nothing. With it, the
+    /// guard does not read the table at all (`table = "none"`), and allows
+    /// writes to the GPT header and to the foreign partition's first
+    /// sector. `read_table` itself still sees the GPT.
+    #[test]
+    fn today_b_a_primary_superblock_hides_a_valid_foreign_gpt() {
+        let without = judge(&foreign_gpt_512_mib());
+        assert_eq!(without.table, "gpt");
+        assert!(without.claims.is_empty());
+
+        let mut img = foreign_gpt_512_mib();
+        img.put(0, &neofs_superblock(1000));
+        let table = format!("{:?}", super::write_guard_logic::read_table(&img));
+        assert!(table.starts_with("Allocated(\"gpt\""), "{table}");
+        let arming = judge(&img);
+        assert_eq!(arming.table, "none");
+        assert_eq!(arming.blocked_by_table, 0);
+        assert_eq!(arming.claims.len(), 1, "{arming:?}");
+        assert!(arming.allows(512, 1024), "the primary GPT header");
+        assert!(
+            arming.allows(1_048_576, 1_049_088),
+            "the foreign partition's first sector"
+        );
+    }
+
+    /// Input C. A zero-filled 512 MiB disk with a superblock at byte 0
+    /// claiming 4,096,000 bytes and a sealed log-sink header at 256 MiB.
+    /// The sink arms, far beyond the volume's end, because a primary
+    /// superblock exempts the disk from the blank-start rule. With foreign
+    /// bytes at 0 in place of the superblock, the sink does not arm.
+    ///
+    /// This one is partly by design: a LogansOS whole-disk volume with the
+    /// log sink at 256 MiB is the bare-metal layout. What is not by design
+    /// is that any one sealed superblock at byte 0 is enough to stand for
+    /// "this disk is ours".
+    #[test]
+    fn today_c_a_primary_superblock_lets_a_separate_log_sink_arm() {
+        let mut img = Image::new(512 * MIB, 512);
+        img.put(0, &neofs_superblock(1000));
+        img.put(LOG_REGION_OFFSET, &provisioning_log_header(SINK));
+        let arming = judge(&img);
+        assert_eq!(arming.table, "none");
+        let sink = Extent {
+            start: LOG_REGION_OFFSET,
+            end: LOG_REGION_OFFSET + SINK,
+        };
+        assert!(
+            arming
+                .claims
+                .iter()
+                .any(|c| c.marker == WriteMarker::LogSink && c.extent == sink),
+            "{arming:?}"
+        );
+        assert!(arming.allows(LOG_REGION_OFFSET, LOG_REGION_OFFSET + 512));
+        assert!(sink.start > 4_096_000);
+
+        let mut foreign = Image::new(512 * MIB, 512);
+        foreign.put(0, b"someone's data");
+        foreign.put(LOG_REGION_OFFSET, &provisioning_log_header(SINK));
+        let arming = judge(&foreign);
+        assert_eq!(arming.table, "none-start-in-use");
+        assert!(arming.claims.is_empty());
+    }
+
+    /// The same hole through the scratch marker: input B's disk with a
+    /// sealed scratch sector in its last 512 bytes (which is also where the
+    /// backup GPT header was). The primary GPT is still valid. Without the
+    /// superblock the table removes the scratch claim; with it the whole
+    /// device is armed.
+    #[test]
+    fn today_a_primary_superblock_lets_a_scratch_marker_arm_a_gpt_disk() {
+        let cap = 512 * MIB;
+        let mut img = foreign_gpt_512_mib();
+        img.put(cap - SCRATCH_SECTOR as u64, &scratch_sector(cap));
+        let without = judge(&img);
+        assert_eq!(without.table, "gpt");
+        assert!(without.claims.is_empty(), "{without:?}");
+
+        img.put(0, &neofs_superblock(1000));
+        let arming = judge(&img);
+        assert_eq!(arming.table, "none");
+        assert!(
+            arming
+                .claims
+                .iter()
+                .any(|c| c.marker == WriteMarker::Scratch && c.extent.end == cap),
+            "{arming:?}"
+        );
+        assert!(arming.allows(cap / 2, cap / 2 + 512));
+    }
+
+    /// Why the table read is skipped today. A superblock's last two bytes
+    /// are the end of its checksum, so about one sealed superblock in
+    /// 65,536 ends `55 aa`, the boot signature. `read_table`, shown such a
+    /// superblock at LBA 0 of an otherwise empty disk, reads it as a
+    /// damaged MBR and calls the disk opaque; `judge` arms it, because it
+    /// never asks. Any rule that reads the table with a primary present has
+    /// to keep this disk writable.
+    #[test]
+    fn today_a_superblock_whose_checksum_ends_55aa_is_why_the_table_is_skipped() {
+        let sb = (1000u64..)
+            .map(neofs_superblock)
+            .find(|sb| sb[510] == 0x55 && sb[511] == 0xaa)
+            .expect("one in 65,536");
+        let blocks = u64::from_le_bytes(sb[16..24].try_into().unwrap());
+        assert_eq!(neofs_volume_bytes(&sb), Some(blocks * 4096));
+        let mut img = Image::new(8 * GIB, 512);
+        img.put(0, &sb);
+        let table = format!("{:?}", super::write_guard_logic::read_table(&img));
+        assert!(table.starts_with("Opaque("), "{table}");
+        let arming = judge(&img);
+        assert_eq!(arming.table, "none");
+        assert_eq!(arming.claims.len(), 1);
+        assert!(arming.allows(4096, 8192));
+    }
 }
