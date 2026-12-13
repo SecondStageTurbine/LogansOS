@@ -688,6 +688,9 @@ close-gate evidence and the AAG to match.
   8 shards and every other job green. It classifies what failed: scenario failures, build failures (`FAIL-build`:
   the scenario never reached QEMU), timeouts that failed their re-run, timeouts that passed it, and QEMU jobs with no
   timing table (infra).
+  - It also lists every scenario that **passed only after a retry** (`pass-retried` in the timing table), with its
+    attempt count and its first failure's class and message. Those are passes, and the batch stays green; they are
+    the marginal results a reviewer should see (`Plans/NOTE-2026-12-13-neo-test-retry-policy.md`).
 
 **Eight shards, balanced by measured time (2026-12-05).** The full tier's QEMU suite runs as 8 shards, not 4: each
 of the 4 took 70 to 120 minutes, and nothing else in a run takes 10.
