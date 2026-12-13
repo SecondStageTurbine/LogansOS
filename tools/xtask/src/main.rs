@@ -226,6 +226,9 @@ const DESKTOP_DRAG_CROSS_CONTROL_BOOT_MID_REL: &str =
 const DESKTOP_ICONS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_icons_boot.ppm";
 const DESKTOP_BUSY_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_busy_boot.ppm";
 const DESKTOP_PRESENCE_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_presence_boot.ppm";
+/// OT-127 I3b-0: the frame with Arthur's light risen to its waiting level,
+/// mid-answer (the busy emblem turning), for J.c. to look at.
+const DESKTOP_PRESENCE_BOOT_MID_REL: &str = "target/neo-test/desktop_presence_boot_mid.ppm";
 const DESKTOP_SCROLL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_scroll_boot.ppm";
 const DESKTOP_WHEEL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_wheel_boot.ppm";
 const DESKTOP_LENS_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_lens_boot.ppm";
@@ -618,6 +621,25 @@ const DESKTOP_HOME_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     HOME_READY_TYPE,
     HOME_TYPED_ENTER,
     step(b"DESKTOP view switch=window residue_pixels=0", b"x\x08"),
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"\x1bzz\x08\x08",
+    ),
+    HOLD_TAB,
+    CHIP1_TAB,
+    CHIP0_AGAIN,
+    AGAIN_ENTER,
+];
+/// OT-127 I3b-0: the light's waiting level, mid-answer: the mid capture's
+/// prompt (no keys are sent on it).
+const DESKTOP_PRESENCE_MID_PROMPT: &[u8] = b"PRESENCE frame turn=0 working=1 level=63";
+/// OT-127 I3b-0: `desktop_home_boot`'s script, with one step that sends
+/// nothing, where the light reaches its waiting level (the mid capture).
+const DESKTOP_PRESENCE_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(b"DESKTOP view switch=window residue_pixels=0", b"x\x08"),
+    step(DESKTOP_PRESENCE_MID_PROMPT, b""),
     step(
         b"DESKTOP arthur answer composited round=1",
         b"\x1bzz\x08\x08",
@@ -1838,13 +1860,17 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
         DESKTOP_BUSY_BOOT_CAPTURE_REL,
         b"\n",
     ),
-    // OT-127 I3b-0: the same session with Arthur's presence light on.
-    desktop(
-        "desktop_presence_boot",
-        DESKTOP_HOME_BOOT_HID_STEPS,
-        DESKTOP_PRESENCE_BOOT_CAPTURE_REL,
-        b"\n",
-    ),
+    // OT-127 I3b-0: the same session with Arthur's presence light on, and
+    // a capture mid-answer with the light at its waiting level.
+    DesktopScenario {
+        mid: Some((DESKTOP_PRESENCE_MID_PROMPT, DESKTOP_PRESENCE_BOOT_MID_REL)),
+        ..desktop(
+            "desktop_presence_boot",
+            DESKTOP_PRESENCE_BOOT_HID_STEPS,
+            DESKTOP_PRESENCE_BOOT_CAPTURE_REL,
+            b"\n",
+        )
+    },
     // A9-C2: the same, scrolled with the wheel.
     desktop(
         "desktop_wheel_boot",
@@ -24492,6 +24518,17 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         let serial = read_serial(observed)?;
         check_presence_light(&serial)
             .map_err(|e| format!("`{}` presence light: {e}", scenario.name))?;
+        // The mid-answer frame was captured, at the output's size.
+        let (capture, _) = load_capture(
+            scenario,
+            DESKTOP_PRESENCE_BOOT_MID_REL,
+            ("presence capture", "presence capture", ", not 1920x1080"),
+        )?;
+        eprintln!(
+            "[xtask] {}: the light at its waiting level, mid-answer: {}",
+            scenario.name,
+            capture.display()
+        );
     }
     // A9-C: the transcript scrolled as scripted, each step by the right
     // number of lines.
