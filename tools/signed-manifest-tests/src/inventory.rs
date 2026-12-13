@@ -167,11 +167,17 @@ fn nothing_else_depends_on_the_contract() {
             })
             .collect()
     };
-    // The host signer and this test crate are in no image. The kernel is
-    // the one image crate, and only with its feature.
+    // The host signer, this test crate and xtask (which signs test media
+    // and checks every signed image it builds) are in no image. The kernel
+    // is the one image crate, and only with its feature.
     assert_eq!(
         dependents("signed-manifest-core"),
-        ["neo-sign", "neoplutarch-kernel", "signed-manifest-tests"]
+        [
+            "neo-sign",
+            "neoplutarch-kernel",
+            "signed-manifest-tests",
+            "xtask"
+        ]
     );
     let kernel = std::fs::read_to_string(repo_root().join("kernel/Cargo.toml")).unwrap();
     let lines_with = |needle: &str| -> Vec<&str> {

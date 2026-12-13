@@ -75,6 +75,12 @@ mod install_bundle;
 #[path = "../../../kernel/src/install_bundle_logic.rs"]
 #[allow(dead_code)]
 mod install_bundle_logic;
+/// OT-129 rung 2b.3: the install medium's signed release manifest.
+mod install_manifest;
+/// What that manifest names: one source of truth with the installer.
+#[path = "../../../kernel/src/install_manifest_logic.rs"]
+#[allow(dead_code)]
+mod install_manifest_logic;
 /// OT-61: vendored crates still match what crates.io published.
 mod vendor_verify;
 use gate_plan::{cmd_gate_plan, git_diff_added_lines};
@@ -6308,6 +6314,34 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-129 rung 2b.3, first half (`run_install_scenario`): a valid
+        // signed medium is verified, the list says so, the run is refused
+        // before any write and keeps no claim; each damaged signature, each
+        // manifest that must not be admitted and each altered file is refused.
+        name: INSTALL_VERIFY_ONLY_SCENARIO,
+        feature: "neo-test-signed-install",
+        user_feature: Some("arthur-model-from-neofs"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // ...and its control: the check skipped, nothing altered is refused.
+        name: INSTALL_VERIFY_ONLY_CONTROL_SCENARIO,
+        feature: "neo-test-signed-install-control",
+        user_feature: Some("arthur-model-from-neofs"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-129 rung 2b.3: the same kernel on a medium with no manifest
+        // module: every disk is refused as "this medium can't install".
+        name: INSTALL_UNSIGNED_SCENARIO,
+        feature: "neo-test-signed-install",
+        user_feature: Some("arthur-model-from-neofs"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-87 R4.4b: the intro session on an image without the bundle: no
         // Install chip, Home's end view as the intro's.
         name: INSTALL_ATRIUM_NO_BUNDLE_SCENARIO,
@@ -10447,6 +10481,40 @@ fn install_medium() -> InstallMedium {
     *INSTALL_MEDIUM.lock().expect("install medium lock")
 }
 
+/// OT-129 rung 2b.3: whether the image being built is a signed install
+/// medium (its kernel is built against the test trust anchor and the image
+/// carries the signed manifest), and how. Set only by `run_install_scenario`
+/// for the `signed-install` scenarios, and cleared after the build.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SignedMedium {
+    /// The manifest, and the scenario's pack of manifests to be refused.
+    Whole,
+    /// A `signed-install` kernel on a medium with no manifest module.
+    NoManifest,
+}
+
+static SIGNED_MEDIUM: std::sync::Mutex<Option<SignedMedium>> = std::sync::Mutex::new(None);
+
+/// The signed scenario's manifests to be refused, built with its image and
+/// written to its plan disk (`write_install_plan`).
+static INSTALL_PLAN_PACK: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
+
+fn set_install_plan_pack(pack: Option<Vec<u8>>) {
+    *INSTALL_PLAN_PACK.lock().expect("plan pack lock") = pack;
+}
+
+fn install_plan_pack() -> Option<Vec<u8>> {
+    INSTALL_PLAN_PACK.lock().expect("plan pack lock").clone()
+}
+
+fn set_signed_medium(medium: Option<SignedMedium>) {
+    *SIGNED_MEDIUM.lock().expect("signed medium lock") = medium;
+}
+
+fn signed_medium() -> Option<SignedMedium> {
+    *SIGNED_MEDIUM.lock().expect("signed medium lock")
+}
+
 /// The pin compiled into the kernel: the bundle's, or under
 /// [`InstallMedium::WrongPin`] the same with its last hex digit changed.
 fn kernel_install_pin(pin: &str) -> String {
@@ -10515,7 +10583,10 @@ fn boot_model_stage_for(name: &str) -> Result<Option<BootModelStage>, String> {
         | INSTALL_CONSOLE_SCENARIO
         | INSTALL_ATRIUM_SCENARIO
         | INSTALL_ATRIUM_NO_BUNDLE_SCENARIO
-        | INSTALL_ATRIUM_BAD_PIN_SCENARIO => (true, false, false, true),
+        | INSTALL_ATRIUM_BAD_PIN_SCENARIO
+        | INSTALL_VERIFY_ONLY_SCENARIO
+        | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
+        | INSTALL_UNSIGNED_SCENARIO => (true, false, false, true),
         "real_lm_peak_baremetal" => (true, false, false, false),
         // A9-D: the vocab only; Arthur's model is the KAT inventory LM.
         "desktop_busy_boot" => (false, false, false, false),
@@ -13063,6 +13134,19 @@ fn build_member_at_opt_level(
                 cmd.env_remove(install_bundle::PIN_ENV);
             }
         }
+        // OT-129 rung 2b.3: the trust anchor a `signed-install` kernel is
+        // built against. Test images only: the test root.
+        match signed_medium() {
+            Some(_) => {
+                cmd.env(
+                    install_manifest::ANCHOR_ENV,
+                    install_manifest::test_anchor_path(),
+                );
+            }
+            None => {
+                cmd.env_remove(install_manifest::ANCHOR_ENV);
+            }
+        }
     }
     let status = cmd
         .current_dir(workspace_root().join(subdir))
@@ -13681,6 +13765,28 @@ fn assemble_iso_with_limine_kaslr(kaslr_override: Option<bool>) -> Result<(), St
             *byte ^= 0x01;
             fs::write(&dst, bytes).map_err(|e| format!("write {}: {e}", dst.display()))?;
         }
+    }
+    // OT-129 rung 2b.3: the signed release manifest, last: it names the
+    // bundle, the kernel, the userland modules and the model files exactly
+    // as they were staged above. Refused here if it does not verify under
+    // the image's anchor or does not match the medium in both directions.
+    if signed_medium() == Some(SignedMedium::Whole) {
+        let anchor_path = install_manifest::test_anchor_path();
+        let anchor =
+            fs::read(&anchor_path).map_err(|e| format!("read {}: {e}", anchor_path.display()))?;
+        let medium = install_manifest::Medium::from_staging(&staging)?;
+        let object = install_manifest::build(&anchor, &medium, install_manifest::Variant::Valid)?;
+        install_manifest::check_staged(&anchor, &object, &medium)?;
+        let dst = staging.join(install_manifest::MODULE_REL);
+        fs::write(&dst, &object).map_err(|e| format!("write {}: {e}", dst.display()))?;
+        // The scenario's manifests to be refused ride on its plan disk: the
+        // image is already at the kernel's module limit with the manifest.
+        set_install_plan_pack(Some(install_manifest::test_pack(&anchor, &medium)?));
+        eprintln!(
+            "[xtask] install manifest {} bytes, {} artifacts, signed under the test root",
+            object.len(),
+            medium.artifacts()?.len()
+        );
     }
     // OFL §2 (S2-F1): every image that carries the bundled fonts also carries
     // their licence and notice as stand-alone readable text.
@@ -16766,6 +16872,14 @@ const INSTALL_ATRIUM_SCENARIO: &str = "install_atrium";
 /// chip. Without the bundle; and with a pin the bundle doesn't match.
 const INSTALL_ATRIUM_NO_BUNDLE_SCENARIO: &str = "install_atrium_no_bundle";
 const INSTALL_ATRIUM_BAD_PIN_SCENARIO: &str = "install_atrium_bad_pin";
+/// OT-129 rung 2b.3 (first half): a valid signed medium is verified and
+/// still refused before any write; altered manifests, signatures and files
+/// are each refused.
+const INSTALL_VERIFY_ONLY_SCENARIO: &str = "install_verify_only";
+/// Its control: the check skipped, so nothing altered is refused.
+const INSTALL_VERIFY_ONLY_CONTROL_SCENARIO: &str = "install_verify_only_control";
+/// A `signed-install` kernel on a medium with no manifest: refused.
+const INSTALL_UNSIGNED_SCENARIO: &str = "install_unsigned";
 
 fn is_install_scenario(name: &str) -> bool {
     matches!(
@@ -16782,6 +16896,9 @@ fn is_install_scenario(name: &str) -> bool {
             | INSTALL_ATRIUM_SCENARIO
             | INSTALL_ATRIUM_NO_BUNDLE_SCENARIO
             | INSTALL_ATRIUM_BAD_PIN_SCENARIO
+            | INSTALL_VERIFY_ONLY_SCENARIO
+            | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
+            | INSTALL_UNSIGNED_SCENARIO
     )
 }
 
@@ -16806,6 +16923,9 @@ fn install_scenario_run_secs(name: &str) -> u64 {
     match name {
         INSTALL_FRESH_SCENARIO | INSTALL_FRESH_4K_SCENARIO => INSTALL + 25,
         INSTALL_REFUSALS_SCENARIO => 10,
+        // One boot: the list, a refused run and the altered copies.
+        INSTALL_VERIFY_ONLY_SCENARIO | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO => 60,
+        INSTALL_UNSIGNED_SCENARIO => 15,
         // The list's preflights, then one install and the installed boot.
         INSTALL_CONSOLE_SCENARIO => INSTALL + 40,
         // A desktop session that lists the disks and backs out: no install.
@@ -16867,6 +16987,18 @@ fn write_install_plan(path: &Path, plan: &str) -> Result<(), String> {
     let mut bytes = vec![0u8; 1 << 20];
     let text = format!("LOGANSOS-PLAN1 {plan}\n");
     bytes[..text.len()].copy_from_slice(text.as_bytes());
+    // OT-129 rung 2b.3: the signed scenarios' manifests to be refused, at
+    // byte 4096 behind a magic and a length.
+    if let Some(pack) = install_plan_pack() {
+        let at = install_manifest::PLAN_PACK_OFFSET;
+        let header = install_manifest::PLAN_PACK_MAGIC.len() + 4;
+        if at + header + pack.len() > bytes.len() {
+            return Err("the test manifests do not fit the plan disk".into());
+        }
+        bytes[at..at + 8].copy_from_slice(install_manifest::PLAN_PACK_MAGIC);
+        bytes[at + 8..at + 12].copy_from_slice(&(pack.len() as u32).to_le_bytes());
+        bytes[at + 12..at + 12 + pack.len()].copy_from_slice(&pack);
+    }
     fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
@@ -17000,14 +17132,23 @@ fn check_installed_table(path: &Path, s: u64) -> Result<(), String> {
 /// The boot medium is never written, and the kernel shows it is not read
 /// once the install starts.
 fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), String> {
+    set_install_plan_pack(None);
     stage_install_bundle()?;
     set_install_medium(match scenario.name {
         INSTALL_ATRIUM_NO_BUNDLE_SCENARIO => InstallMedium::NoBundle,
         INSTALL_ATRIUM_BAD_PIN_SCENARIO => InstallMedium::WrongPin,
         _ => InstallMedium::Whole,
     });
+    set_signed_medium(match scenario.name {
+        INSTALL_VERIFY_ONLY_SCENARIO | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO => {
+            Some(SignedMedium::Whole)
+        }
+        INSTALL_UNSIGNED_SCENARIO => Some(SignedMedium::NoManifest),
+        _ => None,
+    });
     let built = build_test_artifacts_for_scenario(scenario, ScenarioBundleMode::Vmware);
     set_install_medium(InstallMedium::Whole);
+    set_signed_medium(None);
     set_install_pin(None);
     built?;
     let ovmf = resolve_ovmf(true)?;
@@ -17217,6 +17358,45 @@ fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), St
                     let log = log_for("installed")?;
                     installed_boot(&target, 512, log)?;
                 }
+            }
+        }
+        INSTALL_VERIFY_ONLY_SCENARIO
+        | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
+        | INSTALL_UNSIGNED_SCENARIO => {
+            // A blank disk an install could start on. Whatever the plan
+            // reports, not one byte of it may change.
+            write_blank_disk(&target, INSTALL_TARGET_BYTES)?;
+            let before = blake3_file_streamed(&target)?;
+            let (plan, needles): (&str, &[&str]) = match scenario.name {
+                INSTALL_VERIFY_ONLY_SCENARIO => (
+                    "verify-only",
+                    &[
+                        "install: manifest verdict=verified",
+                        "install: verified; this build verifies and cannot yet install",
+                        "install_verify_only=ok listed=verified run=refused claimed_after=0 \
+                         signatures_refused=2 manifests_refused=4 files_refused=",
+                    ],
+                ),
+                INSTALL_VERIFY_ONLY_CONTROL_SCENARIO => (
+                    "verify-only",
+                    &[
+                        "install_verify_only_control=ok the check was skipped and nothing altered was refused",
+                    ],
+                ),
+                _ => (
+                    "unsigned",
+                    &[
+                        "install: manifest verdict=refused why=NoManifest",
+                        "install_unsigned=ok listed=medium run=refused claimed_after=0",
+                    ],
+                ),
+            };
+            install_boot(plan, &[target_disk(512)], needles)?;
+            if blake3_file_streamed(&target)? != before {
+                return Err(format!(
+                    "`{}`: the target disk was written by a build that cannot install",
+                    scenario.name
+                ));
             }
         }
         INSTALL_REFUSALS_SCENARIO => {
@@ -19152,6 +19332,9 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         | INSTALL_ATRIUM_SCENARIO
         | INSTALL_ATRIUM_NO_BUNDLE_SCENARIO
         | INSTALL_ATRIUM_BAD_PIN_SCENARIO
+        | INSTALL_VERIFY_ONLY_SCENARIO
+        | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
+        | INSTALL_UNSIGNED_SCENARIO
         // B1c (F4): the 305 MiB heap tier plus a 256 MiB-aligned order-16
         // block must fit beside each other.
         | "real_lm_generate_boot"
@@ -30265,6 +30448,10 @@ fn write_limine_conf(
     // pin.
     if install_pin().is_some() && install_medium() != InstallMedium::NoBundle {
         conf = inject_module_line(&conf, &format!("/{}", install_bundle::MODULE_REL))?;
+    }
+    // OT-129 rung 2b.3: the signed manifest beside the bundle.
+    if signed_medium() == Some(SignedMedium::Whole) {
+        conf = inject_module_line(&conf, &format!("/{}", install_manifest::MODULE_REL))?;
     }
     // B1b: the vocab is an ordinary module (it stays resident; Arthur reads it
     // through the kernel's read-only /boot).

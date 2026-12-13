@@ -3220,8 +3220,10 @@ dependencies = [
  "action-log-core",
  "blake3",
  "fatfs",
+ "pq-core",
  "settings-core",
  "sha2",
+ "signed-manifest-core",
 ]
 
 [[package]]

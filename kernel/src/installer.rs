@@ -83,6 +83,15 @@ pub enum Refused {
     },
     Claim(claim_logic::Refusal),
     Target(logic::Refusal),
+    /// OT-129 rung 2b.3: the medium is not a verified signed release.
+    #[cfg(feature = "signed-install")]
+    Unsigned(crate::signed_install::Unverified),
+    /// OT-129 rung 2b.3, first half: everything was verified and the target
+    /// is one an install could start on, but this build cannot write the
+    /// trust record, so it does not install. Nothing was written and the
+    /// claim is released.
+    #[cfg(feature = "signed-install")]
+    VerifyOnly,
 }
 
 /// The bundle, checked against the pin and its manifest.
@@ -243,6 +252,49 @@ fn pinned_sources() -> Result<Vec<Pinned>, Refused> {
         }
     }
     Ok(out)
+}
+
+/// OT-129 rung 2b.3: everything this medium would install, as its signed
+/// manifest names it, held to that manifest (`signed_install`).
+#[cfg(feature = "signed-install")]
+fn check_signed(
+    bundle: &Bundle,
+    deployment: &[(&'static str, &'static [u8])],
+    pinned: &[Pinned],
+) -> Result<(), Refused> {
+    use crate::signed_install::{self, Unverified};
+    let pinned: Vec<(&str, &[u8])> = pinned.iter().map(|p| (p.name, p.bytes)).collect();
+    let deployment: Vec<(&str, &[u8])> = deployment.iter().map(|(n, b)| (*n, *b)).collect();
+    let items =
+        crate::install_manifest_logic::items(bundle.bytes, &bundle.parts, &deployment, &pinned)
+            .map_err(|e| Refused::Unsigned(Unverified::Medium(e)))?;
+    signed_install::check_medium(&items)
+        .map(|_| ())
+        .map_err(Refused::Unsigned)
+}
+
+/// The booted medium's manifest module and items, for the scenario that
+/// checks altered copies of them.
+#[cfg(all(feature = "signed-install", feature = "neo-test-install"))]
+pub fn test_signed_medium() -> Result<
+    (
+        &'static [u8],
+        Vec<signed_manifest_core::fresh::Item<'static>>,
+    ),
+    Refused,
+> {
+    let bundle = load_bundle()?;
+    let deployment = deployment()?;
+    let pinned = pinned_sources()?;
+    let pinned: Vec<(&'static str, &'static [u8])> =
+        pinned.iter().map(|p| (p.name, p.bytes)).collect();
+    let items =
+        crate::install_manifest_logic::items(bundle.bytes, &bundle.parts, &deployment, &pinned)
+            .map_err(|e| Refused::Unsigned(crate::signed_install::Unverified::Medium(e)))?;
+    let manifest = boot_modules::find(crate::install_manifest_logic::MANIFEST_MODULE).ok_or(
+        Refused::Unsigned(crate::signed_install::Unverified::NoManifest),
+    )?;
+    Ok((manifest, items))
 }
 
 /// The claim, shared: the state machine writes through it, and so does the
@@ -460,6 +512,10 @@ pub fn preflight(row: &Enumerated, start: Start) -> Result<Prepared, Refused> {
     let bundle = load_bundle()?;
     let deployment = deployment()?;
     let pinned = pinned_sources()?;
+    // OT-129 rung 2b.3: the medium is a verified signed release, or nothing
+    // is claimed.
+    #[cfg(feature = "signed-install")]
+    check_signed(&bundle, &deployment, &pinned)?;
     let writer =
         install_claim::claim(row, ClaimKind::Fresh, boot_disk_guid()).map_err(Refused::Claim)?;
     let geometry = writer.geometry();
@@ -515,7 +571,7 @@ pub fn preflight(row: &Enumerated, start: Start) -> Result<Prepared, Refused> {
         tables.complete.neofs,
         tables.complete.neofs_total_blocks
     );
-    Ok(Prepared {
+    let prepared = Prepared {
         claim,
         sector,
         capacity,
@@ -524,7 +580,18 @@ pub fn preflight(row: &Enumerated, start: Start) -> Result<Prepared, Refused> {
         bundle,
         deployment,
         pinned,
-    })
+    };
+    // OT-129 rung 2b.3, first half: every check passed, and that is all
+    // this build can do. No `Prepared` leaves this function, so `install`
+    // cannot be reached; dropping it releases the claim.
+    #[cfg(feature = "signed-install")]
+    {
+        drop(prepared);
+        serial_println!("[ kernel ] install: verified; this build verifies and cannot yet install");
+        Err(Refused::VerifyOnly)
+    }
+    #[cfg(not(feature = "signed-install"))]
+    Ok(prepared)
 }
 
 fn class_name(class: Class) -> &'static str {

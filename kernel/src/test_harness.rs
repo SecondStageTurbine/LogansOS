@@ -49174,7 +49174,285 @@ fn run_install() -> ! {
             boot_untouched();
             pass("install_refusals=ok rows=6 boot_disk=refused writes=0");
         }
+        #[cfg(feature = "neo-test-signed-install")]
+        ["verify-only"] => {
+            // xtask's manifests to be refused, on the plan disk at byte 4096:
+            // "NEOPACK1", a length, the pack.
+            let pack = {
+                let row = find("LOGANSOS-PLAN");
+                let device = block::get_device(row.token.slot)
+                    .unwrap_or_else(|| fail("reason=install_disk_missing"));
+                let mut bytes = alloc::vec::Vec::new();
+                for lba in 8..8 + 256 {
+                    let buffer =
+                        DmaBuffer::alloc_zeroed(512).unwrap_or_else(|_| fail("reason=install_dma"));
+                    if device
+                        .read_block(lba, core::slice::from_ref(&buffer))
+                        .is_err()
+                    {
+                        fail("reason=install_plan_unreadable");
+                    }
+                    // SAFETY: the read completed; nothing else holds the buffer.
+                    bytes.extend_from_slice(unsafe { buffer.as_slice() });
+                }
+                if bytes[..8] != *b"NEOPACK1" {
+                    fail("reason=verify_only_no_test_manifests");
+                }
+                let len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+                if 12 + len > bytes.len() {
+                    fail("reason=verify_only_test_manifests_short");
+                }
+                bytes.drain(..12);
+                bytes.truncate(len);
+                bytes
+            };
+            let summary = install_verify_only(find("LOGANSOS-TARGET"), &pack);
+            boot_untouched();
+            pass(&summary);
+        }
+        #[cfg(feature = "neo-test-signed-install")]
+        ["unsigned"] => {
+            install_unsigned(find("LOGANSOS-TARGET"));
+            boot_untouched();
+            pass("install_unsigned=ok listed=medium run=refused claimed_after=0");
+        }
         _ => fail("reason=install_plan_unreadable"),
+    }
+}
+
+/// The target's row in a fresh list: (action, refusal, generation).
+#[cfg(feature = "neo-test-signed-install")]
+fn install_listed(target: &crate::drivers::block::claim_logic::Enumerated) -> (u8, u8, u64) {
+    let rows = crate::installer_ui::list();
+    let slot = target.token.slot as u32;
+    let row = rows
+        .iter()
+        .find(|r| u32::from_le_bytes(r[8..12].try_into().unwrap()) == slot)
+        .unwrap_or_else(|| fail("reason=install_target_not_listed"));
+    (
+        row[2],
+        row[3],
+        u64::from_le_bytes(row[16..24].try_into().unwrap()),
+    )
+}
+
+/// OT-129 rung 2b.3, first half: `install_verify_only`. The medium is a
+/// valid signed release and the target is a blank disk an install could
+/// start on. The list reports it verified, the run is refused before any
+/// write, no claim is kept; then the same check is run on altered copies of
+/// the medium's manifest and files, and each is refused for its own reason.
+/// In the control build the check is skipped and none of them is.
+#[cfg(feature = "neo-test-signed-install")]
+fn install_verify_only(
+    target: &crate::drivers::block::claim_logic::Enumerated,
+    pack: &[u8],
+) -> alloc::string::String {
+    use crate::drivers::block::install_claim;
+    use crate::drivers::block::install_logic::Start;
+    use crate::install_ui_logic::{action, refusal};
+    use crate::installer::{self, Refused};
+    use crate::signed_install::{self, Unverified, Verified};
+    use signed_manifest_core::Error;
+    use signed_manifest_core::admit::Refused as NotAdmitted;
+    use signed_manifest_core::fresh::{InventoryError, Item};
+
+    let control = cfg!(feature = "neo-test-signed-install-control");
+
+    // The list and the run, as userland reaches them.
+    let (listed_action, listed_refusal, generation) = install_listed(target);
+    serial_println!(
+        "install verify_only listed action={} refusal={}",
+        listed_action,
+        listed_refusal
+    );
+    if listed_action != action::NONE || listed_refusal != refusal::OTHER {
+        fail("reason=verify_only_not_listed_as_verified");
+    }
+    let status = crate::installer_ui::run(
+        target.token.slot as u64,
+        generation,
+        u64::from(action::INSTALL),
+    );
+    serial_println!("install verify_only run status={}", status);
+    if status != i64::from(refusal::OTHER) {
+        fail("reason=verify_only_run_not_refused");
+    }
+    for start in [Start::Fresh, Start::Finish] {
+        match installer::preflight(target, start) {
+            Err(Refused::VerifyOnly) if start == Start::Fresh => {}
+            // A blank disk has nothing to finish: refused for that first.
+            Err(Refused::Target(_)) if start == Start::Finish => {}
+            Ok(_) => fail("reason=verify_only_build_prepared_an_install"),
+            Err(_) => fail("reason=verify_only_wrong_refusal"),
+        }
+    }
+    if install_claim::claimed_count() != 0 {
+        fail("reason=verify_only_claim_left_held");
+    }
+
+    // The same check, on altered copies.
+    let (manifest, items) =
+        installer::test_signed_medium().unwrap_or_else(|_| fail("reason=verify_only_no_medium"));
+    let anchor = signed_install::ANCHOR;
+    let expect =
+        |what: &str, got: Result<Verified, Unverified>, want: &dyn Fn(&Unverified) -> bool| {
+            serial_println!("install verify_only altered {} -> {:?}", what, got);
+            let right = match &got {
+                Ok(_) => control,
+                Err(why) => !control && want(why),
+            };
+            if !right {
+                fail("reason=verify_only_wrong_verdict_on_altered_input");
+            }
+        };
+    if signed_install::check(anchor, manifest, &items).is_err() {
+        fail("reason=verify_only_valid_medium_refused");
+    }
+
+    // Each signature, damaged in its last byte: ML-DSA-87's is the object's
+    // last 4,627 bytes; Ed25519's 64 end 36 bytes before that.
+    let mut signatures = 0;
+    for at in [manifest.len() - 1, manifest.len() - 4627 - 36 - 1] {
+        let mut damaged = alloc::vec::Vec::from(manifest);
+        damaged[at] ^= 1;
+        expect(
+            "signature",
+            signed_install::check(anchor, &damaged, &items),
+            &|why| {
+                matches!(
+                    why,
+                    Unverified::Manifest(NotAdmitted::Object(Error::BadSignature))
+                )
+            },
+        );
+        signatures += 1;
+    }
+    // The anchor itself, damaged.
+    let mut bad_anchor = alloc::vec::Vec::from(anchor);
+    let last = bad_anchor.len() - 1;
+    bad_anchor[last] ^= 1;
+    expect(
+        "anchor",
+        signed_install::check(&bad_anchor, manifest, &items),
+        &|why| matches!(why, Unverified::Anchor(Error::BadSignature)),
+    );
+
+    // xtask's manifests that must not be admitted (from the plan disk): a
+    // count, then each behind its length, in the order wrong root, wrong
+    // platform, one item left out, one item too many.
+    let u32_at = |at: usize| {
+        pack.get(at..at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+            .unwrap_or_else(|| fail("reason=verify_only_test_manifests_short"))
+    };
+    let wants: [(&str, &dyn Fn(&Unverified) -> bool); 4] = [
+        ("wrong_root", &|why| {
+            matches!(
+                why,
+                Unverified::Manifest(NotAdmitted::Object(Error::UntrustedReleaseKey))
+            )
+        }),
+        ("wrong_platform", &|why| {
+            matches!(
+                why,
+                Unverified::Manifest(NotAdmitted::Object(Error::WrongDevice))
+            )
+        }),
+        ("omits_an_item", &|why| {
+            matches!(
+                why,
+                Unverified::Inventory(InventoryError::NotInManifest { .. })
+            )
+        }),
+        ("names_an_extra_item", &|why| {
+            matches!(
+                why,
+                Unverified::Inventory(InventoryError::NotPresent { .. })
+            )
+        }),
+    ];
+    if u32_at(0) != wants.len() {
+        fail("reason=verify_only_test_manifests_count");
+    }
+    let mut at = 4;
+    let mut manifests = 0;
+    for (what, want) in wants {
+        let len = u32_at(at);
+        let object = pack
+            .get(at + 4..at + 4 + len)
+            .unwrap_or_else(|| fail("reason=verify_only_test_manifests_short"));
+        at += 4 + len;
+        expect(what, signed_install::check(anchor, object, &items), want);
+        manifests += 1;
+    }
+
+    // One byte changed in each file in turn: the table, every bundle part,
+    // every deployment file, the model and the vocabulary.
+    let mut files = 0;
+    for index in 0..items.len() {
+        let mut altered = alloc::vec::Vec::from(items[index].bytes);
+        let middle = altered.len() / 2;
+        altered[middle] ^= 1;
+        let mut with: alloc::vec::Vec<Item<'_>> = items.clone();
+        with[index].bytes = &altered;
+        expect(
+            core::str::from_utf8(items[index].name).unwrap_or("file"),
+            signed_install::check(anchor, manifest, &with),
+            &|why| matches!(why, Unverified::Inventory(InventoryError::Mismatch { index: i }) if *i == index),
+        );
+        files += 1;
+    }
+    if install_claim::claimed_count() != 0 {
+        fail("reason=verify_only_claim_left_held");
+    }
+    if control {
+        return alloc::string::String::from(
+            "install_verify_only_control=ok the check was skipped and nothing altered was refused",
+        );
+    }
+    alloc::format!(
+        "install_verify_only=ok listed=verified run=refused claimed_after=0 signatures_refused={} manifests_refused={} files_refused={} anchor_refused=1",
+        signatures,
+        manifests,
+        files
+    )
+}
+
+/// OT-129 rung 2b.3: `install_unsigned`. A `signed-install` kernel on a
+/// medium with no manifest module: the list refuses the disk as "this
+/// medium can't install", the run is refused the same way, nothing is
+/// claimed.
+#[cfg(feature = "neo-test-signed-install")]
+fn install_unsigned(target: &crate::drivers::block::claim_logic::Enumerated) {
+    use crate::drivers::block::install_claim;
+    use crate::drivers::block::install_logic::Start;
+    use crate::install_ui_logic::{action, refusal};
+    use crate::installer::{self, Refused};
+    use crate::signed_install::Unverified;
+
+    let (listed_action, listed_refusal, generation) = install_listed(target);
+    serial_println!(
+        "install unsigned listed action={} refusal={}",
+        listed_action,
+        listed_refusal
+    );
+    if listed_action != action::NONE || listed_refusal != refusal::MEDIUM {
+        fail("reason=unsigned_medium_not_listed_as_refused");
+    }
+    let status = crate::installer_ui::run(
+        target.token.slot as u64,
+        generation,
+        u64::from(action::INSTALL),
+    );
+    if status != i64::from(refusal::MEDIUM) {
+        fail("reason=unsigned_run_not_refused");
+    }
+    match installer::preflight(target, Start::Fresh) {
+        Err(Refused::Unsigned(Unverified::NoManifest)) => {}
+        _ => fail("reason=unsigned_wrong_refusal"),
+    }
+    if install_claim::claimed_count() != 0 {
+        fail("reason=unsigned_claim_left_held");
     }
 }
 

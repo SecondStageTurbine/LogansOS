@@ -1770,6 +1770,13 @@ installer = ["neofs-partition", "virtio-blk-size", "model-boot-module", "neofs-l
 # stack. Off: the verifier is not linked, nothing is mapped, and the
 # exception table is today's.
 verify-stack = ["dep:signed-manifest-core"]
+# OT-129 rung 2b.3 (first half): the installer holds its medium to a signed
+# release manifest (`/install/manifest`) before any write: both signatures
+# under the trust anchor xtask names (LOGANSOS_TRUST_ANCHOR), and the
+# inventory in both directions. This half verifies and CANNOT install: the
+# preflight refuses every medium, a valid one included. Off: the installer
+# is today's, bit for bit.
+signed-install = ["installer", "verify-stack"]
 # OT-87 R4.3: virtio-blk negotiates VIRTIO_BLK_F_BLK_SIZE and reports a
 # 4096-byte logical sector when the device has one (virtio 1.2 §5.2.4). Off:
 # the driver is bit-for-bit today's (512-byte geometry).
@@ -1810,6 +1817,12 @@ neo-test-inference-shootdown-control = ["neo-test-inference-shootdown"]
 # four CPUs with shootdowns from another; the longest masked section against
 # the 10 ms budget. Needs NEO_SMP>=2 (the gate runs 4).
 neo-test-verify-stack = ["neo-test", "verify-stack", "neo-test-instrumentation"]
+# OT-129 rung 2b.3: `install_verify_only` and `install_unsigned`: a valid
+# signed medium is verified and still refused before any write; altered
+# manifests, signatures and files are each refused. The control skips the
+# check, so the scenario must fail.
+neo-test-signed-install = ["neo-test-install", "signed-install"]
+neo-test-signed-install-control = ["neo-test-signed-install"]
 # B1c AAG J3/J4 (CP-65): force-kill of inference participants. Holder A parks
 # on the inference stack (BSP, preemptible); waiter B yields for the stack;
 # CPU 1 terminates B, then A, each while it sits Ready. Both must cancel

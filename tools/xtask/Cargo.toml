@@ -35,3 +35,8 @@ fatfs = { path = "../../third_party/fatfs", default-features = false, features =
 # OT-88 S1: the settings store scenario checks the WM's store writes against
 # the record's own encoder (no_std, no dependencies beyond blake3).
 settings-core = { path = "../../userland/settings-core" }
+# OT-129 rung 2b.3: the install medium's signed release manifest is built
+# and checked here, with the same verifier the installer runs. `sign` is the
+# host half; no image carries it.
+signed-manifest-core = { path = "../../userland/signed-manifest-core", features = ["sign"] }
+pq-core = { path = "../../userland/pq-core", features = ["pq"] }

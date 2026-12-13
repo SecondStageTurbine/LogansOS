@@ -134,12 +134,18 @@ const NON_CORE_PATHS: &[&str] = &[
     "kernel/src/boot_time_logic.rs",
     "kernel/src/errno.rs",
     "kernel/src/install_bundle_logic.rs",
+    // OT-129 rung 2b.3: what the signed manifest names (pure, host-tested).
+    "kernel/src/install_manifest_logic.rs",
     "kernel/src/install_ui_logic.rs",
     "kernel/src/installer.rs",
     "kernel/src/installer_ui.rs",
     "kernel/src/limine_file_logic.rs",
     "kernel/src/neofs_model.rs",
     "kernel/src/observability.rs",
+    // OT-129 rung 2b.3: the installer's signed-release check. It calls the
+    // verification stack (`mm/verify_stack.rs`, which stays core) and holds
+    // no lock of its own across it.
+    "kernel/src/signed_install.rs",
     // OT-100 R3: the persistence area's pure decisions (host-tested).
     "kernel/src/persist_logic.rs",
     "kernel/src/user_fault_logic.rs",
@@ -154,6 +160,7 @@ const NON_CORE_PATHS: &[&str] = &[
     "kernel/src/sched/wait_any_logic.rs",
     "kernel/src/mm/hhdm_requirements.rs",
     "kernel/src/mm/inference_stack_logic.rs",
+    "kernel/src/mm/verify_stack_logic.rs",
     "kernel/src/mm/mem_account_logic.rs",
     "kernel/src/mm/module_reclaim_logic.rs",
     "kernel/src/arch/x86_64/cpufreq.rs",

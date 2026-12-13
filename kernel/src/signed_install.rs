@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: MPL-2.0
+//! OT-129 rung 2b.3 (first half): the installer's signed-release check
+//! (`docs/THINK-2026-12-13-ot129-2b3-install-admission.md`, 3.2 to 3.4, 4).
+//!
+//! An install medium carries a signed release manifest as a second boot
+//! module (`/install/manifest`). Before anything is written (W0), the
+//! installer checks, against the trust anchor this kernel was built with:
+//!
+//! 1. the anchor verifies under its own root pair;
+//! 2. the manifest is admitted as a fresh install
+//!    (`signed_manifest_core::fresh::admit_fresh_under`): both signatures,
+//!    the release key the anchor names, the anchor's epoch, this product
+//!    and platform, built against exactly this anchor, applied over nothing;
+//! 3. the inventory matches in both directions
+//!    (`signed_manifest_core::fresh::check_inventory`): everything the
+//!    installer would install is in the manifest with its length and
+//!    SHA-512, and the manifest names nothing else.
+//!
+//! Steps 1 and 2 are one signature check each, on the verification stack
+//! (`mm::verify_stack`). Step 3 hashes on the caller's own stack.
+//!
+//! **This half verifies and cannot install.** With the feature on, the
+//! installer's preflight refuses every medium before the first write, a
+//! valid one included (`installer::Refused::VerifyOnly`): writing the trust
+//! record is the second half, and an install without its record must not
+//! exist.
+//!
+//! Not checked here: the manifest's expiry. The kernel has no confirmed
+//! time at install, and an unconfirmed clock must not refuse a release
+//! (rung 2a's rule), so `now` is `None`.
+
+extern crate alloc;
+
+use signed_manifest_core::Error;
+use signed_manifest_core::admit::Refused as NotAdmitted;
+use signed_manifest_core::fresh::{
+    Fresh, InventoryError, Item, admit_fresh_under, check_inventory,
+};
+use signed_manifest_core::verify::TrustedRoot;
+
+use crate::install_manifest_logic as logic;
+use crate::mm::verify_stack;
+use crate::serial_println;
+use crate::sync::SwitchMutex;
+
+/// The trust anchor: the root metadata object this kernel was built
+/// against. xtask names the file (`LOGANSOS_TRUST_ANCHOR`); gate images use
+/// the test root, and a product image built against it is refused there.
+pub static ANCHOR: &[u8] = include_bytes!(env!("LOGANSOS_TRUST_ANCHOR"));
+
+const PRODUCT: [u8; 16] = label(logic::PRODUCT);
+const PLATFORM: [u8; 16] = label(logic::PLATFORM);
+
+/// A zero-padded label, at compile time.
+const fn label(text: &str) -> [u8; 16] {
+    let bytes = text.as_bytes();
+    assert!(!bytes.is_empty() && bytes.len() <= 16);
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < bytes.len() {
+        out[i] = bytes[i];
+        i += 1;
+    }
+    out
+}
+
+/// Why a medium is not a verified release.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unverified {
+    /// The medium has no `/install/manifest` module.
+    NoManifest,
+    /// The medium's files could not be listed against the bundle's table.
+    Medium(logic::ListError),
+    /// This kernel's own anchor does not verify.
+    Anchor(Error),
+    /// The manifest is not admitted as a fresh install under the anchor.
+    Manifest(NotAdmitted),
+    /// What would be installed is not exactly what the manifest names.
+    Inventory(InventoryError),
+}
+
+/// A verified release, in the few facts the installer reports.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Verified {
+    pub sequence: u64,
+    pub artifacts: usize,
+}
+
+/// The whole check, on explicit inputs: `anchor`, the manifest object, and
+/// everything that would be installed.
+#[cfg(not(feature = "neo-test-signed-install-control"))]
+pub fn check(anchor: &[u8], manifest: &[u8], items: &[Item<'_>]) -> Result<Verified, Unverified> {
+    let root = verify_stack::run_one(|stack| TrustedRoot::anchor(anchor, stack))
+        .map_err(Unverified::Anchor)?;
+    let fresh = Fresh {
+        anchor,
+        manifest,
+        product: &PRODUCT,
+        platform: &PLATFORM,
+        now: None,
+    };
+    let admitted = verify_stack::run_one(|stack| admit_fresh_under(&root, &fresh, stack))
+        .map_err(Unverified::Manifest)?;
+    check_inventory(&admitted.release, items).map_err(Unverified::Inventory)?;
+    let manifest = admitted.release.manifest();
+    Ok(Verified {
+        sequence: manifest.sequence,
+        artifacts: manifest.artifacts.len(),
+    })
+}
+
+/// The scenario's control: no check at all. Every refusal the scenario
+/// expects must then be missing, and it must fail.
+#[cfg(feature = "neo-test-signed-install-control")]
+pub fn check(_anchor: &[u8], _manifest: &[u8], items: &[Item<'_>]) -> Result<Verified, Unverified> {
+    Ok(Verified {
+        sequence: 0,
+        artifacts: items.len(),
+    })
+}
+
+/// The last verdict for the booted medium, and what it was a verdict on.
+/// The medium's modules are immutable for the boot, so the same slices are
+/// the same bytes: the installer lists every disk through the same
+/// preflight, and the check (two signature checks and a SHA-512 of every
+/// file, the model included) runs once.
+static VERDICT: SwitchMutex<Option<([u8; 32], Result<Verified, Unverified>)>> =
+    SwitchMutex::new(None);
+
+/// Which slices a verdict was given on: every item's kind, name, address
+/// and length, and the manifest's.
+fn identity(manifest: &[u8], items: &[Item<'_>]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    let mut slice = |bytes: &[u8]| {
+        h.update(&(bytes.as_ptr() as u64).to_le_bytes());
+        h.update(&(bytes.len() as u64).to_le_bytes());
+    };
+    slice(manifest);
+    for item in items {
+        slice(item.bytes);
+    }
+    for item in items {
+        h.update(&[item.kind as u8, item.name.len() as u8]);
+        h.update(item.name);
+    }
+    *h.finalize().as_bytes()
+}
+
+/// The check for the booted medium: its manifest module against `items`.
+/// Process context, interrupts on.
+pub fn check_medium(items: &[Item<'_>]) -> Result<Verified, Unverified> {
+    let manifest = crate::boot_modules::find(logic::MANIFEST_MODULE);
+    let Some(manifest) = manifest else {
+        serial_println!("[ kernel ] install: manifest verdict=refused why=NoManifest");
+        return Err(Unverified::NoManifest);
+    };
+    let key = identity(manifest, items);
+    if let Some((cached, verdict)) = *VERDICT.lock()
+        && cached == key
+    {
+        return verdict;
+    }
+    let verdict = check(ANCHOR, manifest, items);
+    match &verdict {
+        Ok(v) => {
+            serial_println!(
+                "[ kernel ] install: manifest verdict=verified bytes={} sequence={} artifacts={} items={}",
+                manifest.len(),
+                v.sequence,
+                v.artifacts,
+                items.len()
+            );
+        }
+        Err(why) => {
+            serial_println!(
+                "[ kernel ] install: manifest verdict=refused bytes={} why={:?}",
+                manifest.len(),
+                why
+            );
+        }
+    }
+    *VERDICT.lock() = Some((key, verdict));
+    verdict
+}

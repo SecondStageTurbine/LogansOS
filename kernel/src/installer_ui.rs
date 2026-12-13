@@ -52,6 +52,15 @@ fn refusal_code(refused: &Refused) -> u8 {
         | Refused::MissingModule(_)
         | Refused::NoModel
         | Refused::SlotTooSmall { .. } => refusal::MEDIUM,
+        // OT-129 rung 2b.3: a medium that is not a verified signed release
+        // can't install either.
+        #[cfg(feature = "signed-install")]
+        Refused::Unsigned(_) => refusal::MEDIUM,
+        // First half: verified, and this build cannot install. Reported as
+        // "other" until the second half gives installs back; no code is
+        // added to the ABI for a state that will not ship.
+        #[cfg(feature = "signed-install")]
+        Refused::VerifyOnly => refusal::OTHER,
         Refused::Claim(why) => match why {
             claim_logic::Refusal::BootDisk => refusal::BOOT_DISK,
             claim_logic::Refusal::Protected => refusal::PROTECTED,

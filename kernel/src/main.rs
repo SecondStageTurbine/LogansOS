@@ -92,6 +92,9 @@ mod neofs_model;
 #[cfg(feature = "installer")]
 #[allow(dead_code)] // the writer half is xtask's; the kernel reads
 mod install_bundle_logic;
+/// OT-129 rung 2b.3: what an install medium's signed manifest names.
+#[cfg(feature = "signed-install")]
+mod install_manifest_logic;
 #[cfg(feature = "installer")]
 mod install_ui_logic;
 #[cfg(feature = "installer")]
@@ -101,6 +104,10 @@ mod installer;
 mod installer_ui;
 #[cfg(any(feature = "installer", feature = "usb-persistence"))]
 mod limine_file_logic;
+/// OT-129 rung 2b.3 (first half): the installer's signed-release check.
+#[cfg(feature = "signed-install")]
+#[allow(dead_code)] // `Verified`'s fields are the scenario's
+mod signed_install;
 // The boot medium: the kernel file, its disk's GPT GUID and (OT-100 R3) the
 // entry's command line. Shared by the installer and the persistence mount.
 #[cfg(any(feature = "installer", feature = "usb-persistence"))]
