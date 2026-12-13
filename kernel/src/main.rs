@@ -927,6 +927,9 @@ extern "C" fn _kernel_start() -> ! {
     // scheduler exists. APs construct their own per-CPU schedulers and idle in
     // local reaper loops; no work is routed to them yet.
     arch::x86_64::smp::bring_up_aps();
+    // OT-128 T0c: close admission and freeze the machine's facts.
+    #[cfg(feature = "machine-report")]
+    machine_report::freeze();
 
     // Phase 1.2: bring up the cooperative scheduler and run the ping/pong
     // smoke test. After smoke_test returns, two kernel threads have

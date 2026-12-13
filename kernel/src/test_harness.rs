@@ -38381,6 +38381,7 @@ fn run_machine_report() -> ! {
         fail("reason=machine_report_count_not_restored");
     }
     let ancestors = machine_report_ancestor_legs();
+    let frozen_leg = machine_report_frozen_legs(&r);
     let mut kernel_buf = [0u8; MACHINE_REPORT_V1_LEN];
     let wrong_len = crate::arch::x86_64::syscall::debug_sys_machine_report_for_test(
         kernel_buf.as_mut_ptr() as u64,
@@ -38403,15 +38404,121 @@ fn run_machine_report() -> ! {
         debug_exit(EXIT_FAILURE);
     }
     serial_println!(
-        "NEO_TEST/1 event=PASS name={} machine_report=ok features={:#x} cores={} syscall_wrong_len={} syscall_kernel_addr={} free_live=ok free_counted=walk ancestors={}",
+        "NEO_TEST/1 event=PASS name={} machine_report=ok features={:#x} cores={} syscall_wrong_len={} syscall_kernel_addr={} free_live=ok free_counted=walk ancestors={} frozen={}",
         SCENARIO,
         r.features,
         r.cores_online,
         wrong_len,
         kernel_addr,
-        ancestors
+        ancestors,
+        frozen_leg
     );
     debug_exit(EXIT_SUCCESS);
+}
+
+/// OT-128 T0c: the frozen facts (THINK 2026-12-07 §2.3, §2.7) and the AP
+/// admission lifecycle (relay 852). Without a hold feature every reported AP
+/// is admitted; with `-late` the last AP arrives after the freeze and must
+/// halt, unregistered, never ready; with `-delayed` it is admitted but held
+/// before its per-CPU init, so it is in B yet no shootdown target until it is
+/// released.
+#[cfg(feature = "neo-test-machine-report")]
+fn machine_report_frozen_legs(r: &crate::machine_report_logic::MachineReport) -> &'static str {
+    use crate::machine_report_logic::{MACHINE_REPORT_V2_LEN, decode_v2, encode_v2};
+    let f =
+        crate::machine_report::frozen().unwrap_or_else(|| fail("reason=machine_report_not_frozen"));
+    let reported = crate::arch::x86_64::smp::reported_cpu_count() as u32;
+    let (word, late) = crate::machine_report::admission_for_test();
+    serial_println!(
+        "machine_report frozen reported={} admitted={} features={:#x} word={:#x} late={}",
+        f.cpus_reported,
+        f.cpus_admitted,
+        f.features,
+        word,
+        late
+    );
+    if decode_v2(&encode_v2(r, &f)).map(|(_, g)| g) != Some(f) {
+        fail("reason=machine_report_v2_roundtrip");
+    }
+    let mut buf = [0u8; MACHINE_REPORT_V2_LEN + 1];
+    for len in [MACHINE_REPORT_V2_LEN - 1, MACHINE_REPORT_V2_LEN + 1] {
+        if crate::arch::x86_64::syscall::debug_sys_machine_report_for_test(
+            buf.as_mut_ptr() as u64,
+            len,
+        ) != crate::errno::EINVAL
+        {
+            fail("reason=machine_report_v2_length");
+        }
+    }
+    if f.cpus_reported != reported {
+        fail("reason=machine_report_frozen_reported");
+    }
+    #[cfg(not(any(
+        feature = "neo-test-machine-report-late",
+        feature = "neo-test-machine-report-delayed"
+    )))]
+    {
+        if f.cpus_admitted != reported || late != 0 || f.features != r.features {
+            fail("reason=machine_report_frozen_all_admitted");
+        }
+        "all_admitted"
+    }
+    #[cfg(feature = "neo-test-machine-report-late")]
+    {
+        use crate::arch::x86_64::per_cpu::tlb_shootdown_ready;
+        let h = crate::machine_report::held_cpu();
+        // The held AP was released at the freeze: wait (bounded) for it to
+        // halt, or, in the open-admission control, to come up.
+        let mut spins = 0u64;
+        while crate::machine_report::admission_for_test().1 == 0
+            && !tlb_shootdown_ready(h)
+            && spins < 4_000_000_000
+        {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        if tlb_shootdown_ready(h) {
+            fail("reason=machine_report_late_ap_ready");
+        }
+        let (word, late) = crate::machine_report::admission_for_test();
+        if late != 1 || word & (1u64 << h) != 0 || f.cpus_admitted != reported - 1 {
+            fail("reason=machine_report_late_ap_admitted");
+        }
+        // Relay 852 1a: unregistered, so `stop_others` never targets it.
+        if crate::arch::x86_64::apic::cpu_registered(h) {
+            fail("reason=machine_report_late_ap_registered");
+        }
+        "late_ap_halted_unregistered"
+    }
+    #[cfg(feature = "neo-test-machine-report-delayed")]
+    {
+        use crate::arch::x86_64::per_cpu::tlb_shootdown_ready;
+        use crate::mm::tlb_shootdown::{other_cpus_mask, shootdown};
+        let h = crate::machine_report::held_cpu();
+        if word & (1u64 << h) == 0
+            || f.cpus_admitted != reported
+            || !crate::arch::x86_64::apic::cpu_registered(h)
+        {
+            fail("reason=machine_report_delayed_not_admitted");
+        }
+        if tlb_shootdown_ready(h) || other_cpus_mask().contains(h) {
+            fail("reason=machine_report_delayed_ready_early");
+        }
+        // A shootdown now neither targets nor waits for it.
+        shootdown(None, other_cpus_mask());
+        crate::machine_report::release_delayed_for_test();
+        let mut spins = 0u64;
+        while !tlb_shootdown_ready(h) && spins < 4_000_000_000 {
+            core::hint::spin_loop();
+            spins += 1;
+        }
+        if !tlb_shootdown_ready(h) || !other_cpus_mask().contains(h) {
+            fail("reason=machine_report_delayed_never_ready");
+        }
+        // Now it is a target, and services the shootdown.
+        shootdown(None, other_cpus_mask());
+        "delayed_ap_late_ready"
+    }
 }
 
 /// The allocator's kept free-page count and a full walk of its free lists,

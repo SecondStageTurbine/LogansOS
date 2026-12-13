@@ -2041,6 +2041,18 @@ neo-test-machine-report = ["neo-test", "machine-report"]
 # NEO_TEST_EXTRA_FEATURES=neo-test-machine-report-hetero must report no AVX2
 # though the caller has it: the record is the intersection over the CPUs up.
 neo-test-machine-report-hetero = ["neo-test-machine-report"]
+# OT-128 T0c (relay 852): the last AP is held before its admission CAS until
+# after the freeze. It must halt (APS_LATE = 1), never be ready, and be
+# unregistered by the freeze. Controls: -late-open (admission never closes:
+# the AP becomes ready, FAIL) and -late-noreg (the freeze skips unregistering:
+# FAIL on the stop_others target set).
+neo-test-machine-report-late = ["neo-test-machine-report"]
+neo-test-machine-report-late-open = ["neo-test-machine-report-late"]
+neo-test-machine-report-late-noreg = ["neo-test-machine-report-late"]
+# OT-128 T0c: the last AP is held after a successful admission CAS, before its
+# per-CPU init, until the scenario releases it: in B and the frozen features,
+# registered, not ready and not a shootdown target until released.
+neo-test-machine-report-delayed = ["neo-test-machine-report"]
 neo-test-phase3-neofs-allocator-reuse-guard = ["neo-test"]
 neo-test-phase3-neofs-reboot-persistence-small-file = ["neo-test"]
 # Phase 3 BUILD-2 sub-commit 2D: NeoFS CoW/recovery/fsync scenarios.

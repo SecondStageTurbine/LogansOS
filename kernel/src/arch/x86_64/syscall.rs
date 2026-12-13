@@ -224,7 +224,7 @@ pub const SYS_SPAWN_BUDGETED2: u64 = 0x54;
 /// readable from ring 3 anyway).
 #[cfg(feature = "boot-time")]
 pub const SYS_BOOT_TIMES: u64 = 0x55;
-/// OT-128 T0b: `SYS_MACHINE_REPORT(out, 40)` writes the machine record
+/// OT-128 T0b/T0c: `SYS_MACHINE_REPORT(out, 40 | 56)` writes the machine record
 /// (`machine_report_logic`, version 1): the CPU features every admitted CPU
 /// can use (the caller's own and every ever-admitted CPU's record), usable
 /// RAM, free memory, the CPUs up (a separate ready snapshot), bandwidth and
@@ -8981,14 +8981,28 @@ fn sys_boot_times_impl(out: u64, len: usize) -> i64 {
 /// is EFAULT with nothing written.
 #[cfg(feature = "machine-report")]
 fn sys_machine_report_impl(out: u64, len: usize) -> i64 {
-    use crate::machine_report_logic::{MACHINE_REPORT_V1_LEN, encode};
-    if len != MACHINE_REPORT_V1_LEN {
+    use crate::machine_report_logic::{
+        MACHINE_REPORT_V1_LEN, MACHINE_REPORT_V2_LEN, encode, encode_v2,
+    };
+    // OT-128 T0c: 40 bytes is version 1, 56 is version 2 (the frozen facts).
+    if len != MACHINE_REPORT_V1_LEN && len != MACHINE_REPORT_V2_LEN {
         return EINVAL;
     }
-    if let Err(e) = validate_user_buf(out, MACHINE_REPORT_V1_LEN) {
+    if let Err(e) = validate_user_buf(out, len) {
         return e;
     }
-    let record = encode(&crate::machine_report::snapshot());
+    let mut record = [0u8; MACHINE_REPORT_V2_LEN];
+    if len == MACHINE_REPORT_V1_LEN {
+        record[..MACHINE_REPORT_V1_LEN]
+            .copy_from_slice(&encode(&crate::machine_report::snapshot()));
+    } else {
+        // Before the freeze there are no frozen facts: never a partial set.
+        let Some(frozen) = crate::machine_report::frozen() else {
+            return crate::errno::EAGAIN;
+        };
+        record = encode_v2(&crate::machine_report::snapshot(), &frozen);
+    }
+    let record = &record[..len];
     let proc = match current_process_for_syscall() {
         Ok(p) => p,
         Err(e) => return e,
@@ -8996,7 +9010,7 @@ fn sys_machine_report_impl(out: u64, len: usize) -> i64 {
     let Some(pmap) = proc.pmap.as_ref() else {
         return EFAULT;
     };
-    match pmap.write_user_bytes(out, &record) {
+    match pmap.write_user_bytes(out, record) {
         Ok(()) => 0,
         Err(_) => EFAULT,
     }

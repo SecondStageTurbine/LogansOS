@@ -4,9 +4,9 @@
 //! kernel only measures; `tier-core` in userland decides the model tier.
 
 use crate::arch::x86_64::per_cpu::{MAX_CPUS, current_cpu_id, tlb_shootdown_ready};
-use crate::machine_report_logic::{CpuidRegs, MachineReport, usable_features};
+use crate::machine_report_logic::{CpuidRegs, Frozen, MachineReport, usable_features};
 use core::arch::x86_64::{__cpuid, __cpuid_count};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Each CPU's usable features, read on that CPU by [`record_this_cpu`] before
 /// it first marks itself ready (relay 778 F3). Nothing assumes the cores
@@ -26,18 +26,169 @@ static CPU_ADMITTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) };
 /// store; a reader that sees the bit with `Acquire` sees the features.
 pub fn record_this_cpu(cpu: u32) {
     if (cpu as usize) < MAX_CPUS {
-        let f = usable_features(&cpuid_regs());
-        // Test only: CPU 1 claims no AVX2, as a core of a mixed part would,
-        // so the scenario can see the intersection drop it.
-        #[cfg(feature = "neo-test-machine-report-hetero")]
-        let f = if cpu == 1 {
-            f & !crate::machine_report_logic::FEATURE_AVX2
-        } else {
-            f
-        };
-        CPU_FEATURES[cpu as usize].store(f, Ordering::Relaxed);
+        CPU_FEATURES[cpu as usize].store(this_cpus_features(cpu), Ordering::Relaxed);
         CPU_ADMITTED[cpu as usize].store(true, Ordering::Release);
     }
+}
+
+/// This CPU's usable features (CPUID AND its own XCR0).
+fn this_cpus_features(cpu: u32) -> u32 {
+    let f = usable_features(&cpuid_regs());
+    // Test only: CPU 1 claims no AVX2, as a core of a mixed part would, so the
+    // scenario can see the intersection drop it.
+    #[cfg(feature = "neo-test-machine-report-hetero")]
+    let f = if cpu == 1 {
+        f & !crate::machine_report_logic::FEATURE_AVX2
+    } else {
+        f
+    };
+    let _ = cpu;
+    f
+}
+
+// ---- T0c: admission closes at the freeze (THINK 2026-12-07 §2.3) ----
+
+/// The admission word: bit `i` (1 to 63) is AP `i`, admitted; bit 0 is
+/// [`CLOSED`]. The BSP is always admitted and isn't in the word.
+static ADMISSION: AtomicU64 = AtomicU64::new(0);
+const CLOSED: u64 = 1;
+/// APs that reached admission after the freeze and halted.
+static APS_LATE: AtomicU32 = AtomicU32::new(0);
+
+static FROZEN: AtomicBool = AtomicBool::new(false);
+static FROZEN_A: AtomicU32 = AtomicU32::new(0);
+static FROZEN_B: AtomicU32 = AtomicU32::new(0);
+static FROZEN_FEATURES: AtomicU32 = AtomicU32::new(0);
+
+/// Test only: released by the scenario (the post-CAS delayed AP).
+#[cfg(feature = "neo-test-machine-report-delayed")]
+static DELAY_RELEASE: AtomicBool = AtomicBool::new(false);
+
+/// The AP the late and delayed tests hold back: the highest reported id.
+#[cfg(any(
+    feature = "neo-test-machine-report-late",
+    feature = "neo-test-machine-report-delayed"
+))]
+pub fn held_cpu() -> u32 {
+    (crate::arch::x86_64::smp::reported_cpu_count().min(MAX_CPUS) as u32).saturating_sub(1)
+}
+
+/// Called on each AP in `ap_entry`, after `enable_sse` (which applies the
+/// BSP's XSAVE policy, so XGETBV reads the XCR0 this AP will run with) and the
+/// `cpu_id` check, before the AP touches any shared state. Records the AP's
+/// features, then sets its admission bit by CAS, which fails once [`CLOSED`]
+/// is set. `false`: admission had closed. The caller halts, as for a rejected
+/// AP; this function prints nothing (the serial lock is shared state).
+pub fn admit_this_ap(cpu: u32) -> bool {
+    if cpu == 0 || cpu as usize >= MAX_CPUS {
+        return false;
+    }
+    // Test only: hold the last AP before its CAS until after the freeze.
+    #[cfg(feature = "neo-test-machine-report-late")]
+    if cpu == held_cpu() {
+        while !FROZEN.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+    }
+    CPU_FEATURES[cpu as usize].store(this_cpus_features(cpu), Ordering::Relaxed);
+    let bit = 1u64 << cpu;
+    let mut seen = ADMISSION.load(Ordering::Acquire);
+    loop {
+        if seen & CLOSED != 0 {
+            APS_LATE.fetch_add(1, Ordering::Release);
+            return false;
+        }
+        match ADMISSION.compare_exchange_weak(seen, seen | bit, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => break,
+            Err(now) => seen = now,
+        }
+    }
+    // Test only: hold the last AP after a successful CAS, before its per-CPU
+    // init, until the scenario releases it.
+    #[cfg(feature = "neo-test-machine-report-delayed")]
+    if cpu == held_cpu() {
+        while !DELAY_RELEASE.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+    }
+    true
+}
+
+/// The freeze: once, from `main.rs` right after `bring_up_aps()`. Closes
+/// admission (one `fetch_or`, linearized with every AP's CAS), computes A, B
+/// and the features of every admitted CPU, unregisters every launched AP that
+/// isn't admitted (relay 852 1a: a late or never-resuming AP must not be a
+/// `stop_others` target), then publishes the three values behind one
+/// `Release` flag.
+pub fn freeze() {
+    // Control only: leave admission open, so a late AP is admitted.
+    #[cfg(not(feature = "neo-test-machine-report-late-open"))]
+    let word = ADMISSION.fetch_or(CLOSED, Ordering::AcqRel);
+    #[cfg(feature = "neo-test-machine-report-late-open")]
+    let word = ADMISSION.load(Ordering::Acquire);
+    let admitted = word & !CLOSED;
+    let reported = crate::arch::x86_64::smp::reported_cpu_count();
+    let me = current_cpu_id();
+    let mut features = this_cpus_features(me);
+    for cpu in 1..MAX_CPUS as u32 {
+        if admitted & (1u64 << cpu) != 0 {
+            features &= CPU_FEATURES[cpu as usize].load(Ordering::Relaxed);
+        } else if cpu != me && crate::arch::x86_64::apic::cpu_registered(cpu) {
+            // Launched (registered) but not admitted. Controls only: skip it.
+            // The open-admission control models revision 3, which had no
+            // unregistering; with it unregistered, the admitted late AP would
+            // become ready with no LAPIC id and the first IPI to it would trip
+            // `send_fixed_ipi`'s assertion instead of the scenario's check.
+            #[cfg(not(any(
+                feature = "neo-test-machine-report-late-noreg",
+                feature = "neo-test-machine-report-late-open"
+            )))]
+            crate::arch::x86_64::apic::unregister_lapic_id(cpu);
+            crate::serial_println!(
+                "[ kernel ] smp: cpu_id={} left offline - not admitted by the freeze",
+                cpu
+            );
+        }
+    }
+    let b = admitted.count_ones() + 1;
+    FROZEN_A.store(reported as u32, Ordering::Relaxed);
+    FROZEN_B.store(b, Ordering::Relaxed);
+    FROZEN_FEATURES.store(features, Ordering::Relaxed);
+    FROZEN.store(true, Ordering::Release);
+    crate::serial_println!(
+        "[ kernel ] machine: frozen reported={} admitted={} features={:#x}",
+        reported,
+        b,
+        features
+    );
+}
+
+/// The frozen facts, or `None` before the freeze.
+pub fn frozen() -> Option<Frozen> {
+    if !FROZEN.load(Ordering::Acquire) {
+        return None;
+    }
+    Some(Frozen {
+        cpus_reported: FROZEN_A.load(Ordering::Relaxed),
+        cpus_admitted: FROZEN_B.load(Ordering::Relaxed),
+        features: FROZEN_FEATURES.load(Ordering::Relaxed),
+    })
+}
+
+/// Test only: the admission word, and the late count.
+#[cfg(feature = "neo-test-machine-report")]
+pub fn admission_for_test() -> (u64, u32) {
+    (
+        ADMISSION.load(Ordering::Acquire),
+        APS_LATE.load(Ordering::Acquire),
+    )
+}
+
+/// Test only: release the delayed AP.
+#[cfg(feature = "neo-test-machine-report-delayed")]
+pub fn release_delayed_for_test() {
+    DELAY_RELEASE.store(true, Ordering::Release);
 }
 
 /// CPUID and XCR0 on the calling CPU; [`record_this_cpu`] runs it on each.

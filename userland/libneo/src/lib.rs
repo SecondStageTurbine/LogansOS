@@ -1637,6 +1637,32 @@ pub fn sys_machine_report() -> Result<machine_report_logic::MachineReport, i64> 
     machine_report_logic::decode(&rec).ok_or(EINVAL)
 }
 
+/// OT-128 T0c: the machine record, version 2: version 1's fields measured now,
+/// and the facts frozen at the end of bring-up (A, B, and the features every
+/// admitted CPU has). `EAGAIN` before the freeze (never during normal use).
+pub fn sys_machine_report_v2() -> Result<
+    (
+        machine_report_logic::MachineReport,
+        machine_report_logic::Frozen,
+    ),
+    i64,
+> {
+    let mut rec = [0u8; machine_report_logic::MACHINE_REPORT_V2_LEN];
+    // SAFETY: `rec` is a writable buffer of exactly the record length.
+    let r = unsafe {
+        raw3(
+            SYS_MACHINE_REPORT,
+            rec.as_mut_ptr() as u64,
+            rec.len() as u64,
+            0,
+        )
+    };
+    if r < 0 {
+        return Err(r);
+    }
+    machine_report_logic::decode_v2(&rec).ok_or(EINVAL)
+}
+
 /// L7.1: the kernel's boot-time record. A `boot-time` kernel only.
 pub fn sys_boot_times() -> Result<boot_time_logic::BootTimes, i64> {
     let mut rec = [0u8; boot_time_logic::BOOT_TIMES_V1_LEN];

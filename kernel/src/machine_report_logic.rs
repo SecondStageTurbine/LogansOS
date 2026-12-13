@@ -18,6 +18,19 @@
 //! | 28 | 4 | streaming-read bandwidth, MB/s; 0 = not measured |
 //! | 32 | 8 | memory of GPUs whose driver passed its logit oracle here; 0 = none |
 //!
+//! ## Version 2 (56 bytes; OT-128 T0c)
+//!
+//! Bytes 4 to 39 are version 1's, measured at the call. Offset 0 holds 2.
+//! Offsets 40 to 55 are frozen once, right after bring-up
+//! (`docs/THINK-2026-12-07-ot128-t0c-hardware-facts.md` §2.3, §2.7):
+//!
+//! | Offset | Size | Field |
+//! |---|---|---|
+//! | 40 | 4 | A: CPUs the firmware reported (raw, not clamped) |
+//! | 44 | 4 | B: CPUs admitted at the freeze, the BSP included; 1 ≤ B ≤ A |
+//! | 48 | 4 | CPU features usable on every admitted CPU |
+//! | 52 | 4 | reserved, 0 |
+//!
 //! A feature counts only when the CPU reports it **and** XCR0 has the state
 //! it needs enabled, since a kernel or program can't use it otherwise.
 
@@ -34,6 +47,22 @@ pub const FEATURE_AMX_INT8: u32 = 1 << 3;
 /// Every bit this version defines.
 pub const FEATURES_ALL: u32 =
     FEATURE_AVX2 | FEATURE_AVX_VNNI | FEATURE_AVX512_VNNI | FEATURE_AMX_INT8;
+
+/// `SYS_MACHINE_REPORT` record version 2 (T0c).
+pub const MACHINE_REPORT_V2_VERSION: u32 = 2;
+/// `SYS_MACHINE_REPORT` record version 2 length in bytes.
+pub const MACHINE_REPORT_V2_LEN: usize = 56;
+
+/// The frozen facts version 2 adds (T0c §2.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Frozen {
+    /// A: CPUs the firmware reported.
+    pub cpus_reported: u32,
+    /// B: CPUs admitted at the freeze, the BSP included.
+    pub cpus_admitted: u32,
+    /// Features usable on every admitted CPU.
+    pub features: u32,
+}
 
 /// What `SYS_MACHINE_REPORT` reports.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,6 +115,45 @@ pub fn decode(bytes: &[u8]) -> Option<MachineReport> {
         bandwidth_mbps: u32_at(28),
         usable_gpu_bytes: u64_at(32),
     })
+}
+
+/// Version 2: version 1's fields, measured now, then the frozen facts.
+pub fn encode_v2(r: &MachineReport, f: &Frozen) -> [u8; MACHINE_REPORT_V2_LEN] {
+    let mut out = [0u8; MACHINE_REPORT_V2_LEN];
+    out[..MACHINE_REPORT_V1_LEN].copy_from_slice(&encode(r));
+    out[0..4].copy_from_slice(&MACHINE_REPORT_V2_VERSION.to_le_bytes());
+    out[40..44].copy_from_slice(&f.cpus_reported.to_le_bytes());
+    out[44..48].copy_from_slice(&f.cpus_admitted.to_le_bytes());
+    out[48..52].copy_from_slice(&f.features.to_le_bytes());
+    out
+}
+
+/// `None` for a wrong length, a version other than 2, an undefined feature
+/// bit in either feature word, a non-zero reserved word, or B outside
+/// `1..=A`.
+pub fn decode_v2(bytes: &[u8]) -> Option<(MachineReport, Frozen)> {
+    if bytes.len() != MACHINE_REPORT_V2_LEN {
+        return None;
+    }
+    let u32_at =
+        |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+    if u32_at(0) != MACHINE_REPORT_V2_VERSION || u32_at(52) != 0 {
+        return None;
+    }
+    let mut v1 = [0u8; MACHINE_REPORT_V1_LEN];
+    v1.copy_from_slice(&bytes[..MACHINE_REPORT_V1_LEN]);
+    v1[0..4].copy_from_slice(&MACHINE_REPORT_V1_VERSION.to_le_bytes());
+    let r = decode(&v1)?;
+    let f = Frozen {
+        cpus_reported: u32_at(40),
+        cpus_admitted: u32_at(44),
+        features: u32_at(48),
+    };
+    if f.features & !FEATURES_ALL != 0 || f.cpus_admitted == 0 || f.cpus_admitted > f.cpus_reported
+    {
+        return None;
+    }
+    Some((r, f))
 }
 
 /// The raw registers [`usable_features`] reads.

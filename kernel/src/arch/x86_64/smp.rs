@@ -223,7 +223,17 @@ pub fn bring_up_aps() {
         // on the belief that serialization covers the IF=0 case would reopen
         // vector (2). (Degrade path below is diagnostic-preserving but does NOT
         // recover a boot if a wedged AP holds the global buddy lock.)
-        const AP_READY_SPIN_LIMIT: u64 = 4_000_000_000;
+        // OT-128 T0c test only: the late and delayed scenarios hold one AP back
+        // on purpose, so they shorten this wait (and the barrier's below)
+        // rather than spend minutes of TCG time on it. Production unchanged.
+        const AP_READY_SPIN_LIMIT: u64 = if cfg!(any(
+            feature = "neo-test-machine-report-late",
+            feature = "neo-test-machine-report-delayed"
+        )) {
+            50_000_000
+        } else {
+            4_000_000_000
+        };
         let expected = started + 1;
         // The rejection baseline is read BEFORE `bootstrap` publishes the AP's
         // entry: a rejecting AP increments APS_REJECTED as its first act, which
@@ -288,7 +298,14 @@ pub fn bring_up_aps() {
     // ready-count line and to fail-safe (warn + proceed degraded) rather than brick
     // the boot if an AP was skipped/degraded above.
     let mut spins: u64 = 0;
-    const BARRIER_LIMIT: u64 = 4_000_000_000;
+    const BARRIER_LIMIT: u64 = if cfg!(any(
+        feature = "neo-test-machine-report-late",
+        feature = "neo-test-machine-report-delayed"
+    )) {
+        50_000_000
+    } else {
+        4_000_000_000
+    };
     while APS_READY.load(Ordering::Acquire) < started && spins < BARRIER_LIMIT {
         core::hint::spin_loop();
         spins += 1;
@@ -331,6 +348,14 @@ unsafe extern "C" fn ap_entry(info: &MpInfo) -> ! {
             info.lapic_id,
             info.processor_id
         );
+        halt_forever();
+    }
+
+    // OT-128 T0c: admission. Before any shared state: record this AP's
+    // features and set its admission bit; once the freeze has closed
+    // admission, halt as a rejected AP does (the freeze unregisters it).
+    #[cfg(feature = "machine-report")]
+    if !crate::machine_report::admit_this_ap(cpu_id) {
         halt_forever();
     }
 

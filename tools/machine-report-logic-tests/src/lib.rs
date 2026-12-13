@@ -215,4 +215,79 @@ mod tests {
             [1, 2, 4, 8]
         );
     }
+
+    /// OT-128 T0c: the version 2 record, as hand-laid in
+    /// `docs/THINK-2026-12-07-ot128-t0c-hardware-facts.md` §2.7 (a degraded
+    /// boot: 16 CPUs reported, 14 admitted, frozen features AVX2 only).
+    #[rustfmt::skip]
+    const RECORD_V2: [u8; 56] = [
+        0x02, 0x00, 0x00, 0x00,                         // version 2
+        0x03, 0x00, 0x00, 0x00,                         // features now: AVX2 | AVX-VNNI
+        0x00, 0x00, 0x00, 0xC0, 0x07, 0x00, 0x00, 0x00, // usable RAM 31 GiB
+        0x00, 0x00, 0x00, 0xE0, 0x06, 0x00, 0x00, 0x00, // free 27.5 GiB
+        0x10, 0x00, 0x00, 0x00,                         // CPUs up now: 16
+        0x90, 0x5F, 0x01, 0x00,                         // 90,000 MB/s
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // no GPU
+        0x10, 0x00, 0x00, 0x00,                         // A: 16 reported
+        0x0E, 0x00, 0x00, 0x00,                         // B: 14 admitted
+        0x01, 0x00, 0x00, 0x00,                         // frozen features: AVX2
+        0x00, 0x00, 0x00, 0x00,                         // reserved
+    ];
+
+    fn frozen() -> Frozen {
+        Frozen {
+            cpus_reported: 16,
+            cpus_admitted: 14,
+            features: FEATURE_AVX2,
+        }
+    }
+
+    #[test]
+    fn v2_encode_matches_the_hand_laid_record() {
+        assert_eq!(encode_v2(&report(), &frozen()), RECORD_V2);
+    }
+
+    #[test]
+    fn v2_decode_reads_the_hand_laid_record() {
+        assert_eq!(decode_v2(&RECORD_V2), Some((report(), frozen())));
+    }
+
+    #[test]
+    fn v2_bytes_4_to_39_are_v1s() {
+        assert_eq!(RECORD_V2[4..40], RECORD[4..40]);
+    }
+
+    #[test]
+    fn v2_refusals() {
+        // The 56 bytes with version 1.
+        let mut r = RECORD_V2;
+        r[0] = 1;
+        assert_eq!(decode_v2(&r), None);
+        // v1's 40 bytes with version 2: refused by both decoders.
+        let mut v1 = RECORD;
+        v1[0] = 2;
+        assert_eq!(decode(&v1), None);
+        assert_eq!(decode_v2(&v1), None);
+        // Lengths 55 and 57.
+        assert_eq!(decode_v2(&RECORD_V2[..55]), None);
+        let mut long = [0u8; 57];
+        long[..56].copy_from_slice(&RECORD_V2);
+        assert_eq!(decode_v2(&long), None);
+        // The reserved word non-zero.
+        let mut r = RECORD_V2;
+        r[52] = 1;
+        assert_eq!(decode_v2(&r), None);
+        // An undefined bit in the frozen features.
+        let mut r = RECORD_V2;
+        r[48] = 0x10;
+        assert_eq!(decode_v2(&r), None);
+        // B greater than A.
+        let mut r = RECORD_V2;
+        r[44] = 0x11;
+        assert_eq!(decode_v2(&r), None);
+        // B zero.
+        let mut r = RECORD_V2;
+        r[44] = 0;
+        assert_eq!(decode_v2(&r), None);
+    }
 }
