@@ -148,6 +148,93 @@ RX completion (interrupt or polled), so the trait isn't designed around USB poll
 needs the Lenovo. Step 2's risk is a behaviour change in a driver proven on silicon (OT-27), so it wants an
 MT7601U bare-metal rerun as its acceptance milestone, not as a merge gate (the merge-bar rule).
 
+## 4a. Step 2's replay kill-switch plan (design only; the PM, 2026-12-13)
+
+Step 2 moves the MT7601U driver from its inline scan code to `scan_logic`. It is kernel-touching, and its
+acceptance is a bare-metal rerun. This section fixes, before any code, how the old and new paths are compared,
+what counts as the same output, and what is meant to change.
+
+**What is compared.** Both sides are pure functions of the same frame sequence, so the comparison runs on the
+host (a test in `tools/wifi-scan-logic-tests`):
+- **Old:** a frozen copy of today's path, kept in the test crate as the oracle:
+  - `rx_logic::frame_bssid`, `frame_ssid` and `frame_channel` (already host-mounted);
+  - the inline `parse_rx` tagging (`frame_channel` or the tuned channel);
+  - `record_bss` (first sighting wins, capped at 64);
+  - `maybe_associate`'s candidate filter and order (SSID match, optional parked channel, lowest channel
+    first, stable).
+  The copy is the code at the step-2 base commit, named in the test, and never edited after.
+- **New:** `parse_bss` → `BssTable<64>` with `set_wanted(target SSID)` → `candidates(…, Order::ByChannel)`. The
+  RSSI is `None`, because the MT7601U's RXWI RSSI isn't read today, so the order is unchanged.
+- **The input** is a sequence of `(frame bytes, tuned channel)` pairs, fed to both sides in the same order.
+
+**The corpus** (all committed, all synthetic):
+1. Every hand-laid frame in `tools/wifi-scan-logic-tests/src/frames.rs` and the existing `rx_logic` fixtures
+   (`tools/net-rx-logic-tests`, `tools/ai-ops-tests`).
+2. Sequences built from them for the cases the MT7601U lane met:
+   - a mesh (one SSID, several BSSIDs on channels 1, 6 and 11, the loud steering node first);
+   - an overlapping-channel sighting (tuned 3, DS 6);
+   - a hidden network revealed by a probe response;
+   - more than 64 networks;
+   - a targeted (parked-channel) scan.
+3. A deterministic mutation corpus: every element byte of every fixture set to every value, as step 1's sweep
+   does, so the malformed cases are covered exhaustively, not by sampling.
+4. **Real air, local only.** A `neo-test` capture mode in the MT7601U driver may dump raw beacon bytes to the
+   log sink on the bare-metal run, and the replay can run on them on the PL's machine. **Captures are never
+   committed:** a neighbour's SSID and BSSID are personal data. Only the replay's counts by class are reported.
+
+**What counts as the same output.** For each sequence, compare three things:
+- the list of recorded BSSIDs and its order;
+- for each BSS, its SSID and channel;
+- the candidate list (BSSID, channel) in order for the target.
+
+Every difference must fall into one of the deliberate classes below. **Any difference that falls in no class
+fails the replay** (an unclassified difference is a regression, not a judgement call).
+
+**What changes on purpose** (each class is counted and printed by the replay; the PM's rulings are cited):
+
+| Class | Old | New | Why |
+|---|---|---|---|
+| D1 malformed frame | recorded (the BSSID always; SSID and channel as far as each lenient parser got) | dropped, and counted | relay 886 item 8: dropped and counted, no lenient mode. Example `[3, 2, 6]` |
+| D2 security mismatch | a candidate (the old filter has no security check) | not a candidate | relay 886 item 2, relay 897: TKIP group, no CCMP, PSK-SHA256 only, WPA2 with MFP Required, WPA3 without SAE in this build, WEP/WPA1 |
+| D3 later sighting updates the BSS | first sighting kept (channel, SSID) | DS/HT channel and SSID updated in place; a tuned-only sighting never overwrites an element's channel | step 1's table; the overlapping-channel trap |
+| D4 hidden then revealed | stays as first heard (empty SSID, never a candidate) | SSID filled from the probe response, can become a candidate | step 1's table |
+| D5 more than 64 networks | the 65th onward dropped | a wanted network evicts an unwanted one, or replaces the weakest wanted one; counted | relays 886 item 5 and 897 |
+| D6 a hidden SSID equal to the target's length | could match a zero-filled target (old compares bytes only) | never a candidate | step 1: a hidden network never matches |
+
+For every class the replay prints the count, and the first three examples' BSSIDs (synthetic ones; the local
+real-air run prints counts only).
+
+**The serial lines.** The bring-up runbooks read these, and they keep the same text:
+- `mt7601u: survey hop ch=… dwell done — bss total=… (+… this channel)`;
+- `targeted scan ch=… dwell done`;
+- `scan summary — …`;
+- the `bss=` field of the gate frame.
+
+One line is added per scan: `mt7601u: scan frames dropped malformed=… table_full=… evicted=… replaced=…`.
+That is the counter the PM's ruling asks the driver to log. `bss total` counts table entries, as today.
+
+**The kernel kill-switch.**
+- `scan_logic` is compiled only with `wifi` (which `mt7601u` implies). A kernel without `wifi` is byte-identical,
+  checked with the OT-132 recipe's comparison at image A's settings.
+- `mt7601u` isn't in image A's feature list.
+- With `wifi` on, the replay above is the behavioural half of the kill-switch.
+
+**Gates and acceptance.**
+- **The merge gate:** the host replay green with every difference classified, the `mt7601u_*` cells (QEMU,
+  device-less: they cover the control flow only), and the recipe for the `wifi`-off kernel.
+- **The acceptance milestone,** not a merge gate (the merge-bar rule): a bare-metal rerun of
+  `mt7601u_assoc_baremetal`. The same access point must be joined, the lease taken, and the new counter line
+  read. It waits for a runner window and for J.c. at the OptiPlex.
+
+**Discriminators for that run:**
+- `bss total` against the last run on that site;
+- `malformed=` (non-zero names frames the old code would have kept);
+- the candidate order line;
+- the association outcome.
+
+"Fewer BSSes, `malformed` > 0, same AP joined" is a pass. "Target not found, `malformed` > 0" points at a frame
+shape class D1 drops that the access point really sends. The local real-air replay names that shape.
+
 ## 5. Traps to carry into step 1's bank (from the MT7601U lane)
 
 - **The tuned channel is not the AP's channel.** A strong AP on an overlapping channel is heard while tuned
