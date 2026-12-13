@@ -19,8 +19,6 @@
 //!
 //! Every time here is in timer ticks (10 ms each) unless named `tsc`.
 
-#![allow(dead_code)] // consumed by the kernel only with `usb-halt-recovery`
-
 /// Completion codes in the neutral numbering (`usb::host::CC_*`, xHCI §6.4.5).
 pub const CC_SUCCESS: u32 = 1;
 pub const CC_DATA_BUFFER: u32 = 2;
