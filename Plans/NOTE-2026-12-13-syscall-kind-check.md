@@ -226,12 +226,36 @@ accepted in `neo-test-fetch-broker`; at `787b1d2d0` it is accepted in all three.
 and `closes_object` from both commits as fixtures (`tools/xtask/src/fixtures/`) and run a fixture copy of the T9
 leg through the whole check: one finding naming both lineage scenarios before, none after.
 
-**Where it can say "accepted" for a kind the kernel refuses** (the review's first question):
-1. **Acceptance on a side path.** `sys_close_impl` accepts a `NetDial` in slot 1 through its own `matches!`, under
-   its own `cfg`. The check counts a kind as accepted if any deciding sort accepts it; it does not know that sort
-   guards only one slot. A kind accepted only on such a path, and refused on the main one, reads as accepted.
-2. **A fall-through with logic.** A fall-through whose body is neither a refusal nor a followed call counts as
-   accepting every unnamed kind. If that body refuses some kinds by rights or state, the check does not see it.
-3. **Refusals outside `syscall.rs`**, or deeper than two helpers, are not read: the check then says what the part
-   it read says.
-4. **A second handler.** If the dispatch arm calls several functions of `syscall.rs`, their sorts are pooled.
+**What the check is, and is not (relay 996).** It is a check of the **kind**: that the kernel built for a scenario
+has a path in the syscall that takes a handle of that kind. It is **not** a proof that a particular call is
+accepted: the slot, the handle's rights and its state can each still refuse it. The macro's documentation and the
+check's output say the same.
+
+**A kind accepted only on a guarded side path is no longer "accepted" (relay 996 item 1).** `sys_close_impl`
+accepts a dial capability in slot 1 through its own `matches!`, inside `if fd == STDOUT_FD { .. }`. A sort inside an
+`if` (or its `else`) is guarded by that condition. A kind that only guarded sorts accept gets the verdict
+"accepted under a condition", and that **fails**, as "cannot tell", unless the declaration names something the
+condition names: `kernel_accepts!(SYS_CLOSE, NetDial, when = STDOUT_FD)`. A name the condition does not have fails
+too, and so does `kernel_refuses!` for such a kind. A kind accepted by an unguarded sort is accepted whatever the
+side paths say, which is why the fetch broker's pair needs no condition: its kernel takes a dial capability on the
+main path as well.
+
+What "guarded" covers: `if` and `else` blocks, any depth, by the identifiers in their conditions. It does not cover
+a sort inside one arm of a `match` on another argument, or a function that returns early for some arguments before
+an unguarded sort (`sys_close_impl` returns `EBADF` for slot 1 on kernels without `net-dial-public-only`): that is
+the "slot, rights or state" above.
+
+**A reader gap found while fixing this.** A `matches!` inside the scrutinee of a `match`
+(`match take(.., |h| matches!(h, Handle::X { .. })) { Ok(_) => .. }`) was skipped: the scan jumped from the `match`
+to its arms. It now scans the scrutinee too. That is the shape of the slot-1 path, so before this fix the slot-1
+sort was not being read at all.
+
+**The other three limits stay, each pinned by a test** (`limit_*` in `syscall_kind_tests.rs`), so a change to any
+is deliberate:
+2. **A fall-through with its own logic.** One that passes the handle on to something the check does not read is
+   "cannot tell". One whose logic does not name the handle (`_ => global_policy()`) counts as accepting every
+   unnamed kind.
+3. **Refusals outside `syscall.rs`** are not read (an earlier call into another file that refuses some kinds is
+   not seen), and a helper chain deeper than two is "cannot tell".
+4. **Several handlers in one arm.** If the dispatch arm calls several functions of `syscall.rs`, their sorts are
+   pooled: a kind any of them accepts is accepted.

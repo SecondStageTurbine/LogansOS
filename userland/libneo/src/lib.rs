@@ -785,21 +785,39 @@ pub enum KernelHandleKind {
 }
 
 /// Say that the code here gives `$sys` a handle of kind `$kind` and needs the
-/// kernel to accept it. It expands to a constant and costs nothing at run
-/// time. `cargo xtask syscall-closure` reads it, under the same `#[cfg]` as
-/// the code around it, and fails when a scenario's kernel refuses that kind
-/// (`Plans/NOTE-2026-12-13-syscall-kind-check.md`). Put it beside the call
-/// whose result the code depends on.
+/// kernel to accept that kind. It expands to a constant and costs nothing at
+/// run time. `cargo xtask syscall-closure` reads it, under the same `#[cfg]`
+/// as the code around it, and fails when a scenario's kernel refuses the
+/// kind (`Plans/NOTE-2026-12-13-syscall-kind-check.md`). Put it beside the
+/// call whose result the code depends on.
+///
+/// **What it does and does not check.** It is a check of the kind only: that
+/// the kernel built for the scenario has a path in `$sys` that takes a handle
+/// of this kind. It is not a proof for this call: a particular slot, the
+/// handle's rights, or its state can still make the kernel refuse.
+///
+/// Where the kernel takes the kind only under a condition on another argument
+/// (`SYS_CLOSE` takes some kinds only in slot 1), the check fails unless the
+/// declaration names something that condition names:
+/// `kernel_accepts!(SYS_CLOSE, NetDial, when = STDOUT_FD)`.
 #[macro_export]
 macro_rules! kernel_accepts {
     ($sys:ident, $kind:ident) => {
         const _: (u64, $crate::KernelHandleKind) = ($crate::$sys, $crate::KernelHandleKind::$kind);
     };
+    ($sys:ident, $kind:ident, when = $condition:ident) => {
+        const _: (u64, $crate::KernelHandleKind, &str) = (
+            $crate::$sys,
+            $crate::KernelHandleKind::$kind,
+            stringify!($condition),
+        );
+    };
 }
 
 /// The opposite of [`kernel_accepts!`]: the code here expects the kernel to
 /// refuse a handle of kind `$kind` given to `$sys` (a leg that asserts the
-/// refusal). The host check fails when a scenario's kernel accepts it.
+/// refusal). The host check fails when a scenario's kernel accepts the kind,
+/// on every path or on some. A kind-level check, like [`kernel_accepts!`].
 #[macro_export]
 macro_rules! kernel_refuses {
     ($sys:ident, $kind:ident) => {
