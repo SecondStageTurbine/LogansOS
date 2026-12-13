@@ -1,7 +1,17 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # DESIGN: secret pages — user memory the kernel zeroes on every way out
 
-**Status:** design only, for a core-memory design read before any build. **Revision 4** (2026-12-13), after relay
+**Status:** design only, for a core-memory design read before any build. **Revision 5** (2026-12-13), after relay
+980 (`Plans/RETURN-2026-12-13-secret-pages-design-r4-chad.md`), for its two open items, on the PM's ruling:
+- **completion accounting (§3.2b):** every secret frame is in exactly one counted class at every moment, all
+  changed under the queue's lock, including the new `retiring` class (removal to push). The shutdown line is a
+  **snapshot at a named cutoff**: it promises only that everything retired before the cutoff was zeroed, and it
+  names mapped, retiring, queued, worker and zeroed counts separately. Later retirement is not chased;
+- **the shutdown test (§4):** a test-only zeroed-and-quarantined state counts as zeroed, charges and slots stay
+  held until the real free, and the held-unzeroed and still-mapped canaries are read through a registered-frame
+  mode of the probe. The missed-producer schedule is a deterministic leg.
+
+Revision 4, after relay
 972 (`Plans/RETURN-2026-12-13-secret-pages-design-r3-chad.md`), for its three open items only:
 - **the shutdown step no longer writes any frame itself.** It closes admission, waits for an acknowledged empty
   state of the queue *and* the worker's in-flight frame, and reports what is left, by class. Frames it couldn't
@@ -238,37 +248,54 @@ Revision 1's "zeroed when unmapped" is not the promise.
   had a fallback that scanned `SECRET_FRAMES` and zeroed marked frames itself. Relay 972 showed two ways it could
   write a frame it didn't own: the worker had popped and was about to free it, or a survivor of K1 still had it
   mapped. **That fallback is removed. Shutdown never writes a secret frame; only its owner does.** The step:
-  1. **Who owns a secret frame, at every moment** (the states this step reads): its **leaf** while mapped; its
-     **queue entry** while queued; the **worker** from pop until `free_secret` consumes the token. The worker keeps
-     `in_flight` (0 or 1), changed only under the queue's leaf lock and in the same critical section as the pop
-     (+1) and, after `free_secret` returns, as a separate locked decrement (−1). So `ring_len + in_flight`, read
-     under that lock, counts every retired frame not yet freed. A frame between a leaf's removal and its push is
-     still held by the unmapping thread, which pushes before it returns (§3.2), and the step's lock-held read
-     happens only after admission closes (next item).
+  1. **Every secret frame is in exactly one class, and every class change is made under the queue's leaf lock**
+     (relay 980). The classes, with who owns the frame in each:
+     | Class | Owner | Enters | Leaves |
+     |---|---|---|---|
+     | `mapped` | its leaf (or `SYS_MAP_SECRET`, between reserving the slot and publishing) | slot reserved | `retiring` |
+     | `retiring` | the unmapping thread (removal record) | **before** its leaf is cleared | `queued`, at the push |
+     | `queued` | its queue entry | the push | `worker`, at the pop |
+     | `worker` | `secret-zero`, unzeroed | the pop | `zeroed`, after the zero |
+     | `zeroed` | `secret-zero` (or, in a test build, the quarantine) | after the zero | gone, at the slot return |
+     - The counters are `retiring`, `ring_len`, `worker`, `zeroed` and `total` (slots in use, which is the
+       system-wide secret count). `mapped` is `total` less the other four, read in the same locked section, so a
+       snapshot is consistent and no frame is ever in no class.
+     - **Each move is one locked section:** the slot reservation (`total`+1); retiring+n before an unmap or a
+       teardown clears n secret leaves (a teardown raises it once for its batch, before its first clear); at the
+       push, `retiring`−1 and `ring_len`+1 together; at the pop, `ring_len`−1 and `worker`+1; after the zero,
+       `worker`−1 and `zeroed`+1; after `free_secret` and the charge release, `zeroed`−1 and `total`−1 together
+       (the slot return and the secret-count decrement are the same step). Taking the leaf lock under `inner` is
+       allowed: it is a leaf, nothing is taken under it.
+     - "Not yet zeroed" and "not yet freed" are now different classes: `worker` is the first, `zeroed` the second
+       (relay 980's reconciliation). Completion is about the zero, so `zeroed` counts as done.
   2. **Admission.** Right after K1, under the queue's leaf lock, set `DRAINING`. From then on `SYS_MAP_SECRET`
-     returns `EAGAIN` and makes no frame (no `ESHUTDOWN` exists in `errno.rs`; a new code isn't worth it). Retirement still works: a still-running caller or a survivor of K1
-     can unmap or exit, and its frames are pushed into the ring's reserved capacity, so the step sees them.
-  3. **Wait for an acknowledged empty state.** Wake `secret-zero`. Poll, on this CPU with interrupts on, by taking
-     the queue's leaf lock and reading `ring_len + in_flight`, then yielding. Stop when it reads 0, or when the
-     step's deadline expires: **250 ms by the shutdown clock** (TSC-calibrated, as the other steps use), at most one
-     poll per scheduler tick. 1024 pages bounds the work; the deadline bounds the time.
-  4. **Report, by class, and touch nothing:** `secret-pages: drained=N retired_left=R live=L complete=yes|no`.
-     - `drained`: frames freed after their zero since step 2;
-     - `retired_left`: `ring_len + in_flight` at the end: retired frames not yet zeroed. They stay owned by their
-       queue entry or the worker, marked and charged, and are never reused: power goes off next;
-     - `live`: the system-wide secret count less `retired_left`, so frames still mapped (the kept caller's, and any
-       survivor of K1, whose count `shutdown.rs:364` already reports). Shutdown never erases them;
-     - `complete=yes` means `retired_left` read 0 under the lock. It covers **retired frames only**, never `live`.
+     returns `EAGAIN` and reserves nothing (no `ESHUTDOWN` exists in `errno.rs`; a new code isn't worth it).
+     Retirement still works: a still-running caller or a survivor of K1 can unmap or exit, and its frames move
+     through `retiring` and `queued` as always.
+  3. **Wait, then cut off.** Wake `secret-zero`. Poll, on this CPU with interrupts on, by taking the queue's leaf
+     lock and reading `retiring + ring_len + worker`, then yielding. Stop when it reads 0, or when the step's deadline
+     expires: **250 ms by the shutdown clock** (TSC-calibrated, as the other steps use), at most one poll per
+     scheduler tick. 1024 pages bounds the work; the deadline bounds the time. **The cutoff is that last locked
+     read**: one snapshot of all five classes.
+  4. **Report the snapshot, by class, and touch nothing:**
+     `secret-pages: cutoff mapped=M retiring=R queued=Q worker=W zeroed=Z complete=yes|no`.
+     - `complete=yes` means `R + Q + W` read 0 at the cutoff: **every frame whose retirement began before the cutoff
+       had been zeroed by it.** That is all it promises.
+     - `mapped` counts frames still mapped at the cutoff (the kept caller's, a survivor's). Shutdown never erases
+       them. A frame retired **after** the cutoff (a survivor exiting later) is outside the line's promise, and the
+       step does not chase it.
+     - `zeroed` counts frames zeroed but not yet returned to the allocator: already safe.
   - **When the worker doesn't answer, or K1 left survivors:** the step reports `complete=no` (or `live>0`) and goes
-    on. It never assumes a timed-out holder gave up its frame, and never takes one.
+    on. It never assumes a timed-out holder gave up its frame, and never takes one. A producer paused between
+    shootdown and push is counted in `retiring`, so it can't produce a false `complete=yes` (relay 980's schedule).
   - **When the outer shutdown deadline abandons the clean thread** (`shutdown.rs:151`, `:156`, `:176`): no line
     may be printed. Nothing is lost by that: no step wrote a frame, and no retired frame was freed without its
     zero, so "never reused before the zero" still holds; only the erasure-before-power-off is not claimed.
   - The step runs before K4 stops the other CPUs (`shutdown.rs:178`), so `secret-zero` can still run. It holds no
     lock while waiting, and it never takes `FRAME_ALLOC` at all.
-  - **What a clean shutdown promises,** then: every *retired* secret frame is zeroed before power-off **if** the
-    worker finishes inside the deadline, and the log says whether it did. Frames still mapped at shutdown (the
-    caller's own, a survivor's) are not erased by shutdown, and the log counts them. The Join card holds none at
+  - **What a clean shutdown promises,** then: if the line says `complete=yes`, every secret frame whose retirement
+    began before the cutoff was zeroed before it. Frames mapped at the cutoff are counted, not erased, and later
+    retirement is not covered. The Join card holds none at
     rest: K1 is wiped after each call, and `SecretLine` on close.
 - **A kernel panic** runs no shutdown. Queued and still-mapped secret frames keep their bytes in RAM until power is
   lost or the frames are reused after a reboot, and the next boot hands a user frame out only after zeroing it
@@ -465,19 +492,34 @@ rung, as the compression was, and this note does not do it.
     sit in quarantine nothing has been freed, so the charges and slots are still held, and the test asserts that.
   - Then the test releases the quarantine, which frees each frame through `free_secret`. Only after that: the
     account is back at its starting balance, the secret count at 0, and all 1024 slots free.
-- **The shutdown drain** (scripted power-offs; the frames are recorded and the run's quarantine is armed, so the
-  probe can read them after the step, before power-off):
-  - **queued frames, worker released at the step:** `complete=yes retired_left=0`, and every frame reads zero;
-  - **worker paused after pop and before `free_secret`** when the step starts, then released inside the deadline:
-    the step must keep waiting while `in_flight=1` (it must not report complete on an empty ring), then
-    `complete=yes`;
-  - **worker held past the deadline:** `complete=no retired_left=R` with the right `R`; those frames are still
-    marked, still owned, never freed (the allocator probe), and nothing wrote them (a canary frame still holds its
-    canary: the step writes nothing);
-  - **a survivor of K1** (a test hook keeps one process alive past K1's timer) holding a secret page: `live=1`,
-    and its frame still holds its canary;
-  - **after `DRAINING`:** `SYS_MAP_SECRET` from the caller gets `EAGAIN`, while its unmap still retires the
-    frame and the step counts it.
+- **The shutdown drain** (scripted power-offs. A test hook stops the sequence after the step's line and before K4,
+  so the probes can run, then lets it finish):
+  - **The test-only state.** In a test build the run's recorded frames go to quarantine after the zero instead of
+    to `free_secret`. A quarantined frame is in the `zeroed` class: it counts as zeroed for completion, and its
+    charge, its slot and its `total` count stay held until the probe releases it through the real free. The probe
+    releases quarantine only after the step's line.
+  - **Reading frames that never reached quarantine.** `0xF0F` gains a flag, `REGISTERED`: for a PFN in the current
+    run's registered set only (registered before the run, as for the rendezvous), it reads the frame through the
+    HHDM in whatever class it is in and returns 1 if all zero, 2 if it still holds the run's registered canary, and
+    0 otherwise. It never returns contents, and refuses (`EPERM`) a PFN outside the set.
+  - **Legs:**
+    - **queued frames, worker released at the step:** `complete=yes retiring=0 queued=0 worker=0 zeroed=N`, and
+      the quarantine probe finds each frame zero;
+    - **worker paused after the pop and before the zero** when the step starts, then released inside the deadline:
+      the step keeps waiting while `worker=1` on an empty ring, then `complete=yes`;
+    - **worker held after the pop and before the zero, past the deadline:** `complete=no worker=1 queued=R-1`;
+      `REGISTERED` reads 2 (canary intact) for each held frame: nothing wrote them; the allocator probe shows none
+      freed;
+    - **the missed producer (relay 980's schedule):** the kept caller unmaps secret `F`; a hook pauses it after
+      the shootdown and before the push. The step must report `retiring=1 complete=no` at the deadline, never
+      `complete=yes`; `REGISTERED` reads 2 for `F`. A variant releases the producer inside the deadline: the step
+      waits for it, then `complete=yes`;
+    - **a survivor of K1** (a test hook keeps one process alive past K1's timer) holding a secret page: `mapped=1`
+      and `REGISTERED` reads 2 for its frame;
+    - **after `DRAINING`:** `SYS_MAP_SECRET` from the caller gets `EAGAIN`, while its unmap still retires the
+      frame through `retiring` and `queued`, and the step counts it;
+    - **the class invariant:** after every leg, `total` equals the sum of the five classes in a locked read, and the
+      host model of §4 checks each move keeps it.
 - **Refusals:**
   - execute on a secret page in a mixed range: `EINVAL`, and no leaf in the range changed;
   - sizes 0, 4095, 17 pages: `EINVAL`;
@@ -497,7 +539,9 @@ rung, as the compression was, and this note does not do it.
     must show the zero time in that delay. This proves the measurement sees it.
   - `secret-zero`'s own interrupts-off windows are measured too: each must be one push or pop, under 1 µs.
 - **Host tests:** the size and cap checks, the reservation and partial-failure accounting, and the queue order as a
-  pure model: a frame is zeroed only after its shootdown generation completed, and freed only after its zero.
+  pure model: a frame is zeroed only after its shootdown generation completed, and freed only after its zero. The
+  model also checks the class table: every move is one step, no frame is ever in no class or two, and the cutoff
+  predicate is false whenever any frame is retiring, queued or with the worker.
 
 ## 5. Cost, in our units
 
