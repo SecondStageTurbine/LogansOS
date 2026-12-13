@@ -451,3 +451,105 @@ fn the_batch_report_lists_retried_passes_and_stays_green() {
         "{text}"
     );
 }
+
+/// The workflow's step that keeps a retried pass's serial logs, run on a
+/// fixture: every attempt's log of a `pass-retried` scenario is collected,
+/// and no other scenario's.
+#[test]
+fn the_serial_logs_of_a_retried_pass_are_kept() {
+    use std::fs;
+    use std::process::Command;
+    let ci = fs::read_to_string(super::workspace_root().join(".github/workflows/ci.yml"))
+        .expect("read ci.yml");
+    let step = &ci[ci
+        .find("      - name: Collect the serial logs of retried passes\n")
+        .expect("the collect step")..];
+    assert!(step.contains("continue-on-error: true"), "advisory");
+    let body =
+        &step[step.find("        run: |\n").expect("its script") + "        run: |\n".len()..];
+    let body = &body[..body.find("\n\n      - name:").expect("the next step")];
+    let script: String = body
+        .lines()
+        .map(|l| l.strip_prefix("          ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let upload = &step[step
+        .find("      - name: Upload the serial logs of retried passes\n")
+        .expect("the upload step")..];
+    assert!(upload.contains("if: always() && steps.retried_logs.outputs.found == 'true'"));
+    assert!(upload.contains("continue-on-error: true"));
+
+    let run = |tag: &str, table: &str| -> (String, Vec<String>) {
+        let dir =
+            std::env::temp_dir().join(format!("xtask-retried-logs-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let logs = dir.join("target/neo-test");
+        fs::create_dir_all(&logs).expect("mkdir");
+        fs::write(logs.join("timings.tsv"), table).expect("write");
+        for name in [
+            "mem_quota.attempt1.serial.log",
+            "mem_quota.attempt2.serial.log",
+            "mem_quota.serial.log",
+            "mem_quota_other.attempt1.serial.log",
+            "clean.attempt1.serial.log",
+            "two.attempt1.boot1.serial.log",
+        ] {
+            fs::write(logs.join(name), name).expect("write");
+        }
+        fs::write(dir.join("collect.sh"), &script).expect("write");
+        let output = dir.join("output");
+        let out = Command::new("bash")
+            .arg("collect.sh")
+            .current_dir(&dir)
+            .env("GITHUB_OUTPUT", &output)
+            .output()
+            .expect("run the step");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut kept: Vec<String> = fs::read_dir(logs.join("retried-logs"))
+            .map(|d| {
+                d.map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        kept.sort();
+        let found = fs::read_to_string(&output).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+        (found, kept)
+    };
+    const HEADER: &str =
+        "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\tresult\tattempts\tfirst_failure\n";
+    let (found, kept) = run(
+        "one",
+        &format!(
+            "{HEADER}clean\t1.0\t1.0\t0.0\t1\tpass\t1\t-\nmem_quota\t26.9\t17.0\t9.9\t2\tpass-retried\t2\tguest-fail-status: x\nmem_quota_other\t1.0\t1.0\t0.0\t1\tpass\t1\t-\n"
+        ),
+    );
+    assert_eq!(found.trim(), "found=true");
+    assert_eq!(
+        kept,
+        [
+            "mem_quota.attempt1.serial.log",
+            "mem_quota.attempt2.serial.log",
+            "mem_quota.serial.log"
+        ],
+        "every attempt of the retried scenario, and no other scenario's"
+    );
+    let (found, kept) = run(
+        "none",
+        &format!(
+            "{HEADER}clean\t1.0\t1.0\t0.0\t1\tpass\t1\t-\nmem_quota\t9.0\t4.0\t5.0\t4\tFAIL\t4\tguest-fail-status: x\n"
+        ),
+    );
+    assert_eq!(found.trim(), "found=false");
+    assert!(kept.is_empty(), "{kept:?}");
+    let (found, kept) = run(
+        "rerun",
+        &format!("{HEADER}two\t9.0\t4.0\t5.0\t3\trerun-pass-retried\t2\thost-attach: x\n"),
+    );
+    assert_eq!(found.trim(), "found=true");
+    assert_eq!(kept, ["two.attempt1.boot1.serial.log"]);
+}

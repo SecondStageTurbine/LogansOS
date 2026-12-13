@@ -744,6 +744,41 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+      # A scenario that passed only after a retry leaves the job green, so the
+      # failure upload above never fires and the failed attempt's serial log
+      # was lost (Plans/NOTE-2026-12-13-neo-test-retry-policy.md). Keep every
+      # attempt's log of each such scenario, pass or fail. Advisory, like the
+      # upload above: storage trouble is never a test verdict.
+      - name: Collect the serial logs of retried passes
+        id: retried_logs
+        if: always()
+        continue-on-error: true
+        run: |
+          tsv=target/neo-test/timings.tsv
+          keep=target/neo-test/retried-logs
+          [ -f "$tsv" ] || exit 0
+          found=false
+          for scenario in $(awk -F'\t' 'NR > 1 && $6 ~ /^(rerun-)?pass-retried$/ { print $1 }' "$tsv" | sort -u); do
+            mkdir -p "$keep"
+            for log in target/neo-test/"$scenario".*serial.log; do
+              [ -f "$log" ] || continue
+              cp "$log" "$keep/"
+              found=true
+            done
+          done
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+          [ "$found" = true ] && ls -l "$keep" || echo "no scenario passed only after a retry"
+
+      - name: Upload the serial logs of retried passes
+        if: always() && steps.retried_logs.outputs.found == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: neo-test-retried-serial-logs-shard-${{ matrix.shard }}
+          path: target/neo-test/retried-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
       # OT-58 S0: the failures and the timing table again, last, so they sit in
       # the tail of the job log even after the dump above.
       - name: neo-test failures and timings (end of log)
