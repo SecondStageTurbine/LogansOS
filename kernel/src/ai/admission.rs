@@ -295,6 +295,7 @@ pub fn run_scheduled<R>(
 /// `ADMITTED` trace. Returns the newly-admitted principal, or `None` if the queue is
 /// empty. Run-to-completion: this is the only point a new request starts.
 #[allow(dead_code)] // gate/baseline entry point — feature-gated scenario consumer
+#[cfg(not(feature = "print-after-lock"))]
 pub fn complete(device: Device, principal: ProcessId) -> Option<ProcessId> {
     let mut queues = QUEUES.lock();
     let queue = queues.get_mut(&device.as_abi())?;
@@ -343,6 +344,69 @@ pub fn complete(device: Device, principal: ProcessId) -> Option<ProcessId> {
     }
 }
 
+/// `complete` with `print-after-lock` (serial phase A): the same work, its
+/// traces recorded under QUEUES and printed once it drops, in the same order.
+#[cfg(feature = "print-after-lock")]
+pub fn complete(device: Device, principal: ProcessId) -> Option<ProcessId> {
+    let mut traces = Traces::new();
+    let result = complete_locked(device, principal, &mut traces);
+    traces.emit();
+    // Normal context: write out the staged lines, as the locked version did
+    // after its drop.
+    if result.is_some() {
+        crate::log::flush_pending();
+    }
+    result
+}
+
+#[cfg(feature = "print-after-lock")]
+fn complete_locked(device: Device, principal: ProcessId, traces: &mut Traces) -> Option<ProcessId> {
+    let mut queues = QUEUES.lock();
+    let queue = queues.get_mut(&device.as_abi())?;
+    if queue.running == Some(principal) {
+        queue.running = None;
+    }
+    if queue.reservation == Some(principal) {
+        queue.reservation = None;
+    }
+    loop {
+        // `choose_next` is pure (operates on `Request`); snapshot the request
+        // fields, pick the winner index, then remove the owning `PendingRequest`
+        // (with its token).
+        let reqs: Vec<Request> = queue.pending.iter().map(|p| p.req).collect();
+        let index = admission_policy::choose_next(&reqs, |p| over_quota(device, p))?;
+        let next = queue.pending.remove(index);
+        let next_principal = ProcessId(next.req.principal);
+        queue.running = Some(next_principal);
+        if next.req.reserved {
+            queue.reservation = Some(next_principal);
+        }
+        let wake_token = next.wake_token;
+        traces.admitted(device, next_principal, next.req.priority);
+        // Wake the parked caller (live path) while still holding QUEUES: this
+        // takes the scheduler lock (QUEUES → scheduler), the same order the park
+        // path took, so no inversion. A non-parking enqueuer (BUILD-2 scenario)
+        // has no token — no-op.
+        let woken = match wake_token {
+            Some(token) => wake_thread_token(token, 0) == WakeTokenResult::Woken,
+            None => true,
+        };
+        // CP-66 backstop: a principal whose thread is gone can never call
+        // `complete`; admitting it would wedge the device. Take it back and
+        // choose again. (`cancel_pid` withdraws a dying process's requests
+        // first, so this is defence in depth.)
+        if woken || !CANCEL_ON {
+            drop(queues);
+            return Some(next_principal);
+        }
+        traces.withdrawn(device.as_abi(), next_principal, "admitted principal gone");
+        queue.running = None;
+        if queue.reservation == Some(next_principal) {
+            queue.reservation = None;
+        }
+    }
+}
+
 /// CP-66 (J3-P): withdraw every request of `pid`, which is being torn down
 /// (callers publish `Process::exiting` first). Each pending request is removed
 /// and its parked thread woken with the `ECANCELED` verdict, so it unwinds its
@@ -352,6 +416,7 @@ pub fn complete(device: Device, principal: ProcessId) -> Option<ProcessId> {
 /// Returns how many of `pid`'s threads are in the admission section — the
 /// cancelled waiters plus a running holder — which the kill paths count as
 /// handled. A no-op in the control build.
+#[cfg(not(feature = "print-after-lock"))]
 pub fn cancel_pid(pid: ProcessId) -> usize {
     if !CANCEL_ON {
         return 0;
@@ -382,6 +447,42 @@ pub fn cancel_pid(pid: ProcessId) -> usize {
     handled
 }
 
+/// `cancel_pid` with `print-after-lock` (serial phase A): the withdrawal
+/// traces print after QUEUES drops. No flush: this can run at IF=0 (the
+/// exception kill), and the traces are stage-only.
+#[cfg(feature = "print-after-lock")]
+pub fn cancel_pid(pid: ProcessId) -> usize {
+    if !CANCEL_ON {
+        return 0;
+    }
+    let mut traces = Traces::new();
+    let mut queues = QUEUES.lock();
+    let mut handled = 0usize;
+    for (&abi, queue) in queues.iter_mut() {
+        let mut i = 0;
+        while i < queue.pending.len() {
+            if queue.pending[i].req.principal != pid.0 {
+                i += 1;
+                continue;
+            }
+            let withdrawn = queue.pending.remove(i);
+            if let Some(token) = withdrawn.wake_token {
+                // QUEUES → scheduler, the order `complete` uses.
+                if wake_thread_token(token, ECANCELED) == WakeTokenResult::Woken {
+                    handled += 1;
+                }
+            }
+            traces.withdrawn(abi, pid, "process torn down");
+        }
+        if queue.running == Some(pid) {
+            handled += 1;
+        }
+    }
+    drop(queues);
+    traces.emit();
+    handled
+}
+
 /// Test/observation: pending-queue depth for a device.
 #[allow(dead_code)] // gate/baseline entry point — feature-gated scenario consumer
 pub fn pending_len(device: Device) -> usize {
@@ -398,6 +499,123 @@ pub fn running(device: Device) -> Option<ProcessId> {
     QUEUES.lock().get(&device.as_abi()).and_then(|q| q.running)
 }
 
+/// One admission trace, recorded where it happens (serial phase A).
+#[cfg(feature = "print-after-lock")]
+#[derive(Clone, Copy)]
+enum TraceEvent {
+    Admitted {
+        device: Device,
+        principal: ProcessId,
+        priority: u32,
+    },
+    Withdrawn {
+        device_abi: u32,
+        principal: ProcessId,
+        why: &'static str,
+    },
+}
+
+/// Traces made while `QUEUES` is held, recorded (up to `CAP`, the rest
+/// counted) and printed by `emit` after the lock drops, in the order they
+/// happened. Feature off: `complete` and `cancel_pid` are today's, printing
+/// under the lock.
+#[cfg(feature = "print-after-lock")]
+struct Traces {
+    events: [Option<TraceEvent>; Traces::CAP],
+    len: usize,
+    omitted: usize,
+}
+
+#[cfg(feature = "print-after-lock")]
+impl Traces {
+    const CAP: usize = 8;
+
+    fn new() -> Self {
+        Self {
+            events: [None; Traces::CAP],
+            len: 0,
+            omitted: 0,
+        }
+    }
+
+    fn admitted(&mut self, device: Device, principal: ProcessId, priority: u32) {
+        self.record(TraceEvent::Admitted {
+            device,
+            principal,
+            priority,
+        });
+    }
+
+    fn withdrawn(&mut self, device_abi: u32, principal: ProcessId, why: &'static str) {
+        self.record(TraceEvent::Withdrawn {
+            device_abi,
+            principal,
+            why,
+        });
+    }
+
+    fn record(&mut self, event: TraceEvent) {
+        // `admission_trace_outside_lock`'s control: today's under-lock print.
+        if cfg!(feature = "neo-test-admission-trace-outside-lock-control") {
+            print_event(event);
+            return;
+        }
+        if self.len < Self::CAP {
+            self.events[self.len] = Some(event);
+            self.len += 1;
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    /// Print what was recorded (call with `QUEUES` released). Stage-only, as
+    /// every admission trace: no flush here (`cancel_pid` may run at IF=0).
+    fn emit(self) {
+        for event in self.events.iter().take(self.len).flatten() {
+            print_event(*event);
+        }
+        if self.omitted > 0 {
+            trace_line(format_args!(
+                "accel-sched: {} more trace lines omitted",
+                self.omitted
+            ));
+        }
+    }
+}
+
+#[cfg(feature = "print-after-lock")]
+fn print_event(event: TraceEvent) {
+    match event {
+        TraceEvent::Admitted {
+            device,
+            principal,
+            priority,
+        } => trace_admitted(device, principal, priority),
+        TraceEvent::Withdrawn {
+            device_abi,
+            principal,
+            why,
+        } => trace_withdrawn(device_abi, principal, why),
+    }
+}
+
+/// Test: admission traces printed while this CPU held `QUEUES`
+/// (`admission_trace_outside_lock`; needs `kernel-diagnostic`'s owner record).
+#[cfg(feature = "neo-test-admission-trace-outside-lock")]
+pub static TRACES_UNDER_QUEUES: AtomicU64 = AtomicU64::new(0);
+/// Test: admission traces printed in all.
+#[cfg(feature = "neo-test-admission-trace-outside-lock")]
+pub static TRACES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "neo-test-admission-trace-outside-lock")]
+fn count_trace() {
+    TRACES_TOTAL.fetch_add(1, Ordering::Relaxed);
+    let me = crate::arch::x86_64::per_cpu::current_cpu_id();
+    if QUEUES.owner_snapshot().is_some_and(|o| o.cpu == me) {
+        TRACES_UNDER_QUEUES.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Every admission trace is printed stage-only (OT-83 F1, CP-71): it may run
 /// with `QUEUES` held and at IF=0 (the exception kill's `cancel_pid`), where a
 /// `SINK` holder preempted on this CPU could never release it. So the line is
@@ -406,6 +624,8 @@ pub fn running(device: Device) -> Option<ProcessId> {
 /// what is left.
 #[cfg(not(feature = "neo-test-admission-park-kill-sink-held-control"))]
 fn trace_line(args: core::fmt::Arguments<'_>) {
+    #[cfg(feature = "neo-test-admission-trace-outside-lock")]
+    count_trace();
     crate::arch::x86_64::without_interrupts(|| {
         let was = crate::log::enter_stage_only();
         serial_println!("{}", args);

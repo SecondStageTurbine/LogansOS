@@ -356,8 +356,13 @@ impl Inner {
                     }
                 }
             } else {
-                EP_ERRORS.fetch_add(1, Ordering::Relaxed);
-                crate::serial_println!("hid-keyboard: interrupt completion code={}", code);
+                #[cfg(not(feature = "print-throttle"))]
+                {
+                    EP_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    crate::serial_println!("hid-keyboard: interrupt completion code={}", code);
+                }
+                #[cfg(feature = "print-throttle")]
+                note_completion_error(code);
             }
             let _ = self.post_report(slot);
         }
@@ -523,4 +528,34 @@ fn read_report(buffer: &DmaBuffer, slot: usize) -> [u8; BOOT_REPORT_LEN] {
         }
     }
     report
+}
+
+/// A failed interrupt completion: counted, and printed through the site's
+/// throttle (serial phase A, `print-throttle`: the first 8, then one
+/// suppression line; it runs under the device's lock, once per completion).
+/// Feature off: the call site prints every one, as before.
+#[cfg(feature = "print-throttle")]
+fn note_completion_error(code: u32) {
+    EP_ERRORS.fetch_add(1, Ordering::Relaxed);
+    crate::drivers::console::serial::throttled(
+        &ERROR_LINES,
+        "hid-keyboard: completion errors",
+        format_args!("hid-keyboard: interrupt completion code={}", code),
+    );
+}
+
+#[cfg(feature = "print-throttle")]
+static ERROR_LINES: crate::drivers::console::serial_logic::Throttle =
+    crate::drivers::console::serial_logic::Throttle::new(
+        crate::drivers::console::serial_logic::SITE_LIMIT,
+    );
+
+/// `print_throttle_sites`: `n` failed completions through the real error
+/// path. Returns `EP_ERRORS` after them.
+#[cfg(feature = "neo-test-print-throttle-sites")]
+pub fn completion_errors_for_test(n: u32) -> u64 {
+    for _ in 0..n {
+        note_completion_error(4);
+    }
+    EP_ERRORS.load(Ordering::Relaxed)
 }

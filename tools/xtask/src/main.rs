@@ -6985,6 +6985,41 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md): no COM1 in
+    // QEMU (`-serial none`; the transcript is debugcon 0xE9). The probe says
+    // absent, COM1 is never programmed, and the `uart: com1 absent` line
+    // reaches the boot mirror and a sink on disk 0 installed after the probe.
+    // Control: NEO_TEST_EXTRA_FEATURES=neo-test-serial-probe-absent-control
+    // (no probe; must FAIL uart_programmed).
+    TestScenario {
+        name: "serial_probe_absent",
+        feature: "neo-test-serial-probe-absent",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Serial phase A: `complete` and `cancel_pid` print their admission
+    // traces after QUEUES drops. Control:
+    // NEO_TEST_EXTRA_FEATURES=neo-test-admission-trace-outside-lock-control
+    // (the under-lock print; must FAIL traces_under_queues).
+    TestScenario {
+        name: "admission_trace_outside_lock",
+        feature: "neo-test-admission-trace-outside-lock",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Serial phase A: 32 calls through each throttled print site print 8
+    // lines and one suppression line (xtask counts them). Control:
+    // NEO_TEST_EXTRA_FEATURES=neo-test-print-throttle-sites-control (every
+    // line; must FAIL the count).
+    TestScenario {
+        name: "print_throttle_sites",
+        feature: "neo-test-print-throttle-sites",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // Key-eviction discriminator: real qemu-xhci + usb-kbd + usb-mouse driven by
     // HMP — `sendkey` per character with a `mouse_move` flood between every key —
     // while the in-kernel focused client is busy. Every keystroke must survive in
@@ -9600,6 +9635,14 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // PowerControl cap's alone. K6 stops only disks the write guard armed, so
     // the Zenbook's Windows NVMe is never touched.
     "power-cap",
+    // Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md): the COM1
+    // presence probe and its `uart: com1` line on the boot console; what a
+    // print costs (the last boot-console line); admission traces printed
+    // after QUEUES drops; per-completion lines throttled.
+    "serial-probe",
+    "serial-timing",
+    "print-after-lock",
+    "print-throttle",
 ];
 
 /// The product image's kernel opt-level (Arthur latency NOTE, fix 1). The
@@ -19239,6 +19282,14 @@ fn configure_serial_for_scenario(
     scenario_name: &str,
     serial_log: &Path,
 ) -> Result<Option<SerialScriptPlan>, String> {
+    // Serial phase A: no COM1 at all; the kernel writes its transcript to
+    // QEMU's debug console (0xE9), captured where the serial log would be.
+    if scenario_name == "serial_probe_absent" {
+        qemu.arg("-serial").arg("none");
+        qemu.arg("-debugcon")
+            .arg(format!("file:{}", serial_log.display()));
+        return Ok(None);
+    }
     let Some(script) = serial_script_for_scenario(scenario_name) else {
         qemu.arg("-serial")
             .arg(format!("file:{}", serial_log.display()));
@@ -20324,6 +20375,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "ot90_stuck_disk"
         || scenario.name == "ot90_stuck_sink_off"
         || scenario.name == "ot90_stuck_sink_restart"
+        || scenario.name == "serial_probe_absent"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -20572,7 +20624,10 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         return Ok(vec![a, b, c, d, e]);
     }
     // #267: the sealed log-sink disk alone, as disk 0.
-    if scenario_name == "ot90_stuck_sink_off" || scenario_name == "ot90_stuck_sink_restart" {
+    if scenario_name == "ot90_stuck_sink_off"
+        || scenario_name == "ot90_stuck_sink_restart"
+        || scenario_name == "serial_probe_absent"
+    {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =
             prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
@@ -23461,6 +23516,60 @@ fn parse_test_serial(serial: &str, scenario_name: &str) -> ParsedSerial {
     }
 }
 
+/// Serial phase A, `print_throttle_sites`: per site, the line it prints for
+/// each call (8 of them), and its suppression line (once).
+const PRINT_THROTTLE_SITES: &[(&str, &str)] = &[
+    (
+        "hid-keyboard: interrupt completion code=",
+        "hid-keyboard: completion errors: lines throttled after 8",
+    ),
+    (
+        "hid-mouse: interrupt completion code=",
+        "hid-mouse: completion errors: lines throttled after 8",
+    ),
+    (
+        "cdc-ecm: bulk-in completion code=",
+        "cdc-ecm: bulk-in completion errors: lines throttled after 8",
+    ),
+    (
+        "cdc-ecm: bulk-out completion code=",
+        "cdc-ecm: bulk-out completion errors: lines throttled after 8",
+    ),
+    (
+        "[ kernel ] virtio-accel: completion bdf=",
+        "[ kernel ] virtio-accel: completion: lines throttled after 8",
+    ),
+];
+
+fn check_print_throttle_sites(serial: &str) -> Result<(), String> {
+    if !serial.contains("print_throttle_sites calls=32 ") {
+        return Err("no `print_throttle_sites calls=32` line".to_string());
+    }
+    // `serial-probe` on a machine with a UART (QEMU's COM1).
+    if !serial.contains("uart: com1 present scr_ok=1 ") {
+        return Err("no `uart: com1 present scr_ok=1` line".to_string());
+    }
+    // `serial-timing`'s exit summary: the UART half counted (QEMU has COM1),
+    // the mirror half idle (no boot mirror in this build). Values not judged.
+    let timing = serial
+        .lines()
+        .find(|l| l.contains("serial-timing: at=exit uart n="))
+        .ok_or("no `serial-timing: at=exit` line")?;
+    if timing.contains("uart n=0 ") || !timing.contains(" mirror n=0 ") {
+        return Err(format!("unexpected serial-timing summary `{timing}`"));
+    }
+    for (line, suppression) in PRINT_THROTTLE_SITES {
+        let printed = serial.lines().filter(|l| l.contains(line)).count();
+        let suppressed = serial.lines().filter(|l| l.contains(suppression)).count();
+        if printed != 8 || suppressed != 1 {
+            return Err(format!(
+                "site `{line}` printed {printed} lines and {suppressed} suppression lines for 32 calls (want 8 and 1)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
     if observed.exit_status.code() != Some(qemu_debug_exit_status(TEST_EXIT_SUCCESS)) {
         return Err(format!(
@@ -23472,6 +23581,35 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     }
     require_parked_by_default(scenario, observed)?;
     require_observed_terminal_pass(scenario, observed)?;
+    // Serial phase A: the admission traces are the same lines in the same
+    // order whether they print under QUEUES (control) or after it.
+    if scenario.name == "admission_trace_outside_lock" {
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                "principal=PID9101 device=0x80000007 priority=1 ADMITTED",
+                "principal=PID9102 device=0x80000007 DEFERRED",
+                "principal=PID9103 device=0x80000007 DEFERRED",
+                "principal=PID9102 device=0x80000007 priority=1 ADMITTED",
+                "principal=PID9103 device=0x80000007 WITHDRAWN",
+            ],
+            "print-after-lock keeps the admission traces and their order",
+        )?;
+    }
+    // Serial phase A: each throttled site printed 8 lines and one suppression
+    // line for 32 calls (the control prints all 32 and fails here).
+    if scenario.name == "print_throttle_sites" {
+        let serial = fs::read_to_string(&observed.serial_log)
+            .map_err(|e| format!("read {}: {e}", observed.serial_log.display()))?;
+        check_print_throttle_sites(&serial).map_err(|e| {
+            format!(
+                "`{}`: {e}; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            )
+        })?;
+    }
     // OT-90 P2: the kill-switch build has no power module, so boot logs no plan.
     if scenario.name == "ot90_kill_switch_off" {
         require_serial_absent(
@@ -31953,6 +32091,35 @@ mod tests {
 
     /// F7: xtask's module ceiling is the kernel's early-boot extent capacity.
     /// R1-4: the provisioning header goes only to a regular file.
+    #[test]
+    fn print_throttle_sites_wants_eight_lines_and_one_suppression_per_site() {
+        let mut ok =
+            String::from("uart: com1 present scr_ok=1 lsr=0x60\nprint_throttle_sites calls=32 x\n");
+        ok.push_str("serial-timing: at=exit uart n=40 total_us=1 worst_us=1 mirror n=0 total_us=0 worst_us=0 tsc_hz=1\n");
+        for (line, suppression) in PRINT_THROTTLE_SITES {
+            for _ in 0..8 {
+                ok.push_str(line);
+                ok.push_str("4\n");
+            }
+            ok.push_str(suppression);
+            ok.push_str(" (its counter keeps the total)\n");
+        }
+        assert_eq!(check_print_throttle_sites(&ok), Ok(()));
+        // The control: every call printed, no suppression line.
+        let mut control = String::from("print_throttle_sites calls=32 x\n");
+        control.push_str("serial-timing: at=exit uart n=40 total_us=1 worst_us=1 mirror n=0 total_us=0 worst_us=0 tsc_hz=1\n");
+        for (line, _) in PRINT_THROTTLE_SITES {
+            for _ in 0..32 {
+                control.push_str(line);
+                control.push_str("4\n");
+            }
+        }
+        assert!(check_print_throttle_sites(&control).is_err());
+        // No timing line.
+        let no_timing = ok.replace("serial-timing: at=exit", "serial-timing: at=boot");
+        assert!(check_print_throttle_sites(&no_timing).is_err());
+    }
+
     #[test]
     fn log_sink_header_writes_only_regular_files() {
         let dir = std::env::temp_dir().join(format!("xtask-header-{}", std::process::id()));

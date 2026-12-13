@@ -61,6 +61,10 @@ pub fn start() {
         cols,
         rows
     );
+    // Serial phase A: the UART verdict was decided before the mirror was on;
+    // replay it here so an absent UART's report reaches the screen.
+    #[cfg(feature = "serial-probe")]
+    crate::drivers::console::serial::presence::report_to_mirror();
     super::log_identity();
 }
 
@@ -200,6 +204,15 @@ pub fn write_fmt_drawn(args: fmt::Arguments, attempts: u32) -> bool {
     false
 }
 
+/// `write_fmt`, reporting whether the mirror was on (serial phase A's timing
+/// counts only draws that happened).
+#[cfg(feature = "serial-timing")]
+pub fn write_fmt_timed(args: fmt::Arguments) -> bool {
+    let on = ACTIVE.load(Ordering::Acquire);
+    write_fmt(args);
+    on
+}
+
 /// Mirror one formatted log write. Called by `serial::_print`.
 pub fn write_fmt(args: fmt::Arguments) {
     if !ACTIVE.load(Ordering::Acquire) {
@@ -311,7 +324,8 @@ pub fn panic_cells_for_test() -> usize {
 /// `fb_progress_console`: whether the mirror is drawing.
 #[cfg(any(
     feature = "neo-test-fb-progress",
-    feature = "neo-test-fb-panic-holding-serial"
+    feature = "neo-test-fb-panic-holding-serial",
+    feature = "neo-test-serial-probe-absent"
 ))]
 pub fn active_for_test() -> bool {
     ACTIVE.load(Ordering::Acquire)

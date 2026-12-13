@@ -1108,6 +1108,10 @@ extern "C" fn _kernel_start() -> ! {
                 .map(|r| r.address as u64)
                 .unwrap_or(0),
         );
+        // Serial phase A: what a print cost during boot, as the boot
+        // console's last line (on the photo on a laptop).
+        #[cfg(feature = "serial-timing")]
+        drivers::console::serial::timing::summary("boot");
         // The compositor owns the screen from here: stop the boot mirror.
         #[cfg(feature = "fb-progress-console")]
         drivers::fb::progress::stop();
