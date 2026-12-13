@@ -27402,6 +27402,12 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         require_serial_absent(
             scenario,
             observed,
+            "lineage seam dial greeted=false",
+            "the dial seam revokes only after the peer's greeting arrived",
+        )?;
+        require_serial_absent(
+            scenario,
+            observed,
             "lineage seam accept_after_lookup TIMEOUT",
             "no K1 seam may time out",
         )?;
@@ -27633,7 +27639,8 @@ const NET_SOCKET_LINEAGE_ON: &str = "[ neo-init ] net_socket_lineage rights=USE|
 /// K1's summary line, K1 off (the control; neo-init's `WANT_OFF`).
 const NET_SOCKET_LINEAGE_OFF: &str = "[ neo-init ] net_socket_lineage rights=USE|DERIVE|GRANT|REVOKE;CLOSE|READ|WRITE grant=ok/got:tcp try_grant=ok/got:tcp spawn=ok/got:tcp root=grant revoke=open/open:0 tls_revoke=open/open:0 reset_dropped=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok/got:listener accepted=grant/ok/got:tcp accept_lineage=open/open mid_accept=EINVAL/open:0 mid_accept_lookup=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
 /// K1's seam lines, required in both kernels (THINK §6).
-const NET_SOCKET_LINEAGE_SEAM_LINES: [&str; 11] = [
+const NET_SOCKET_LINEAGE_SEAM_LINES: [&str; 12] = [
+    "[ kernel ] lineage seam dial greeted=true",
     "[ kernel ] lineage seam dial revoked_own_cap ok=true",
     "[ kernel ] lineage seam dial slot_reused=true",
     "[ kernel ] lineage seam accept revoked_own_listener ok=true",

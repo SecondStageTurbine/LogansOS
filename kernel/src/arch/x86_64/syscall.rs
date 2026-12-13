@@ -556,6 +556,8 @@ pub const SYS_TEST_PIPE_PARKED: u64 = 0xF0B;
 /// - `SYS_TEST_LINEAGE_SEAM(3, a)` → `a = 1` arms "drop the next reset's
 ///   RST" (K1 kernel only); `a = 0` reads and clears it. The control leg
 ///   (T6d) proves a reset that sent no RST still reads `open`.
+/// - `SYS_TEST_LINEAGE_SEAM(4, _)` → RSTs K1's resets have queued (0 without
+///   K1). T13 requires exactly one for its connection.
 /// - `SYS_TEST_LINEAGE_SEAM(2, h)` → 1 if the other end of the caller's
 ///   channel `h` is parked in `SYS_RECV_GRANT`, else 0. The grant legs
 ///   (T2, T3, T11) wait for 1 before each offer (842 T2/T3).
@@ -1577,6 +1579,11 @@ extern "C" fn syscall_dispatch(
             }),
             #[cfg(not(feature = "neo-test-net-socket-lineage"))]
             3 => 0,
+            // 4: RSTs K1's resets have queued so far (0 without K1).
+            #[cfg(feature = "neo-test-net-socket-lineage")]
+            4 => crate::net::tcp::RESETS_SENT.load(core::sync::atomic::Ordering::SeqCst) as i64,
+            #[cfg(not(feature = "neo-test-net-socket-lineage"))]
+            4 => 0,
             _ => EINVAL,
         },
         #[cfg(feature = "neo-test-pipe-stdio")]
@@ -6597,7 +6604,7 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
         feature = "neo-test-net-socket-lineage",
         feature = "neo-test-net-socket-lineage-off"
     ))]
-    lineage_dial_seam(&proc, cap_h, port);
+    lineage_dial_seam(&proc, cap_h, port, &socket);
     #[cfg(not(feature = "net-socket-lineage"))]
     {
         let _ = scope_cap_id;
@@ -6673,11 +6680,30 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
     feature = "neo-test-net-socket-lineage",
     feature = "neo-test-net-socket-lineage-off"
 ))]
-fn lineage_dial_seam(proc: &alloc::sync::Arc<process::Process>, cap_h: u32, port: u16) {
+fn lineage_dial_seam(
+    proc: &alloc::sync::Arc<process::Process>,
+    cap_h: u32,
+    port: u16,
+    socket: &tcp::TcpSocket,
+) {
     use crate::sched::process::lineage_seam::{DIAL_PORT, DIAL_REUSE_PORT};
     if port != DIAL_PORT && port != DIAL_REUSE_PORT {
         return;
     }
+    // Wait (bounded) for the peer's greeting byte before the revoke: one
+    // arriving after the refused install closed the connection would be
+    // answered with the stack's own RST, and the peer would read `rst` for a
+    // reset K1 never sent (the T6d control's finding).
+    let mut greeted = false;
+    for _ in 0..4096 {
+        tcp::pump_loopback_egress();
+        if socket.probe_for_test().1 > 0 {
+            greeted = true;
+            break;
+        }
+        crate::sched::yield_now();
+    }
+    serial_println!("[ kernel ] lineage seam dial greeted={}", greeted);
     let old_id = crate::arch::x86_64::without_interrupts(|| {
         proc.handles.lock().get(cap_h).map(|h| h.cap_id())
     });
