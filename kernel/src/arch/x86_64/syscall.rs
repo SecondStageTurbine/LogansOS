@@ -544,7 +544,7 @@ pub const SYS_TEST_PIPE_PARKED: u64 = 0xF0B;
 /// measurement ends) closes it (`scheduler::tick_preempt_phase`).
 /// `tick_preempt_ring3` kernels only; never ships.
 #[cfg(feature = "neo-test-tick-preempt-ring3")]
-pub const SYS_TEST_TICK_PHASE: u64 = 0xF0C;
+pub const SYS_TEST_TICK_PHASE: u64 = 0xF10;
 
 /// `SYS_TEST_TICK_PHASE` (see the constant).
 #[cfg(feature = "neo-test-tick-preempt-ring3")]

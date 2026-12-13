@@ -13,7 +13,7 @@ use libneo::{CLOCK_MONOTONIC, Handle, sys_clock_gettime, sys_recv, sys_send};
 
 const PARENT: Handle = Handle(0);
 /// `tick_preempt_ring3` kernels only (`kernel/src/arch/x86_64/syscall.rs`).
-const SYS_TEST_TICK_PHASE: u64 = 0xF0C;
+const SYS_TEST_TICK_PHASE: u64 = 0xF10;
 /// How long the compute process measures.
 const RUN_NS: u64 = 5_000_000_000;
 

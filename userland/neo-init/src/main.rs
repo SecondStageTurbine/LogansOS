@@ -2727,7 +2727,7 @@ mod tick_preempt {
     pub const TICK_NS: u64 = 10_000_000;
     pub const MAX_GAP_NS: u64 = (RUNNABLE - 1 + 2) * TICK_NS;
     /// `tick_preempt_ring3` kernels only (`kernel/src/arch/x86_64/syscall.rs`).
-    const SYS_TEST_TICK_PHASE: u64 = 0xF0C;
+    const SYS_TEST_TICK_PHASE: u64 = 0xF10;
 
     fn say(m: &[u8]) {
         let _ = sys_write(1, m.as_ptr(), m.len());
