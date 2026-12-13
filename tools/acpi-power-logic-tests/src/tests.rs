@@ -5,7 +5,7 @@ use crate::power_logic::{
     SPACE_SYSTEM_MEMORY, SleepType, StatusEnable, TMR_VAL_EXT, WalkFault, acpi_enable_command,
     cf9_values, decode_s5, decode_s5_report, io_range_ok, parse_fadt, pci_config_ok, phys_ok,
     plan_power_off, pm_timer_elapsed, pm_timer_ticks, pm_wait, pm1_sleep_values, reset_chain,
-    sleep_control_value, split_block, step_uses_shared_ports, wait_bounded,
+    reset_io_ok, sleep_control_value, split_block, step_uses_shared_ports, wait_bounded,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1413,4 +1413,108 @@ fn a_pci_config_reset_register_uses_shared_ports() {
     for step in [Keyboard, Cf9, TripleFault] {
         assert!(!step_uses_shared_ports(&step));
     }
+}
+
+#[test]
+fn no_planned_port_touches_pci_config_mechanism_1() {
+    // One byte at each port around the range: 0xCF7 and 0xD00 are fine,
+    // 0xCF8 to 0xCFF are not (0xCF9 included: only the reset register gets it).
+    assert!(io_range_ok(0xcf7, 1));
+    for port in 0xcf8..=0xcff {
+        assert!(!io_range_ok(port, 1), "{port:#x}");
+    }
+    assert!(io_range_ok(0xd00, 1));
+    // Wider registers: refused whenever any byte overlaps.
+    assert!(io_range_ok(0xcf4, 4), "ends at 0xCF7");
+    assert!(!io_range_ok(0xcf5, 4), "its last byte is 0xCF8");
+    assert!(io_range_ok(0xcf6, 2));
+    assert!(!io_range_ok(0xcf7, 2));
+    assert!(!io_range_ok(0xcfe, 2), "CONFIG_DATA's upper half");
+    assert!(!io_range_ok(0xcfc, 4), "CONFIG_DATA");
+    assert!(!io_range_ok(0xcf0, 0x20), "a block spanning the range");
+    assert!(io_range_ok(0xd00, 4));
+    // A zero-length range touches nothing.
+    assert!(io_range_ok(0xcf8, 0));
+}
+
+#[test]
+fn only_a_one_byte_reset_register_may_name_0xcf9() {
+    assert!(reset_io_ok(&Gas::io(0xcf9, 8)));
+    assert!(reset_io_ok(&Gas::io(0xcf9, 0)), "width 0: one byte implied");
+    assert!(!reset_io_ok(&Gas::io(0xcf9, 16)));
+    assert!(!reset_io_ok(&Gas::io(0xcf9, 32)));
+    for port in [0xcf8u64, 0xcfa, 0xcfb, 0xcfc, 0xcfd, 0xcfe, 0xcff] {
+        assert!(!reset_io_ok(&Gas::io(port, 8)), "{port:#x}");
+    }
+    assert!(reset_io_ok(&Gas::io(0xb2, 8)), "the SMI-port reset");
+    assert!(!reset_io_ok(&Gas {
+        space: SPACE_SYSTEM_MEMORY,
+        ..Gas::io(0xcf9, 8)
+    }));
+
+    use ResetStep::{Cf9, FadtRegister, Keyboard, TripleFault};
+    let f = parse_fadt(&fadt_v6()).unwrap();
+    let mut r = f;
+    r.flags |= RESET_REG_SUP;
+    r.reset_value = 0x06;
+    // 0xCF9 as the FADT names it: kept, and the chain's own 0xCF9 step is
+    // not repeated.
+    r.reset_reg = Some(Gas::io(0xcf9, 8));
+    assert_eq!(
+        reset_chain(&r, HHDM).steps(),
+        [
+            FadtRegister {
+                reg: Gas::io(0xcf9, 8),
+                value: 0x06
+            },
+            Keyboard,
+            TripleFault
+        ]
+    );
+    // CONFIG_DATA or CONFIG_ADDRESS as a reset register: skipped, and the
+    // chain falls back to the keyboard controller and 0xCF9.
+    for port in [0xcf8u64, 0xcfc, 0xcff] {
+        r.reset_reg = Some(Gas::io(port, 8));
+        assert_eq!(
+            reset_chain(&r, HHDM).steps(),
+            [Keyboard, Cf9, TripleFault],
+            "{port:#x}"
+        );
+    }
+    // 0xCF9 at 16 bits wide is not the reset-control byte: skipped.
+    r.reset_reg = Some(Gas::io(0xcf9, 16));
+    assert_eq!(reset_chain(&r, HHDM).steps(), [Keyboard, Cf9, TripleFault]);
+}
+
+#[test]
+fn other_registers_never_get_the_0xcf9_exception() {
+    let f = parse_fadt(&fadt_v6()).unwrap();
+    // PM1a_CNT at 0xCF8 or 0xCF9: no power-off plan, rather than a write that
+    // could land in a PCI function or reset the machine.
+    for port in [0xcf8u64, 0xcf9, 0xcfc] {
+        let mut p = f;
+        p.pm1a_cnt = Some(Gas::io(port, 16));
+        assert_eq!(
+            plan_power_off(&p, Ok(SleepType { a: 7, b: 0 }), HHDM),
+            PowerOffPlan::SafeToTurnOff(NoPowerOff::UnsupportedPm1),
+            "{port:#x}"
+        );
+    }
+    // An event block overlapping the range is dropped from the plan.
+    assert_eq!(split_block(Some(Gas::io(0xcf8, 0)), 4), None);
+    assert_eq!(split_block(Some(Gas::io(0xcf4, 0)), 8), None);
+    assert!(split_block(Some(Gas::io(0xcf0, 0)), 8).is_some());
+    // SMI_CMD at 0xCF9 is never written.
+    let mut smi = f;
+    smi.smi_cmd = 0xcf9;
+    assert_eq!(acpi_enable_command(&smi, 0), None);
+    // The HW-reduced sleep registers at 0xCF9: no plan.
+    let mut hw = f;
+    hw.flags |= 1 << 20; // HW_REDUCED_ACPI
+    hw.sleep_control = Some(Gas::io(0xcf9, 8));
+    hw.sleep_status = Some(Gas::io(0xcfa, 8));
+    assert!(matches!(
+        plan_power_off(&hw, Ok(SleepType { a: 5, b: 0 }), HHDM),
+        PowerOffPlan::SafeToTurnOff(_)
+    ));
 }
