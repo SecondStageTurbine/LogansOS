@@ -177,6 +177,10 @@ fn vault_word(v: grants_panel::Vault) -> &'static [u8] {
 /// give back on close (the client's activator, or the WM's own focus when
 /// the keyboard was already the WM's).
 pub fn open(scene: &mut Scene, focus: &HomeFocus, owner: Handle) -> Result<(), i32> {
+    // OT-127 I4b: the view is drawn over the whole screen and keeps the scene
+    // while it is up, so a moving Lens spring is cut first (a `panel` cut),
+    // before the room is taken from the base plane.
+    spring_guard!(scene, scene.geo.screen, b"panel");
     if lock::locked() {
         log(b"GRANTS view refused reason=locked\n");
         return Ok(());

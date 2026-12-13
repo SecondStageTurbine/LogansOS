@@ -157,6 +157,7 @@ No spring frame can follow a cut, because there is no spring.
 | `mode` | the focus light (`set_focused`, `win_light`), Reduce Transparency, the motion profile |
 | `repaint` | `repaint_chrome` (the chips, the Spine, the Workfield on Home), `workfield::sync` in the window view |
 | `panel` | the permission picker and the confirm panel (`permission::ask`, `:1182`, presents over the whole screen) |
+| `panel` | *What Arthur holds* (`grants_view::open`, on the combined interface branch: drawn over the whole screen, keeps the scene while up) |
 | `handoff` | §3.4's waits that can't reach the scene |
 
 ### 3.4 Park and loops: every wait that serves the scene steps the spring
@@ -195,6 +196,7 @@ guard_input()\|serve_wait(\|wait_until(`:
 | `:11081, :11092` | the Lens view | `park` |
 | `permission.rs:535` | `recv_part` | `pointer_tick` |
 | `permission.rs:1097` | the picker's loop | not stepped: the picker is a `panel` cut before it is drawn (`:1182`) |
+| `grants_view.rs` | the view's loop (`open`) | not stepped: the view is a `panel` cut on entry, before it takes the room from the base plane |
 | `installer_view.rs:141`, `power_view.rs:113` | their `next_input` | `park`. Entering either view is a `view` cut, so no spring is moving there |
 | `login.rs:525`, `setup.rs:613` | sign-in's and setup's `idle` | `park`. No session yet, so no spring (`debug_assert`) |
 | `:7331` | `recv_control` (spins on `guard_input`, can't reach the scene) | not stepped: its callers cut (`handoff`) before entering it |

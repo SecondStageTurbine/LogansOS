@@ -33190,7 +33190,7 @@ mod tests {
         // call `pointer_tick(`, `serve_wait(` or `.park(`; "cut" must hold a
         // `spring_guard!(` or `spring_cut(`; "design" is §3.4's reasoned
         // exception (no spring can move there), named in the table.
-        const CLASSES: [(&str, &str, &str); 17] = [
+        const CLASSES: [(&str, &str, &str); 18] = [
             ("desktop_session.rs", "park", "self"),
             ("desktop_session.rs", "pointer_tick", "self"),
             ("desktop_session.rs", "serve_wait", "self"),
@@ -33202,6 +33202,7 @@ mod tests {
             ("desktop_session.rs", "view", "calls"),
             ("permission.rs", "recv_part", "calls"),
             ("permission.rs", "ask", "cut"),
+            ("grants_view.rs", "open", "cut"),
             ("installer_view.rs", "next_input", "calls"),
             ("power_view.rs", "next_input", "calls"),
             ("login.rs", "idle", "calls"),
