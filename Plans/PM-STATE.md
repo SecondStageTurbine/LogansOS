@@ -498,3 +498,12 @@ files-core handle model (cleared at `682fe6ce4`, relay 617), C2 (cleared), Seat 
 - **P:** retry visibility cleared, rebased to `backup/neo-test-retry-visibility` `01f462314` (close-gate on the rebase and PR owed); kind check cleared at `44fb9fdce` (rebase and PR after the closure PR); bodies on `backup/seat-p-pr-bodies` `2c9e8cd9a`; gate-plan proposal: also take the cfg features of the items enclosing each changed hunk.
 - **Q:** 2b.3 stack swap built on `claude/ot129-pq-2b-3a` `226d3e9e8` (range `3bcee89b2..226d3e9e8`; final regression pass, host tests and report owed; kill-switch byte-identical to main in four kernels per the seat); write-guard build NOT started (design at `0d061133f`; J.c.'s decision to record, lazy-witness model first).
 - **R:** secret-pages build `claude/ot131-secret-pages-build` `b4569d5e3` has an INTERMITTENT FAILURE (a quarantined frame read non-zero twice in four runs; two hangs in L8; suspected free while quarantined; diagnostic in place) and much still unbuilt; #255 in the saved chain order; scan stack `225182494` waits on #255; firmware-workflow section not written.
+
+### Queued for resume: Rattle parser test for Prometheus (J.c., 2026-12-20)
+
+J.c. asked for this to be queued, not started. On resume the PM writes the dispatch and J.c. relays it to Prometheus (host-only, no QEMU gate, no runner time).
+
+- **Task:** prove one small byte-format parser of ours (first choice: the `.neom` v1 header reader, checked against ADR-028's worked byte example) in Rattle (`github.com/anthropics/rattle`, Apache-2.0) on x86-64 Linux.
+- **Report:** build and proof effort in cycles, what the proof caught that our hand-laid byte examples do not, what it cannot express, and whether Rattle has gained a freestanding target.
+- **Limits:** research only. Nothing from Rattle goes into the kernel or the product build. It is a research preview with known holes, has no freestanding target, and builds with Bazel. Nothing is filed upstream.
+- **Not yet written:** the dispatch file, relay block, worktree line and RAG reminder.
