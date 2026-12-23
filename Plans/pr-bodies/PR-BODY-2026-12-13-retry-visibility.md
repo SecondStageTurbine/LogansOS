@@ -62,14 +62,19 @@ The note's section 5a states this.
   Relay 1004 (`Plans/RETURN-2026-12-13-neo-test-retry-visibility-r2-atlas.md`): a guest verdict now wins over a
   recorded host error, and three more setup failures record a host error. Relay 1012 (`...-r3-atlas.md`): the
   host-error-with-host-assertion overlap is accepted and stated as above, with the reviewer's input pinned as a
-  test. PM's read of the last commit: FILL IN.
+  test. The PM read the last commit against that RETURN and cleared the range at `926d96ed3` (this head is that
+  commit rebased).
 - Tests: the classifier's cases; the loop with the rule off (today's behaviour and wording) and on; the table
   bytes; two tests drive the real monitor connect against a refusing port (one with the guest's FAIL frame in the
   serial log); one pins the first-failure text that names both facts; two take the workflow's own shell (the
   Report step and the collect step) and run it on fixture tables.
 - One real run without QEMU (this session's container has none): a build failure was classed `build`, retried as
   before, and shown in the table. The QEMU-side classes are first exercised for real by this PR's CI run.
-- Head, PR run and close-gate after the final rebase: FILL IN AT OPEN.
+- **Only unit-tested so far:** the QEMU-side classes (`timeout-*`, `guest-fail-*`, `host-assertion`,
+  `qemu-abnormal-exit`, `host-attach` from a live QEMU) and the serial-log upload steps. This session's container has
+  no QEMU; this PR's own full-tier run is the first real exercise of them.
+- Close-gate (`scripts/worker-close-gate.sh`): satisfied on head `3adf99629`, base main `c230a45f2`. Test-weakening
+  guard: 2 flagged, both named above. Tier: `full-alone` (it changes `tools/xtask/` and the workflow).
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
