@@ -7215,6 +7215,34 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // K1 (docs/THINK-2026-12-07-k1-dial-socket-lineage.md §6): a socket
+        // dialled with a GRANT-less dial cap can't be granted or inherited,
+        // and revoking the cap (or an ancestor, or during the dial) removes it.
+        name: "net_socket_lineage",
+        feature: "neo-test-net-socket-lineage",
+        user_feature: Some("net-socket-lineage-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // K1 r4 (810 §1): the on-scenario again at `-smp 1`
+        // (`k1_scenario_smp`), the one-CPU discriminator for the `tx` wait.
+        name: "net_socket_lineage_up",
+        feature: "neo-test-net-socket-lineage",
+        user_feature: Some("net-socket-lineage-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // K1's control: the same legs on a kernel without K1, where every
+        // transfer succeeds and the socket survives the revokes.
+        name: "net_socket_lineage_off",
+        feature: "neo-test-net-socket-lineage-off",
+        user_feature: Some("net-socket-lineage-control"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "tensor_create_query_drop",
         feature: "neo-test-tensor-create-query-drop",
         user_feature: Some("tensor-create-query-drop"),
@@ -11093,6 +11121,10 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         // OT-66 L1 (Dexter #186 item 4): the no-cap record probe.
         Some("login-record-guard-test") => vec!["record-guard-probe"],
         Some("net-dial-cap-kill-switch") => vec!["phase4-https-fetch"],
+        // K1: the TCP peer and the grant receiver (one role, by handle 1).
+        Some("net-socket-lineage-test") | Some("net-socket-lineage-control") => {
+            vec!["socket-lineage-peer"]
+        }
         // OT-61 rung 5b/5c: the same HTTPS fixture server.
         Some("net-dial-public-only") => vec!["phase4-https-fetch"],
         // #29 review item 5: only this scenario's worker gets libneo's
@@ -18549,6 +18581,13 @@ fn nul_trimmed_ascii_xtask(bytes: &[u8]) -> String {
         .to_string()
 }
 
+/// K1 (THINK r4 §6): `net_socket_lineage_up` runs the on-scenario on one CPU,
+/// where every overlap goes through `yield_now`; a `tx` taker that spun
+/// instead of yielding would hang its T13.
+fn k1_scenario_smp(scenario_name: &str) -> Option<&'static str> {
+    (scenario_name == "net_socket_lineage_up").then_some("1")
+}
+
 fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
     matches!(
         scenario_name,
@@ -18557,6 +18596,9 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "net_dial_public_only"
             | "fetch_broker"
             | "net_dial_cap_kill_switch"
+            | "net_socket_lineage"
+            | "net_socket_lineage_off"
+            | "net_socket_lineage_up"
             | "arthur_memory_encrypted"
             | "arthur_memory_delegation"
             | "arthur_memory_forgetting"
@@ -18713,6 +18755,7 @@ fn run_qemu_test_invocation(
     .arg("-smp")
     .arg(
         persist_scenarios::scenario_smp(scenario.name)
+            .or_else(|| k1_scenario_smp(scenario.name))
             .map(str::to_string)
             .unwrap_or_else(smp_count),
     )
@@ -23492,6 +23535,8 @@ fn serial_frame_name(scenario: TestScenario) -> &'static str {
         | login_scenarios::LOGIN_SETUP_TZ_ROLLBACK_FAIL_SCENARIO
         | login_scenarios::LOGIN_SETUP_TZ_REREAD_FAIL_SCENARIO => "login_two_boot",
         name if is_install_scenario(name) => "arthur_model_from_neofs",
+        // K1 (842 F8): the on-kernel again at `-smp 1`; it reports as itself.
+        "net_socket_lineage_up" => "net_socket_lineage",
         other => other,
     }
 }
@@ -27354,6 +27399,85 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "every request scope revoke must succeed (REVOKE kept on the request root)",
         )?;
     }
+    // K1: every leg's result, exactly; the kernel's refusal lines (on only);
+    // and every seam's lines (both kernels).
+    if matches!(
+        scenario.name,
+        "net_socket_lineage" | "net_socket_lineage_up" | "net_socket_lineage_off"
+    ) {
+        let on = scenario.name != "net_socket_lineage_off";
+        let (line, why) = if on {
+            (
+                NET_SOCKET_LINEAGE_ON,
+                "with K1, a GRANT-less cap's sockets and listeners carry no GRANT, every transfer of one is refused, and a revoke above one removes it and resets its connection, also with a read or send in flight",
+            )
+        } else {
+            (
+                NET_SOCKET_LINEAGE_OFF,
+                "without K1 every transfer succeeds and the sockets survive the revokes (the control)",
+            )
+        };
+        // 842 F9: the summary is a whole serial line, not a substring.
+        require_serial_line(scenario, observed, line, why)?;
+        for seam in NET_SOCKET_LINEAGE_SEAM_LINES {
+            require_serial_contains(
+                scenario,
+                observed,
+                seam,
+                "each K1 seam must be reached and released, in both kernels",
+            )?;
+        }
+        require_serial_absent(
+            scenario,
+            observed,
+            "lineage seam dial greeted=false",
+            "the dial seam revokes only after the peer's greeting arrived",
+        )?;
+        require_serial_absent(
+            scenario,
+            observed,
+            "lineage seam accept_after_lookup TIMEOUT",
+            "no K1 seam may time out",
+        )?;
+        require_serial_absent(
+            scenario,
+            observed,
+            "lineage seam read TIMEOUT",
+            "no K1 seam may time out",
+        )?;
+        require_serial_absent(
+            scenario,
+            observed,
+            "lineage seam send_prepared TIMEOUT",
+            "no K1 seam may time out",
+        )?;
+        require_serial_absent(
+            scenario,
+            observed,
+            "lineage seam send_before_prepare TIMEOUT",
+            "no K1 seam may time out",
+        )?;
+        if on {
+            for refusal in [
+                "[ kernel ] net_dial lineage parent_gone",
+                "[ kernel ] net_accept lineage parent_gone: connection reset",
+            ] {
+                require_serial_contains(
+                    scenario,
+                    observed,
+                    refusal,
+                    "a revoke between the network work and the install must refuse the install",
+                )?;
+            }
+        } else {
+            require_serial_absent(
+                scenario,
+                observed,
+                "lineage parent_gone",
+                "the control kernel has no K1 code: no refusal line may appear",
+            )?;
+        }
+    }
     if scenario.name == "net_dial_cap_kill_switch" {
         require_serial_contains(
             scenario,
@@ -27536,6 +27660,51 @@ fn require_observed_terminal_pass(
             observed.serial_log.display()
         )),
     }
+}
+
+/// K1's summary line, K1 on (neo-init's `socket_lineage_tests::WANT_ON`).
+const NET_SOCKET_LINEAGE_ON: &str = "[ neo-init ] net_socket_lineage rights=USE|DERIVE|REVOKE;CLOSE|READ|WRITE grant=EPERM/err try_grant=EPERM/err spawn=EPERM root=grant revoke=closed/rst:0 tls_revoke=closed/rst:0 reset_dropped=closed/open:0 mid_dial=parent_gone/rst:0 slot_reuse=parent_gone/rst:0 ancestor_revoke=closed/rst:0 close_then_ancestor=closed/rst:0 no_listen=EACCES listener=no_grant/EPERM/err accepted=no_grant/EPERM/err accept_lineage=closed/closed mid_accept=parent_gone/rst:0 mid_accept_lookup=refused/rst:0 read_in_flight=ENOTCONN write_in_flight=4/rst:4 write_before_prepare=ENOTCONN/rst:0";
+/// K1's summary line, K1 off (the control; neo-init's `WANT_OFF`).
+const NET_SOCKET_LINEAGE_OFF: &str = "[ neo-init ] net_socket_lineage rights=USE|DERIVE|GRANT|REVOKE;CLOSE|READ|WRITE grant=ok/got:tcp try_grant=ok/got:tcp spawn=ok/got:tcp root=grant revoke=open/open:0 tls_revoke=open/open:0 reset_dropped=open/open:0 mid_dial=installed/open:0 slot_reuse=installed/open:0 ancestor_revoke=open/open:0 close_then_ancestor=open/open:0 no_listen=ok listener=grant/ok/got:listener accepted=grant/ok/got:tcp accept_lineage=open/open mid_accept=EINVAL/open:0 mid_accept_lookup=installed/open:0 read_in_flight=byte write_in_flight=4/open:4 write_before_prepare=4/open:4";
+/// K1's seam lines, required in both kernels (THINK §6).
+const NET_SOCKET_LINEAGE_SEAM_LINES: [&str; 12] = [
+    "[ kernel ] lineage seam dial greeted=true",
+    "[ kernel ] lineage seam dial revoked_own_cap ok=true",
+    "[ kernel ] lineage seam dial slot_reused=true",
+    "[ kernel ] lineage seam accept revoked_own_listener ok=true",
+    "[ kernel ] lineage seam accept_after_lookup reached",
+    "[ kernel ] lineage seam accept_after_lookup released",
+    "[ kernel ] lineage seam read reached",
+    "[ kernel ] lineage seam read released",
+    "[ kernel ] lineage seam send_prepared reached",
+    "[ kernel ] lineage seam send_prepared released",
+    "[ kernel ] lineage seam send_before_prepare reached",
+    "[ kernel ] lineage seam send_before_prepare released",
+];
+
+/// `line` must be one whole line of the serial log (trailing whitespace and a
+/// `\r` ignored), not a substring of a longer one.
+fn require_serial_line(
+    scenario: TestScenario,
+    observed: &ObservedTest,
+    line: &str,
+    detail: &str,
+) -> Result<(), String> {
+    let serial = fs::read_to_string(&observed.serial_log)
+        .map_err(|e| format!("read serial log {}: {e}", observed.serial_log.display()))?;
+    if serial_has_line(&serial, line) {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{}` serial has no line equal to `{line}` ({detail}); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ))
+    }
+}
+
+fn serial_has_line(serial: &str, line: &str) -> bool {
+    serial.lines().any(|l| l.trim_end() == line)
 }
 
 fn require_serial_contains(
@@ -34701,5 +34870,166 @@ PROBEAPP idling before exit ms=2000
             "docs/SDK-ABI.md rows name syscall(s) the kernel does not define: {}",
             stale.join(", ")
         );
+    }
+}
+
+#[cfg(test)]
+mod net_socket_lineage_line_tests {
+    /// xtask's required K1 lines are neo-init's own expected lines, so the
+    /// two can't drift apart.
+    #[test]
+    fn net_socket_lineage_lines_match_neo_init() {
+        let init = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../userland/neo-init/src/main.rs"
+        ))
+        .expect("neo-init source");
+        for (line, name) in [
+            (super::NET_SOCKET_LINEAGE_ON, "WANT_ON"),
+            (super::NET_SOCKET_LINEAGE_OFF, "WANT_OFF"),
+        ] {
+            let body = line
+                .strip_prefix("[ neo-init ] net_socket_lineage ")
+                .expect("prefix");
+            let want = format!("const {name}: &str = \"{body}\";");
+            assert!(
+                init.contains(&want),
+                "neo-init's {name} differs from xtask's line"
+            );
+        }
+    }
+
+    /// K1 r5 (842 F2-F4): nothing spins on a socket's `tx`. It is tried
+    /// only in `try_tx` and `serve_pending`; the one waiting taker,
+    /// `lock_tx`, retries `try_tx` with a yield; and only a send and a
+    /// shutdown call `lock_tx`.
+    #[test]
+    fn tcp_tx_is_never_spun_on() {
+        let tcp = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../kernel/src/net/tcp.rs"
+        ))
+        .expect("tcp.rs");
+        let body_of = |name: &str| {
+            let start = tcp.find(name).unwrap_or_else(|| panic!("{name}"));
+            let end = start + tcp[start..].find("\n    }\n").expect("end");
+            (start, end)
+        };
+        assert!(!tcp.contains(".tx.lock("), "a blocking `tx.lock()`");
+        let (ls, le) = body_of("fn lock_tx(");
+        assert!(
+            tcp[ls..le].contains("self.try_tx()") && tcp[ls..le].contains("yield_now()"),
+            "lock_tx must retry try_tx with a yield"
+        );
+        let (ts, te) = body_of("fn try_tx(");
+        let (ss, se) = body_of("fn serve_pending(");
+        let mut tried = 0;
+        for (at, _) in tcp.match_indices(".tx.try_lock(") {
+            assert!(
+                (ts..te).contains(&at) || (ss..se).contains(&at),
+                "`tx.try_lock()` outside try_tx and serve_pending"
+            );
+            tried += 1;
+        }
+        assert_eq!(tried, 2);
+        let callers: Vec<_> = tcp
+            .match_indices("lock_tx()")
+            .filter(|(at, _)| !tcp[..*at].ends_with("fn "))
+            .map(|(at, _)| {
+                let f = tcp[..at]
+                    .rfind("    pub fn ")
+                    .max(tcp[..at].rfind("    fn "));
+                let f = f.expect("enclosing fn") + 4;
+                let name_end = f + tcp[f..].find('(').expect("(");
+                tcp[f..name_end].trim_start_matches("pub ").to_string()
+            })
+            .collect();
+        assert_eq!(callers, ["fn send_stream", "fn shutdown_write"]);
+    }
+
+    /// #235's first boot: the scenario's programs call SYS_HANDLE_INFO,
+    /// SYS_SCHED_YIELD and SYS_TRY_RECV, which were compiled only for desktop
+    /// and browser kernels, so the worker read ENOSYS and the scenario
+    /// stalled. Each syscall's dispatch arm must name both K1 kernels.
+    #[test]
+    fn net_socket_lineage_kernels_have_their_syscalls() {
+        let syscall = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../kernel/src/arch/x86_64/syscall.rs"
+        ))
+        .expect("syscall.rs");
+        for name in ["SYS_HANDLE_INFO", "SYS_SCHED_YIELD", "SYS_TRY_RECV"] {
+            let arm = format!("        {name} =>");
+            let at = syscall
+                .find(&arm)
+                .unwrap_or_else(|| panic!("{name}'s dispatch arm"));
+            let cfg_start = syscall[..at].rfind("#[cfg(").expect("cfg");
+            let cfg = &syscall[cfg_start..at];
+            assert!(
+                !cfg[cfg.find(")]").expect("cfg end")..].contains("=>"),
+                "{name}: the nearest cfg belongs to another arm"
+            );
+            for kernel in [
+                "neo-test-net-socket-lineage\"",
+                "neo-test-net-socket-lineage-off\"",
+            ] {
+                assert!(cfg.contains(kernel), "{name} is not compiled in {kernel}");
+            }
+        }
+        // #235's second boot: T9 closes a dial cap, which SYS_CLOSE allowed
+        // only on `net-dial-public-only` kernels (code 25 on both).
+        let close = &syscall[syscall.find("fn sys_close_impl(").expect("close")..];
+        let close = &close[..close.find("\n}\n").expect("end")];
+        for arm in [
+            "        Handle::NetDial { .. } => true,",
+            "        Ok(Handle::NetDial { .. }) => 0,",
+        ] {
+            let at = close.find(arm).unwrap_or_else(|| panic!("{arm}"));
+            let cfg = &close[close[..at].rfind("#[cfg(").expect("cfg")..at];
+            for kernel in [
+                "neo-test-net-socket-lineage\"",
+                "neo-test-net-socket-lineage-off\"",
+            ] {
+                assert!(
+                    cfg.contains(kernel),
+                    "SYS_CLOSE of a NetDial is not compiled in {kernel}"
+                );
+            }
+        }
+    }
+
+    /// 842 F8: the one-CPU scenario's frames carry the on-kernel's name, and
+    /// its PASS is read as its own.
+    #[test]
+    fn net_socket_lineage_up_reads_the_base_frames() {
+        let up = super::TEST_SCENARIOS
+            .iter()
+            .find(|s| s.name == "net_socket_lineage_up")
+            .copied()
+            .expect("scenario");
+        let serial = "NEO_TEST/1 event=BEGIN name=net_socket_lineage\n\
+                      NEO_TEST/1 event=PASS name=net_socket_lineage net_socket_lineage=ok\n";
+        let parsed = super::parse_test_serial(serial, super::serial_frame_name(up));
+        assert!(parsed.saw_begin);
+        assert_eq!(parsed.terminal_event.as_deref(), Some("PASS"));
+        assert_eq!(parsed.terminal_count, 1);
+    }
+
+    /// 842 F9: the summary must be a whole line.
+    #[test]
+    fn the_summary_must_be_a_whole_line() {
+        let line = super::NET_SOCKET_LINEAGE_ON;
+        assert!(super::serial_has_line(&format!("x\n{line}\r\ny\n"), line));
+        assert!(!super::serial_has_line(
+            &format!("{line} trailing_garbage\n"),
+            line
+        ));
+        assert!(!super::serial_has_line(&format!("junk {line}\n"), line));
+    }
+
+    #[test]
+    fn net_socket_lineage_up_runs_on_one_cpu() {
+        assert_eq!(super::k1_scenario_smp("net_socket_lineage_up"), Some("1"));
+        assert_eq!(super::k1_scenario_smp("net_socket_lineage"), None);
     }
 }

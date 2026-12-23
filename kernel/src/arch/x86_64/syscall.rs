@@ -172,7 +172,9 @@ pub const SYS_THREAD_DETACH: u64 = 0x49;
 #[cfg(any(
     feature = "browser-runtime",
     feature = "atrium-pointer-forward",
-    feature = "desktop-session"
+    feature = "desktop-session",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
 ))]
 pub const SYS_SCHED_YIELD: u64 = 0x4A;
 #[cfg(feature = "browser-runtime")]
@@ -196,7 +198,9 @@ pub const SYS_PROCESS_SELF: u64 = 0x50;
 #[cfg(any(
     feature = "browser-runtime",
     feature = "cap-rooted-open",
-    feature = "installer"
+    feature = "installer",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
 ))]
 pub const SYS_HANDLE_INFO: u64 = 0x51;
 /// OT-61 C2.2: `SYS_SPAWN_BUDGETED(name, len, handles, n, budget_bytes)`:
@@ -375,7 +379,11 @@ pub const SYS_INPUT_SAK_TAKE: u64 = 0x1B3;
 /// DI-1a (THINK §8.5): `SYS_RECV` that returns EAGAIN instead of parking
 /// when no sender is waiting, so the single-threaded WM can poll its
 /// surface channel and the pointer route in one loop.
-#[cfg(feature = "atrium-pointer-forward")]
+#[cfg(any(
+    feature = "atrium-pointer-forward",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
+))]
 pub const SYS_TRY_RECV: u64 = 0x1B4;
 /// OT-22 rung 1: `(items, n, deadline_monotonic_ns)` → ready mask (bit i =
 /// item i) or ETIMEDOUT. Each item is 8 bytes: `u32 handle, u32 kind`
@@ -538,6 +546,26 @@ pub const SYS_TEST_CAP_GRAPH_RACE: u64 = 0xF08;
 /// only; never ships.
 #[cfg(feature = "neo-test-pipe-stdio")]
 pub const SYS_TEST_PIPE_PARKED: u64 = 0xF0B;
+/// K1 test-only, `net_socket_lineage` kernels (both) only; never ships.
+/// - `SYS_TEST_LINEAGE_SEAM(0, _)` → how many lineage seams are parked now.
+///   The in-flight legs (T12-T14) wait for 1 before init revokes, so the
+///   revoke lands inside the parked operation.
+/// - `SYS_TEST_LINEAGE_SEAM(1, h)` → the caller's TCP socket `h`:
+///   `closed << 32 | unread bytes`. The peer's view of a RST, in both
+///   kernels. It pumps loopback egress first, so a RST already sent is seen.
+/// - `SYS_TEST_LINEAGE_SEAM(3, a)` → `a = 1` arms "drop the next reset's
+///   RST" (K1 kernel only); `a = 0` reads and clears it. The control leg
+///   (T6d) proves a reset that sent no RST still reads `open`.
+/// - `SYS_TEST_LINEAGE_SEAM(4, _)` → RSTs K1's resets have queued (0 without
+///   K1). T13 requires exactly one for its connection.
+/// - `SYS_TEST_LINEAGE_SEAM(2, h)` → 1 if the other end of the caller's
+///   channel `h` is parked in `SYS_RECV_GRANT`, else 0. The grant legs
+///   (T2, T3, T11) wait for 1 before each offer (842 T2/T3).
+#[cfg(any(
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
+))]
+pub const SYS_TEST_LINEAGE_SEAM: u64 = 0xF0C;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -1193,10 +1221,13 @@ extern "C" fn syscall_dispatch(
         SYS_THREAD_JOIN => sys_thread_join_impl(a0, a1 as *mut i32),
         #[cfg(feature = "browser-runtime")]
         SYS_THREAD_DETACH => sys_thread_detach_impl(a0),
+        // K1's scenarios (both kernels) yield while they poll.
         #[cfg(any(
             feature = "browser-runtime",
             feature = "atrium-pointer-forward",
-            feature = "desktop-session"
+            feature = "desktop-session",
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
         ))]
         SYS_SCHED_YIELD => sys_sched_yield_impl(),
         #[cfg(feature = "browser-runtime")]
@@ -1209,10 +1240,13 @@ extern "C" fn syscall_dispatch(
         SYS_THREAD_SET_TLS => sys_thread_set_tls_impl(a0),
         #[cfg(any(feature = "browser-runtime", feature = "cap-rooted-open"))]
         SYS_PROCESS_SELF => sys_process_self_impl(),
+        // K1's scenarios (both kernels) read a handle's kind and rights.
         #[cfg(any(
             feature = "browser-runtime",
             feature = "cap-rooted-open",
-            feature = "installer"
+            feature = "installer",
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
         ))]
         SYS_HANDLE_INFO => sys_handle_info_impl(a0, a1, a2 as usize),
         #[cfg(feature = "mem-quota")]
@@ -1469,7 +1503,12 @@ extern "C" fn syscall_dispatch(
         }
         #[cfg(feature = "atrium-pointer-forward")]
         SYS_INPUT_SAK_TAKE => sys_input_sak_take_impl(a0, a1 as u32),
-        #[cfg(feature = "atrium-pointer-forward")]
+        // K1's TCP peer polls its control channel between accepts.
+        #[cfg(any(
+            feature = "atrium-pointer-forward",
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
         SYS_TRY_RECV => sys_try_recv_impl(a0 as u32, a1, a2 as usize),
         #[cfg(feature = "ipc-try-send")]
         SYS_TRY_SEND => sys_try_send_impl(a0 as u32, a1, a2 as usize),
@@ -1503,6 +1542,50 @@ extern "C" fn syscall_dispatch(
         SYS_STDIO_INFO => sys_stdio_info_impl(a0, a1 as usize),
         #[cfg(feature = "pipe")]
         SYS_STDIO_TERM_MAP => sys_stdio_term_map_impl(a0),
+        #[cfg(any(
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
+        SYS_TEST_LINEAGE_SEAM => match a0 {
+            0 => crate::sched::process::lineage_seam::PARKED
+                .load(core::sync::atomic::Ordering::SeqCst) as i64,
+            1 => match tcp_socket_lookup(a1 as u32, 0) {
+                Ok(socket) => {
+                    // Deliver what loopback egress holds first: a K1 reset
+                    // only queues its RST, and the pump otherwise runs at the
+                    // next dial, send or one-second net tick, so the peer's
+                    // view would race that.
+                    crate::net::tcp::pump_loopback_egress();
+                    let (closed, unread) = socket.probe_for_test();
+                    (i64::from(closed) << 32) | unread as i64
+                }
+                Err(e) => e,
+            },
+            2 => match channel_lookup(a1 as u32, 0) {
+                Ok((channel, side)) => {
+                    i64::from(channel.debug_endpoint_is_recv_grant_blocked(side.other()))
+                }
+                Err(e) => e,
+            },
+            // 3: a1 = 1 arms "drop the next reset's RST"; a1 = 0 reads and
+            // clears it (1 if still armed). Without K1 nothing resets, so
+            // the flag doesn't exist and both answer 0.
+            #[cfg(feature = "neo-test-net-socket-lineage")]
+            3 => i64::from(if a1 == 1 {
+                crate::net::tcp::DROP_NEXT_RESET.store(true, core::sync::atomic::Ordering::SeqCst);
+                false
+            } else {
+                crate::net::tcp::DROP_NEXT_RESET.swap(false, core::sync::atomic::Ordering::SeqCst)
+            }),
+            #[cfg(not(feature = "neo-test-net-socket-lineage"))]
+            3 => 0,
+            // 4: RSTs K1's resets have queued so far (0 without K1).
+            #[cfg(feature = "neo-test-net-socket-lineage")]
+            4 => crate::net::tcp::RESETS_SENT.load(core::sync::atomic::Ordering::SeqCst) as i64,
+            #[cfg(not(feature = "neo-test-net-socket-lineage"))]
+            4 => 0,
+            _ => EINVAL,
+        },
         #[cfg(feature = "neo-test-pipe-stdio")]
         SYS_TEST_PIPE_PARKED => match pipe_lookup(a0 as u32, None, None) {
             Ok((pipe, _end, _cap)) => {
@@ -2886,6 +2969,8 @@ fn tcp_errno(e: TcpError) -> i64 {
         TcpError::Busy => EBUSY,
         TcpError::WouldBlock => EAGAIN,
         TcpError::BufferTooSmall | TcpError::Checksum => EINVAL,
+        #[cfg(feature = "net-socket-lineage")]
+        TcpError::Closed => ENOTCONN,
     }
 }
 
@@ -5844,6 +5929,7 @@ fn socket_lookup(h: u32, required_semantic: u8) -> Result<alloc::sync::Arc<Socke
     })
 }
 
+#[cfg(not(feature = "net-socket-lineage"))]
 fn tcp_listener_lookup(
     h: u32,
     required_semantic: u8,
@@ -5959,22 +6045,110 @@ fn sys_net_listen_tcp_impl(local: *const u8, local_len: usize, backlog: usize, c
         Some(proc) => proc,
         None => return EINVAL,
     };
-    let authorized = crate::arch::x86_64::without_interrupts(|| {
-        matches!(
-            proc.handles.lock().get(cap_h),
-            Some(Handle::NetDial { host, port, rights, .. })
-                if host.as_ref() == crate::sched::net_dial_cap_logic::ROOT_HOST_PATTERN
-                    && port == crate::sched::net_dial_cap_logic::ROOT_PORT
-                    && rights.has_meta(meta_rights::USE)
-                    && rights.has_semantic(process::net_dial_rights::DIAL)
-        )
-    });
-    if !authorized {
+    // K1: the authorising cap's id and rights are snapshotted together; the
+    // listener is installed against that id (§2 R2), and listening needs
+    // `LISTEN` besides the root pattern (R4).
+    let authority =
+        crate::arch::x86_64::without_interrupts(|| match proc.handles.lock().get(cap_h) {
+            Some(Handle::NetDial {
+                host,
+                port,
+                rights,
+                cap_id,
+            }) if host.as_ref() == crate::sched::net_dial_cap_logic::ROOT_HOST_PATTERN
+                && port == crate::sched::net_dial_cap_logic::ROOT_PORT
+                && rights.has_meta(meta_rights::USE)
+                && rights.has_semantic(process::net_dial_rights::DIAL)
+                && lineage_may_listen(rights) =>
+            {
+                Some((cap_id, rights))
+            }
+            _ => None,
+        });
+    let Some(authority) = authority else {
         return EACCES;
-    }
-    sys_net_listen_tcp_common(local, local_len, backlog)
+    };
+    #[cfg(not(feature = "net-socket-lineage"))]
+    let _ = authority;
+    #[cfg(not(feature = "net-socket-lineage"))]
+    return sys_net_listen_tcp_common(local, local_len, backlog);
+    #[cfg(feature = "net-socket-lineage")]
+    sys_net_listen_tcp_lineage(local, local_len, backlog, authority)
 }
 
+/// K1 (R4): with `net-socket-lineage`, listening also needs `LISTEN`.
+#[cfg(feature = "net-dial-cap")]
+fn lineage_may_listen(rights: CapRights) -> bool {
+    #[cfg(feature = "net-socket-lineage")]
+    {
+        rights.has_semantic(process::net_dial_rights::LISTEN)
+    }
+    #[cfg(not(feature = "net-socket-lineage"))]
+    {
+        let _ = rights;
+        true
+    }
+}
+
+/// K1 (R2): the listener is a derived child of the `NetDial` that authorised
+/// it, and keeps `GRANT` only if that cap has it. Every install refusal
+/// closes the listener; `ParentGone` (a revoke won the race) is `EACCES`.
+#[cfg(feature = "net-socket-lineage")]
+fn sys_net_listen_tcp_lineage(
+    local: *const u8,
+    local_len: usize,
+    backlog: usize,
+    (parent, authoriser): (process::CapId, CapRights),
+) -> i64 {
+    if backlog == 0 || backlog > TCP_MAX_BACKLOG {
+        return EINVAL;
+    }
+    let local = match copy_user_socket_addr(local, local_len) {
+        Ok(addr) => addr,
+        Err(e) => return e,
+    };
+    if local.port == 0 {
+        return EINVAL;
+    }
+    let proc = match process::get(crate::sched::current_pid()) {
+        Some(proc) => proc,
+        None => return EINVAL,
+    };
+    let listener = match TcpListener::new(proc.pid, local, backlog) {
+        Ok(listener) => alloc::sync::Arc::new(listener),
+        Err(e) => return tcp_errno(e),
+    };
+    if let Err(e) = tcp::insert_listener(listener.clone()) {
+        return tcp_errno(e);
+    }
+    let full = process::full_tcp_listener_rights();
+    let rights = CapRights::new(
+        crate::sched::net_dial_cap_logic::dialled_socket_meta(
+            full.meta,
+            authoriser.meta,
+            meta_rights::GRANT,
+        ),
+        full.semantic,
+    );
+    let handle = Handle::TcpListener {
+        listener: listener.clone(),
+        cap_id: process::alloc_cap_id(),
+        rights,
+    };
+    match process::install_cap(&proc, handle, Some(parent)) {
+        Ok(idx) => idx as i64,
+        Err(e) => {
+            tcp::close_listener(&listener);
+            if e == process::InstallCapError::ParentGone {
+                EACCES
+            } else {
+                EINVAL
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "net-socket-lineage"))]
 fn sys_net_listen_tcp_common(local: *const u8, local_len: usize, backlog: usize) -> i64 {
     if backlog == 0 || backlog > TCP_MAX_BACKLOG {
         return EINVAL;
@@ -6011,11 +6185,111 @@ fn sys_net_listen_tcp_common(local: *const u8, local_len: usize, backlog: usize)
     }
 }
 
+#[cfg(feature = "net-socket-lineage")]
+fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
+    // K1 (§2 R3, §3a): the accepted socket is the listener's child and keeps
+    // GRANT only if the listener has it. A closed, empty listener is
+    // ENOTCONN; every install refusal resets the dequeued connection, and a
+    // revoke that won the race (ParentGone) is EACCES.
+    // r5 (842 F1): the process is pinned here, once, and installed into below,
+    // so a dequeued connection can't be lost to a second lookup that finds
+    // the process gone (a kill between them): every exit after the dequeue
+    // resets it.
+    let (proc, listener, parent_cap_id, listener_meta) =
+        match crate::arch::x86_64::without_interrupts(|| {
+            let proc = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
+            let handle = proc.handles.lock().get(listener_h).ok_or(EBADF)?;
+            match handle {
+                Handle::TcpListener {
+                    listener,
+                    cap_id,
+                    rights,
+                } if rights.has_meta(meta_rights::USE)
+                    && rights.has_semantic(socket_rights::READ) =>
+                {
+                    Ok((proc, listener, cap_id, rights.meta))
+                }
+                Handle::TcpListener { .. } => Err(EPERM),
+                _ => Err(EBADF),
+            }
+        }) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+    // K1 T11i (both scenario kernels): parked after the listener lookup until
+    // a revoke's graph removal, then the dequeue races the listener's close.
+    #[cfg(any(
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
+    if listener.local().port == crate::sched::process::lineage_seam::ACCEPT_LOOKUP_PORT {
+        crate::sched::process::lineage_seam::park(
+            "accept_after_lookup",
+            crate::sched::process::lineage_seam::Until::Walk,
+        );
+    }
+    let socket = match listener.dequeue_accept() {
+        Ok(socket) => socket,
+        Err(e) => return tcp_errno(e),
+    };
+    // K1 T11a (both scenario kernels): the accept revokes its own listener
+    // between the dequeue and the install.
+    #[cfg(any(
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
+    if listener.local().port == crate::sched::process::lineage_seam::ACCEPT_PORT {
+        let revoked = process::revoke_handle(proc.pid, listener_h);
+        serial_println!(
+            "[ kernel ] lineage seam accept revoked_own_listener ok={}",
+            revoked.is_ok()
+        );
+    }
+    let full = process::full_tcp_socket_rights();
+    let handle = Handle::TcpSocket {
+        socket: socket.clone(),
+        cap_id: process::alloc_cap_id(),
+        rights: CapRights::new(
+            crate::sched::net_dial_cap_logic::dialled_socket_meta(
+                full.meta,
+                listener_meta,
+                meta_rights::GRANT,
+            ),
+            full.semantic,
+        ),
+    };
+    match process::install_cap(&proc, handle, Some(parent_cap_id)) {
+        Ok(idx) => idx as i64,
+        Err(e) => {
+            tcp::reset_close(&socket);
+            if e == process::InstallCapError::ParentGone {
+                serial_println!("[ kernel ] net_accept lineage parent_gone: connection reset");
+                EACCES
+            } else {
+                EINVAL
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "net-socket-lineage"))]
 fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
     let (listener, parent_cap_id) = match tcp_listener_lookup(listener_h, socket_rights::READ) {
         Ok(listener) => listener,
         Err(e) => return e,
     };
+    // K1 T11i (both scenario kernels): parked after the listener lookup until
+    // a revoke's graph removal, then the dequeue races the listener's close.
+    #[cfg(any(
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
+    if listener.local().port == crate::sched::process::lineage_seam::ACCEPT_LOOKUP_PORT {
+        crate::sched::process::lineage_seam::park(
+            "accept_after_lookup",
+            crate::sched::process::lineage_seam::Until::Walk,
+        );
+    }
     let socket = match listener.dequeue_accept() {
         Ok(socket) => socket,
         Err(e) => return tcp_errno(e),
@@ -6024,6 +6298,18 @@ fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
         Some(proc) => proc,
         None => return EINVAL,
     };
+    // K1 T11a's control (842 F7): the same seam at the same point as the K1
+    // kernel's, between the dequeue and the install. Today's accept already
+    // names the listener as the parent, so the install is refused here too;
+    // what K1 changes is the answer (EACCES, not EINVAL) and the reset.
+    #[cfg(feature = "neo-test-net-socket-lineage-off")]
+    if listener.local().port == crate::sched::process::lineage_seam::ACCEPT_PORT {
+        let revoked = process::revoke_handle(proc.pid, listener_h);
+        serial_println!(
+            "[ kernel ] lineage seam accept revoked_own_listener ok={}",
+            revoked.is_ok()
+        );
+    }
     let handle = Handle::TcpSocket {
         socket: socket.clone(),
         cap_id: process::alloc_cap_id(),
@@ -6039,6 +6325,69 @@ fn sys_net_accept_tcp_impl(listener_h: u32) -> i64 {
     }
 }
 
+/// K1 (THINK r4 §3a): the shutdown's FIN takes the socket's `tx`, which may
+/// yield, so it must not hold the handle lock while it does (a revoke's walk
+/// takes that lock). Rights are checked and the socket cloned under the
+/// lock; the FIN goes out after it; the rights are narrowed afterwards, on
+/// the same capability only (the slot may have been revoked meanwhile).
+#[cfg(feature = "net-socket-lineage")]
+fn sys_net_shutdown_tcp_impl(h: u32, dir: u32) -> i64 {
+    if dir == 0 || (dir & !(TCP_SHUTDOWN_READ | TCP_SHUTDOWN_WRITE)) != 0 {
+        return EINVAL;
+    }
+    let checked = crate::arch::x86_64::without_interrupts(|| {
+        let proc = process::get(crate::sched::current_pid()).ok_or(EINVAL)?;
+        let handle = proc.handles.lock().get(h).ok_or(EBADF)?;
+        match handle {
+            Handle::TcpSocket {
+                socket,
+                rights,
+                cap_id,
+            } => {
+                if !rights.has_meta(meta_rights::USE) {
+                    return Err(EPERM);
+                }
+                if (dir & TCP_SHUTDOWN_READ) != 0 && !rights.has_semantic(socket_rights::READ) {
+                    return Err(EPERM);
+                }
+                if (dir & TCP_SHUTDOWN_WRITE) != 0 && !rights.has_semantic(socket_rights::WRITE) {
+                    return Err(EPERM);
+                }
+                Ok((proc, socket, cap_id))
+            }
+            _ => Err(EBADF),
+        }
+    });
+    let (proc, socket, cap_id) = match checked {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if (dir & TCP_SHUTDOWN_WRITE) != 0
+        && let Err(e) = socket.shutdown_write()
+    {
+        return tcp_errno(e);
+    }
+    crate::arch::x86_64::without_interrupts(|| {
+        let mut handles = proc.handles.lock();
+        if let Some(Handle::TcpSocket {
+            rights,
+            cap_id: now,
+            ..
+        }) = handles.get_mut(h)
+            && *now == cap_id
+        {
+            if (dir & TCP_SHUTDOWN_READ) != 0 {
+                rights.semantic &= !socket_rights::READ;
+            }
+            if (dir & TCP_SHUTDOWN_WRITE) != 0 {
+                rights.semantic &= !socket_rights::WRITE;
+            }
+        }
+    });
+    0
+}
+
+#[cfg(not(feature = "net-socket-lineage"))]
 fn sys_net_shutdown_tcp_impl(h: u32, dir: u32) -> i64 {
     if dir == 0 || (dir & !(TCP_SHUTDOWN_READ | TCP_SHUTDOWN_WRITE)) != 0 {
         return EINVAL;
@@ -6185,16 +6534,19 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
     // Snapshot the immutable scope under the established per-process handle
     // lock, then drop it before DNS/TCP work (CP-1: no new nested lock order).
     let scope = crate::arch::x86_64::without_interrupts(|| proc.handles.lock().get(cap_h));
-    let (scope_host, scope_port, scope_rights) = match scope {
+    // K1: the cap id is snapshotted with the rights. After the network work
+    // the socket is installed against this id, never against the numeric
+    // slot, which may hold another handle by then.
+    let (scope_host, scope_port, scope_rights, scope_cap_id) = match scope {
         Some(Handle::NetDial {
             host,
             port: scope_port,
             rights,
-            ..
+            cap_id,
         }) if rights.has_meta(meta_rights::USE)
             && rights.has_semantic(process::net_dial_rights::DIAL) =>
         {
-            (host, scope_port, rights)
+            (host, scope_port, rights, cap_id)
         }
         _ => {
             serial_println!(
@@ -6246,21 +6598,142 @@ fn sys_net_dial_impl(name_ptr: *const u8, name_len: usize, port: u16, cap_h: u32
         }
     };
     tcp::pump_loopback_egress();
-    let tuple = socket.tuple();
-    let handle = Handle::TcpSocket {
-        socket,
-        cap_id: process::alloc_cap_id(),
-        rights: process::full_tcp_socket_rights(),
-    };
-    // Revocation does not cascade to live sockets by design: the dial authority
-    // authorizes connection creation, while the socket is installed as a new
-    // lineage root. See OT-61 if cascade-on-revoke is later required.
-    match process::install_cap(&proc, handle, None) {
-        Ok(idx) => idx as i64,
-        Err(_) => {
-            tcp::remove_connection(tuple);
-            EINVAL
+    // K1 T7/T7b: the seam revokes this dial's own cap here, after the network
+    // work and before the install, in both scenario kernels.
+    #[cfg(any(
+        feature = "neo-test-net-socket-lineage",
+        feature = "neo-test-net-socket-lineage-off"
+    ))]
+    lineage_dial_seam(&proc, cap_h, port, &socket);
+    #[cfg(not(feature = "net-socket-lineage"))]
+    {
+        let _ = scope_cap_id;
+        let tuple = socket.tuple();
+        let handle = Handle::TcpSocket {
+            socket,
+            cap_id: process::alloc_cap_id(),
+            rights: process::full_tcp_socket_rights(),
+        };
+        // Without K1 the socket is a new lineage root: revoking the dial
+        // capability leaves it connected, and it carries GRANT whatever the
+        // dial capability had (`net-socket-lineage` changes both).
+        match process::install_cap(&proc, handle, None) {
+            Ok(idx) => idx as i64,
+            Err(_) => {
+                tcp::remove_connection(tuple);
+                EINVAL
+            }
         }
+    }
+    // K1 (docs/THINK-2026-12-07-k1-dial-socket-lineage.md): the socket is a
+    // derived child of the dial capability that authorised it, and keeps
+    // GRANT only if that capability has it. So a GRANT-less dial capability's
+    // sockets can't be granted or inherited, and revoking the capability (or
+    // an ancestor) closes them.
+    #[cfg(feature = "net-socket-lineage")]
+    {
+        let full = process::full_tcp_socket_rights();
+        let rights = CapRights::new(
+            crate::sched::net_dial_cap_logic::dialled_socket_meta(
+                full.meta,
+                scope_rights.meta,
+                meta_rights::GRANT,
+            ),
+            full.semantic,
+        );
+        let handle = Handle::TcpSocket {
+            socket: socket.clone(),
+            cap_id: process::alloc_cap_id(),
+            rights,
+        };
+        // CP-87: the install re-checks, under CAP_GRAPH, that the dial
+        // capability is still live. A revoke that won the race refuses the
+        // install; the refused handle drops after CAP_GRAPH (CP-91).
+        match process::install_cap(&proc, handle, Some(scope_cap_id)) {
+            Ok(idx) => idx as i64,
+            Err(e) => {
+                // Every refusal disposes of the connection, with a RST, so
+                // its peer learns (§3); the refused handle was never counted.
+                tcp::reset_close(&socket);
+                if e == process::InstallCapError::ParentGone {
+                    serial_println!(
+                        "[ kernel ] net_dial lineage parent_gone pid={} host={} port={}: connection reset",
+                        proc.pid.0,
+                        name,
+                        port
+                    );
+                    EACCES
+                } else {
+                    EINVAL
+                }
+            }
+        }
+    }
+}
+
+/// K1 T7/T7b (both scenario kernels): a dial to `DIAL_PORT` revokes its own
+/// cap between the network work and the install; one to `DIAL_REUSE_PORT`
+/// also installs a fresh cap, which takes the freed slot, and says whether it
+/// did. The install must then refuse against the old cap's id (on), or
+/// install as a root (off).
+#[cfg(any(
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
+))]
+fn lineage_dial_seam(
+    proc: &alloc::sync::Arc<process::Process>,
+    cap_h: u32,
+    port: u16,
+    socket: &tcp::TcpSocket,
+) {
+    use crate::sched::process::lineage_seam::{DIAL_PORT, DIAL_REUSE_PORT};
+    if port != DIAL_PORT && port != DIAL_REUSE_PORT {
+        return;
+    }
+    // Wait (bounded) for the peer's greeting byte before the revoke: one
+    // arriving after the refused install closed the connection would be
+    // answered with the stack's own RST, and the peer would read `rst` for a
+    // reset K1 never sent (the T6d control's finding).
+    let mut greeted = false;
+    for _ in 0..4096 {
+        tcp::pump_loopback_egress();
+        if socket.probe_for_test().1 > 0 {
+            greeted = true;
+            break;
+        }
+        crate::sched::yield_now();
+    }
+    serial_println!("[ kernel ] lineage seam dial greeted={}", greeted);
+    let old_id = crate::arch::x86_64::without_interrupts(|| {
+        proc.handles.lock().get(cap_h).map(|h| h.cap_id())
+    });
+    let revoked = process::revoke_handle(proc.pid, cap_h);
+    serial_println!(
+        "[ kernel ] lineage seam dial revoked_own_cap ok={}",
+        revoked.is_ok()
+    );
+    if port == DIAL_REUSE_PORT {
+        // Fresh root caps fill the table's lowest free slots until one lands
+        // in the slot just freed (the lower ones stay: test kernels only).
+        let mut reused = None;
+        for _ in 0..256 {
+            let fresh = process::root_net_dial_cap();
+            let new_id = fresh.cap_id();
+            match process::install_cap(proc, fresh, None) {
+                Ok(idx) if idx == cap_h => {
+                    reused = Some(new_id);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        serial_println!(
+            "[ kernel ] lineage seam dial slot_reused={} old_id={:?} new_id={:?}",
+            reused.is_some() && old_id != reused,
+            old_id,
+            reused
+        );
     }
 }
 
@@ -6443,6 +6916,10 @@ fn sys_socket_send_impl(h: u32, buf: *const u8, len: usize, flags: u32) -> i64 {
             };
         }
         Err(EPERM) => return EPERM,
+        // K1 (THINK §3a, 842 F5): a revoked or closed handle is the lookup's
+        // own error (`EBADF`), not ENOSYS: with K1 there is no datagram
+        // path to fall back to.
+        Err(e) if cfg!(feature = "net-socket-lineage") => return e,
         Err(_) => {}
     }
     // With NetDialCap enabled, the only writable network handle accepted here
@@ -6955,7 +7432,11 @@ fn sys_recv_impl(h: u32, buf: u64, max_len: usize) -> i64 {
 
 /// `SYS_TRY_RECV`: `sys_recv_impl` without parking (EAGAIN when no sender
 /// waits). Same lookup, same IRQ discipline.
-#[cfg(feature = "atrium-pointer-forward")]
+#[cfg(any(
+    feature = "atrium-pointer-forward",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
+))]
 fn sys_try_recv_impl(h: u32, buf: u64, max_len: usize) -> i64 {
     if max_len == 0 {
         return EINVAL;
@@ -7925,7 +8406,13 @@ fn sys_close_impl(fd: u32) -> i64 {
     // revoke still reaches them. Off, SYS_CLOSE is unchanged.
     let removed = process::close_handle(&proc, fd, |h| match h {
         Handle::File { .. } | Handle::Channel { .. } => true,
-        #[cfg(feature = "net-dial-public-only")]
+        // K1's scenarios close a dial capability (T9, CP-88: the socket
+        // re-parents to the cap's parent), so both their kernels allow it too.
+        #[cfg(any(
+            feature = "net-dial-public-only",
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
         Handle::NetDial { .. } => true,
         // L1a.1 step 2a: a pipe end closes; `close_handle` releases its
         // endpoint after the table and CAP_GRAPH locks (the last one of an
@@ -7937,7 +8424,11 @@ fn sys_close_impl(fd: u32) -> i64 {
     });
     match removed {
         Ok(Handle::File { .. }) => 0,
-        #[cfg(feature = "net-dial-public-only")]
+        #[cfg(any(
+            feature = "net-dial-public-only",
+            feature = "neo-test-net-socket-lineage",
+            feature = "neo-test-net-socket-lineage-off"
+        ))]
         Ok(Handle::NetDial { .. }) => 0,
         Ok(Handle::Channel { channel, side, .. }) => {
             // Explicit endpoint drop has the same observable peer semantics
@@ -8909,7 +9400,9 @@ fn sys_process_self_impl() -> i64 {
 #[cfg(any(
     feature = "browser-runtime",
     feature = "cap-rooted-open",
-    feature = "installer"
+    feature = "installer",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
 ))]
 fn sys_handle_info_impl(idx: u64, out: u64, len: usize) -> i64 {
     use crate::sched::handle_info_logic::{RECORD_LEN, encode};
@@ -9121,7 +9614,9 @@ fn sys_thread_detach_impl(tid: u64) -> i64 {
 #[cfg(any(
     feature = "browser-runtime",
     feature = "atrium-pointer-forward",
-    feature = "desktop-session"
+    feature = "desktop-session",
+    feature = "neo-test-net-socket-lineage",
+    feature = "neo-test-net-socket-lineage-off"
 ))]
 fn sys_sched_yield_impl() -> i64 {
     crate::sched::yield_now();
