@@ -550,3 +550,13 @@ Seat J, `docs/THINK-2026-12-23-mail-and-feeds-research.md` on `claude/mail-feeds
 - **PM calls (the seat's recommendations, told to J.c.):** plain text only in v1, HTML display later; a confirm on every send with no "don't ask again"; manual server entry first; ActivityPub and Matrix stay out until mail is done; the mail cache is encrypted in the app; certificate checks use the RTC with a build-date floor; crate commit SHAs are added before slice 1 vendors anything.
 - **Owed before any mail protocol code:** allow the RFC hosts for the research seats so the standards are read raw (an environment change; J.c. approves it at the prompt).
 - Feeds first: slices 0 → 1 → 2 → 3 are the cheapest end-to-end proof. All builds stay queued behind the build pause.
+
+### Veilid design read back, 2026-12-23 (Seat Q)
+
+`docs/THINK-2026-12-23-veilid-design-read.md` on `claude/veilid-design-read`, head `0c55450f2`. Veilid pinned at `afc3f13582848d8c01fe56de12ce3088baa949e1` (veilid-core 0.6.0, MPL-2.0). No port recommended (about 20 to 45 cycles, two kernel-touching steps). Ranked adoptions:
+
+1. Tag the three stored formats that still name no hash algorithm (NeoFS checksums, the install bundle's digests, the action-log chain), able to hold old and new side by side during a change. Formats and I-12: **asked of J.c. 2026-12-23, awaiting his word.** A design note first.
+2. For OT-42, model the sync record on Veilid's (owner key, schema, per-device slots, signed and sequenced), with no DHT. Goes to J.c. when OT-42 opens; deferred.
+3. Per-source rate control and timed bans for anything that listens: PM-level, added to the robustness plan, low priority until something listens beyond loopback.
+
+Veilid refuses predominantly machine-written contributions; nothing of ours goes upstream. Research still out: Seat O (codec-identity note, Rattle test).
