@@ -498,8 +498,7 @@ should be listed first.
 | R2 | Version 1 bundle, bare pin | The unchanged bundle oracle; kernel `.text` and `.rodata` equal to `main`'s | I-12 extended |
 | R3 | Every volume version 1 | The unchanged NeoFS and guard tests; kernel sections equal to `main`'s | I-12 extended; I-17 re-proved with the guard build |
 
-No rung adds an invariant. The ledger has 18 rows and asks for a consolidation before a 19th
-(`docs/complexity-governance.md:280`); this design does not press on that.
+No rung adds an invariant, so the ledger's row count (`docs/complexity-governance.md`) does not change.
 
 ## 8. The rungs
 
