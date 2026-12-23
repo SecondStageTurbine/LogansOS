@@ -121,8 +121,11 @@ mod atrium_lend;
 // OT-133: Arthur's `G` and the bound on his model load.
 #[path = "../../../userland/libneo/src/arthur_ready.rs"]
 mod arthur_ready;
+// arthur_ready's pinned size is the kernel's pin (one source of truth).
 #[cfg(test)]
 mod arthur_ready_kats;
+#[path = "../../../kernel/src/boot_model_logic.rs"]
+mod boot_model_logic;
 #[cfg(test)]
 mod lend_kats;
 

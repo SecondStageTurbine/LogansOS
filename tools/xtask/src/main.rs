@@ -7229,6 +7229,20 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // neo-init writes NeoFS files and exits without fsync, with
+        // writeback held; the kernel then releases writeback and reaches
+        // the frame audit with a virtio-blk request in flight. The audit
+        // waits for the block layer and finds the frame count exactly at
+        // its baseline. Control (run by hand):
+        // NEO_TEST_EXTRA_FEATURES=neo-test-frame-audit-dirty-exit-control,
+        // under which the audit reads at once and panics "frame leak".
+        name: "frame_audit_dirty_exit",
+        feature: "neo-test-frame-audit-dirty-exit",
+        user_feature: Some("frame-audit-dirty-exit-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // The `.arthur` gate (docs/THINK-2026-12-04-arthur-private-tree-gate.md
         // §6): neo-init, the session root, lays out Arthur's tree, two homes'
         // trees and an attic tree with its every-tree cap; the mint is refused
@@ -7451,6 +7465,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Trap E6: the same stick read at 6 GiB, where the frame allocator's
+    // memory starts at 4 GiB; EHCI is 32-bit, so the arena must be placed low.
+    TestScenario {
+        name: "usb_ehci_hs_6g",
+        feature: "neo-test-usb-ehci-hs-6g",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-123 E1: a usb-mouse and a usb-kbd on QEMU's usb-ehci (no xHCI):
     // real monitor input through the EHCI interrupt queues.
     TestScenario {
@@ -7548,6 +7571,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         name: "usb_persist_flip_race_failure",
         feature: "neo-test-usb-persist-flip-failure",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-101: the failure flip race with dirty throttling on and the cache
+    // past the threshold, so a held writer's throttle drain runs after the
+    // flip; it must write nothing (CP-113).
+    TestScenario {
+        name: "usb_persist_flip_race_throttle",
+        feature: "neo-test-usb-persist-flip-throttle",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -8962,6 +8995,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-101: a held cache-miss read under the NeoFS namespace lock; a
+        // second writer parks (and spins with the fix reverted at runtime);
+        // a held throttling drain doesn't hold the lock.
+        name: "phase3_neofs_entries_park",
+        feature: "neo-test-phase3-neofs-entries-park",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         name: "neofs_truncate",
         feature: "neo-test-neofs-truncate",
         user_feature: None,
@@ -9548,7 +9591,7 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // Not here: `boot-evidence-holds` (the Zenbook bring-up's 5 s USB bind
     // wait, its 30 s holds and the 6 s input and touchpad checks). Image A
     // prints the same summary lines and does not wait; a bring-up image adds
-    // the feature back.
+    // the feature back (`iso --evidence-holds`, OT-123 C2).
     // HWP on, full range, performance preference, on every CPU that has it
     // (a CPU without HWP is left alone). Default since the Zenbook A/B of
     // 2026-10-25: A6 (off) ran CPU 0 at 1071 MHz and answered "What's 2+2?"
@@ -9657,6 +9700,9 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
     }
     if usb_ehci_image() {
         kernel_features.push("usb-ehci".to_string());
+    }
+    if evidence_holds_image() {
+        kernel_features.push("boot-evidence-holds".to_string());
     }
     let ub_checks_on = product_image_ub_checks_on();
     eprintln!(
@@ -10048,14 +10094,35 @@ fn usb_ehci_image() -> bool {
     USB_EHCI_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The product-image flags: `--boot-time` (L7.1), and the old
+/// OT-123 C2: `--evidence-holds` adds `boot-evidence-holds` to the product
+/// image, for a bring-up run whose evidence is a photo of the boot console
+/// (the Lenovo 80E3 has no serial port). Each hold is bounded (30 s at most,
+/// 5 s and 6 s for the bind wait and the input checks), ends early on a key
+/// press, and ends by itself with no input at all. Image A without it is
+/// unchanged and does not wait.
+const EVIDENCE_HOLDS_FLAG: &str = "--evidence-holds";
+static EVIDENCE_HOLDS_IMAGE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn evidence_holds_image() -> bool {
+    EVIDENCE_HOLDS_IMAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The product-image flags: `--boot-time` (L7.1), `--usb-ehci` and
+/// `--evidence-holds` (OT-123), and the old
 /// `--hwp-performance` and `--perf-probes`, both no-ops now (each feature is
 /// in image A).
 fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
     BOOT_TIME_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     USB_EHCI_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
+    EVIDENCE_HOLDS_IMAGE.store(false, std::sync::atomic::Ordering::Relaxed);
     for arg in args {
-        if arg == USB_EHCI_FLAG {
+        if arg == EVIDENCE_HOLDS_FLAG {
+            EVIDENCE_HOLDS_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
+            eprintln!(
+                "[xtask] {command}: {EVIDENCE_HOLDS_FLAG}: image A with the boot evidence holds (each 30 s at most, a key press ends it)"
+            );
+        } else if arg == USB_EHCI_FLAG {
             USB_EHCI_IMAGE.store(true, std::sync::atomic::Ordering::Relaxed);
             eprintln!("[xtask] {command}: {USB_EHCI_FLAG}: image A with the EHCI host driver");
         } else if arg == BOOT_TIME_FLAG {
@@ -10071,7 +10138,7 @@ fn parse_image_flags(args: &[String], command: &str) -> Result<(), String> {
             );
         } else {
             return Err(format!(
-                "{command} takes only {BOOT_TIME_FLAG} and {USB_EHCI_FLAG} (got {args:?}); it builds the product image"
+                "{command} takes only {BOOT_TIME_FLAG}, {USB_EHCI_FLAG} and {EVIDENCE_HOLDS_FLAG} (got {args:?}); it builds the product image"
             ));
         }
     }
@@ -11136,6 +11203,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // OT-133: G carries the model's size, for the WM's
             // `arthur-contained`.
             "arthur-ready-size",
+            // OT-133 (a): for his pinned boot module, the pinned size.
+            "arthur-pinned-size",
         ],
         Some("desktop-session-boot-test")
         | Some("desktop-glass-boot-test")
@@ -19026,7 +19095,7 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
     }
 
-    if scenario.name == "usb_ehci_hs" {
+    if scenario.name == "usb_ehci_hs" || scenario.name == "usb_ehci_hs_6g" {
         // OT-123 E1: the same stick on an EHCI-only machine. QEMU's usb-ehci
         // offers high speed to usb-storage; there is no xHCI and no
         // companion, so only the EHCI driver can reach it.
@@ -19154,6 +19223,7 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         // A9-D: the desktop's planes beside the real-LM heap tier.
         | "desktop_busy_boot" => "4096M",
         "arthur_real_brain_boot_15b" => "6144M",
+        "usb_ehci_hs_6g" => "6144M",
         // Desktop S1: three full-screen 1080p planes + Arthur's showcase heap.
         name if is_desktop_session_scenario(name) => "2048M",
         // OT-66 L1: the desktop's planes plus the sign-in KDF's 64 MiB.
@@ -20334,6 +20404,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "graphics_vtd_domain"
         || scenario.name == "model_load_cascade"
         || scenario.name == "mount_authority"
+        || scenario.name == "frame_audit_dirty_exit"
         || scenario.name == "arthur_store_gate"
         || scenario.name == "desktop_arthur_scope"
         || scenario.name == "desktop_arthur_store"
@@ -21321,6 +21392,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "phase3_neofs_writeback_worker_stop_join" => Some("normal"),
         "neo_shell_builtins" => Some("normal"),
         "mount_authority" => Some("normal"),
+        "frame_audit_dirty_exit" => Some("normal"),
         "arthur_store_gate" => Some("normal"),
         "phase3_neofs_writeback_reboot_after_drain" => Some("normal"),
         "phase3_neofs_writeback_crash_before_drain" => Some("normal"),
@@ -21344,6 +21416,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "desktop_editor_boot" | "desktop_editor_refusals_boot" => Some("normal"),
         "desktop_files_boot" | "desktop_files_open_with_boot" => Some("normal"),
         "neofs_dir_ops" | "neofs_dir_ops_arthur" => Some("normal"),
+        "phase3_neofs_entries_park" => Some("normal"),
         "neofs_read_recheck" => Some("normal"),
         "neofs_truncate" => Some("normal"),
         "model_load_cascade" => Some("normal"),
@@ -32568,7 +32641,19 @@ mod tests {
         assert!(!usb_ehci_image());
         let err = parse_image_flags(&["--features".to_string()], "t").unwrap_err();
         assert!(err.contains("--usb-ehci"), "{err}");
+        assert!(err.contains("--evidence-holds"), "{err}");
+        // OT-123 C2: `--evidence-holds` alone, then both, then off again.
+        parse_image_flags(&["--evidence-holds".to_string()], "t").unwrap();
+        assert!(evidence_holds_image());
+        assert!(!usb_ehci_image());
+        parse_image_flags(
+            &["--usb-ehci".to_string(), "--evidence-holds".to_string()],
+            "t",
+        )
+        .unwrap();
+        assert!(usb_ehci_image() && evidence_holds_image());
         parse_image_flags(&[], "t").unwrap();
+        assert!(!evidence_holds_image());
     }
 
     /// B1c: `iso --with-model` parsing and the size guard.

@@ -54,6 +54,11 @@ pub mod atrium_launch;
 pub mod atrium_lend;
 pub mod atrium_protocol;
 pub mod atrium_wm;
+/// The kernel's boot-model pins, one source of truth (OT-133: Arthur's sized
+/// `G` for a pinned boot module). Pure and allocation-free.
+#[doc(hidden)]
+#[path = "../../../kernel/src/boot_model_logic.rs"]
+pub mod boot_model_logic;
 /// L7.1: the `SYS_BOOT_TIMES` record and the boot-time lines, one source
 /// with the kernel's encoder.
 #[path = "../../../kernel/src/boot_time_logic.rs"]

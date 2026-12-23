@@ -917,6 +917,12 @@ neo-test-wait-claim-park-control = ["neo-test-exit-codes-bounded"]
 neo-test-mount-authority = ["neo-test", "mount-authority"]
 # Revert-check: every process passes the authority check, as before.
 neo-test-mount-authority-control = ["neo-test-mount-authority"]
+# frame_audit_dirty_exit: neo-init exits with NeoFS blocks dirty and a write
+# in flight; the frame audit waits for the block layer and is then exact.
+neo-test-frame-audit-dirty-exit = ["neo-test"]
+# Its control, run by hand: the audit reads at once, as it did before, and
+# reports the in-flight request's frames as a leak.
+neo-test-frame-audit-dirty-exit-control = ["neo-test-frame-audit-dirty-exit"]
 # The `.arthur` gate's revert-check (THINK §4): a caller holding no
 # `ArthurStore` passes the path rule and the ancestor walk. A bound cap is
 # still checked against its tree, so the cross-account leg reads the same.
@@ -2258,6 +2264,16 @@ neo-test-neofs-truncate = [
     "neo-test-phase3-neofs-2e",
     "neo-test-phase3-neofs-3c",
 ]
+# OT-101: the namespace lock parks, not spins, while its holder waits on the
+# device; dirty throttling drains without it. F0's mkdir_at makes the folders,
+# and eviction is on so throttling drains (the product's configuration).
+neo-test-phase3-neofs-entries-park = [
+    "neo-test",
+    "neofs-dir-ops",
+    "neofs-cache-evict",
+    "neo-test-phase3-neofs-2e",
+    "neo-test-phase3-neofs-3c",
+]
 # BUILD-4B mount-table substrate. Umbrella feature flag enabled by all seven
 # BUILD-4B scenario features so the kernel-side debug helpers compile once.
 neo-test-phase3-mount-table = ["neo-test"]
@@ -2487,6 +2503,9 @@ neo-test-usb-storage-read = ["neo-test-phase3-fat32", "usb-storage"]
 # xHCI): the EHCI driver enumerates it at high speed and msc reads it through
 # usb::host (docs/THINK-2026-12-04-ehci-80e3.md).
 neo-test-usb-ehci-hs = ["neo-test-phase3-fat32", "usb-storage", "usb-ehci"]
+# Trap E6 at 6 GiB: the same stick read with the frame allocator's memory above
+# 4 GiB, so the 32-bit EHCI is driven only if the arena was placed below it.
+neo-test-usb-ehci-hs-6g = ["neo-test-usb-ehci-hs"]
 # OT-123 E1: a usb-mouse and a usb-kbd on QEMU usb-ehci (no xHCI): real HMP
 # motion, a click and a key arrive through the EHCI interrupt queues.
 neo-test-usb-ehci-hid = ["neo-test", "usb-hid-mouse", "usb-ehci"]
@@ -2506,6 +2525,11 @@ neo-test-usb-persist-second-stick = ["neo-test", "usb-persistence", "boot-neofs"
 neo-test-usb-persist-two-sticks = ["neo-test", "usb-persistence", "boot-neofs"]
 neo-test-usb-persist-flip-user = ["neo-test", "usb-persistence", "boot-neofs", "neofs-large-write"]
 neo-test-usb-persist-flip-failure = ["neo-test", "usb-persistence", "boot-neofs", "neofs-large-write"]
+# OT-101 (CP-113's source guard has a runtime twin): the failure flip race
+# with dirty throttling on (`neofs-cache-evict`), and the cache filled past
+# the threshold before the flip, so the held writers throttle after it. A
+# throttle drain that skipped `pass_locked` would write to the lost volume.
+neo-test-usb-persist-flip-throttle = ["neo-test-usb-persist-flip-failure", "neofs-cache-evict"]
 # #30: a stick hot-plugged, bound and read, then pulled while a reader runs:
 # the driver is told, the block device leaves the registry, and every read
 # after (and the one in flight) fails NoDevice.

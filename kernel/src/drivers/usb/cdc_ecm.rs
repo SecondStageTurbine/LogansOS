@@ -642,11 +642,13 @@ impl Inner {
                 .store(code as u64, Ordering::Relaxed);
             if code != CC_SUCCESS && code != CC_SHORT_PACKET {
                 stats.ep_errors.fetch_add(1, Ordering::Relaxed);
+                SUMMARY_EP_ERRORS.fetch_add(1, Ordering::Relaxed);
                 crate::serial_println!("cdc-ecm: bulk-out completion code={} (E5)", code);
             }
             if let Some(buffer) = self.tx_table[index].take() {
                 self.tx_free.push(buffer);
                 stats.tx_completions.fetch_add(1, Ordering::Relaxed);
+                SUMMARY_TX_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -675,6 +677,7 @@ impl Inner {
                 stats.rx_zero_len.fetch_add(1, Ordering::Relaxed);
             } else {
                 stats.ep_errors.fetch_add(1, Ordering::Relaxed);
+                SUMMARY_EP_ERRORS.fetch_add(1, Ordering::Relaxed);
                 crate::serial_println!("cdc-ecm: bulk-in completion code={} (E5)", code);
             }
             // Error or empty: repost the buffer directly.
@@ -870,6 +873,23 @@ pub struct CdcEcmIoDebug {
     pub rx_last_len: u64,
     pub rx_last_completion_code: u64,
     pub ep_errors: u64,
+}
+
+/// Frames sent and bulk data-pipe error completions, across every adapter
+/// this driver bound this boot (one, in practice), kept as plain atomics
+/// beside the per-device counters so the evidence summary reads them without
+/// the `PRIMARY` lock, which spins (relay 1004 (1)).
+static SUMMARY_TX_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+static SUMMARY_EP_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// (TX completions, bulk data-pipe error completions) for the evidence
+/// summary. Takes no lock and never waits.
+#[cfg_attr(not(feature = "boot-eth0"), allow(dead_code))]
+pub fn summary_counts() -> (u64, u64) {
+    (
+        SUMMARY_TX_COMPLETIONS.load(Ordering::Relaxed),
+        SUMMARY_EP_ERRORS.load(Ordering::Relaxed),
+    )
 }
 
 pub fn debug_primary_io() -> Option<CdcEcmIoDebug> {
