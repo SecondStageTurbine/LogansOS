@@ -337,12 +337,12 @@ impl Inner {
     }
 }
 
-/// Read the next decoded pointer event, draining the interrupt endpoint first.
 /// Print sites follow-up B: the interrupt pipe's completion-error lines.
 #[cfg(feature = "print-throttle")]
 static ERROR_LINES: crate::drivers::console::serial_logic::CompletionThrottle =
     crate::drivers::console::serial_logic::CompletionThrottle::new();
 
+/// Read the next decoded pointer event, draining the interrupt endpoint first.
 /// Mirrors `hid_keyboard::try_read_byte`. Returns `None` when no mouse is bound
 /// or no event is pending. The OT-52 compositor is the intended consumer.
 #[allow(dead_code)] // input consumer entry point — OT-52 compositor + the gate scenario

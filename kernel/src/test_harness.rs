@@ -23344,15 +23344,9 @@ pub mod completion_inject {
         "cdc-ecm bulk-out",
     ];
 
-    /// 4x10, 6, 4x21 (32 errors).
-    const HID: [u32; 32] = [
-        4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 6, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-        4, 4,
-    ];
-    /// 4x8, 6, 4x7 (16 errors).
-    const RX: [u32; 16] = [4, 4, 4, 4, 4, 4, 4, 4, 6, 4, 4, 4, 4, 4, 4, 4];
-    /// 4x8, 6 (9 errors).
-    const TX: [u32; 9] = [4, 4, 4, 4, 4, 4, 4, 4, 6];
+    // The lists (`kernel/src/test_completion_lists.rs`), shared with xtask's
+    // host replay through the real throttle.
+    include!("test_completion_lists.rs");
 
     fn list(site: Site) -> &'static [u32] {
         match site {
@@ -23386,24 +23380,30 @@ pub mod completion_inject {
 
     static ACCEL_SEEN: AtomicUsize = AtomicUsize::new(0);
 
+    /// The accelerator leg's list (after `ACCEL_PASSES` pass through).
+    pub fn accel_list() -> &'static [(u32, u64)] {
+        if cfg!(feature = "neo-test-virtio-accel-completion-lines-shape") {
+            &ACCEL_SHAPE
+        } else if cfg!(feature = "neo-test-virtio-accel-completion-lines-malformed") {
+            &ACCEL_MALFORMED
+        } else if cfg!(feature = "neo-test-virtio-accel-completion-lines-unknown") {
+            &ACCEL_UNKNOWN
+        } else {
+            &[]
+        }
+    }
+
     /// The accelerator's status word and reported output length: the first
-    /// 12 completions pass through; then each leg's injection.
+    /// `ACCEL_PASSES` completions pass through; then the leg's list.
     pub fn accel(status: u32, output_len: u64) -> (u32, u64) {
         let n = ACCEL_SEEN.fetch_add(1, Ordering::AcqRel);
-        if n < 12 {
-            return (status, output_len);
-        }
-        if cfg!(feature = "neo-test-virtio-accel-completion-lines-shape") && n == 12 {
-            return (4, output_len); // STATUS_SHAPE_MISMATCH
-        }
-        if cfg!(feature = "neo-test-virtio-accel-completion-lines-malformed") && n == 12 {
-            return (0, output_len + 1); // STATUS_OK, a wrong length
-        }
-        if cfg!(feature = "neo-test-virtio-accel-completion-lines-unknown") && (n == 12 || n == 13)
+        match n
+            .checked_sub(ACCEL_PASSES)
+            .and_then(|i| accel_list().get(i))
         {
-            return (256 + (n as u32 - 12), output_len);
+            Some(&(status, extra)) => (status, output_len + extra),
+            None => (status, output_len),
         }
-        (status, output_len)
     }
 }
 
@@ -23460,7 +23460,7 @@ fn run_completion_errors() -> ! {
             "completion_errors: ep_errors_delta={} fresh=5",
             errors1 - errors0
         );
-        if errors1 - errors0 != 32 {
+        if errors1 - errors0 != completion_inject::HID.len() as u64 {
             fail("reason=ep_errors_delta");
         }
         pass("recovered=keys");
@@ -23483,27 +23483,34 @@ fn run_completion_errors() -> ! {
             }
             crate::sched::yield_now();
         }
-        // After the barrier: xtask sends one large move up-left; earlier
-        // moves were small and down-right, so this event is the fresh one.
+        // After the barrier: five fresh moves of (-100,-100), each sent by
+        // xtask only after the kernel names the one before, so QEMU cannot
+        // merge them (it merges relative moves queued before a poll). Earlier
+        // moves were small and down-right, so each match is a fresh event.
+        let mut fresh = 0;
         let end = deadline(60);
-        loop {
+        while fresh < 5 {
             if let Some(event) = hid_mouse::try_read_pointer_event()
-                && event.dx < -100
-                && event.dy < -100
+                && event.dx <= -100
+                && event.dy <= -100
             {
-                break;
+                fresh += 1;
+                if fresh < 5 {
+                    serial_println!("COMPERR mouse fresh={}", fresh);
+                }
             }
             if ticks() > end {
+                serial_println!("completion_errors: fresh pointer events {}/5", fresh);
                 fail("reason=pointer_not_delivered_after_errors");
             }
             crate::sched::yield_now();
         }
         let (_, _, errors1, _) = hid_mouse::debug_counters();
         serial_println!(
-            "completion_errors: ep_errors_delta={} fresh=1",
+            "completion_errors: ep_errors_delta={} fresh=5",
             errors1 - errors0
         );
-        if errors1 - errors0 != 32 {
+        if errors1 - errors0 != completion_inject::HID.len() as u64 {
             fail("reason=ep_errors_delta");
         }
         pass("recovered=pointer");
@@ -23523,11 +23530,11 @@ fn run_completion_errors() -> ! {
         } else {
             Site::EcmOut
         };
-        let want_errors: u64 = if cfg!(feature = "neo-test-completion-errors-rx") {
-            16
+        let want_errors = if cfg!(feature = "neo-test-completion-errors-rx") {
+            completion_inject::RX.len()
         } else {
-            9
-        };
+            completion_inject::TX.len()
+        } as u64;
         let (_, _, _, _, errors0) = cdc_ecm::debug_counters();
         // Frames are taken, handed to ARP/DHCP and recycled, as in `usb_ethernet`.
         let mut stats = usb_eth::PumpStats::default();
@@ -23581,7 +23588,8 @@ fn run_completion_errors() -> ! {
 }
 
 /// Print sites follow-up B.3, the accelerator legs (CI only: the test
-/// device): 12 good identity dispatches, then the injected one or two.
+/// device): `ACCEL_PASSES` good identity dispatches, then the leg's list
+/// (the failure budget spent on one class, then the leg's own class).
 #[cfg(any(
     feature = "neo-test-virtio-accel-completion-lines-shape",
     feature = "neo-test-virtio-accel-completion-lines-malformed",
@@ -23602,11 +23610,8 @@ fn run_virtio_accel_completion_lines() -> ! {
     let Ok(shape) = Shape::new(1, dims) else {
         fail("reason=virtio_accel_shape_create_failed");
     };
-    let total = if cfg!(feature = "neo-test-virtio-accel-completion-lines-unknown") {
-        14
-    } else {
-        13
-    };
+    let passes = completion_inject::ACCEL_PASSES;
+    let total = passes + completion_inject::accel_list().len();
     let before = crate::drivers::accel::virtio_accel::debug_completion_count();
     for i in 0..total {
         let mut input = [0u8; 8];
@@ -23629,7 +23634,7 @@ fn run_virtio_accel_completion_lines() -> ! {
         };
         let _ = driver.wait(token, Some(Duration::from_secs(3)));
         let status = driver.poll(token);
-        let want_ok = i < 12;
+        let want_ok = i < passes;
         match (want_ok, status) {
             (true, DispatchStatus::Complete) | (false, DispatchStatus::Failed(_)) => {}
             _ => {
