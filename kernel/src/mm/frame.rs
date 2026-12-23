@@ -697,3 +697,14 @@ pub fn debug_highest_nonempty_order() -> Option<usize> {
             .find(|&order| !fa.primary.free_heads[order].is_null())
     })
 }
+
+// Added at the end of the file, and only with `usb-ehci`, so a build without it
+// is byte-identical to the one before.
+#[cfg(feature = "usb-ehci")]
+impl BuddyAllocator {
+    /// The `[start, end)` span the primary zone manages: memory outside it is
+    /// never handed out by this allocator.
+    pub fn primary_span(&self) -> (u64, u64) {
+        (self.primary.start_phys, self.primary.end_phys)
+    }
+}

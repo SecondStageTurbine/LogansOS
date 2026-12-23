@@ -47,6 +47,7 @@
         feature = "socket-teardown-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
+        feature = "frame-audit-dirty-exit-test",
         feature = "arthur-store-test",
         feature = "user-copy-fault-test",
         feature = "interface-cap-derive-revoke",
@@ -260,6 +261,11 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "mount-authority-test")]
 fn run_selected_scenario() -> i32 {
     mount_authority_tests::run()
+}
+
+#[cfg(feature = "frame-audit-dirty-exit-test")]
+fn run_selected_scenario() -> i32 {
+    frame_audit_dirty_exit_tests::run()
 }
 
 #[cfg(feature = "arthur-store-test")]
@@ -2186,6 +2192,7 @@ mod gpu_glass_slice6_tests {
     feature = "socket-teardown-test",
     feature = "exit-codes-test",
     feature = "mount-authority-test",
+    feature = "frame-audit-dirty-exit-test",
     feature = "arthur-store-test",
     feature = "user-copy-fault-test",
     feature = "interface-cap-derive-revoke",
@@ -10250,6 +10257,54 @@ mod exit_codes_tests {
                 code
             }
         }
+    }
+}
+
+/// The `frame_audit_dirty_exit` scenario: write eight files of 32 KiB under
+/// `/neofs`, close them, and exit **without `fsync`**. The kernel holds
+/// writeback for this scenario, so every block written is still dirty when
+/// this process is reaped. Returns 0, or the first failed step.
+#[cfg(feature = "frame-audit-dirty-exit-test")]
+mod frame_audit_dirty_exit_tests {
+    use super::*;
+    use libneo::{FileRights, OPEN_CREATE_REGULAR, sys_close, sys_open};
+
+    const FILES: [&str; 8] = [
+        "/neofs/dirty-exit-0.bin",
+        "/neofs/dirty-exit-1.bin",
+        "/neofs/dirty-exit-2.bin",
+        "/neofs/dirty-exit-3.bin",
+        "/neofs/dirty-exit-4.bin",
+        "/neofs/dirty-exit-5.bin",
+        "/neofs/dirty-exit-6.bin",
+        "/neofs/dirty-exit-7.bin",
+    ];
+    const CHUNK: [u8; 4096] = [0xD1; 4096];
+    const CHUNKS_PER_FILE: usize = 8;
+
+    pub fn run() -> i32 {
+        for (index, path) in FILES.iter().enumerate() {
+            let file = match sys_open(
+                path,
+                OPEN_CREATE_REGULAR,
+                FileRights::READ.union(FileRights::WRITE),
+            ) {
+                Ok(file) => file,
+                Err(_) => return 10 + index as i32,
+            };
+            for _ in 0..CHUNKS_PER_FILE {
+                if sys_write(file.0, CHUNK.as_ptr(), CHUNK.len()) != CHUNK.len() as i64 {
+                    let _ = sys_close(file);
+                    return 30 + index as i32;
+                }
+            }
+            if sys_close(file) != 0 {
+                return 50 + index as i32;
+            }
+        }
+        let line = b"[ frame-audit ] wrote 8 files of 32 KiB under /neofs; exiting without fsync\n";
+        sys_write(1, line.as_ptr(), line.len());
+        0
     }
 }
 

@@ -104,6 +104,11 @@ arthur-stall-probe = ["desktop-home", "desktop-resize", "arthur-ready-size"]
 # with `arthur-contained`, which reads it; an older WM takes `G` in one byte
 # (Jarvis F3). Off = a bare `G`, as before.
 arthur-ready-size = []
+# OT-133 (a): for his pinned boot module, `G` carries the pinned size (the
+# kernel's own pin, through libneo), since `/boot/models/` is not a directory
+# he can stat. Only the product Arthur: a test kernel also accepts a small
+# fixture under the same module name.
+arthur-pinned-size = ["arthur-ready-size"]
 # OT-88 A1a boot test: the line `open probe app` launches the probe app (a
 # second WM client) through Arthur's LaunchCap.
 atrium-apps-probe = ["desktop-home"]

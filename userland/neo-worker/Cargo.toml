@@ -179,6 +179,9 @@ socket-teardown-test = []
 exit-codes-test = []
 # Dexter #187 item 3a: the mount_authority scenario.
 mount-authority-test = []
+# frame_audit_dirty_exit spawns no worker; xtask builds this crate with the
+# scenario's user feature all the same.
+frame-audit-dirty-exit-test = []
 # The `.arthur` gate's scenario (arthur_store_gate): the worker's four roles.
 arthur-store-test = ["libneo/arthur-store"]
 # user_copy_fault: neo-init makes the calls; the worker has no role.

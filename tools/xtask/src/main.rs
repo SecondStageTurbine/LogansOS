@@ -7370,6 +7370,20 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // neo-init writes NeoFS files and exits without fsync, with
+        // writeback held; the kernel then releases writeback and reaches
+        // the frame audit with a virtio-blk request in flight. The audit
+        // waits for the block layer and finds the frame count exactly at
+        // its baseline. Control (run by hand):
+        // NEO_TEST_EXTRA_FEATURES=neo-test-frame-audit-dirty-exit-control,
+        // under which the audit reads at once and panics "frame leak".
+        name: "frame_audit_dirty_exit",
+        feature: "neo-test-frame-audit-dirty-exit",
+        user_feature: Some("frame-audit-dirty-exit-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // The `.arthur` gate (docs/THINK-2026-12-04-arthur-private-tree-gate.md
         // §6): neo-init, the session root, lays out Arthur's tree, two homes'
         // trees and an attic tree with its every-tree cap; the mint is refused
@@ -7588,6 +7602,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         name: "usb_ehci_hs",
         feature: "neo-test-usb-ehci-hs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Trap E6: the same stick read at 6 GiB, where the frame allocator's
+    // memory starts at 4 GiB; EHCI is 32-bit, so the arena must be placed low.
+    TestScenario {
+        name: "usb_ehci_hs_6g",
+        feature: "neo-test-usb-ehci-hs-6g",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -11337,6 +11360,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // OT-133: G carries the model's size, for the WM's
             // `arthur-contained`.
             "arthur-ready-size",
+            // OT-133 (a): for his pinned boot module, the pinned size.
+            "arthur-pinned-size",
         ],
         Some("desktop-session-boot-test")
         | Some("desktop-glass-boot-test")
@@ -19241,7 +19266,7 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
     }
 
-    if scenario.name == "usb_ehci_hs" {
+    if scenario.name == "usb_ehci_hs" || scenario.name == "usb_ehci_hs_6g" {
         // OT-123 E1: the same stick on an EHCI-only machine. QEMU's usb-ehci
         // offers high speed to usb-storage; there is no xHCI and no
         // companion, so only the EHCI driver can reach it.
@@ -19369,6 +19394,7 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         // A9-D: the desktop's planes beside the real-LM heap tier.
         | "desktop_busy_boot" => "4096M",
         "arthur_real_brain_boot_15b" => "6144M",
+        "usb_ehci_hs_6g" => "6144M",
         // Desktop S1: three full-screen 1080p planes + Arthur's showcase heap.
         name if is_desktop_session_scenario(name) => "2048M",
         // OT-66 L1: the desktop's planes plus the sign-in KDF's 64 MiB.
@@ -20552,6 +20578,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "graphics_vtd_domain"
         || scenario.name == "model_load_cascade"
         || scenario.name == "mount_authority"
+        || scenario.name == "frame_audit_dirty_exit"
         || scenario.name == "arthur_store_gate"
         || scenario.name == "desktop_arthur_scope"
         || scenario.name == "desktop_arthur_store"
@@ -21539,6 +21566,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "phase3_neofs_writeback_worker_stop_join" => Some("normal"),
         "neo_shell_builtins" => Some("normal"),
         "mount_authority" => Some("normal"),
+        "frame_audit_dirty_exit" => Some("normal"),
         "arthur_store_gate" => Some("normal"),
         "phase3_neofs_writeback_reboot_after_drain" => Some("normal"),
         "phase3_neofs_writeback_crash_before_drain" => Some("normal"),
