@@ -1302,6 +1302,8 @@ neo-test-login-cut = ["neo-test-login"]
 neo-test-lock-session = ["neo-test-login", "sak-lock-route"]
 # The idle lock (6 s idle in the boot test's WM).
 neo-test-lock-idle = ["neo-test-login", "sak-lock-route"]
+# OT-127 I4b: `login_spring_lock`, the lock over a held Lens bloom.
+neo-test-lock-spring = ["neo-test-login", "sak-lock-route"]
 # Arthur stalls in its handshake; Super+L still locks (AAG F3).
 neo-test-lock-stall = ["neo-test-login", "sak-lock-route"]
 # Arthur never receives the WM's reply, so the WM parks in its send; Super+L
@@ -1312,6 +1314,7 @@ neo-test-lock-park = ["neo-test-login", "sak-lock-route"]
 # pipe with the stdio chosen at spawn.
 neo-test-terminal-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-windows-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe"]
+neo-test-windows-open-with-yield = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe", "neofs-file-replace", "cap-rooted-open", "neofs-dir-ops"]
 neo-test-windows-open-with-lock = ["neo-test-login", "sak-lock-route", "atrium-pointer-forward", "ipc-try-send", "close-object-handles", "pipe", "neofs-file-replace", "cap-rooted-open", "neofs-dir-ops"]
 # A2 (Muse, #98): the terminal-lock image, with Super+Tab and Super+L taken
 # together; the switch due as the lock engages is dropped.
@@ -1335,6 +1338,9 @@ neo-test-arthur-permission = ["neo-test-login", "sak-lock-route", "file-caps", "
 neo-test-arthur-contained = ["neo-test-login", "sak-lock-route", "file-caps", "cap-rooted-open", "atrium-pointer-forward", "ipc-try-send"]
 # OT-133's second half: `login_arthur_contained_mailbox`, on the same kernel.
 neo-test-arthur-contained-mailbox = ["neo-test-login", "sak-lock-route", "file-caps", "cap-rooted-open", "atrium-pointer-forward", "ipc-try-send"]
+# OT-127 I1a (`login_grants_owed`): the same kernel with Super+G in the SAK
+# table (`sak-grants`).
+neo-test-grants-owed = ["neo-test-arthur-permission", "sak-grants"]
 # A9-D: DS-1's Home session answered by a real generation: Arthur takes the
 # staged boot model, lever 2 forks attention on every decode step (image A's
 # tick and steal grace), and the WM turns the busy emblem meanwhile; its serial
@@ -1464,6 +1470,12 @@ neo-test-desktop-resize-boot = ["neo-test-desktop-pointer"]
 # DL-1: every desktop feature on (the Lens docked to a moving, resizing
 # window); kernel-identical to desktop_pointer_boot.
 neo-test-desktop-full-boot = ["neo-test-desktop-pointer"]
+# OT-127 I4b: desktop_full_boot's session with the Lens bloom on a spring
+# (the WM's `desktop-lens-spring`): the close from mid-bloom, Esc mid-bloom,
+# and the Reduce Motion twin. Same kernel, same Home end view.
+neo-test-desktop-spring-lens-boot = ["neo-test-desktop-full-boot"]
+neo-test-desktop-spring-esc-boot = ["neo-test-desktop-full-boot"]
+neo-test-desktop-spring-rm-boot = ["neo-test-desktop-full-boot"]
 # Arthur's first-boot intro (neo-init `desktop-intro`, on `desktop-full`):
 # the intro card at session start, `help` typed and the hint clicked (the
 # help card), then DS-1's round; the final Home is read back with the hint

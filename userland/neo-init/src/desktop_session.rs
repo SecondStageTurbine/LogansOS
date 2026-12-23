@@ -45,6 +45,23 @@
 //! (DS-1), `desktop-di1-pointer-decision` (DI-1), `dl1-docked-lens` and
 //! `dm1-motion`; the scene's normative spec is `neo_atrium`'s crate doc.
 
+/// OT-127 I4b: before a write to the base or glow plane over `rect`, cut a
+/// moving Lens spring whose rects it meets (`desktop-lens-spring`, the
+/// design's §3.3). Without the feature it expands to nothing.
+macro_rules! spring_guard {
+    ($scene:expr, $rect:expr, $why:expr) => {
+        #[cfg(feature = "desktop-lens-spring")]
+        $scene.spring_guard($rect, $why);
+    };
+}
+
+#[cfg(feature = "desktop-lens-spring")]
+mod lens_spring;
+#[cfg(all(feature = "desktop-lens-spring", feature = "atrium-windows"))]
+compile_error!(
+    "desktop-lens-spring draws in the single-window compose; the window set has its own"
+);
+
 #[cfg(not(feature = "desktop-glass"))]
 use libneo::atrium_desktop::{self, DesktopLayout};
 use libneo::atrium_protocol::{
@@ -328,6 +345,17 @@ struct Scene {
     motion_to: Plane,
     #[cfg(feature = "desktop-motion")]
     motion_profile: neo_atrium::motion::Profile,
+    /// OT-127 I4b: the Lens's bloom in flight, its own writes exempt from the
+    /// guard (`spring_own`), a guard's failed present for the next tick, and
+    /// (test) the hold's release asking the loop to kill the Lens.
+    #[cfg(feature = "desktop-lens-spring")]
+    lens_spring: Option<lens_spring::LensSpring>,
+    #[cfg(feature = "desktop-lens-spring")]
+    spring_own: bool,
+    #[cfg(feature = "desktop-lens-spring")]
+    spring_fault: Option<i32>,
+    #[cfg(feature = "desktop-spring-kill-test")]
+    spring_kill: bool,
     /// Boot test: the Home focus the next Home ↔ window transition holds on,
     /// at its mid frame, until a key arrives (the scenario's capture).
     #[cfg(feature = "desktop-motion-boot-test")]
@@ -419,6 +447,14 @@ impl Scene {
                 .1,
             #[cfg(feature = "desktop-motion")]
             motion_profile: motion::profile(),
+            #[cfg(feature = "desktop-lens-spring")]
+            lens_spring: None,
+            #[cfg(feature = "desktop-lens-spring")]
+            spring_own: false,
+            #[cfg(feature = "desktop-lens-spring")]
+            spring_fault: None,
+            #[cfg(feature = "desktop-spring-kill-test")]
+            spring_kill: false,
             #[cfg(feature = "desktop-motion-boot-test")]
             motion_hold: None,
             #[cfg(feature = "desktop-intro")]
@@ -467,7 +503,7 @@ impl Scene {
     /// polls exactly as before (the wait is level-triggered, its mask
     /// unused). A failed wait (EAGAIN: no park slot) costs one spin.
     #[cfg(feature = "desktop-park")]
-    fn park(&self, extra: &[libneo::WaitItem], deadline_ns: u64) -> i64 {
+    fn park(&mut self, extra: &[libneo::WaitItem], deadline_ns: u64) -> i64 {
         use libneo::{WAIT_ITEMS_MAX, WAIT_KIND_INPUT, WAIT_KIND_SAK, WaitItem};
         let mut items = [WaitItem::default(); WAIT_ITEMS_MAX];
         let mut n = 0;
@@ -490,16 +526,30 @@ impl Scene {
         // never sleeps past it (and, locked, the lock screen gets its tick).
         #[cfg(feature = "login")]
         let deadline_ns = deadline_ns.min(lock::park_deadline_ns());
+        // OT-127 I4b (§3.4): a due spring frame is drawn now, and the park
+        // never sleeps past the next one. A failed frame is kept for the
+        // next tick (the park has no error path).
+        #[cfg(feature = "desktop-lens-spring")]
+        let deadline_ns = {
+            if let Err(code) = self.lens_spring_tick() {
+                self.spring_fault.get_or_insert(code);
+            }
+            deadline_ns.min(self.lens_spring_deadline())
+        };
+        #[cfg(feature = "desktop-lens-spring")]
+        let park_start = monotonic_ns();
         // A1b step 6 (test only): the tick pacing is a time too, every
         // 500 ms (`apps::tick_others`).
         #[cfg(feature = "windows-tick-test")]
         let deadline_ns = deadline_ns.min(monotonic_ns().saturating_add(500_000_000));
         // Work the session loop has latched for its next turn (Super+Tab, a
         // chip or window click) is checked by that loop, before its own park
-        // (`apps::latched`): this park is shared with Home, the Lens view and
+        // (`park_rule`): this park is shared with Home, the Lens view and
         // the launch-proof wait, which must not spin on a latch it left
         // (audit H1).
         let rc = libneo::sys_wait_any(&items[..n], deadline_ns);
+        #[cfg(feature = "desktop-lens-spring")]
+        self.lens_spring_parked(park_start);
         // Test only: every park is counted, so `park-latch-test` can show
         // whether Home's loop sleeps or spins.
         #[cfg(feature = "park-latch-test")]
@@ -551,6 +601,9 @@ impl Scene {
         if lock::service(self)? {
             return Ok(());
         }
+        // OT-127 I4b (§3.4): every spinning wait steps the spring here.
+        #[cfg(feature = "desktop-lens-spring")]
+        self.lens_spring_tick()?;
         let Some(pointer_state) = self.pointer.as_mut() else {
             return Ok(());
         };
@@ -906,6 +959,7 @@ impl Scene {
             .map_err(|_| Fault::Wm(92))?;
         self.geo = geometry(&self.chrome);
         damage = damage.union(&self.repaint_reframed(old));
+        spring_guard!(self, self.geo.glow, b"layout");
         if let Some(glow) = self.glow.as_mut() {
             self.chrome
                 .fill_glow_strided(glow.slice_mut(), self.glow_stride, self.focused);
@@ -942,6 +996,7 @@ impl Scene {
             return Ok(());
         }
         let damage = self.repaint_reframed(old);
+        spring_guard!(self, self.geo.glow, b"layout");
         if let Some(glow) = self.glow.as_mut() {
             self.chrome
                 .fill_glow_strided(glow.slice_mut(), self.glow_stride, self.focused);
@@ -986,6 +1041,7 @@ impl Scene {
                     .collect();
             }
             for piece in &pieces {
+                spring_guard!(self, *piece, b"layout");
                 self.chrome.paint_rect(
                     self.base.slice_mut(),
                     stride,
@@ -1081,6 +1137,7 @@ impl Scene {
     /// S1 repaints its whole (cheap, flat) base on any change.
     #[cfg(not(feature = "desktop-glass"))]
     fn repaint_chrome(&mut self, _damage: Rect) {
+        spring_guard!(self, self.geo.screen, b"repaint");
         let layout = self.chrome;
         atrium_desktop::paint_base(
             self.base.slice_mut(),
@@ -1098,6 +1155,8 @@ impl Scene {
     /// resize or docked Lens changes what lies under its glass).
     #[cfg(feature = "desktop-glass")]
     fn repaint_chrome(&mut self, damage: Rect) {
+        // The glow below is the whole plane: a repaint touches it everywhere.
+        spring_guard!(self, damage.union(&self.geo.glow), b"repaint");
         let stride = self.geo.screen.w;
         let damage = atrium_rect(damage);
         // DS-1: the Home view is repainted exactly where asked (its callers
@@ -1261,6 +1320,9 @@ impl Scene {
             damage,
         )
         .map_err(|_| 40)?;
+        // OT-127 I4b: a moving spring's frame over the Lens's rects.
+        #[cfg(feature = "desktop-lens-spring")]
+        self.spring_overlay(written);
         Ok(self.overlay(written))
     }
 
@@ -2598,14 +2660,19 @@ fn arthur_session_turns(
     // idle-lock view will.
     #[cfg(feature = "settings-standin-test")]
     let _ = settings::set_wm(scene, settings_core::Key::IdleLockMinutes.id(), 5);
-    #[cfg(feature = "arthur-actions-test")]
+    #[cfg(any(feature = "arthur-actions-test", feature = "grants-owed-test"))]
     permission::note_client(process);
-    #[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
+    #[cfg(any(
+        feature = "lock-terminal-test",
+        feature = "arthur-stall-test",
+        feature = "lock-spring-test"
+    ))]
     lock::note_arthur(process);
     // Zenbook ask-freeze: between 'G' and 'M' Arthur loads its vocab and
     // model, so the WM polls for 'M' and keeps the pointer live meanwhile.
     #[cfg(not(feature = "arthur-contained"))]
     {
+        spring_guard!(scene, scene.geo.screen, b"handoff");
         if !recv_control(session, b'G') {
             return 21;
         }
@@ -2638,6 +2705,9 @@ fn arthur_session_turns(
     // queue held before reading a key), then the focus light is shown.
     // OT-133: the discard (his `K`, the intent, his `D`) is served and
     // bounded in image A; it and the present share the scene, one at a time.
+    // OT-127 I4b (§3.4): the handoff's waits can't reach the scene; no spring
+    // moves through them.
+    spring_guard!(scene, scene.geo.screen, b"handoff");
     #[cfg(feature = "desktop-home")]
     let cell = core::cell::RefCell::new(&mut *scene);
     #[cfg(all(
@@ -2825,6 +2895,10 @@ fn arthur_session_turns(
             // retried like theirs, his next request waiting until it's taken.
             // Jarvis #133 re-check (2): a Lens that died is noticed while
             // the WM polls, not at the session's end.
+            #[cfg(feature = "desktop-spring-kill-test")]
+            if scene.take_spring_kill() {
+                lens::kill_for_test(&lens);
+            }
             #[cfg(feature = "desktop-lens")]
             match lens::watch(scene, &mut lens) {
                 // `desktop-workfield-death-test`: then Arthur fails too.
@@ -2878,6 +2952,15 @@ fn arthur_session_turns(
                 Ok(()) => !arthur_reply::owed(),
                 Err(_) => break 'serve Some(24),
             };
+            // OT-127 I1a: Super+G, served only with nothing owed to Arthur.
+            // The view itself is the next rung (#185's panel); until then the
+            // request is taken and reported.
+            #[cfg(feature = "sak-grants")]
+            if !arthur_turn {
+                grants_request::hold_for_owed();
+            } else if grants_request::take() {
+                grants_request::report_served();
+            }
             if arthur_turn {
                 match try_recv_request(surface) {
                     Ok(Some(incoming)) => break incoming,
@@ -2959,13 +3042,16 @@ fn arthur_session_turns(
                 } else {
                     deadline
                 };
-                // A3p, #197: Super+Tab, a Spine chip click (A2) or a window
-                // click (A1b), latched by the pointer tick just before this
-                // park for the next turn's `apps::turns`: don't sleep on it.
-                // With the press and release both read, nothing else would
-                // wake the loop to run it.
+                // The park rule (`neo_atrium::park`): the session loop never
+                // parks with work it has already read (Super+Tab, a chip or
+                // window click latched by the pointer tick just before this
+                // park, ...), which its next turn does; nothing else would
+                // wake it to.
                 #[cfg(feature = "atrium-apps")]
-                let deadline = if apps::latched(scene) { 0 } else { deadline };
+                let pending = park_rule::pending_work(scene, &apps);
+                #[cfg(not(feature = "atrium-apps"))]
+                let pending = park_rule::pending_work(scene);
+                let deadline = park_rule::deadline(pending, deadline);
                 #[cfg(feature = "desktop-park-witness")]
                 let parked_at = {
                     apps::witness_set(&apps);
@@ -3445,8 +3531,11 @@ fn arthur_session_turns(
                 // this Yield (the race the scenario can't time by keys).
                 #[cfg(feature = "park-latch-test")]
                 park_latch_test::latch(scene);
+                #[cfg(any(feature = "desktop-park", feature = "atrium-apps"))]
                 #[cfg(feature = "atrium-apps")]
-                apps::drop_latched(scene, b"yield");
+                park_rule::drop_pending(scene, &mut apps, b"yield");
+                #[cfg(all(feature = "desktop-park", not(feature = "atrium-apps")))]
+                park_rule::drop_pending(scene, b"yield");
                 if let Err(code) = home::hold(scene, home_focus) {
                     return code;
                 }
@@ -3573,8 +3662,11 @@ fn arthur_session_turns(
     // OT-88 A1a: the other clients end with Arthur's session in A1a.
     #[cfg(feature = "atrium-apps")]
     apps::end_all(&mut apps);
+    #[cfg(any(feature = "desktop-park", feature = "atrium-apps"))]
     #[cfg(feature = "atrium-apps")]
-    apps::drop_latched(scene, b"session-end");
+    park_rule::drop_pending(scene, &mut apps, b"session-end");
+    #[cfg(all(feature = "desktop-park", not(feature = "atrium-apps")))]
+    park_rule::drop_pending(scene, b"session-end");
     // A1b (review item 5): the session's windows leave the set with it; their
     // places are repainted when Home returns.
     #[cfg(feature = "atrium-windows")]
@@ -4263,6 +4355,123 @@ mod idle_witness {
     }
 }
 
+/// The park rule's feed (`neo_atrium::park`): every kind of work the session
+/// loop has read and its next turn does, in the builds that have it. Shared
+/// by both builds (image A has none of A1a's latches on main; OT-127's Super+G
+/// is fed here in either).
+#[cfg(any(feature = "desktop-park", feature = "atrium-apps"))]
+mod park_rule {
+    use super::Scene;
+    #[cfg(feature = "desktop-park")]
+    use neo_atrium::park::Pending;
+
+    /// Each variant of [`neo_atrium::park::PendingWork`] is fed here.
+    #[cfg(feature = "desktop-park")]
+    pub fn pending_work(
+        scene: &Scene,
+        #[cfg(feature = "atrium-apps")] apps: &super::apps::Apps,
+    ) -> Pending {
+        #[cfg(feature = "atrium-apps")]
+        use neo_atrium::park::PendingWork;
+        let _ = scene;
+        let pending = Pending::NONE;
+        #[cfg(feature = "atrium-apps")]
+        let pending = pending
+            .note(PendingWork::NextClient, scene.next_client.is_some())
+            .note(PendingWork::ChipClick, scene.chip_click.is_some());
+        #[cfg(feature = "atrium-windows")]
+        let pending = pending.note(PendingWork::WindowClick, scene.window_click.is_some());
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        let pending = pending.note(
+            PendingWork::OpenWithReleasable,
+            apps.held_open_with.is_some() && !super::lock::locking(),
+        );
+        // OT-127 I1a: Super+G, and SAK bits carried from an unlock.
+        #[cfg(feature = "sak-grants")]
+        let pending = pending
+            .note(
+                neo_atrium::park::PendingWork::GrantsRequested,
+                super::grants_request::pending() && !super::arthur_reply::owed(),
+            )
+            .note(
+                neo_atrium::park::PendingWork::SakCarried,
+                super::grants_request::carried(),
+            );
+        #[cfg(feature = "atrium-apps")]
+        let _ = apps;
+        pending
+    }
+
+    /// The session loop's park deadline under the rule. The boot test logs
+    /// the first pending work each time it changes (a loop that doesn't
+    /// sleep logs once, not every pass).
+    #[cfg(feature = "desktop-park")]
+    pub fn deadline(pending: Pending, deadline_ns: u64) -> u64 {
+        #[cfg(feature = "desktop-session-boot-test")]
+        {
+            use super::Line;
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+            let first = pending.first();
+            let code = first.map_or(u32::MAX - 1, |w| w as u32);
+            if LAST.swap(code, Ordering::Relaxed) != code
+                && let Some(work) = first
+            {
+                Line::new()
+                    .s(b"DESKTOP park held work=")
+                    .s(work.label().as_bytes())
+                    .s(b"\n")
+                    .emit();
+            }
+        }
+        neo_atrium::park::park_deadline(pending, deadline_ns)
+    }
+
+    /// Audit H1: the session loop hands the screen to Home (Arthur yielded)
+    /// or ends, so the work it read and didn't do yet is dropped, not left
+    /// for Home's loop to spin on or for a later turn to run stale. Every
+    /// build calls it (OT-127's Super+G request is dropped here too).
+    pub fn drop_pending(
+        scene: &mut Scene,
+        #[cfg(feature = "atrium-apps")] apps: &mut super::apps::Apps,
+        why: &[u8],
+    ) {
+        // Relay 739: a held "open with" is answered too, not left for a turn
+        // that won't come until Arthur is back (`apps::refuse_held_open_with`).
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        super::apps::refuse_held_open_with(apps, why);
+        #[cfg(feature = "atrium-apps")]
+        let _ = &apps;
+        let dropped = false;
+        #[cfg(feature = "atrium-apps")]
+        let dropped =
+            dropped | scene.next_client.take().is_some() | scene.chip_click.take().is_some();
+        #[cfg(feature = "atrium-windows")]
+        let dropped = dropped | scene.window_click.take().is_some();
+        if dropped {
+            super::Line::new()
+                .s(b"DESKTOP apps latched dropped why=")
+                .s(why)
+                .s(b"\n")
+                .emit();
+        }
+        // OT-127 I1a: a Super+G not yet served is Arthur's session's; it
+        // isn't carried past a Yield or the session's end (CARRY is: the next
+        // take anywhere sees those bits).
+        #[cfg(feature = "sak-grants")]
+        super::grants_request::drop(why);
+        let _ = (scene, why);
+    }
+}
+
 /// OT-88 A1a (`docs/THINK-2026-10-29-ot88-app-model.md` §2.3): the clients
 /// beside Arthur. Each gets its own turn in Arthur's session loop; one is in
 /// front at a time (the keyboard, the pointer and the window's pixels), and a
@@ -4466,31 +4675,6 @@ mod apps {
         arthur_owed()
             || apps.pending.iter().any(Option::is_some)
             || apps.dying.iter().any(Option::is_some)
-    }
-
-    /// Whether the pointer tick has latched work for the next turn: Super+Tab
-    /// (A3p), a Spine chip click (A2) or a window click (A1b).
-    pub fn latched(scene: &Scene) -> bool {
-        let latched = scene.next_client.is_some() || scene.chip_click.is_some();
-        #[cfg(feature = "atrium-windows")]
-        let latched = latched || scene.window_click.is_some();
-        latched
-    }
-
-    /// Audit H1: the session loop hands the screen to Home (Arthur yielded)
-    /// or ends, so the work its pointer tick latched for a next turn is
-    /// dropped. Left set, it would spin Home's park and run on resume.
-    pub fn drop_latched(scene: &mut Scene, why: &[u8]) {
-        let dropped = scene.next_client.take().is_some() | scene.chip_click.take().is_some();
-        #[cfg(feature = "atrium-windows")]
-        let dropped = dropped | scene.window_click.take().is_some();
-        if dropped {
-            Line::new()
-                .s(b"DESKTOP apps latched dropped why=")
-                .s(why)
-                .s(b"\n")
-                .emit();
-        }
     }
 
     /// Whether a reply to Arthur is still owed (his next request waits).
@@ -5491,6 +5675,51 @@ mod apps {
         Some((held.slot, held.request_id, held.taken))
     }
 
+    /// Relay 739: the session loop leaves its pass for Home (Arthur yielded)
+    /// or ends with an "open with" still held. It is answered now, with the
+    /// launch refusal, and its file closed:
+    /// - Launching it here would launch behind Home: the editor would take
+    ///   the front and the input route as Home takes the screen, which is
+    ///   what nothing behind Home may do, and Home's resume puts Arthur back
+    ///   without reconciling another front.
+    /// - Held, Files would wait in its receive for the reply until Arthur is
+    ///   back, however long the user stays in Home.
+    /// - Refused, Files tells the user at once ("couldn't be opened... Try
+    ///   again"), as a chip click read with the Yield is dropped, not run.
+    #[cfg(all(
+        feature = "atrium-open-with",
+        feature = "atrium-windows",
+        feature = "login"
+    ))]
+    pub fn refuse_held_open_with(apps: &mut Apps, why: &[u8]) {
+        let Some(held) = apps.held_open_with.take() else {
+            return;
+        };
+        held.taken.drop_file();
+        let live = apps.generation[held.slot] == held.generation;
+        if let Some(client) = apps.others[held.slot].as_ref().filter(|_| live) {
+            // `reply` sends at once (Files waits in its receive for exactly
+            // this), else leaves it owed for the next turn.
+            reply(
+                &mut apps.pending[held.slot],
+                apps.generation[held.slot],
+                client,
+                libneo::atrium_protocol::OP_OPEN_WITH,
+                held.request_id,
+                libneo::atrium_protocol::STATUS_OPEN_WITH_LAUNCH,
+            );
+        }
+        Line::new()
+            .s(b"DESKTOP apps open-with refused why=")
+            .s(why)
+            .s(if live {
+                b" files=live\n" as &[u8]
+            } else {
+                b" files=gone\n"
+            })
+            .emit();
+    }
+
     /// Launch (or, if it is running, bring forward) `module`'s app (the
     /// probe app, under `atrium-apps-browser` the browser, or under
     /// `atrium-terminal` (L1a.3) the terminal). Returns the
@@ -5624,6 +5853,20 @@ mod apps {
         // A1b step 5 (§5 item 4): the window set is frozen while the session
         // is locked or locking, and thawed (the screen repainted from the
         // set) once it is unlocked, before the unlock's route goes back.
+        // Test only (`open-with-yield-test`, relay 739): no client turn for a
+        // second after an unlock, so Arthur's Yield, sent with it, is read
+        // before the turn that would release a held "open with".
+        #[cfg(feature = "open-with-yield-test")]
+        if super::lock::unlocked_within(1_000_000_000) {
+            use core::sync::atomic::{AtomicBool, Ordering};
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                Line::new()
+                    .s(b"DESKTOP apps turns held test=after-unlock\n")
+                    .emit();
+            }
+            return Ok(());
+        }
         #[cfg(all(feature = "atrium-windows", feature = "login"))]
         let locking = super::lock::locking();
         #[cfg(all(feature = "atrium-windows", feature = "login"))]
@@ -7344,6 +7587,9 @@ fn recv_control(session: Handle, expected: u8) -> bool {
 fn serve_wait(scene: &mut Scene) -> Result<(), i32> {
     #[cfg(feature = "login")]
     lock::service(scene)?;
+    // OT-127 I4b (§3.4): the waits on a client step the spring too.
+    #[cfg(feature = "desktop-lens-spring")]
+    scene.lens_spring_tick()?;
     #[cfg(not(feature = "desktop-intro"))]
     scene.pointer_idle();
     #[cfg(feature = "desktop-intro")]
@@ -8124,6 +8370,14 @@ mod motion {
             rects: &[Rect],
             client: bool,
         ) -> Result<Option<Run>, i32> {
+            // OT-127 I4b: DM-1's frames reuse the spring's F and T planes,
+            // and a view or focus change invalidates them: cut first.
+            #[cfg(feature = "desktop-lens-spring")]
+            self.spring_cut(if kind == Kind::Focus {
+                b"mode"
+            } else {
+                b"view"
+            })?;
             let plan = motion::plan(self.motion_profile, kind);
             let screen = self.geo.screen;
             let mut set = [Rect::default(); MAX_RECTS];
@@ -8331,7 +8585,7 @@ mod motion {
         }
     }
 
-    fn copy_rect(dst: &mut [u32], src: &[u32], stride: usize, r: Rect) {
+    pub(super) fn copy_rect(dst: &mut [u32], src: &[u32], stride: usize, r: Rect) {
         for y in r.y..r.y + r.h {
             let row = y * stride + r.x;
             dst[row..row + r.w].copy_from_slice(&src[row..row + r.w]);
@@ -8365,6 +8619,230 @@ fn setup_menu_due() -> bool {
 /// OT-66 L2: lock and unlock, in a signed-in session.
 #[cfg(feature = "login")]
 mod lock;
+
+/// The WM's only reads of the kernel's SAK latch (OT-127 I1a; Chad, relay
+/// 612): every take notes its bits to every reader of them, the lock (Super+L
+/// and the activity bit) and, with `sak-grants`, the grants request, so no
+/// take path can swallow a chord the others need. xtask's
+/// `neo_init_sak_latch_reads_only_in_sak_latch` fails on a direct read
+/// anywhere else in `neo-init`.
+mod sak_latch {
+    /// Take the latch's bits (and any carried from an unlock) and note them.
+    /// Negative: the take's errno, nothing noted.
+    pub fn take() -> i64 {
+        let taken = libneo::sys_input_sak_take();
+        #[cfg(feature = "sak-grants")]
+        let taken = super::grants_request::with_carry(taken);
+        if taken > 0 {
+            note(taken as u8);
+        }
+        taken
+    }
+
+    /// Bits the latch handed over another way (the lock route's register op
+    /// on a kernel without the route takes the latch instead).
+    pub fn note(bits: u8) {
+        #[cfg(feature = "login")]
+        super::lock::note_sak(bits);
+        // After the lock, so a lock in the same take wins.
+        #[cfg(feature = "sak-grants")]
+        super::grants_request::note_sak(bits);
+        #[cfg(not(any(feature = "login", feature = "sak-grants")))]
+        let _ = bits;
+    }
+
+    /// Home's last take, as it leaves the front: Super+G is dropped, the
+    /// other bits carried to the next [`take`].
+    #[cfg(feature = "sak-grants")]
+    pub fn drain_leaving_home() {
+        let bits = libneo::sys_input_sak_take();
+        if bits > 0 {
+            super::grants_request::defer_leaving_home(bits as u8);
+        }
+    }
+
+    /// The unlock's take, while the lock is still up: Super+G is dropped,
+    /// the other bits carried to the next [`take`].
+    #[cfg(all(feature = "login", feature = "sak-grants"))]
+    pub fn drain_at_unlock() {
+        let bits = libneo::sys_input_sak_take();
+        if bits > 0 {
+            super::grants_request::defer_at_unlock(bits as u8);
+        }
+    }
+}
+
+/// OT-127 I1a: Super+G asks for *What Arthur holds*
+/// (`docs/THINK-2026-12-04-interface-i1-capabilities.md` §1), the kernel's
+/// `sak-grants` chord. The latch is read by every take of the SAK bits,
+/// whoever takes them, so a take that drops its action (a wait, Home's
+/// drain, the installer) can't drop the request with it; it's served by the
+/// session loop at its next turn with nothing owed to Arthur. The lock wins:
+/// a request taken while the lock is asked for or up is dropped, never
+/// carried past an unlock. Off = today's WM exactly (the kernel's chord bit
+/// is then never set, and nothing reads it).
+#[cfg(feature = "sak-grants")]
+mod grants_request {
+    use super::log;
+    use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    static REQUESTED: AtomicBool = AtomicBool::new(false);
+    /// The request was held at least one turn for a reply owed to Arthur
+    /// (reported with the serve, so a boot test can tell it waited).
+    static WAITED: AtomicBool = AtomicBool::new(false);
+    /// SAK bits taken at an unlock, other than Super+G, handed to the next
+    /// take unchanged.
+    static CARRY: AtomicU8 = AtomicU8::new(0);
+    /// Home is in front (inside [`HomeFront`]): Super+G is dropped.
+    static HOME: AtomicBool = AtomicBool::new(false);
+
+    /// Home is in front while this lives ([`super::home::read_intent`]).
+    /// Leaving it, the latch is drained while Home still counts as in front:
+    /// a Super+G typed over Home but not yet taken is dropped, the other
+    /// bits carried to the next take, which notes them as they were.
+    pub struct HomeFront(());
+
+    impl HomeFront {
+        pub fn enter() -> Self {
+            HOME.store(true, Ordering::Release);
+            HomeFront(())
+        }
+    }
+
+    impl Drop for HomeFront {
+        fn drop(&mut self) {
+            super::sak_latch::drain_leaving_home();
+            HOME.store(false, Ordering::Release);
+        }
+    }
+
+    /// [`super::sak_latch::drain_leaving_home`]'s bits: Super+G dropped,
+    /// the rest carried.
+    pub fn defer_leaving_home(bits: u8) {
+        if bits & libneo::SAK_GRANTS != 0 {
+            log(b"GRANTS request dropped reason=home\n");
+        }
+        CARRY.fetch_or(bits & !libneo::SAK_GRANTS, Ordering::AcqRel);
+    }
+
+    /// The lock is asked for or up.
+    fn locking() -> bool {
+        #[cfg(feature = "login")]
+        {
+            super::lock::locking()
+        }
+        #[cfg(not(feature = "login"))]
+        {
+            false
+        }
+    }
+
+    /// From `pointer::take_sak`, after the lock has seen the same bits (so
+    /// Super+L and Super+G in one take lock, and drop the request).
+    pub fn note_sak(bits: u8) {
+        if bits & libneo::SAK_GRANTS == 0 {
+            return;
+        }
+        if locking() {
+            log(b"GRANTS request dropped reason=lock\n");
+            return;
+        }
+        // Home in front: nothing the user sees or grants is queued behind
+        // Home, so a view never opens on Arthur's next turn for a key typed
+        // over another screen.
+        if HOME.load(Ordering::Acquire) {
+            log(b"GRANTS request dropped reason=home\n");
+            return;
+        }
+        if !REQUESTED.swap(true, Ordering::AcqRel) {
+            log(b"GRANTS requested\n");
+        }
+    }
+
+    /// [`super::sak_latch::drain_at_unlock`]'s bits, taken before the lock
+    /// comes down. The lock screen reads no SAK bits, so a Super+G typed at
+    /// it is still latched: dropped here, never served after the unlock. The
+    /// other bits are carried, unnoted, to the next take, which notes them
+    /// as they were.
+    #[cfg(feature = "login")]
+    pub fn defer_at_unlock(bits: u8) {
+        if bits & libneo::SAK_GRANTS != 0 {
+            log(b"GRANTS request dropped reason=lock\n");
+        }
+        CARRY.fetch_or(bits & !libneo::SAK_GRANTS, Ordering::AcqRel);
+    }
+
+    /// [`super::sak_latch::take`]'s take with the bits carried from an
+    /// unlock.
+    pub fn with_carry(taken: i64) -> i64 {
+        let carry = CARRY.swap(0, Ordering::AcqRel);
+        match (taken, carry) {
+            (_, 0) => taken,
+            (t, c) if t <= 0 => i64::from(c),
+            (t, c) => t | i64::from(c),
+        }
+    }
+
+    /// Whether a request waits to be served: the session loop's park must
+    /// not sleep on it (nothing else wakes the loop once the latch is taken).
+    pub fn pending() -> bool {
+        REQUESTED.load(Ordering::Acquire)
+    }
+
+    /// The session loop hands the screen to Home or ends: a request not yet
+    /// served is dropped with it, never served on Arthur's return.
+    pub fn drop(why: &[u8]) {
+        WAITED.store(false, Ordering::Release);
+        if REQUESTED.swap(false, Ordering::AcqRel) {
+            super::Line::new()
+                .s(b"GRANTS request dropped reason=")
+                .s(why)
+                .s(b"\n")
+                .emit();
+        }
+    }
+
+    /// Whether SAK bits taken at an unlock wait in [`CARRY`] for the next
+    /// take: the kernel's latch is already empty, so the park must not sleep
+    /// on them either.
+    pub fn carried() -> bool {
+        CARRY.load(Ordering::Acquire) != 0
+    }
+
+    /// The session loop's turn, called only with nothing owed to Arthur
+    /// (the view holds the client, so a request made while a reply is owed
+    /// waits for it): whether to open the view now. A request is dropped if
+    /// the lock came up meanwhile.
+    pub fn take() -> bool {
+        if !REQUESTED.load(Ordering::Acquire) {
+            return false;
+        }
+        if locking() {
+            REQUESTED.store(false, Ordering::Release);
+            log(b"GRANTS request dropped reason=lock\n");
+            return false;
+        }
+        REQUESTED.swap(false, Ordering::AcqRel)
+    }
+
+    /// The session loop's turn with a reply owed to Arthur: a pending
+    /// request waits, and is marked as having waited.
+    pub fn hold_for_owed() {
+        if REQUESTED.load(Ordering::Acquire) {
+            WAITED.store(true, Ordering::Release);
+        }
+    }
+
+    /// Report a served request: `waited=1` if it was held for an owed
+    /// reply.
+    pub fn report_served() {
+        log(if WAITED.swap(false, Ordering::AcqRel) {
+            b"GRANTS served view=pending waited=1\n"
+        } else {
+            b"GRANTS served view=pending waited=0\n"
+        });
+    }
+}
 
 /// L1.3a: Arthur's actions behind the WM's permission prompt.
 #[cfg(feature = "arthur-actions")]
@@ -8506,6 +8984,7 @@ mod home {
         /// Switch the base to the Home view, the WM holding the keyboard;
         /// `held`: Arthur yielded and stays alive behind Home.
         pub fn show_home(&mut self, focused: bool, held: bool) {
+            spring_guard!(self, self.geo.screen, b"view");
             // DS-1c: Home starts with the selection on Arthur's chip (a
             // pointer selection made in the window view never carries over).
             #[cfg(feature = "desktop-lens")]
@@ -8538,6 +9017,7 @@ mod home {
         /// Switch the base to the window view (unfocused until the client's
         /// own focus is activated).
         pub fn show_window(&mut self) {
+            spring_guard!(self, self.geo.screen, b"view");
             self.home = None;
             // Painted whole, not through `repaint_chrome`: that clips window
             // repaints to the focus regions, and the field's glow reaches
@@ -8565,6 +9045,9 @@ mod home {
     /// returns it to the field). Returns the intent; empty means "the chip":
     /// resume the held Arthur, or launch one with no intent.
     pub fn read_intent(scene: &mut Scene, focus: &HomeFocus) -> Result<Line<MAX_INTENT>, i32> {
+        // OT-127 I1a: Super+G over Home is dropped, never served later.
+        #[cfg(feature = "sak-grants")]
+        let _front = super::grants_request::HomeFront::enter();
         let field = rect(scene.chrome.layout.field);
         let field_glow = rect(scene.chrome.layout.field_glow);
         let spine = rect(scene.chrome.layout.spine);
@@ -9602,7 +10085,7 @@ mod pointer {
     use libneo::{
         EAGAIN, Handle, INPUT_EVENT_POINTER_REC, INPUT_EVENT_V1_LEN, POINTER_RESYNC,
         POINTER_ROUTE_EXPIRED, SAK_ESCAPE, SAK_SPACE, SAK_TAB, sys_input_focus_recv,
-        sys_input_pointer_claim, sys_input_pointer_forward, sys_input_sak_take, sys_revoke,
+        sys_input_pointer_claim, sys_input_pointer_forward, sys_revoke,
     };
 
     // The WM's record decision and the kernel's record format agree.
@@ -10312,14 +10795,13 @@ mod pointer {
         if sak_held() {
             return None;
         }
-        let pending = sys_input_sak_take();
+        // OT-66 L2 and OT-127 I1a: the take notes Super+L, the activity bit
+        // (the idle time) and Super+G.
+        let pending = super::sak_latch::take();
         if pending <= 0 {
             return None;
         }
         let pending = pending as u8;
-        // OT-66 L2: Super+L, and the activity bit (the idle time).
-        #[cfg(feature = "login")]
-        super::lock::note_sak(pending);
         if arthur_focused && pending & (SAK_ESCAPE | SAK_SPACE) != 0 {
             return Some(Action::Escape(b"sak"));
         }
@@ -11024,7 +11506,10 @@ mod lens {
 
     /// `desktop-workfield-death-test`: kill the Lens just shown, as a fault
     /// of its own would end it; [`watch`] must notice.
-    #[cfg(feature = "desktop-workfield-death-test")]
+    #[cfg(any(
+        feature = "desktop-workfield-death-test",
+        feature = "desktop-spring-kill-test"
+    ))]
     pub fn kill_for_test(slot: &Slot) {
         if let Some(live) = slot.session.as_ref() {
             let _ = sys_kill(live.process);
@@ -11148,6 +11633,17 @@ mod lens {
         /// bounding box would span Arthur's client, which this present does
         /// not carry.
         pub fn show_lens(&mut self, on: bool) -> Result<(), i32> {
+            // OT-127 I4b: profile Full in the window view, on a spring.
+            #[cfg(feature = "desktop-lens-spring")]
+            if self.lens_spring_takes(on) {
+                let shown = self.show_lens_spring(on);
+                if shown.is_err() && on {
+                    // A bloom that failed is refused, as below.
+                    self.chrome.set_lens(false);
+                    let _ = self.spring_cut(b"failed");
+                }
+                return shown;
+            }
             // DL-1: a Lens shown after the window moved re-blurs its glass:
             // a move's blur, not a re-blur during typing.
             #[cfg(feature = "desktop-pointer")]
@@ -11178,6 +11674,7 @@ mod lens {
             let mut rects = [Rect::default(); 2];
             for (slot, r) in rects.iter_mut().zip(self.chrome.layout.lens_regions()) {
                 *slot = super::wm_rect(r);
+                spring_guard!(self, *slot, b"repaint");
                 if self.home.is_some() {
                     self.repaint_chrome(*slot);
                 } else {
@@ -11309,6 +11806,7 @@ mod workfield {
         }
         let stride = scene.geo.screen.w;
         for r in &damage {
+            spring_guard!(scene, wm_rect(*r), b"repaint");
             if scene.home.is_some() {
                 scene.repaint_chrome(wm_rect(*r));
             } else {
@@ -12551,6 +13049,7 @@ mod wins {
         /// Fill the glow plane with the focused window's light (nothing when
         /// no window has the focus, or its light outgrows the plane).
         fn win_light(&mut self) -> Result<(), i32> {
+            spring_guard!(self, self.geo.glow, b"mode");
             let focused = self.wins.set.focused();
             let Some(id) = focused else {
                 self.wins.light = None;

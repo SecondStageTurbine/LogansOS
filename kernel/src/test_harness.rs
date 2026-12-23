@@ -561,6 +561,8 @@ const SCENARIO: &str = "login_settings_cut";
 const SCENARIO: &str = "login_lock_session";
 #[cfg(feature = "neo-test-lock-idle")]
 const SCENARIO: &str = "login_lock_idle";
+#[cfg(feature = "neo-test-lock-spring")]
+const SCENARIO: &str = "login_spring_lock";
 #[cfg(feature = "neo-test-lock-stall")]
 const SCENARIO: &str = "login_lock_stall";
 #[cfg(feature = "neo-test-lock-park")]
@@ -571,19 +573,27 @@ const SCENARIO: &str = "login_terminal_lock";
 const SCENARIO: &str = "login_windows_lock";
 #[cfg(feature = "neo-test-windows-open-with-lock")]
 const SCENARIO: &str = "login_windows_open_with_lock";
+#[cfg(feature = "neo-test-windows-open-with-yield")]
+const SCENARIO: &str = "login_windows_open_with_yield";
 #[cfg(feature = "neo-test-switch-lock")]
 const SCENARIO: &str = "login_switch_lock";
 #[cfg(feature = "neo-test-settings-store")]
 const SCENARIO: &str = "login_settings_store";
 #[cfg(feature = "neo-test-settings-refused")]
 const SCENARIO: &str = "login_settings_refused";
-#[cfg(feature = "neo-test-arthur-permission")]
+#[cfg(all(
+    feature = "neo-test-arthur-permission",
+    not(feature = "neo-test-grants-owed")
+))]
 const SCENARIO: &str = "login_arthur_permission";
 /// OT-133: no Arthur can hold off the lock in image A.
 #[cfg(feature = "neo-test-arthur-contained")]
 const SCENARIO: &str = "login_arthur_contained";
 #[cfg(feature = "neo-test-arthur-contained-mailbox")]
 const SCENARIO: &str = "login_arthur_contained_mailbox";
+/// OT-127 I1a: the arthur-permission kernel with Super+G in the SAK table.
+#[cfg(feature = "neo-test-grants-owed")]
+const SCENARIO: &str = "login_grants_owed";
 /// A9-D: DS-1's session answered by a real generation, the WM turning the
 /// busy emblem meanwhile (the same Home end view).
 #[cfg(feature = "neo-test-desktop-busy-boot")]
@@ -684,8 +694,20 @@ const SCENARIO: &str = "desktop_apps_arthur_yield_hang_boot";
 const SCENARIO: &str = "desktop_apps_grab_boot";
 /// DL-1: every desktop feature on — the Lens docked to a window that moves
 /// and resizes (same oracle, same Home end view).
-#[cfg(feature = "neo-test-desktop-full-boot")]
+#[cfg(all(
+    feature = "neo-test-desktop-full-boot",
+    not(feature = "neo-test-desktop-spring-lens-boot"),
+    not(feature = "neo-test-desktop-spring-esc-boot"),
+    not(feature = "neo-test-desktop-spring-rm-boot")
+))]
 const SCENARIO: &str = "desktop_full_boot";
+/// OT-127 I4b: desktop_full_boot's session with the Lens bloom on a spring.
+#[cfg(feature = "neo-test-desktop-spring-lens-boot")]
+const SCENARIO: &str = "desktop_spring_lens_boot";
+#[cfg(feature = "neo-test-desktop-spring-esc-boot")]
+const SCENARIO: &str = "desktop_spring_esc_boot";
+#[cfg(feature = "neo-test-desktop-spring-rm-boot")]
+const SCENARIO: &str = "desktop_spring_rm_boot";
 /// The first-boot intro: the intro and help cards, then DS-1's round (the
 /// Home end view with the hint).
 #[cfg(all(
@@ -842,7 +864,19 @@ const DESKTOP_PASS: &str = "desktop_clock_boot=ok view=home_with_hint_and_clock 
     not(feature = "neo-test-desktop-clock-boot")
 ))]
 const DESKTOP_PASS: &str = "desktop_intro_boot=ok view=home_with_hint scene=independent_oracle_digest intro=card_then_key help=typed_and_clicked hint_words=exact_area_pattern";
-#[cfg(feature = "neo-test-desktop-full-boot")]
+#[cfg(feature = "neo-test-desktop-spring-lens-boot")]
+const DESKTOP_PASS: &str = "desktop_spring_lens_boot=ok view=home scene=independent_oracle_digest bloom=spring close=from_mid_bloom";
+#[cfg(feature = "neo-test-desktop-spring-esc-boot")]
+const DESKTOP_PASS: &str = "desktop_spring_esc_boot=ok view=home scene=independent_oracle_digest bloom=spring esc=view_cut";
+#[cfg(feature = "neo-test-desktop-spring-rm-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_spring_rm_boot=ok view=home scene=independent_oracle_digest bloom=dm1_reduced";
+#[cfg(all(
+    feature = "neo-test-desktop-full-boot",
+    not(feature = "neo-test-desktop-spring-lens-boot"),
+    not(feature = "neo-test-desktop-spring-esc-boot"),
+    not(feature = "neo-test-desktop-spring-rm-boot")
+))]
 const DESKTOP_PASS: &str = "desktop_full_boot=ok view=home scene=independent_oracle_digest lens=docked move=group_clamped resize=lens_follows bloom=slides_window";
 #[cfg(feature = "neo-test-desktop-resize-boot")]
 const DESKTOP_PASS: &str = "desktop_resize_boot=ok view=home scene=independent_oracle_digest sprite=hidden_on_home resize=configure_mailbox_ack client_size=760x460";

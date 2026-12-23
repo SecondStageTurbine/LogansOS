@@ -121,7 +121,8 @@ pub fn arm(focus: &HomeFocus) {
     // Without the kernel's latch take (no `atrium-pointer-forward`, or no
     // input-system authority) the WM can see neither Super+L nor input: no
     // lock, rather than an idle lock while someone types.
-    let probe = libneo::sys_input_sak_take();
+    // The take notes its bits (Super+L, the activity bit, Super+G).
+    let probe = super::sak_latch::take();
     if probe < 0 {
         Line::new()
             .s(b"LOCK unavailable reason=no-sak-latch errno=")
@@ -130,7 +131,6 @@ pub fn arm(focus: &HomeFocus) {
             .emit();
         return;
     }
-    note_sak(probe as u8);
     // Nor without the kernel's `sak-lock`: no Super+L, and no activity bit,
     // so the idle timer would fire while someone types. Signing in took keys,
     // so with `sak-lock` the bit has been seen by now (in this take, or in a
@@ -149,7 +149,7 @@ pub fn arm(focus: &HomeFocus) {
     let r = libneo::sys_input_sak_op(OP_REGISTER, focus.activator);
     let kernel = r == libneo::SAK_LOCK_OK;
     if !kernel && r >= 0 {
-        note_sak(r as u8);
+        super::sak_latch::note(r as u8);
     }
     KERNEL_ROUTE.store(kernel, Ordering::Release);
     Line::new()
@@ -171,12 +171,42 @@ pub fn locked() -> bool {
 /// (the next `service` engages it). A client switch due now is dropped: the
 /// client table runs before that `service`, so a switch taken with Super+L
 /// would otherwise signal its client just as the lock comes up.
+/// Test only (`open-with-yield-test`): when the last unlock happened.
+#[cfg(feature = "open-with-yield-test")]
+static UNLOCKED_AT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Test only: whether an unlock happened within the last `ns`.
+#[cfg(feature = "open-with-yield-test")]
+pub fn unlocked_within(ns: u64) -> bool {
+    let at = UNLOCKED_AT_NS.load(Ordering::Acquire);
+    at != 0 && now_ns().saturating_sub(at) < ns
+}
+
 pub fn locking() -> bool {
     LOCKED.load(Ordering::Acquire) || REQUESTED.load(Ordering::Acquire)
 }
 
 /// `pointer::take_sak`'s bits: Super+L asks to lock; any chord or produced
 /// event restarts the idle time.
+/// OT-127 I4b (§3.5): the lock is engaged, or asked for and not yet engaged
+/// (Super+L latched by `note_sak`, or the idle lock due), so nothing it would
+/// cover may be drawn. Reads the latch without taking it.
+#[cfg(feature = "desktop-lens-spring")]
+pub fn requested_or_locked() -> bool {
+    if !ARMED.load(Ordering::Acquire) {
+        return false;
+    }
+    if locked() || REQUESTED.load(Ordering::Acquire) {
+        return true;
+    }
+    let idle_ns = now_ns().saturating_sub(LAST_INPUT_NS.load(Ordering::Acquire));
+    #[cfg(feature = "atrium-settings-store")]
+    let limit = super::settings::idle_ns();
+    #[cfg(not(feature = "atrium-settings-store"))]
+    let limit = IDLE_NS;
+    limit != 0 && idle_ns >= limit
+}
+
 pub fn note_sak(bits: u8) {
     if bits & SAK_ACTIVITY != 0 {
         SEEN_ACTIVITY.store(true, Ordering::Release);
@@ -322,6 +352,8 @@ pub fn service(scene: &mut Scene) -> Result<bool, i32> {
         let Some((reason, idle_ns)) = due() else {
             return Ok(false);
         };
+        // OT-127 I4b (§3.5): cut a moving spring before the lock engages.
+        spring_guard!(scene, scene.geo.screen, b"lock");
         lock_input(reason, idle_ns)?;
     }
     if PAINT_PENDING.swap(false, Ordering::AcqRel) {
@@ -525,6 +557,9 @@ fn attempt(scene: &mut Scene, focus: &HomeFocus) -> Result<bool, i32> {
 
 fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
     let failures = scene.lock.failures;
+    // OT-127 I1a: a Super+G typed at the lock screen is dropped here.
+    #[cfg(feature = "sak-grants")]
+    super::sak_latch::drain_at_unlock();
     LOCKED.store(false, Ordering::Release);
     REQUESTED.store(false, Ordering::Release);
     LAST_INPUT_NS.store(now_ns(), Ordering::Release);
@@ -577,6 +612,8 @@ fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
     // that client's discard step on its next turn ([`take_resumed`]).
     #[cfg(feature = "atrium-terminal")]
     RESUMED.store(!to_home, Ordering::Release);
+    #[cfg(feature = "open-with-yield-test")]
+    UNLOCKED_AT_NS.store(now_ns(), Ordering::Release);
     Line::new()
         .s(b"LOCK unlocked failures=")
         .n(u64::from(failures))
@@ -604,7 +641,13 @@ fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
                 super::action_log::report();
                 super::permission::end_client();
             }
-            #[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
+            #[cfg(feature = "grants-owed-test")]
+            super::permission::end_client();
+            #[cfg(any(
+                feature = "lock-terminal-test",
+                feature = "arthur-stall-test",
+                feature = "lock-spring-test"
+            ))]
             end_arthur();
             libneo::sys_exit(0);
         }
@@ -615,15 +658,27 @@ fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
 /// `login_terminal_lock`: the session's Arthur is the product's (it opens the
 /// terminal on `open terminal`), which never exits by itself, so the boot
 /// test ends it, as `arthur-actions-test` does.
-#[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
+#[cfg(any(
+    feature = "lock-terminal-test",
+    feature = "arthur-stall-test",
+    feature = "lock-spring-test"
+))]
 static ARTHUR: AtomicU32 = AtomicU32::new(u32::MAX);
 
-#[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
+#[cfg(any(
+    feature = "lock-terminal-test",
+    feature = "arthur-stall-test",
+    feature = "lock-spring-test"
+))]
 pub fn note_arthur(process: libneo::ProcessHandle) {
     ARTHUR.store(process.0, Ordering::Release);
 }
 
-#[cfg(any(feature = "lock-terminal-test", feature = "arthur-stall-test"))]
+#[cfg(any(
+    feature = "lock-terminal-test",
+    feature = "arthur-stall-test",
+    feature = "lock-spring-test"
+))]
 fn end_arthur() {
     let handle = ARTHUR.load(Ordering::Acquire);
     if handle != u32::MAX {
@@ -674,6 +729,8 @@ pub(super) fn paint_view(
             Err(c) => return (Err(193 + c), line),
         },
     };
+    // OT-127 I4b: the lock is drawn over a settled scene (§3.5).
+    spring_guard!(scene, scene.geo.screen, b"lock");
     let base = core::mem::replace(&mut scene.base, view);
     let home = scene.home.replace(HomeState {
         focused: true,
@@ -708,6 +765,7 @@ pub(super) fn paint_view(
         Some(HomeState { line, .. }) => line,
         None => Default::default(),
     };
+    spring_guard!(scene, scene.geo.screen, b"lock");
     *plane = Some(core::mem::replace(&mut scene.base, base));
     (shown.map(|_| ()).map_err(|c| 100 + c), line)
 }
@@ -728,10 +786,12 @@ mod test {
         feature = "lock-idle-test",
         feature = "lock-stall-test",
         feature = "lock-park-test",
+        feature = "lock-spring-test",
         feature = "settings-boot-test",
         feature = "settings-refused-test",
         feature = "arthur-actions-test",
-        feature = "arthur-stall-test"
+        feature = "arthur-stall-test",
+        feature = "grants-owed-test"
     )))]
     pub const UNLOCKS: u32 = 2;
     /// `login_arthur_permission`, each boot: the lock over a held cap (#138
@@ -761,8 +821,10 @@ mod test {
         feature = "lock-idle-test",
         feature = "lock-stall-test",
         feature = "lock-park-test",
+        feature = "lock-spring-test",
         feature = "settings-boot-test",
-        feature = "settings-refused-test"
+        feature = "settings-refused-test",
+        feature = "grants-owed-test"
     ))]
     pub const UNLOCKS: u32 = 1;
 }

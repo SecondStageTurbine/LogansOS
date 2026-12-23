@@ -887,15 +887,15 @@ pub fn end(session: &mut Session) {
 
 /// Boot test: the session's Arthur, ended when the test is (the product's
 /// Arthur never exits by itself).
-#[cfg(feature = "arthur-actions-test")]
+#[cfg(any(feature = "arthur-actions-test", feature = "grants-owed-test"))]
 static CLIENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
 
-#[cfg(feature = "arthur-actions-test")]
+#[cfg(any(feature = "arthur-actions-test", feature = "grants-owed-test"))]
 pub fn note_client(process: libneo::ProcessHandle) {
     CLIENT.store(process.0, core::sync::atomic::Ordering::Release);
 }
 
-#[cfg(feature = "arthur-actions-test")]
+#[cfg(any(feature = "arthur-actions-test", feature = "grants-owed-test"))]
 pub fn end_client() {
     let handle = CLIENT.load(core::sync::atomic::Ordering::Acquire);
     if handle != u32::MAX {
@@ -1052,6 +1052,8 @@ fn ask(
     action: u16,
     path: &str,
 ) -> Result<(Choice, Option<String>), i32> {
+    // OT-127 I4b: the picker is drawn over the whole screen (a `panel` cut).
+    spring_guard!(scene, scene.geo.screen, b"panel");
     use picker_core::{Input, Mode, Outcome, Picker};
     if lock::locked() {
         log(b"answer=deny reason=locked", action, path);

@@ -192,6 +192,19 @@ reduce-motion = ["desktop-motion"]
 # mid frame until a key (the scenario's mid-transition capture).
 desktop-motion-boot-test = ["desktop-motion", "desktop-lens-boot-test"]
 desktop-motion-rm-boot-test = ["desktop-motion-boot-test", "reduce-motion"]
+# OT-127 I4b: the Lens bloom on a spring (`desktop_session/lens_spring.rs`):
+# profile Full in the window view, every request a retarget from where it is.
+# Needs the pointer's polling loop (the spring steps in `pointer_tick`,
+# `serve_wait` and `park`). Off: DM-1's bloom, bit for bit.
+desktop-lens-spring = ["desktop-lens-pointer", "desktop-motion", "neo-atrium/spring"]
+# Boot tests: desktop_full_boot's session with the spring (and park), the
+# bloom held at frame 4 until the pointer moves; the kill variant then kills
+# the Lens (the close from mid-bloom); the RM twin under Reduce Motion.
+# The hold and the frame lines alone, for any session (relay 981 follow-up).
+desktop-spring-hold-test = ["desktop-lens-spring"]
+desktop-spring-boot-test = ["desktop-spring-hold-test", "desktop-full-boot-test", "desktop-park"]
+desktop-spring-kill-test = ["desktop-spring-boot-test"]
+desktop-spring-rm-boot-test = ["desktop-lens-spring", "desktop-full-boot-test", "desktop-park", "reduce-motion"]
 # OT-22 rung 1 (kernel `wait-multiplex`): every WM loop that polled in a
 # spin (the session loop, Home, the Lens view, the proof wait) parks in
 # SYS_WAIT_ANY on its channel, input route, SAK latch and focus instead.
@@ -250,6 +263,15 @@ atrium-app-icons-boot-test = ["atrium-app-icons", "desktop-home-boot-test"]
 # NEOCRED1 (login-core). Without `.system/`, or read-only (Try): straight to
 # Home. Off = today's boot to Home exactly (the kill-switch).
 login = ["desktop-intro", "dep:login-core"]
+# OT-127 I1a: Super+G (the kernel's `sak-grants` chord, latch bit 0x20) asks
+# for What Arthur holds. The WM latches the request at every take of the SAK
+# bits, drops it under the lock, and serves it at the session loop's next turn
+# with nothing owed to Arthur. Off = today's WM exactly.
+sak-grants = ["desktop-home"]
+# Boot test (`login_grants_owed`): Arthur's actions and the lock's boot test
+# (one unlock), with Super+G: served at once with nothing owed, held while a
+# reply to Arthur is owed, and dropped when typed at the lock screen.
+grants-owed-test = ["arthur-actions", "lock-boot-test", "sak-grants"]
 # OT-66 K1b: with `cap-rooted-open`, as the product's WM (the kernel side is
 # `neo-test-login`'s).
 login-boot-test = ["login", "desktop-session-boot-test", "cap-rooted-open"]
@@ -417,6 +439,8 @@ login-attempts-per-boot-control = ["login-backoff-test"]
 lock-spawn-test = ["lock-boot-test"]
 # `lock_idle`: the idle time is 6 s instead of 10 min.
 lock-idle-test = ["lock-boot-test"]
+# OT-127 I4b: `login_spring_lock`: a bloom held mid-flight, then Super+L.
+lock-spring-test = ["lock-boot-test", "desktop-spring-hold-test"]
 # `lock_stall` (AAG F3): Arthur stalls in its handshake; Super+L must lock.
 lock-stall-test = ["lock-boot-test"]
 # `lock_park` (L2b): Arthur never receives the WM's reply; Super+L must lock.
@@ -438,6 +462,9 @@ lock-switch-test = ["lock-terminal-test"]
 # boot with Files and the editor; Files' root gets `notes.txt`, and Files'
 # "open with" arrives as the session locks.
 lock-open-with-test = ["lock-terminal-test", "atrium-open-with"]
+# Test only (`login_windows_open_with_yield`, relay 739): no client turn for a
+# second after an unlock, so a Yield sent with it is read first.
+open-with-yield-test = ["lock-open-with-test"]
 # `login_settings_store` (OT-88 S1): the store's boot test. A setting's minute is
 # four seconds (the idle lock fires at the chosen time, scaled); the session
 # ends at the first unlock.

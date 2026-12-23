@@ -203,10 +203,16 @@ pub mod lang;
 pub mod layout;
 pub mod material;
 pub mod motion;
+// The WM's park rule: never park with work already read (#197).
+pub mod park;
 pub mod pointer_grab;
 pub mod power;
 pub mod scene;
 pub mod shape;
+// OT-127 I4a: interruptible springs. Also in the test build, as the
+// Workfield, so the default workspace run carries its KATs.
+#[cfg(any(test, feature = "spring"))]
+pub mod spring;
 pub mod wide;
 // OT-127 I0: also in the test build, so the default workspace run carries
 // its KATs (a feature-only test step would put the PR on the full tier).
@@ -216,9 +222,25 @@ pub mod workfield;
 // default workspace run carries its KATs.
 #[cfg(any(test, feature = "windows"))]
 pub mod windows;
+// OT-127 I1c: the confirm for a consequential act, drawn as a trusted panel.
+// Also in the test build, for the same reason.
+#[cfg(any(test, feature = "confirm-glass"))]
+pub mod confirm_panel;
 
+#[cfg(test)]
+mod confirm_panel_tests;
+
+// OT-127 I1a: What Arthur holds, the grants view docked beside the Spine.
+// Also in the test build, for the same reason.
+#[cfg(any(test, feature = "grants-panel"))]
+pub mod grants_panel;
+
+#[cfg(test)]
+mod grants_panel_tests;
 #[cfg(all(test, feature = "keyboard-layouts"))]
 mod keys_layout_tests;
+#[cfg(test)]
+mod spring_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

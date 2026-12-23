@@ -49,6 +49,8 @@ pub const LOGIN_BACKOFF_REBOOT_SCENARIO: &str = "login_backoff_reboot";
 pub const LOGIN_BELOW_FLOOR_SCENARIO: &str = "login_below_floor";
 pub const LOGIN_LOCK_SESSION_SCENARIO: &str = "login_lock_session";
 pub const LOGIN_LOCK_IDLE_SCENARIO: &str = "login_lock_idle";
+/// OT-127 I4b: the lock over a Lens bloom held mid-flight.
+pub const LOGIN_SPRING_LOCK_SCENARIO: &str = "login_spring_lock";
 pub const LOGIN_LOCK_STALL_SCENARIO: &str = "login_lock_stall";
 pub const LOGIN_LOCK_PARK_SCENARIO: &str = "login_lock_park";
 pub const LOGIN_TERMINAL_LOCK_SCENARIO: &str = "login_terminal_lock";
@@ -56,6 +58,7 @@ pub const LOGIN_TERMINAL_LOCK_SCENARIO: &str = "login_terminal_lock";
 /// window set is frozen while locked and thawed at each unlock.
 pub const LOGIN_WINDOWS_LOCK_SCENARIO: &str = "login_windows_lock";
 pub const LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO: &str = "login_windows_open_with_lock";
+pub const LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO: &str = "login_windows_open_with_yield";
 pub const LOGIN_SWITCH_LOCK_SCENARIO: &str = "login_switch_lock";
 pub const SETTINGS_STORE_SCENARIO: &str = "login_settings_store";
 pub const SETTINGS_CUT_SCENARIO: &str = "login_settings_cut";
@@ -65,6 +68,7 @@ pub const ARTHUR_PERMISSION_SCENARIO: &str = "login_arthur_permission";
 pub const ARTHUR_CONTAINED_SCENARIO: &str = "login_arthur_contained";
 /// OT-133's second half: the mailbox leg five times, Home's resume, his exit.
 pub const ARTHUR_CONTAINED_MAILBOX_SCENARIO: &str = "login_arthur_contained_mailbox";
+pub const LOGIN_GRANTS_OWED_SCENARIO: &str = "login_grants_owed";
 pub const LOGIN_SETUP_STORE_SCENARIO: &str = "login_setup_store";
 pub const LOGIN_SETUP_TZ_SCENARIO: &str = "login_setup_tz";
 pub const LOGIN_SETUP_TZ_SKIP_SCENARIO: &str = "login_setup_tz_skip";
@@ -97,11 +101,13 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | LOGIN_CUT_SCENARIO
             | LOGIN_LOCK_SESSION_SCENARIO
             | LOGIN_LOCK_IDLE_SCENARIO
+            | LOGIN_SPRING_LOCK_SCENARIO
             | LOGIN_LOCK_STALL_SCENARIO
             | LOGIN_LOCK_PARK_SCENARIO
             | LOGIN_TERMINAL_LOCK_SCENARIO
             | LOGIN_WINDOWS_LOCK_SCENARIO
             | LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO
+            | LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO
             | LOGIN_SWITCH_LOCK_SCENARIO
             | SETTINGS_STORE_SCENARIO
             | SETTINGS_CUT_SCENARIO
@@ -109,6 +115,7 @@ pub fn is_login_vm_scenario(name: &str) -> bool {
             | ARTHUR_PERMISSION_SCENARIO
             | ARTHUR_CONTAINED_SCENARIO
             | ARTHUR_CONTAINED_MAILBOX_SCENARIO
+            | LOGIN_GRANTS_OWED_SCENARIO
             | LOGIN_SETUP_STORE_SCENARIO
             | LOGIN_SETUP_TZ_SCENARIO
             | LOGIN_SETUP_TZ_SKIP_SCENARIO
@@ -522,6 +529,46 @@ const LOCK_IDLE: &[SerialScriptStep] = &[
     step(b"LOCK prompt=password", P1),
 ];
 
+/// `login_spring_lock` (OT-127 I4b, design §3.5 and §6a): Arthur, launched
+/// from Home, yields; `list /` from Home resumes him and blooms the Lens on a
+/// spring, held at frame 4 (`desktop-spring-hold-test`). Super+L at the hold;
+/// the lock screen is captured twice, 2 s apart; then the password.
+const SPRING_LOCK: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(
+        b"LOGIN session started view=home",
+        &[PAUSE, b'h', b'i', b'\n'],
+    ),
+    step(b"DESKTOP arthur answer composited round=1", b"\x1b"),
+    step(b"DESKTOP home hold client=arthur", b"list /"),
+    step(b"DESKTOP home keystroke ascii=47\n", b"\n"),
+    step(b"DESKTOP spring hold kind=bloom", &[HMP_SUPER_L]),
+    step(
+        b"LOCK prompt=password",
+        &[
+            PAUSE,
+            cap(0),
+            PAUSE,
+            PAUSE,
+            cap(1),
+            b'f',
+            b'i',
+            b'r',
+            b's',
+            b't',
+            b'-',
+            b'p',
+            b'a',
+            b's',
+            b's',
+            b'\n',
+        ],
+    ),
+];
+
 /// `login_lock_stall` (AAG F3): Arthur, launched from Home, stalls 8 s
 /// before its 'M'; Super+L during the stall locks at once.
 const LOCK_STALL: &[SerialScriptStep] = &[
@@ -535,6 +582,53 @@ const LOCK_STALL: &[SerialScriptStep] = &[
     ),
     step(b"DESKTOP arthur lock stall before=M", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", P1),
+];
+
+/// `login_grants_owed` (OT-127 I1a): Arthur, launched from Home. Super+G
+/// with nothing owed is served at once. Then a done whose reply Arthur takes
+/// 10 s late: Super+G during it is held, and served after he takes it. Then
+/// Esc to Home (Arthur held) and Super+G over Home: dropped, and Home's
+/// resume of Arthur opens nothing. Then Super+L, and Super+G at the lock
+/// screen: dropped at the unlock, never served after it.
+const GRANTS_OWED: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", typed!(b'h', b'i')),
+    step(b"DESKTOP arthur line=hi", &[PAUSE, HMP_SUPER_G]),
+    step(b"GRANTS served view=pending waited=0", b"\x80donestall\n"),
+    step(b"DESKTOP arthur done stall armed", &[PAUSE, HMP_SUPER_G]),
+    step(b"DESKTOP arthur done stall status=", &[PAUSE, 0x1b]),
+    // Super+G over Home, then `hi` resumes the held Arthur: no serve.
+    step(
+        b"DESKTOP arthur yield focus=home held=true",
+        &[PAUSE, HMP_SUPER_G, PAUSE, b'h', b'i', b'\n'],
+    ),
+    step(
+        b"DESKTOP home resume client=arthur intent_bytes=002",
+        &[PAUSE, PAUSE, HMP_SUPER_L],
+    ),
+    // Super+G at the lock screen, then the password (P1) in the same step:
+    // the lock screen prompts once.
+    step(
+        b"LOCK prompt=password",
+        &[
+            HMP_SUPER_G,
+            PAUSE,
+            b'f',
+            b'i',
+            b'r',
+            b's',
+            b't',
+            b'-',
+            b'p',
+            b'a',
+            b's',
+            b's',
+            b'\n',
+        ],
+    ),
 ];
 
 /// `login_lock_park` (L2b): Arthur, launched from Home, takes `p`, then
@@ -596,6 +690,35 @@ const OPEN_WITH_LOCK: &[SerialScriptStep] = &[
     step(b"FILES shown fnv1a64=", &[PAUSE, b'\n', HMP_SUPER_L]),
     step(b"LOCK prompt=password", P1),
     step(b"EDIT shown fnv1a64=", &[PAUSE, HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+];
+
+/// `login_windows_open_with_yield` (relay 739): `login_windows_open_with_lock`
+/// with Arthur in front. Enter in Files asks to open `notes.txt` (Files sends
+/// it 1.5 s later); Super+Tab puts Arthur in front, Super+L locks, and the
+/// request is held. The password, then Esc as soon as the unlock is logged
+/// (sent with the password, the lock prompt would take it): Arthur yields to
+/// Home (`open-with-yield-test` holds the client turns for a second after the
+/// unlock, so his Yield is read before the turn that would release it). The held request
+/// must be answered as the loop leaves for Home, not left until Arthur is
+/// back. Home holds him three seconds; `again` resumes him; Super+L and the
+/// password end the boot.
+const OPEN_WITH_YIELD: &[SerialScriptStep] = &[
+    step(b"LOGIN prompt=name", b"ada\n"),
+    step(b"LOGIN prompt=choose", P1),
+    step(b"LOGIN prompt=again", P1),
+    step(b"LOGIN prompt=code", b"\n"),
+    step(b"LOGIN session started view=home", b"files\n"),
+    step(b"FILES shown fnv1a64=", &[PAUSE, b'\n', HMP_SUPER_TAB]),
+    step(b"DESKTOP apps front client=0 via=sak-tab", &[HMP_SUPER_L]),
+    step(b"LOCK prompt=password", P1),
+    step(b"LOCK unlocked failures=0", b"\x1b"),
+    step(
+        b"DESKTOP home hold client=arthur",
+        &[PAUSE, PAUSE, PAUSE, b'a', b'g', b'a', b'i', b'n'],
+    ),
+    step(b"DESKTOP home keystroke ascii=110\n", b"\n"),
+    step(b"DESKTOP home resume client=arthur", &[PAUSE, HMP_SUPER_L]),
     step(b"LOCK prompt=password", P1),
 ];
 
@@ -961,12 +1084,15 @@ pub fn run_login_vm_scenario(scenario: TestScenario, attempt: usize) -> Result<(
         }
         LOGIN_LOCK_SESSION_SCENARIO
         | LOGIN_LOCK_IDLE_SCENARIO
+        | LOGIN_SPRING_LOCK_SCENARIO
         | LOGIN_LOCK_STALL_SCENARIO
         | LOGIN_LOCK_PARK_SCENARIO
         | LOGIN_TERMINAL_LOCK_SCENARIO
         | LOGIN_WINDOWS_LOCK_SCENARIO
         | LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO
-        | LOGIN_SWITCH_LOCK_SCENARIO => {
+        | LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO
+        | LOGIN_SWITCH_LOCK_SCENARIO
+        | LOGIN_GRANTS_OWED_SCENARIO => {
             lock(scenario, attempt, &dir, &ovmf, &vars, &boot_disk, &data)?
         }
         SETTINGS_STORE_SCENARIO => {
@@ -1460,8 +1586,11 @@ fn lock(
     let park = scenario.name == LOGIN_LOCK_PARK_SCENARIO;
     let windows = scenario.name == LOGIN_WINDOWS_LOCK_SCENARIO;
     let open_with = scenario.name == LOGIN_WINDOWS_OPEN_WITH_LOCK_SCENARIO;
+    let open_with_yield = scenario.name == LOGIN_WINDOWS_OPEN_WITH_YIELD_SCENARIO;
     let terminal = scenario.name == LOGIN_TERMINAL_LOCK_SCENARIO || windows;
     let switch = scenario.name == LOGIN_SWITCH_LOCK_SCENARIO;
+    let grants = scenario.name == LOGIN_GRANTS_OWED_SCENARIO;
+    let spring = scenario.name == LOGIN_SPRING_LOCK_SCENARIO;
     *HMP_CAPTURE_DIR.lock().expect("capture dir") = Some(dir.to_path_buf());
     let observed = boot(
         scenario,
@@ -1483,6 +1612,12 @@ fn lock(
             SWITCH_LOCK
         } else if open_with {
             OPEN_WITH_LOCK
+        } else if open_with_yield {
+            OPEN_WITH_YIELD
+        } else if grants {
+            GRANTS_OWED
+        } else if spring {
+            SPRING_LOCK
         } else {
             LOCK_IDLE
         }),
@@ -1504,6 +1639,12 @@ fn lock(
         switch_lock_checks(scenario, &observed)
     } else if open_with {
         open_with_lock_checks(scenario, &observed)
+    } else if open_with_yield {
+        open_with_yield_checks(scenario, &observed)
+    } else if grants {
+        grants_owed_checks(scenario, &observed)
+    } else if spring {
+        spring_lock_checks(scenario, &observed, dir)
     } else {
         lock_idle_checks(scenario, &observed)
     }
@@ -2359,6 +2500,82 @@ fn lock_session_checks(
     Ok(())
 }
 
+/// `login_spring_lock` (OT-127 I4b, §3.5 and §6a): the spring is cut for the
+/// lock before any frame can follow the key, and nothing is drawn over the
+/// lock:
+/// - after the hold line, the next spring line is `cut reason=lock`, and it
+///   comes before `LOCK locked`;
+/// - no spring frame line after the hold, through the unlock;
+/// - the locked screen is the same 2 s apart (cap0 = cap1): only the lock is
+///   composited, no spring frame over it.
+fn spring_lock_checks(
+    scenario: TestScenario,
+    observed: &ObservedTest,
+    dir: &Path,
+) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "LOGIN session started view=home",
+            "DESKTOP spring start kind=bloom from=0",
+            "DESKTOP spring hold kind=bloom frame=4",
+            "DESKTOP spring cut reason=lock",
+            "LOCK locked reason=sak",
+            "LOCK unlocked failures=0",
+            "LOCK boot test done",
+        ],
+        "Super+L at a held bloom must cut the spring before the lock engages, and the lock must engage and unlock",
+    )?;
+    let serial = read_serial(observed)?;
+    let lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("DESKTOP spring") || l.starts_with("LOCK "))
+        .collect();
+    let hold = lines
+        .iter()
+        .position(|l| l.starts_with("DESKTOP spring hold"))
+        .ok_or("no hold")?;
+    let next = lines[hold + 1..]
+        .iter()
+        .find(|l| l.starts_with("DESKTOP spring"))
+        .ok_or("no spring line after the hold")?;
+    if !next.starts_with("DESKTOP spring cut reason=lock") {
+        return Err(format!(
+            "`{}`: after the hold the spring must be cut for the lock first: {next}",
+            scenario.name
+        ));
+    }
+    let unlocked = lines
+        .iter()
+        .position(|l| l.starts_with("LOCK unlocked"))
+        .ok_or("no unlock")?;
+    if let Some(f) = lines[hold..unlocked]
+        .iter()
+        .find(|l| l.starts_with("DESKTOP spring frame"))
+    {
+        return Err(format!(
+            "`{}`: a spring frame was drawn after the hold, before the unlock: {f}",
+            scenario.name
+        ));
+    }
+    let capture = |n: usize| -> Result<Vec<u8>, String> {
+        let path = dir.join(format!("cap{n}.ppm"));
+        fs::read(&path).map_err(|e| format!("`{}`: capture {}: {e}", scenario.name, path.display()))
+    };
+    if capture(0)? != capture(1)? {
+        return Err(format!(
+            "`{}`: the locked screen changed (cap0 != cap1): something was drawn over the lock",
+            scenario.name
+        ));
+    }
+    eprintln!(
+        "[xtask] neo-test: `{}` spring cut for the lock, no frame after the hold, locked frame unchanged over 2 s",
+        scenario.name
+    );
+    Ok(())
+}
+
 fn lock_stall_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
     require_serial_sequence(
         scenario,
@@ -2382,6 +2599,66 @@ fn lock_stall_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<
     {
         return Err(format!(
             "`{}`: the lock engaged only after Arthur's stall ended: a stalled client held it off",
+            scenario.name
+        ));
+    }
+    Ok(())
+}
+
+fn grants_owed_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "LOGIN session started view=home",
+            "DESKTOP arthur line=hi",
+            "GRANTS requested",
+            "GRANTS served view=pending waited=0",
+            "DESKTOP arthur done stall armed",
+            "GRANTS requested",
+            "GRANTS served view=pending waited=1",
+            "DESKTOP arthur yield focus=home held=true",
+            "GRANTS request dropped reason=home",
+            "DESKTOP home resume client=arthur intent_bytes=002",
+            "LOCK locked reason=sak",
+            "GRANTS request dropped reason=lock",
+            "LOCK unlocked failures=0",
+            "LOCK boot test done",
+        ],
+        "Super+G must be served with nothing owed, held while a reply to Arthur is owed, \
+         and dropped when typed over Home or at the lock screen",
+    )?;
+    let serial = read_serial(observed)?;
+    // The one over Home is never requested: the two served are the only two.
+    let requested = serial.matches("GRANTS requested").count();
+    if requested != 2 {
+        return Err(format!(
+            "`{}`: expected 2 grants requests, got {requested} (Super+G over Home must be dropped, not requested); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    // Exactly two serves: the one at the lock screen never comes after the
+    // unlock.
+    let served = serial.matches("GRANTS served").count();
+    if served != 2 {
+        return Err(format!(
+            "`{}`: expected 2 grants serves, got {served}; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    // The held request is served only once Arthur has his reply: never while
+    // his done is still waiting (he logs its status once he takes it, after
+    // the WM delivered it, so the serve may come either side of that line,
+    // but never before the stall was armed).
+    let armed = serial.find("DESKTOP arthur done stall armed");
+    let waited = serial.find("GRANTS served view=pending waited=1");
+    if let (Some(armed), Some(waited)) = (armed, waited)
+        && waited < armed
+    {
+        return Err(format!(
+            "`{}`: the held Super+G was served before the owed reply began",
             scenario.name
         ));
     }
@@ -2546,6 +2823,48 @@ fn unchanged_while_frozen(scenario: TestScenario, observed: &ObservedTest) -> Re
         rest = &held[end..];
     }
     Ok(())
+}
+
+/// Relay 739 (Janus): an "open with" held over the lock, with Arthur's Yield
+/// read on the unlock's pass, is answered (refused) as the session loop
+/// leaves for Home. Files has its reply before Home's hold, and the request
+/// is never launched behind Home or after it.
+fn open_with_yield_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP files lock seed ret=0",
+            "FILES open-with name=notes.txt module=",
+            // Files sends 1.5 s after its Enter, before or after the
+            // switch: only the hold is ordered after it.
+            "DESKTOP apps front client=0 via=sak-tab",
+            "DESKTOP apps open-with held lock",
+            "LOCK unlocked failures=0",
+            "DESKTOP apps turns held test=after-unlock",
+            "DESKTOP apps open-with refused why=yield files=live",
+            "FILES open-with status=44",
+            "DESKTOP home hold client=arthur",
+            "DESKTOP home resume client=arthur",
+            "LOCK boot test done",
+        ],
+        "relay 739: the held \"open with\" is answered as Arthur yields on the unlock's pass, not left until he is back",
+    )?;
+    let serial = read_serial(observed)?;
+    for never in [
+        "DESKTOP apps open-with released",
+        "DESKTOP apps front client=4",
+        "DESKTOP apps open-with status=0",
+    ] {
+        if let Some(line) = serial.lines().find(|l| l.contains(never)) {
+            return Err(format!(
+                "`{}`: the held \"open with\" was launched, not refused: `{line}`; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            ));
+        }
+    }
+    unchanged_while_frozen(scenario, observed)
 }
 
 /// A1b relay 668 item 3 (Janus): an "open with" Files sends with the session
