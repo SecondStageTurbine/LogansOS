@@ -226,12 +226,10 @@ mod secret_pages_scenario {
         serial_println!("[ secret-pages ] L7 queued window refused ok");
 
         // L8: an allocation failure after 3 of 5 pages.
-        serial_println!("[ secret-pages ] L8 start: run_complete={} snapshot={:?}", sq::run_complete(), secret::snapshot());
         let p = Pmap::new().unwrap_or_else(|_| fail("reason=pmap_new"));
         let before = (secret::pushes(), secret::zeroed_total());
         test_hooks::FAIL_AT.store(3, Ordering::Release);
         expect_err(p.map_secret(5 * PAGE), "OutOfFrames", "L8 part-way");
-        serial_println!("[ secret-pages ] L8 map_secret returned: snapshot={:?}", secret::snapshot());
         wait_until("L8 drain", drained);
         check(secret::pushes() - before.0 == 3, "L8 not exactly the 3 published pages queued");
         check(secret::zeroed_total() - before.1 == 3, "L8 not exactly 3 zeroed");

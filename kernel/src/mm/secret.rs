@@ -434,12 +434,6 @@ pub mod test {
         let pfn = entry.token.frame().start_address().as_u64() / 4096;
         match mark_complete(pfn) {
             Some(generation) => {
-                // Diagnostic: which run's record caught this frame.
-                crate::serial_println!(
-                    "[ secret-pages ] quarantine: pfn={:#x} matched run gen={}",
-                    pfn,
-                    generation
-                );
                 QUARANTINE.lock().push(Quarantined { entry, generation });
                 None
             }
@@ -460,7 +454,8 @@ pub mod test {
     }
 
     /// Ordinary control frames held in quarantine (freed at release).
-    pub static ORDINARY: SwitchMutex<Vec<(PhysFrame<Size4KiB>, u64)>> = SwitchMutex::new(Vec::new());
+    pub static ORDINARY: SwitchMutex<Vec<(PhysFrame<Size4KiB>, u64)>> =
+        SwitchMutex::new(Vec::new());
 
     /// End the run, then release every quarantined frame through the real
     /// free. The run's record ends first: the frees below hand its frames back
@@ -511,7 +506,9 @@ pub mod test {
                 pfn,
                 i,
                 n,
-                super::is_marked(PhysFrame::containing_address(x86_64::PhysAddr::new(pfn * 4096)))
+                super::is_marked(PhysFrame::containing_address(x86_64::PhysAddr::new(
+                    pfn * 4096
+                )))
             );
         }
         first.is_none()
@@ -541,7 +538,14 @@ pub mod test {
     pub fn begin_run(generation: u64, expected: Vec<u64>, canary: u64) {
         let n = expected.len();
         COMPLETED.store(0, Ordering::Release);
-        *RUN.lock() = Some(Run {
+        let mut run = RUN.lock();
+        // A run's record must end (release_quarantine) before the next one
+        // starts; a record that outlives its leg catches reallocated frames.
+        assert!(
+            run.is_none(),
+            "secret test: begin_run while the previous run is not released"
+        );
+        *run = Some(Run {
             generation,
             expected,
             done: alloc::vec![false; n],
