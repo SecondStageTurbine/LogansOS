@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # DESIGN: the shortest honest road to a Wi-Fi lease on the Lenovo, through the MT7601U dongle
 
+**Status:** design only; no build. **2026-12-23:** §1.4 added, the CI workflow for J.c.'s firmware decision.
 **Status:** design only; no build. **Revision 4** (2026-12-13), after relay 958's review
 (`Plans/RETURN-2026-12-13-mt7601u-lenovo-lease-note-r3-jarvis.md`), and after a promise-by-promise pass of my own
 (§2.7):
@@ -62,8 +63,8 @@ A product-image flag like `--usb-ehci` (`tools/xtask/src/main.rs`, `parse_image_
   build's review checks the tree for the blob.
 - **Fetched by script:** `scripts/fetch-mt7601u-firmware.sh` pins the commit, fetches the blob and the licence with
   `curl`, checks the length and SHA-256, and deletes both on any mismatch.
-- **J.c.'s decision (asked by the PM, not yet answered):** whether CI-built images may carry the blob under the
-  Intel rule. The alternative is building the dongle image outside CI.
+- **J.c.'s decision (2026-12-13): yes.** A CI-built public Lenovo image may carry the blob, unmodified, with its
+  licence. §1.4 designs the workflow.
 
 ### 1.3 The firmware check, device or not (the relay-937 change)
 
@@ -77,6 +78,177 @@ never runs with no dongle present. A warm dongle with firmware still resident sk
   proof can show that the upload really ran (§4.2).
 - **The QEMU cell** stages five variants (missing, short, long, wrong hash, valid) and checks the line for each. Device
   presence plays no part.
+
+### 1.4 The CI workflow for the dongle image (J.c.'s decision of 2026-12-13)
+
+**J.c.'s words** (2026-12-13, about 16:00 UTC, recorded in `Plans/PM-STATE.md`): *"Yes to the firmware, and take all
+seven recommendations."* The firmware half, as the PM recorded it: the CI-built public Lenovo image may include
+MediaTek's MT7601U firmware file, unmodified, with its licence file. This section designs that. Nothing here is
+built yet: no workflow is changed and no blob is committed. The builder is PR #255 plus one follow-on PR (below).
+
+**What exists (PR #255, head `86c9b7f44`):**
+- `scripts/fetch-mt7601u-firmware.sh` holds the pins and fetches both files raw with `curl`. It deletes both on any
+  mismatch.
+- `cargo xtask … --wifi-dongle` refuses to build unless both files on disk match `fw_check_logic::PRODUCT_PIN` and
+  `LICENCE_PIN`. A host test ties the script's pins to those constants.
+- Under `CI`, an unflagged build stages no blob, even one it finds on disk.
+- At boot the kernel checks the module and prints `mt7601u: firmware module <word>`. Any word but `ok` leaves the
+  driver unregistered.
+
+The follow-on PR adds the CI path on top of these.
+
+#### 1.4.1 The flag and its default
+
+- **One workflow, one input.** `.github/workflows/lenovo-run-image.yml` gains a `workflow_dispatch` input
+  `wifi_dongle` (type `boolean`, **default `false`**). I don't recommend a second workflow file: it would copy the
+  model pins and the container steps, and the existing "keep the two equal" comment shows what that drift costs.
+- **The value reaches the shell as an environment variable, never as expression text in a script** (relay 855
+  item 3): `WIFI_DONGLE: ${{ inputs.wifi_dongle }}` on the steps that need it.
+- **`scripts/preview/build-lenovo-run-image.sh` reads `WIFI_DONGLE`:**
+  - `true` appends `--wifi-dongle` to the command array;
+  - `false` or unset adds nothing;
+  - any other value fails the run. A typo must not quietly build the other image.
+- **The main-only guard stays first**, so a dongle image is built only from `main`.
+- **No other workflow gets the input.** `preview-image.yml` keeps `CI=true` and never passes the flag (PR #255). J.c.'s
+  decision names the Lenovo image only.
+- **`--wifi-dongle`'s other features** (§1.1: `mt7601u-scan-logic` and `net-log-redact`) join the flag's feature list
+  when those PRs land. Until then the flag adds `mt7601u` only, and the record (§1.4.4) prints the feature list it
+  built with, so a photo is never read against the wrong feature set.
+
+#### 1.4.2 Where the firmware comes from
+
+- **Source:** `gitlab.com/kernel-firmware/linux-firmware`, raw, at commit
+  `7d1d3d659ed51dc821c846aefa2fff66e988dca2` (2026-12-12).
+  - `mediatek/mt7601u.bin`: **45,412 bytes, SHA-256 `4511b1d840e22aea2bf5fdca419c91c0d94cbfb291b9ac4f8be6d9100d1a7046`**.
+  - `LICENSES/LICENCE.ralink-a-mediatek-company-firmware`: **2,100 bytes, SHA-256
+    `8568352b57f3574f9d5b2753cdb7c6e5eb2b79e82fbb9c9ba6566947467ef508`**.
+- **The fetcher is the same script.** A new step, "Fetch the MT7601U firmware and its licence", runs
+  `bash scripts/fetch-mt7601u-firmware.sh` on the runner after checkout, before the build step, and only
+  `if: inputs.wifi_dongle`. The pins stay in one place, and the host test still ties them to the kernel's constants.
+  - The script's header line "no CI job runs this script" changes to name this step as its one CI caller.
+  - The script gains `--retry 5` on its `curl`, as the model fetch has.
+- **The host is not trusted; the pin is.** A changed or truncated file fails the length or hash check, whatever
+  served it. No mirror and no fallback host: if gitlab.com is down, the run fails and is re-fired (infra, not a
+  verdict).
+- **The files never leave the build except inside the ISO and as the licence copy beside it.** The upload step's path
+  list is explicit, so `mt7601u.bin` is never an artifact file on its own.
+- **Moving the pin** to a newer linux-firmware commit is a reviewed PR that changes the script and `fw_check_logic`
+  together. If the licence file's hash changes, the new text goes to J.c. before it ships (§1.4.7).
+
+#### 1.4.3 Fail closed, three times
+
+A checksum mismatch at any layer ends with no image, never with an image built some other way:
+
+| Layer | Catches | What happens |
+|---|---|---|
+| The fetch step | A wrong, short or long download, from any host | The script deletes both files and exits 1. The build step never runs; no artifact |
+| xtask `--wifi-dongle` | A file on disk that changed after the fetch, or a stale one | xtask refuses before building anything; the run fails; no artifact |
+| The boot check | A module damaged in the image or on the stick | The driver stays unregistered for that boot; the screen line says why (§1.4.4) |
+
+There is no "build without the firmware instead" path. A run dispatched with `wifi_dongle: true` either produces a
+dongle image whose blob matched the pin three times, or it fails.
+
+#### 1.4.4 What the image, the record and the screen say
+
+**In the image:**
+- the blob as the boot module `/modules/mt7601u-fw` (PR #255);
+- the licence, verbatim, as the boot module `mt7601u-fw-licence` (PR #255), **and** as
+  `/licenses/LICENCE.ralink-a-mediatek-company-firmware` in the ISO file system, beside `NOTICE`, `OFL-*` and
+  `Apache-2.0.txt`, so it can be read from the stick without booting. This is a third entry in xtask's
+  licence-staging lists, used only with `--wifi-dongle`.
+
+**In the artifact:**
+- the name is `lenovo-run-image-wifi-dongle-<sha>` instead of `lenovo-run-image-<sha>`, so two downloads can't be
+  confused;
+- `FIRMWARE-LICENCE-MT7601U.txt` sits beside the ISO (a copy of the licence), as `MODEL-LICENSE-Apache-2.0.txt` does
+  today.
+
+**In `NOTICE`:** the "VENDORED DEVICE FIRMWARE" entry is stale. It cites the WHENCE word "Redistributable" and a
+licence file name with underscores. It is rewritten to state:
+- the pinned commit;
+- the blob's length and SHA-256;
+- the licence file's path at that commit and its SHA-256;
+- that only images built with `--wifi-dongle` carry the blob, as `/modules/mt7601u-fw`, with the full licence at
+  `/licenses/`;
+- the licence's terms in one line each: binary redistribution without modification; the notice reproduced; no
+  endorsement by name; no reverse engineering, decompilation or disassembly.
+`NOTICE` is text and is committed as usual; it ships in every image.
+
+**In `RUN-IMAGE.txt` (the image's record):**
+- the command line, with `--wifi-dongle` when it was passed;
+- a `Firmware:` block, always present: `Firmware: none (built without --wifi-dongle)`, or the source commit, file
+  name, length, SHA-256, licence name and SHA-256, and where each was staged;
+- the kernel features the flag added.
+The step summary prints the same record. The record isn't the image, so its new line in the flag-off case doesn't
+touch the kill-switch (§1.4.5).
+
+**On the screen (the `usb-summary:` block, held for the photo by `--evidence-holds`):** one new line, only in an
+image built with `mt7601u`:
+`firmware: mt7601u <word> pin=4511b1d8 licence=<ok|absent|mismatch>`, where `<word>` is the boot check's
+(`ok`, `absent`, `short`, `long`, `hash-mismatch`).
+- Today's `mt7601u: firmware module …` line goes to serial, which the Lenovo doesn't have. The summary is what a
+  photo shows.
+- **The licence gets a kernel-side check too.** The boot check also holds the `mt7601u-fw-licence` module to
+  `LICENCE_PIN`, and the driver registers only if both match. An image that somehow carries the blob without its
+  licence then doesn't use the blob, and says so.
+- An image without `mt7601u` prints no such line, so the flag-off screen is unchanged.
+
+#### 1.4.5 The kill-switch: flag off is today's image
+
+With `wifi_dongle: false` (the default):
+- the fetch step is skipped, so no firmware file exists in the run;
+- the command line is exactly today's;
+- xtask's CI guard stages no blob, even if one were on disk.
+
+**The byte-for-byte proof is expressible.** xtask builds ISOs reproducibly: the xorriso timestamp comes from
+`SOURCE_DATE_EPOCH` or the HEAD commit's time (`iso_source_date_epoch`), and the build id is pinned to the commit.
+The follow-on PR's recipe, on its own commit, in the dev container:
+1. Run `build-lenovo-run-image.sh` with `WIFI_DONGLE=false`.
+2. Run today's command directly: `cargo xtask iso --with-model … --usb-ehci --evidence-holds`, with the same
+   `NEO_BUILD_ID` and `SOURCE_DATE_EPOCH`.
+3. The two ISOs' SHA-256 must be equal.
+
+A host test also checks that the build script adds nothing to the command unless `WIFI_DONGLE` is exactly `true`.
+
+**One more guard, against the blob reaching any other image:**
+- every xtask image build (`iso`, `vm-image`, the test images) refuses when a staged file's SHA-256 equals
+  `PRODUCT_PIN`'s hash and the build wasn't run with `--wifi-dongle`;
+- the check is by hash, not by name, so a renamed copy is caught too;
+- the test cell's synthetic blob has its own pin and isn't affected;
+- it backs up PR #255's CI-only guard and also holds for local builds.
+
+The restored `target/` cache is a second reason for the guard. `ci.yml` saves the cache and never stages the blob,
+and xtask rebuilds `target/iso-root` from scratch on every build. So no blob should reach the cache either way; the
+hash check proves it rather than assuming it.
+
+#### 1.4.6 Tests and gate for the follow-on PR
+
+- **Host tests:**
+  - the workflow's `wifi_dongle` input defaults to `false`, and only `lenovo-run-image.yml` has it (read from the
+    YAML text);
+  - the build script's flag handling (`true`, `false`, unset, garbage);
+  - the hash guard refuses an unflagged build with a staged file matching the pin, and accepts the flagged one and
+    the test cell's blob;
+  - the boot check's licence leg, in `fw_check_logic`.
+- **QEMU:** the firmware-check cell (§1.3) gains the licence variants: licence absent, and licence mismatched with a
+  valid blob. Both must leave the driver unregistered and print the summary line.
+- **The recipe:** the byte comparison of §1.4.5, reported with both SHA-256s.
+- **Tier:** the PR touches a workflow, so `gate-plan` puts it in `full-alone`.
+- **Review:** a cross-family checklist read. It covers the items above, plus "did this change weaken any test,
+  budget, timeout or guard?" and a check that no `.bin` is in the tree (`git ls-files '*.bin'`).
+- **Order:** after PR #255 lands, as its own PR.
+
+#### 1.4.7 What needs J.c.'s word
+
+1. **Where "public" ends.** This design publishes the dongle image only as a workflow artifact of a manual run on a
+   public repository: anyone signed in to GitHub can download it for 30 days. Attaching it to a GitHub Release, or
+   publishing it anywhere else, is a release, which is J.c.'s. **Recommendation: the workflow artifact only, for
+   now.**
+2. **A licence text change.** If a future linux-firmware commit changes the licence file, the new text goes to J.c.
+   before an image ships it. A pin move with the same licence hash is a normal reviewed PR. **Recommendation: as
+   stated.**
+
+Nothing else here needs him. The flag, its default, the checks and the record follow from his decision as recorded.
 
 ## 2. Item B: joining a network at run time
 
@@ -553,6 +725,7 @@ table and the output guarantees, not the stated limits.
 ## 5. Gates and kill-switches
 
 - **A:** `--wifi-dongle` off ≡ image A, bit for bit (the recipe's comparison). The firmware-module cell (§1.3).
+  The CI workflow's input off ≡ today's Lenovo run image, ISO SHA-256 equal (§1.4.5).
 - **B:** the quick tier with `wifi_join_secret` and `secret_usb_transfer` merge-blocking (the latter touches the
   xHCI EP0 path, so B may be full-alone if `gate-plan` says so). Reviews:
   - a second reviewer from outside the pair (new syscall, new lock);
@@ -583,7 +756,7 @@ Design only; no code is taken. Relay 937 re-checked the reachable rows.
 
 ## 7. Open questions
 
-1. **J.c.:** MediaTek firmware in CI-built images (§1.2). Asked by the PM; nothing in A goes into a CI image until he
-   answers.
+1. **J.c.:** MediaTek firmware in CI-built images: answered yes on 2026-12-13 (§1.2). Two follow-ups are his, each
+   with a recommendation: where "public" ends, and a licence text change (§1.4.7).
 2. **The secret-page rung** (`docs/DESIGN-2026-12-13-secret-pages.md`) goes to its own core-memory design read. This
    note's guarantee 3 depends on it for the WM-panic case.
