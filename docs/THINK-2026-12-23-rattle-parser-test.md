@@ -44,7 +44,7 @@ a job. Disk use is about 4 GB so far. No error has appeared.
 2. get Bazel and its module dependencies;
 3. the 20–60 proof cycles of §2.
 
-**Stopped at 16:59 UTC, in stage 1's MIR step (about 48,000 of its AnTT step files evaluated), on the PM's word.** The
+**Stopped at 16:59 UTC, in stage 1's MIR step (the step files in flight were numbered near 48,000), on the PM's word.** The
 paper assessment answers the question, the recommendation is not to adopt, and nothing is to run past the build
 window. Stages 2–5, Bazel and the proof were never reached.
 
