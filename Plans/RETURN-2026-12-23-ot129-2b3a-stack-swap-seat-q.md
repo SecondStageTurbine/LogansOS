@@ -2,7 +2,7 @@
 # RETURN: OT-129 rung 2b.3, first half, the stack swap (Seat Q, 2026-12-23)
 
 **Branch:** `claude/ot129-pq-2b-3a`. **Code head:** `226d3e9e8`; the commit that adds this file changes only this
-file and one host test (4.7), so every kernel and userland byte is that head's. **Order built:** the PM's of 2026-12-13 15:12 UTC, after relay 1009 cleared section 3.1 of
+file and two host test files (4.7), so every kernel and userland byte is that head's. **Order built:** the PM's of 2026-12-13 15:12 UTC, after relay 1009 cleared section 3.1 of
 `docs/THINK-2026-12-13-ot129-2b3-install-admission.md` (revision 6, on `claude/ot129-pq-2b-think` at `b8575f2b5`).
 **No PR was opened and no CI was dispatched**, as ordered. Every run below is local QEMU (TCG, 4 CPUs, no KVM).
 
@@ -127,7 +127,9 @@ this range), to sign the test images' manifest; I updated the matching guard in 
 missed this one, because the whole workspace's tests were not run. Two tests failed. The guard's list now names
 xtask, with the reason beside it, and its feature comparison leaves xtask out of the "without" side as it does
 the other post-quantum crates. With that, the comparison reports no new feature change in any shared crate.
-**This edits a guard's expectation**, so it is listed in section 6.
+A second guard of the same kind, in `tools/signed-manifest-tests`, pins the exact text of the kernel's
+`signed-install` feature line; `84ad304a9` added `inference-stack-wide-guard` to that line and the pin was not
+updated. It now is. **Both edits change a guard's expectation**, so they are listed in section 6.
 
 ## 5. What was run
 
@@ -158,7 +160,10 @@ All 18 passed on the first attempt. The three `_control` scenarios pass by showi
 
 By hand, on `226d3e9e8`: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets -- -D warnings`
 clean; kernel clippy `-D warnings` clean with default features, `signed-install`, `inference-stack`,
-`inference-stack-wide-guard` and `installer`; SPDX headers on every new file. `cargo test --workspace --exclude neoplutarch-kernel`: 90 suites, 2,192 passed, **2 failed**, 8 ignored. Both failures were one slip of mine (4.7), fixed in the commit that adds this file; `pq-logic-tests` then passes 49 of 49. The other 89 suites were not re-run after that fix, which changes one host test file.
+`inference-stack-wide-guard` and `installer`; SPDX headers on every new file. `cargo test --workspace --exclude neoplutarch-kernel --no-fail-fast`, final run: 197 result lines,
+2,934 passed, 1 failed, 9 ignored; the one failure was the second guard in 4.7, fixed in the same commit as this
+line, after which `signed-manifest-tests` passes 97 of 97 on its own. The first run of the day (without
+`--no-fail-fast`) had stopped at `pq-logic-tests`, which is how the first guard was found.
 
 ## 6. Weakened or allowed, for the reviewer's standing item
 
@@ -168,6 +173,7 @@ clean; kernel clippy `-D warnings` clean with default features, `signed-install`
 | `sha2` and `signed-manifest-core` at `opt-level = 3` in the dev profile | Approved in relay 984; consumers listed in section 3 |
 | `phase9-data-driven-config` added to the stack scenario's kernel | The generation legs use the small fixture model, which that kernel otherwise refuses; the product image has the feature |
 | `tools/pq-logic-tests`: xtask added to the list of crates that may depend on `pq-core`, and to the crates left out of the "without" side of the feature comparison | xtask signs and checks the test images' manifest; it is a host tool and is in no image (4.7) |
+| `tools/signed-manifest-tests`: the pinned text of the `signed-install` feature line now includes `inference-stack-wide-guard` | The feature gained that entry in `84ad304a9` (4.7) |
 | `neo-test-inference-kill` hooks moved behind `neo-test-inference-kill-hooks` | So two scenarios share them; `inference_stack_kill` enables it as before |
 
 No test was removed, ignored or loosened, and no timeout or budget was raised.

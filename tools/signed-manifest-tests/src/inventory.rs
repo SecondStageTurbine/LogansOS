@@ -191,7 +191,7 @@ fn nothing_else_depends_on_the_contract() {
         lines_with("signed-manifest-core"),
         [
             r#"signed-manifest-core = { path = "../userland/signed-manifest-core", optional = true }"#,
-            r#"signed-install = ["installer", "inference-stack", "dep:signed-manifest-core"]"#,
+            r#"signed-install = ["installer", "inference-stack", "inference-stack-wide-guard", "dep:signed-manifest-core"]"#,
         ]
     );
     // Nothing a default build has turns that feature on.
