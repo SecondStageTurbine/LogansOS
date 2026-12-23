@@ -965,16 +965,6 @@ impl Bound {
         }
     }
 
-    /// A recovery attempt's deadline in both clocks; its waits yield.
-    #[cfg(feature = "usb-halt-recovery")]
-    pub(crate) fn recovery(deadline: &super::halt_logic::Deadline) -> Self {
-        Bound {
-            tick: Some(deadline.end_tick),
-            tsc: deadline.tsc_limit.map(|limit| (deadline.start_tsc, limit)),
-            yields: true,
-        }
-    }
-
     /// Whether the tick has reached the deadline, or the TSC has run past its
     /// budget (relay 394: an expired deadline beats a completion and stops a
     /// submission). [`Bound::NONE`] never has, and reads no clock.
@@ -1185,11 +1175,7 @@ fn submit_command(trb: Trb) -> Option<Trb> {
 /// command ring (`ring::admit_until`) tries `CONTROLLER` only until `until`,
 /// and reads `until` again once the lock is held, before the ring is touched
 /// (relay 395). `None` takes the lock unconditionally, as before.
-#[cfg(any(
-    feature = "mt7601u",
-    feature = "usb-storage",
-    feature = "usb-halt-recovery"
-))]
+#[cfg(any(feature = "mt7601u", feature = "usb-storage"))]
 fn submit_command_until(trb: Trb, until: Option<u64>) -> Option<Trb> {
     submit_command_bound(trb, Bound::ticks(until))
 }
@@ -1249,7 +1235,8 @@ static SLOT_GEN: [core::sync::atomic::AtomicU32; 256] =
     [const { core::sync::atomic::AtomicU32::new(0) }; 256];
 
 /// The generation of the device in `slot` (H4).
-#[cfg_attr(not(feature = "usb-halt-recovery"), allow(dead_code))]
+// Read by the USB halt-recovery guard (B-23 PR 2) to refuse a stale handle.
+#[allow(dead_code)]
 pub fn slot_generation(slot: u8) -> u32 {
     SLOT_GEN[slot as usize].load(Ordering::Acquire)
 }
