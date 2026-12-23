@@ -530,3 +530,14 @@ Thinks, research and lookups only. Builds, QEMU runs, CI gates, review relays, t
 | J | B-1 mail and B-2 feeds research (was relay 510) | `claude/mail-feeds-research` |
 
 Not sent: OT-124 Radeon research (state unknown to the PM after the container loss; check before assigning). Seats D, M, N, P and Q hold only build work, so they stay paused. The PM's personal-details scan script was lost with the container and must be rebuilt before any larger push.
+
+### J.c.'s decisions, 2026-12-23 (his words: "yes to both, physical-input rule and Super+Escape")
+
+From Seat L's DeskDive read (`docs/THINK-2026-12-23-deskdive-design-read.md` on `claude/deskdive-design-read`, head `cc2e41e8a`):
+
+- **Proposal 1, YES.** A new ledger invariant: in a product kernel only a hardware input driver produces an event on the input route. Guard: a host lint on the callers of `route_event`, and a product-build check that the test injection syscall is not dispatched. Any future non-physical source (remote desktop, on-screen keyboard, switch access) must mark its events, and the picker, the confirm and the lock refuse marked events.
+- **Proposal 2, YES, chord Super+Escape.** An owner stop for Arthur: revoke every cap lent to Arthur and park its task without locking the screen; a new revoke reason; a QEMU scenario that measures the stop time, with a control that must fail.
+- **Proposal 3** (split an action's outcome from its check in NAL1) needs no decision; byte-oracle rule applies.
+- **Also taken by the PM (J.c.: these are not his to decide):** the Wi-Fi dongle image exists only as a workflow artifact, never a release; a changed firmware licence text is read by the PM and goes to J.c. only if the terms get stricter (Seat R, section 1.4 of `docs/DESIGN-2026-12-13-mt7601u-lenovo-lease.md`, head `32084bf88`).
+
+All are BUILDS and stay queued until J.c. lifts the build pause. Research back so far: L (DeskDive), R (firmware workflow), K (AMD-Vi, `claude/amd-vi-research` `ec33c4313`: the G50-45 has no IOMMU; QEMU 10.2.3 `amd-iommu` needs `dma-remap=on` plus a positive control; the spec PDF must be re-read raw before any driver code). Still out: O, J.
