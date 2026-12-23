@@ -560,3 +560,38 @@ Seat J, `docs/THINK-2026-12-23-mail-and-feeds-research.md` on `claude/mail-feeds
 3. Per-source rate control and timed bans for anything that listens: PM-level, added to the robustness plan, low priority until something listens beyond loopback.
 
 Veilid refuses predominantly machine-written contributions; nothing of ours goes upstream. Research still out: Seat O (codec-identity note, Rattle test).
+
+### Build window 2026-12-23, 16:30 to 17:30 UTC (J.c.: "Unlock everything, and let's build for 1 hour. Pause right around 12:30, but don't leave any midwork unfinshed.")
+
+**State after the window: PAUSED again.** All ten seats reported, pushed and are holding. The hourly check stays disabled.
+
+**Landed on main (OT-58 stacked runs, each green with a clean landing check):** #236 `94c1616b1` (window manager: Arthur stays in front from his yield until Home resumes), #252 `eba817673` (pipe_park_kill), #253 `cb077ef5c` (mem_quota), #254 `742a4222d` (drag performance test judges the mean frame), #250 `eb4957dc9` (serial probe and print timing; its test-weakening guard hit was real and fixed by naming the file-wide allow in the PR body, Seat J).
+
+**In the landing queue:** #249 (Seat N, head `71352198c`, PR run 51384577516 green) and #259 (Seat P retry visibility, head `3adf99629`, PR run 51386257305 green; full-alone). **A stacked run must name every run of the stack it was fired in; runs 51408806184, 51412433817 and 51412575706 named only part and are void (PM error).**
+
+**Needs a seat next window:**
+- #260 (Seat M, combined interface, head `9ea49a29e`): PR run 51387152501 failed `login_windows_open_with_yield` 4 of 4 in shard 7 (`FILES open-with status=44` never appears). Real; Seat M. #260 also depends on #238.
+- #238 conflicts with #236 (both window manager): rebase onto main.
+- #235 K1 (Seat D; four-CPU run 49131733941 green) does not merge onto what landed: rebase, then its own run.
+- Not opened because each starts a full run: Seat K boot check `claude/lenovo-image-boot-check-r1` `f6f8db882`; Seat L B-22 `claude/b22-elf-heap-window` `72876c9c4` (35 of 35 at four CPUs; body on `claude/pr-bodies` `42750332e`).
+
+**J.c.'s decision, 2026-12-23 (his words: "yes, take all five recommendations")**, on section 9 of `docs/DESIGN-2026-12-23-hash-algorithm-tagging.md` (`claude/hash-tagging-design` `0d6349df1`, Seat Q):
+- Q1: no NeoFS format change now; the spec says v1 = BLAKE3; superblock bytes 136..140 are reserved; built only when the guard is open for the write-guard build.
+- Q2: the guard's two seals are tagged in that same change.
+- Q3: the action log gets its version bump now. Q4: a new file, the old one frozen. Q5: the old file is kept.
+- Q6 (PM call): identifier `0x0402` (BLAKE3) may land ahead of the OT-129 branch.
+- Build order: action log v2 first; install bundle after 2b.3; NeoFS only with the guard open.
+
+**Seat results (branches, not on main):**
+- R: the secret-pages intermittent failure is a test-harness bug (`release_quarantine` freed the frames and left the run record set; the next leg matched the stale record). Fixed at `claude/ot131-secret-pages-build` `1b54dd428`, note `docs/NOTES-2026-12-23-secret-pages-l8-diagnosis.md`; falsification test done; 15 local passes, 4 on four CPUs. Remaining legs held.
+- Q: 2b.3 stack swap `claude/ot129-pq-2b-3a` `2ad7d23ca`, 18 of 18 local scenarios; relay 1026.
+- O: Rattle parser test `claude/rattle-parser-test` `d4fa3ab4a`: do not adopt. It showed ADR-028's first example repeats values, so a field swap passes; fixed on `claude/neom-adr-oracle-test` `f14befa47` (second example, byte tests, negative swaps; relay 1025). **PM ruling:** string offsets are relative to the string heap as the field tables and both programs have it; the ADR's global clause is corrected (docs). The distinct-non-zero-field rule is now in CLAUDE.md. Also: codec-identity redesign note (relay 1023), HDA re-arm fix (relay 1024).
+- J: print-sites `claude/print-sites-build` `8f038099a` (relay 1022); B0 PR and print-sites PR follow #250.
+- L: primitive round 3 (relay 1021).
+- K: B-23 PR 1 `claude/usb-control-identity` `fe9698f0c` (owed: race write-up, discriminators failing on main, relay 1015 F2, size delta).
+- N: B-17 `claude/b17-boot-wait` `38c821292`, design `3ca2221e4`; 6 of 12 smokes run and pass; CP-126 claimed (**next free: CP-127**).
+- P: handle-kind check `backup/syscall-kind-check` `fe3647bbc` (PR after the closure PR); gate-plan note `backup/gate-plan-enclosing-cfg-note` `796dfaaf7`. **PM call:** yes, a changed scenario over the quick budget gets a loud job-summary line.
+
+**Boot time (J.c.: 128 s "is not good").** Seat K's breakdown of the emulated, contended run with the evidence holds on: Home ready at 119.8 s = firmware 5.1, bootloader loading about 740 MB 26.5, kernel init 1.5, model digest 7.8, model build 7.9, USB input wait 5, two evidence holds 60, session to Home 5.1. No phase has been measured on real hardware. Queued builds (PM call): start the session before the model preload, with the old order as the kill-switch; per-phase boot timings on the on-screen summary; later, load the model from disk after install.
+
+**Relays queued:** 1021 to 1026. Next number: **1027**.

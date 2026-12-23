@@ -933,6 +933,14 @@ hand-computed byte fixture (now in ADR-028's "Authoritative worked example") wou
 have caught it at BUILD-2. Treat the worked-example/oracle as a required
 deliverable in any dispatch that defines or implements a byte layout.
 
+**Corollary — every field in a byte example is distinct and non-zero (2026-12-23).** A hand-laid byte
+example must give every field a distinct, non-zero value wherever the format allows it, and must say why
+each exception can't be distinct (a field the format fixes at 0, or a layout rule that forces two fields
+equal). An example in which two fields hold the same value can't tell them apart: a reader that swaps them,
+or reads one from the other's offset, passes. Prove it with a negative test: swap two fields in the bytes and
+require the reader to refuse them or decode different values. Precedent: ADR-028's first worked example
+repeated values, so a node and io offset swap left its bytes identical; the second example closes it.
+
 **Corollary — exact bytes come from raw source, never a summarizing fetch.** A
 known-answer test vector / byte-oracle fixture is only as trustworthy as how it was
 obtained. **Do NOT** pull crypto KATs, hex test vectors, ABI/format byte layouts, or
