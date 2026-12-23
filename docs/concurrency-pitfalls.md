@@ -4987,3 +4987,29 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   notice the exit), and H2's `desktop_behind_home_boot` and `desktop_files_behind_home_boot`.
 - **Source.** Ours. The principle is the lost-wakeup rule (CP-14) seen from the waiter: a waiter that
   consumes the event before it parks has to count its own pending work as a reason not to sleep.
+
+### CP-126 — A park with two capacities, where the waiter checks only its own
+
+- **Shape.** `tick_sleep`'s park needs a slot in its own 8-entry table *and* one of its CPU's 16 scheduler
+  token slots (`TOKEN_PARKED_SLOTS`). It checked the first, then parked through the infallible
+  `block_current_with_token_and_guard`, which `expect`s the second. The token slots are shared with every
+  other token park on that CPU: the futex, thread join, storage I/O, wait-any. So the sleep table could
+  have room while the token slots were full, and the sleep panicked the kernel.
+- **Where it would have bit.** B-17 made `tick_sleep` the boot thread's wait in every test kernel (build
+  `6cabfb5da`). A process with its 16 threads all parked in futex waits on the boot CPU, with the boot
+  thread preempted just before its sleep, panics where the old yield waiter needed no token and survived.
+  Found by review (Chad, relay 1014 F1) as a static schedule, before any run hit it.
+- **Guard.** The park is the fallible `try_block_current_with_token_and_guard` (its cfg gains `tick-sleep`).
+  With no token slot free it hands the guard back untouched (nothing installed, nothing switched) and the
+  sleep yield-spins to its deadline, counted in `tokens_full`. The rule CP-81 set for a full sleep table
+  now holds for both capacities: slower, never wrong. Reserving token slots for kernel waiters was
+  rejected: a reserve of k still fails at k + 1 waiters, and it lowers the futex's user-visible limit.
+- **Discriminator.** `boot_wait_tokens_full`: kernel threads park on the boot CPU one at a time until one
+  is refused (16 held on QEMU), the sleep table is checked free, then the boot thread's wait pass runs
+  three times and must count three fallbacks; the holders are then woken and joined. Control
+  `neo-test-boot-wait-tokens-full-control` compiles the old infallible park and must FAIL `kernel_panic`
+  ("token parked table full"). Checking the sleep table's own `full` counter could not see this case.
+- **The general rule.** Before a park that can fail on capacity, list every table the park consumes a slot
+  in, and check (or fail softly on) each one. A park whose own table is the only one it checks is
+  bounded by a capacity it never looks at.
+- **Source.** Ours. Kin to CP-31 (a park that gives up re-entry capacity), from the parking side.
