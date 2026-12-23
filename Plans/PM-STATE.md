@@ -507,3 +507,12 @@ J.c. asked for this to be queued, not started. First assigned to Prometheus; Pro
 - **Report:** build and proof effort in cycles, what the proof caught that our hand-laid byte examples do not, what it cannot express, and whether Rattle has gained a freestanding target.
 - **Limits:** research only. Nothing from Rattle goes into the kernel or the product build. It is a research preview with known holes, has no freestanding target, and builds with Bazel. Nothing is filed upstream.
 - **Not yet written:** the seat message. Rattle ships two Agent Skills in its `skills/` folder; the seat loads them for the test only.
+
+### Queued for resume: DeskDive design read (J.c., 2026-12-23: "we can definitely learn from this")
+
+Not started. `github.com/lymvista/DeskDive` is a Rust desktop-control agent for Linux, macOS and Windows (MIT OR Apache-2.0, version 0.x, its speed figures are self-reported). We cannot run it: it sits on X11, Wayland, macOS and Win32 interfaces we do not have. The read is for design only.
+
+- **Seat:** Seat L, after the revoke work (it owns the OT-127 interface); else the first free Claude seat.
+- **Deliverable:** a THINK under `docs/` that, for each idea below, says whether our assistant's action path already does it (with `file:line`), partly does it, or lacks it, and proposes at most three changes ranked by value.
+- **Ideas to check:** (1) a risky action waits for a confirm that only real physical input can give, never an injected event or the assistant itself; (2) physical input always takes control from the assistant at once, with a measured stop time; (3) held keys and buttons have a hard time limit and a guaranteed release; (4) each action records one of five outcomes (not sent, already true, sent, partly sent, uncertain), kept apart from the later check that it worked; (5) the assistant's own overlay is left out of the frames it sees; (6) a per-app exclusion list blocks screen and text reads; (7) one model role is required and the rest are optional; (8) a plain table of what data leaves the machine in each mode.
+- **Limits:** no code copied without a licence note in NOTICE; nothing filed upstream.
