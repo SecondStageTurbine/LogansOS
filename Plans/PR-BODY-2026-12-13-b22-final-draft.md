@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-<!-- B-22 PR body, final draft (relay 1005 result, the PT_LOAD table). SWEEP_LINE and GATE_LINE wait on the rerun stopped by the pause. -->
+<!-- B-22 PR body, final. Sweep and gate filled 2026-12-23 at 72876c9c4. -->
 ## Design
 
 
@@ -58,8 +58,8 @@ unchanged.
   - refused, too (relay 1005): the guard page below the main stack;
   - still `SegmentInKernelHalf`, with nothing mapped: a segment whose end overflows, and a segment in the kernel half.
 - **Control `elf_reserved_range_control`:** the heap-window image loads.
-- **Sweep:** SWEEP_LINE
-- **Close-gate:** GATE_LINE
+- **Sweep:** 35/35 pass at `NEO_SMP=4` on `72876c9c4` (main `c230a45f2`), local QEMU: the loader and fault regressions, the SMP and futex set, `elf_reserved_range` and its control, and `login_arthur_permission`.
+- **Close-gate:** `scripts/worker-close-gate.sh` SATISFIED (host side) on `72876c9c4`, rebased on main `c230a45f2`, run natively (`CLOSE_GATE_DOCKER=env`); 13 files, +491/-10.
 
 ## Review: relay 1005 (Jarvis, cross-family)
 
