@@ -171,6 +171,17 @@ pub fn locked() -> bool {
 /// (the next `service` engages it). A client switch due now is dropped: the
 /// client table runs before that `service`, so a switch taken with Super+L
 /// would otherwise signal its client just as the lock comes up.
+/// Test only (`open-with-yield-test`): when the last unlock happened.
+#[cfg(feature = "open-with-yield-test")]
+static UNLOCKED_AT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Test only: whether an unlock happened within the last `ns`.
+#[cfg(feature = "open-with-yield-test")]
+pub fn unlocked_within(ns: u64) -> bool {
+    let at = UNLOCKED_AT_NS.load(Ordering::Acquire);
+    at != 0 && now_ns().saturating_sub(at) < ns
+}
+
 pub fn locking() -> bool {
     LOCKED.load(Ordering::Acquire) || REQUESTED.load(Ordering::Acquire)
 }
@@ -577,6 +588,8 @@ fn unlock(scene: &mut Scene, focus: &HomeFocus) -> Result<(), i32> {
     // that client's discard step on its next turn ([`take_resumed`]).
     #[cfg(feature = "atrium-terminal")]
     RESUMED.store(!to_home, Ordering::Release);
+    #[cfg(feature = "open-with-yield-test")]
+    UNLOCKED_AT_NS.store(now_ns(), Ordering::Release);
     Line::new()
         .s(b"LOCK unlocked failures=")
         .n(u64::from(failures))

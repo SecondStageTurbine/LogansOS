@@ -496,7 +496,7 @@ impl Scene {
         let deadline_ns = deadline_ns.min(monotonic_ns().saturating_add(500_000_000));
         // Work the session loop has latched for its next turn (Super+Tab, a
         // chip or window click) is checked by that loop, before its own park
-        // (`apps::latched`): this park is shared with Home, the Lens view and
+        // (`park_rule`): this park is shared with Home, the Lens view and
         // the launch-proof wait, which must not spin on a latch it left
         // (audit H1).
         let rc = libneo::sys_wait_any(&items[..n], deadline_ns);
@@ -2959,13 +2959,16 @@ fn arthur_session_turns(
                 } else {
                     deadline
                 };
-                // A3p, #197: Super+Tab, a Spine chip click (A2) or a window
-                // click (A1b), latched by the pointer tick just before this
-                // park for the next turn's `apps::turns`: don't sleep on it.
-                // With the press and release both read, nothing else would
-                // wake the loop to run it.
+                // The park rule (`neo_atrium::park`): the session loop never
+                // parks with work it has already read (Super+Tab, a chip or
+                // window click latched by the pointer tick just before this
+                // park, ...), which its next turn does; nothing else would
+                // wake it to.
                 #[cfg(feature = "atrium-apps")]
-                let deadline = if apps::latched(scene) { 0 } else { deadline };
+                let pending = park_rule::pending_work(scene, &apps);
+                #[cfg(not(feature = "atrium-apps"))]
+                let pending = park_rule::pending_work(scene);
+                let deadline = park_rule::deadline(pending, deadline);
                 #[cfg(feature = "desktop-park-witness")]
                 let parked_at = {
                     apps::witness_set(&apps);
@@ -3445,8 +3448,11 @@ fn arthur_session_turns(
                 // this Yield (the race the scenario can't time by keys).
                 #[cfg(feature = "park-latch-test")]
                 park_latch_test::latch(scene);
+                #[cfg(any(feature = "desktop-park", feature = "atrium-apps"))]
                 #[cfg(feature = "atrium-apps")]
-                apps::drop_latched(scene, b"yield");
+                park_rule::drop_pending(scene, &mut apps, b"yield");
+                #[cfg(all(feature = "desktop-park", not(feature = "atrium-apps")))]
+                park_rule::drop_pending(scene, b"yield");
                 if let Err(code) = home::hold(scene, home_focus) {
                     return code;
                 }
@@ -3573,8 +3579,11 @@ fn arthur_session_turns(
     // OT-88 A1a: the other clients end with Arthur's session in A1a.
     #[cfg(feature = "atrium-apps")]
     apps::end_all(&mut apps);
+    #[cfg(any(feature = "desktop-park", feature = "atrium-apps"))]
     #[cfg(feature = "atrium-apps")]
-    apps::drop_latched(scene, b"session-end");
+    park_rule::drop_pending(scene, &mut apps, b"session-end");
+    #[cfg(all(feature = "desktop-park", not(feature = "atrium-apps")))]
+    park_rule::drop_pending(scene, b"session-end");
     // A1b (review item 5): the session's windows leave the set with it; their
     // places are repainted when Home returns.
     #[cfg(feature = "atrium-windows")]
@@ -4263,6 +4272,107 @@ mod idle_witness {
     }
 }
 
+/// The park rule's feed (`neo_atrium::park`): every kind of work the session
+/// loop has read and its next turn does, in the builds that have it. Shared
+/// by both builds (image A has none of A1a's latches on main; OT-127's Super+G
+/// is fed here in either).
+#[cfg(any(feature = "desktop-park", feature = "atrium-apps"))]
+mod park_rule {
+    use super::Scene;
+    #[cfg(feature = "desktop-park")]
+    use neo_atrium::park::Pending;
+
+    /// Each variant of [`neo_atrium::park::PendingWork`] is fed here.
+    #[cfg(feature = "desktop-park")]
+    pub fn pending_work(
+        scene: &Scene,
+        #[cfg(feature = "atrium-apps")] apps: &super::apps::Apps,
+    ) -> Pending {
+        #[cfg(feature = "atrium-apps")]
+        use neo_atrium::park::PendingWork;
+        let _ = scene;
+        let pending = Pending::NONE;
+        #[cfg(feature = "atrium-apps")]
+        let pending = pending
+            .note(PendingWork::NextClient, scene.next_client.is_some())
+            .note(PendingWork::ChipClick, scene.chip_click.is_some());
+        #[cfg(feature = "atrium-windows")]
+        let pending = pending.note(PendingWork::WindowClick, scene.window_click.is_some());
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        let pending = pending.note(
+            PendingWork::OpenWithReleasable,
+            apps.held_open_with.is_some() && !super::lock::locking(),
+        );
+        #[cfg(feature = "atrium-apps")]
+        let _ = apps;
+        pending
+    }
+
+    /// The session loop's park deadline under the rule. The boot test logs
+    /// the first pending work each time it changes (a loop that doesn't
+    /// sleep logs once, not every pass).
+    #[cfg(feature = "desktop-park")]
+    pub fn deadline(pending: Pending, deadline_ns: u64) -> u64 {
+        #[cfg(feature = "desktop-session-boot-test")]
+        {
+            use super::Line;
+            use core::sync::atomic::{AtomicU32, Ordering};
+            static LAST: AtomicU32 = AtomicU32::new(u32::MAX);
+            let first = pending.first();
+            let code = first.map_or(u32::MAX - 1, |w| w as u32);
+            if LAST.swap(code, Ordering::Relaxed) != code
+                && let Some(work) = first
+            {
+                Line::new()
+                    .s(b"DESKTOP park held work=")
+                    .s(work.label().as_bytes())
+                    .s(b"\n")
+                    .emit();
+            }
+        }
+        neo_atrium::park::park_deadline(pending, deadline_ns)
+    }
+
+    /// Audit H1: the session loop hands the screen to Home (Arthur yielded)
+    /// or ends, so the work it read and didn't do yet is dropped, not left
+    /// for Home's loop to spin on or for a later turn to run stale. Every
+    /// build calls it (OT-127's Super+G request is dropped here too).
+    pub fn drop_pending(
+        scene: &mut Scene,
+        #[cfg(feature = "atrium-apps")] apps: &mut super::apps::Apps,
+        why: &[u8],
+    ) {
+        // Relay 739: a held "open with" is answered too, not left for a turn
+        // that won't come until Arthur is back (`apps::refuse_held_open_with`).
+        #[cfg(all(
+            feature = "atrium-open-with",
+            feature = "atrium-windows",
+            feature = "login"
+        ))]
+        super::apps::refuse_held_open_with(apps, why);
+        #[cfg(feature = "atrium-apps")]
+        let _ = &apps;
+        let dropped = false;
+        #[cfg(feature = "atrium-apps")]
+        let dropped =
+            dropped | scene.next_client.take().is_some() | scene.chip_click.take().is_some();
+        #[cfg(feature = "atrium-windows")]
+        let dropped = dropped | scene.window_click.take().is_some();
+        if dropped {
+            super::Line::new()
+                .s(b"DESKTOP apps latched dropped why=")
+                .s(why)
+                .s(b"\n")
+                .emit();
+        }
+        let _ = (scene, why);
+    }
+}
+
 /// OT-88 A1a (`docs/THINK-2026-10-29-ot88-app-model.md` §2.3): the clients
 /// beside Arthur. Each gets its own turn in Arthur's session loop; one is in
 /// front at a time (the keyboard, the pointer and the window's pixels), and a
@@ -4466,31 +4576,6 @@ mod apps {
         arthur_owed()
             || apps.pending.iter().any(Option::is_some)
             || apps.dying.iter().any(Option::is_some)
-    }
-
-    /// Whether the pointer tick has latched work for the next turn: Super+Tab
-    /// (A3p), a Spine chip click (A2) or a window click (A1b).
-    pub fn latched(scene: &Scene) -> bool {
-        let latched = scene.next_client.is_some() || scene.chip_click.is_some();
-        #[cfg(feature = "atrium-windows")]
-        let latched = latched || scene.window_click.is_some();
-        latched
-    }
-
-    /// Audit H1: the session loop hands the screen to Home (Arthur yielded)
-    /// or ends, so the work its pointer tick latched for a next turn is
-    /// dropped. Left set, it would spin Home's park and run on resume.
-    pub fn drop_latched(scene: &mut Scene, why: &[u8]) {
-        let dropped = scene.next_client.take().is_some() | scene.chip_click.take().is_some();
-        #[cfg(feature = "atrium-windows")]
-        let dropped = dropped | scene.window_click.take().is_some();
-        if dropped {
-            Line::new()
-                .s(b"DESKTOP apps latched dropped why=")
-                .s(why)
-                .s(b"\n")
-                .emit();
-        }
     }
 
     /// Whether a reply to Arthur is still owed (his next request waits).
@@ -5491,6 +5576,51 @@ mod apps {
         Some((held.slot, held.request_id, held.taken))
     }
 
+    /// Relay 739: the session loop leaves its pass for Home (Arthur yielded)
+    /// or ends with an "open with" still held. It is answered now, with the
+    /// launch refusal, and its file closed:
+    /// - Launching it here would launch behind Home: the editor would take
+    ///   the front and the input route as Home takes the screen, which is
+    ///   what nothing behind Home may do, and Home's resume puts Arthur back
+    ///   without reconciling another front.
+    /// - Held, Files would wait in its receive for the reply until Arthur is
+    ///   back, however long the user stays in Home.
+    /// - Refused, Files tells the user at once ("couldn't be opened... Try
+    ///   again"), as a chip click read with the Yield is dropped, not run.
+    #[cfg(all(
+        feature = "atrium-open-with",
+        feature = "atrium-windows",
+        feature = "login"
+    ))]
+    pub fn refuse_held_open_with(apps: &mut Apps, why: &[u8]) {
+        let Some(held) = apps.held_open_with.take() else {
+            return;
+        };
+        held.taken.drop_file();
+        let live = apps.generation[held.slot] == held.generation;
+        if let Some(client) = apps.others[held.slot].as_ref().filter(|_| live) {
+            // `reply` sends at once (Files waits in its receive for exactly
+            // this), else leaves it owed for the next turn.
+            reply(
+                &mut apps.pending[held.slot],
+                apps.generation[held.slot],
+                client,
+                libneo::atrium_protocol::OP_OPEN_WITH,
+                held.request_id,
+                libneo::atrium_protocol::STATUS_OPEN_WITH_LAUNCH,
+            );
+        }
+        Line::new()
+            .s(b"DESKTOP apps open-with refused why=")
+            .s(why)
+            .s(if live {
+                b" files=live\n" as &[u8]
+            } else {
+                b" files=gone\n"
+            })
+            .emit();
+    }
+
     /// Launch (or, if it is running, bring forward) `module`'s app (the
     /// probe app, under `atrium-apps-browser` the browser, or under
     /// `atrium-terminal` (L1a.3) the terminal). Returns the
@@ -5624,6 +5754,20 @@ mod apps {
         // A1b step 5 (§5 item 4): the window set is frozen while the session
         // is locked or locking, and thawed (the screen repainted from the
         // set) once it is unlocked, before the unlock's route goes back.
+        // Test only (`open-with-yield-test`, relay 739): no client turn for a
+        // second after an unlock, so Arthur's Yield, sent with it, is read
+        // before the turn that would release a held "open with".
+        #[cfg(feature = "open-with-yield-test")]
+        if super::lock::unlocked_within(1_000_000_000) {
+            use core::sync::atomic::{AtomicBool, Ordering};
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                Line::new()
+                    .s(b"DESKTOP apps turns held test=after-unlock\n")
+                    .emit();
+            }
+            return Ok(());
+        }
         #[cfg(all(feature = "atrium-windows", feature = "login"))]
         let locking = super::lock::locking();
         #[cfg(all(feature = "atrium-windows", feature = "login"))]
