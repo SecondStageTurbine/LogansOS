@@ -434,6 +434,12 @@ pub mod test {
         let pfn = entry.token.frame().start_address().as_u64() / 4096;
         match mark_complete(pfn) {
             Some(generation) => {
+                // Diagnostic: which run's record caught this frame.
+                crate::serial_println!(
+                    "[ secret-pages ] quarantine: pfn={:#x} matched run gen={}",
+                    pfn,
+                    generation
+                );
                 QUARANTINE.lock().push(Quarantined { entry, generation });
                 None
             }
@@ -446,24 +452,29 @@ pub mod test {
     /// must not free it).
     pub fn quarantine_ordinary(frame: PhysFrame<Size4KiB>) -> bool {
         let pfn = frame.start_address().as_u64() / 4096;
-        if mark_complete(pfn).is_none() {
+        let Some(generation) = mark_complete(pfn) else {
             return false;
-        }
-        ORDINARY.lock().push(frame);
+        };
+        ORDINARY.lock().push((frame, generation));
         true
     }
 
     /// Ordinary control frames held in quarantine (freed at release).
-    pub static ORDINARY: SwitchMutex<Vec<PhysFrame<Size4KiB>>> = SwitchMutex::new(Vec::new());
+    pub static ORDINARY: SwitchMutex<Vec<(PhysFrame<Size4KiB>, u64)>> = SwitchMutex::new(Vec::new());
 
-    /// Release every quarantined frame through the real free.
+    /// End the run, then release every quarantined frame through the real
+    /// free. The run's record ends first: the frees below hand its frames back
+    /// to the allocator, and a later leg that reallocates one must not be
+    /// caught by this run's record (the L8 hang and the stray non-zero probes,
+    /// 2026-12-23 diagnosis).
     pub fn release_quarantine() {
+        *RUN.lock() = None;
         let secret: Vec<Quarantined> = core::mem::take(&mut *QUARANTINE.lock());
         for q in secret {
             super::release(q.entry);
         }
-        let ordinary: Vec<PhysFrame<Size4KiB>> = core::mem::take(&mut *ORDINARY.lock());
-        for f in ordinary {
+        let ordinary: Vec<(PhysFrame<Size4KiB>, u64)> = core::mem::take(&mut *ORDINARY.lock());
+        for (f, _) in ordinary {
             with_frame_alloc(|fa| fa.free(f));
         }
     }
@@ -477,7 +488,7 @@ pub mod test {
         let in_ordinary = ORDINARY
             .lock()
             .iter()
-            .any(|f| f.start_address().as_u64() / 4096 == pfn);
+            .any(|(f, g)| *g == generation && f.start_address().as_u64() / 4096 == pfn);
         if !in_secret && !in_ordinary {
             return None;
         }
