@@ -322,7 +322,10 @@ fn pq_is_off_by_default_and_nothing_else_enables_it() {
             "neo-sign",
             "pq-logic-tests",
             "signed-manifest-core",
-            "signed-manifest-tests"
+            "signed-manifest-tests",
+            // Rung 2b.3: xtask signs the test images' release manifest and
+            // checks a staged image against it. A host tool, in no image.
+            "xtask"
         ],
         "an unlisted crate depends on pq-core"
     );
@@ -330,12 +333,14 @@ fn pq_is_off_by_default_and_nothing_else_enables_it() {
 
 /// The workspace crates that exist for the post-quantum work. Everything
 /// else is "the other crates" below.
-const PQ_CRATES: [&str; 5] = [
+const PQ_CRATES: [&str; 6] = [
     "neo-sign",
     "pq-core",
     "pq-logic-tests",
     "signed-manifest-core",
     "signed-manifest-tests",
+    // Rung 2b.3: the host build tool links the signer (see the list above).
+    "xtask",
 ];
 
 /// The features Cargo resolves for every package, as `name vX.Y.Z|a,b,c`
