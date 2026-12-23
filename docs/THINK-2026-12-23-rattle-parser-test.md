@@ -22,7 +22,31 @@ anything of ours. No Rattle code is committed here beyond short quoted lines. It
 
 ## 1. Can it be built here?
 
-*In progress: the bootstrap is running in this container; this section is filled in when it ends or stops.*
+**State so far (2026-12-23, 16:40 UTC): the bootstrap is still running; no proof has been run yet.** Rattle has no
+prebuilt compiler: the only route is `rattle/bootstrap.sh`, which builds AnTT with Cargo and then builds the
+compiler from AnTT in five stages. The README's figure is 4–6 h on 12 cores and 32 GiB. This container has 4 cores and
+15 GiB.
+
+| Step | Result here |
+|---|---|
+| Clone (`--depth 50`, 1.0 GB) and `rustup target add x86_64-unknown-linux-musl` | done |
+| Stage 0: AnTT, `cargo build --release` (nightly-2026-08-15) | done, in 18 min of machine time, peak about 3.4 GB RSS for one `rustc` |
+| Stage 1: the first compiler, built by AnTT with no prover (`reference/stage0`, 76 crates) | front end done after about 53 min; at 16:07 it reached MIR with 2679 batches, and was still running at 16:40 |
+| Stages 2–5: the whole compiler with the prover, then twice at O3, the last two compared byte for byte | not reached |
+| `bazel` for a proved build of our crate | not installed. `releases.bazel.build` is refused by this container's network; GitHub is reachable, so Bazelisk from its GitHub releases is the route. Bazel's module registry may need its own host, untested. |
+
+Memory has stayed well under the limit (1–4 GiB used). The bootstrap picks its job count from free memory, at 4.3 GB
+a job. Disk use is about 4 GB so far. No error has appeared.
+
+**What remains, in cycles:**
+1. finish stage 1, then stages 2–5 (one machine-bound run; the README's 4–6 h on 12 cores means several times
+   that here, if memory holds through the prover stages);
+2. get Bazel and its module dependencies;
+3. the 20–60 proof cycles of §2.
+
+The proof can't run inside this session's build window, so §2–§6 below are the paper assessment, from the docs and
+the library's own contracts. The bootstrap keeps running in the background. If it finishes, a later revision of this
+note records the proof's actual cycle count and what it found.
 
 ## 2. The proof, as it would be written
 
