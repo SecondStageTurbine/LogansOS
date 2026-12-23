@@ -541,3 +541,12 @@ From Seat L's DeskDive read (`docs/THINK-2026-12-23-deskdive-design-read.md` on 
 - **Also taken by the PM (J.c.: these are not his to decide):** the Wi-Fi dongle image exists only as a workflow artifact, never a release; a changed firmware licence text is read by the PM and goes to J.c. only if the terms get stricter (Seat R, section 1.4 of `docs/DESIGN-2026-12-13-mt7601u-lenovo-lease.md`, head `32084bf88`).
 
 All are BUILDS and stay queued until J.c. lifts the build pause. Research back so far: L (DeskDive), R (firmware workflow), K (AMD-Vi, `claude/amd-vi-research` `ec33c4313`: the G50-45 has no IOMMU; QEMU 10.2.3 `amd-iommu` needs `dma-remap=on` plus a positive control; the spec PDF must be re-read raw before any driver code). Still out: O, J.
+
+### Mail and feeds research back; J.c.'s decisions, 2026-12-23 (his words: "use Fastmail for the test account, skip Google and Microsoft")
+
+Seat J, `docs/THINK-2026-12-23-mail-and-feeds-research.md` on `claude/mail-feeds-research`, head `56d2ffc18` (docs only; no RFC read raw because the seat's network refuses the RFC hosts, so the note states no wire format).
+
+- **J.c.: the first real mail account is Fastmail (app password).** Google and Microsoft sign-in are skipped: no OAuth client registration, so slice 7 (OAuth) is off the plan until he says otherwise.
+- **PM calls (the seat's recommendations, told to J.c.):** plain text only in v1, HTML display later; a confirm on every send with no "don't ask again"; manual server entry first; ActivityPub and Matrix stay out until mail is done; the mail cache is encrypted in the app; certificate checks use the RTC with a build-date floor; crate commit SHAs are added before slice 1 vendors anything.
+- **Owed before any mail protocol code:** allow the RFC hosts for the research seats so the standards are read raw (an environment change; J.c. approves it at the prompt).
+- Feeds first: slices 0 → 1 → 2 → 3 are the cheapest end-to-end proof. All builds stay queued behind the build pause.
