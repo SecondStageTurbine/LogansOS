@@ -22,7 +22,7 @@ anything of ours. No Rattle code is committed here beyond short quoted lines. It
 
 ## 1. Can it be built here?
 
-**State so far (2026-12-23, 16:40 UTC): the bootstrap is still running; no proof has been run yet.** Rattle has no
+**Where it got to (2026-12-23): the bootstrap was stopped in stage 1; no proof was run.** Rattle has no
 prebuilt compiler: the only route is `rattle/bootstrap.sh`, which builds AnTT with Cargo and then builds the
 compiler from AnTT in five stages. The README's figure is 4–6 h on 12 cores and 32 GiB. This container has 4 cores and
 15 GiB.
@@ -44,9 +44,13 @@ a job. Disk use is about 4 GB so far. No error has appeared.
 2. get Bazel and its module dependencies;
 3. the 20–60 proof cycles of §2.
 
-The proof can't run inside this session's build window, so §2–§6 below are the paper assessment, from the docs and
-the library's own contracts. The bootstrap keeps running in the background. If it finishes, a later revision of this
-note records the proof's actual cycle count and what it found.
+**Stopped at 16:59 UTC, in stage 1's MIR step (about 48,000 of its AnTT step files evaluated), on the PM's word.** The
+paper assessment answers the question, the recommendation is not to adopt, and nothing is to run past the build
+window. Stages 2–5, Bazel and the proof were never reached.
+
+The proof couldn't run inside this session's build window, so §2–§6 below are the paper assessment, from the docs and
+the library's own contracts. A later trial, on a machine that fits the bootstrap, would record the proof's actual
+cycle count and what it found.
 
 ## 2. The proof, as it would be written
 
