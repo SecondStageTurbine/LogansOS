@@ -555,7 +555,7 @@ Seat J, `docs/THINK-2026-12-23-mail-and-feeds-research.md` on `claude/mail-feeds
 
 `docs/THINK-2026-12-23-veilid-design-read.md` on `claude/veilid-design-read`, head `0c55450f2`. Veilid pinned at `afc3f13582848d8c01fe56de12ce3088baa949e1` (veilid-core 0.6.0, MPL-2.0). No port recommended (about 20 to 45 cycles, two kernel-touching steps). Ranked adoptions:
 
-1. Tag the three stored formats that still name no hash algorithm (NeoFS checksums, the install bundle's digests, the action-log chain), able to hold old and new side by side during a change. Formats and I-12: **asked of J.c. 2026-12-23, awaiting his word.** A design note first.
+1. Tag the three stored formats that still name no hash algorithm (NeoFS checksums, the install bundle's digests, the action-log chain), able to hold old and new side by side during a change. Formats and I-12: **J.c. 2026-12-23: "yes, have a seat write the tagging design note".** Seat Q writes `docs/DESIGN-2026-12-23-hash-algorithm-tagging.md` on `claude/hash-tagging-design` (design only; the format changes are builds, queued behind the pause, and come back to J.c. with their open questions).
 2. For OT-42, model the sync record on Veilid's (owner key, schema, per-device slots, signed and sequenced), with no DHT. Goes to J.c. when OT-42 opens; deferred.
 3. Per-source rate control and timed bans for anything that listens: PM-level, added to the robustness plan, low priority until something listens beyond loopback.
 
