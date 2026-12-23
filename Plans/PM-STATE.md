@@ -567,7 +567,7 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 
 **Landed on main (OT-58 stacked runs, each green with a clean landing check):** #236 `94c1616b1` (window manager: Arthur stays in front from his yield until Home resumes), #252 `eba817673` (pipe_park_kill), #253 `cb077ef5c` (mem_quota), #254 `742a4222d` (drag performance test judges the mean frame), #250 `eb4957dc9` (serial probe and print timing; its test-weakening guard hit was real and fixed by naming the file-wide allow in the PR body, Seat J).
 
-**In the landing queue:** #249 (Seat N, head `71352198c`, PR run 51384577516 green) and #259 (Seat P retry visibility, head `3adf99629`, PR run 51386257305 green; full-alone). **A stacked run must name every run of the stack it was fired in; runs 51408806184, 51412433817 and 51412575706 named only part and are void (PM error).**
+**Also landed, 20:45 UTC:** #249 `78ccaefe2` (Seat N, tick-preempt test made hermetic; run 51416592566) and #259 `6b12e996c` (Seat P, retry visibility; run 51416617822, stacked on #249). Seven PRs landed from the window; the landing queue is empty. **A stacked run must name every run of the stack it was fired in; runs 51408806184, 51412433817 and 51412575706 named only part and were void (PM error).** The landing scan flagged the loopback address in #259's tests; it is not a personal detail and the scan now skips it.
 
 **Needs a seat next window:**
 - #260 (Seat M, combined interface, head `9ea49a29e`): PR run 51387152501 failed `login_windows_open_with_yield` 4 of 4 in shard 7 (`FILES open-with status=44` never appears). Real; Seat M. #260 also depends on #238.
