@@ -35,8 +35,11 @@ no tensor-API change; the cascade/staleness machinery already exists
 ## Decision 1 — `.neom` v1 byte layout
 
 All multi-byte fields **little-endian** (matching x86_64 and the ELF precedent).
-**All offsets are absolute from the start of the file** — including `weight_off`
-in each TensorEntry and the value-ref/string offsets. There are **no
+**All table and data offsets are absolute from the start of the file**: the
+header's table offsets, `weight_off` in each TensorEntry, and the node table's
+`inputs_off`/`outputs_off`. The one exception is a string reference: `name_off`
+and `attr_off` are relative to the string heap (`string_off`), as the field
+tables say; `name_off = 0` is the heap's first byte (amendment 2026-12-23). There are **no
 blob-relative offsets** anywhere in the format: do not add `weight_blob_off` to
 `weight_off` when locating a weight; `weight_off` already points at the file
 byte. (See the §"Defect note" at the end — an earlier ambiguous wording of this
@@ -333,12 +336,16 @@ How the offsets follow from the sizes:
 `inputs_off` and `outputs_off` are absolute file offsets into the node table's ref region, as the writer and reader
 both use them.
 
-**Open question for review (not changed here).** Decision 1 says "all offsets are absolute from the start of the
-file — including … the value-ref/string offsets". The field tables instead say `name_off` and `attr_off` point
-"into string heap". The writer and the reader both treat them as heap-relative (`name_off = 0` is the heap's first
-byte), and this example follows the field tables and the code. That is the same kind of contradiction as the
-`weight_off` defect below, but here writer, reader and field tables agree. The global clause is the odd one out, and
-its wording should be settled.
+**String offsets: settled (PM ruling, 2026-12-23, relay 1025).** Decision 1's global clause used to say "all
+offsets are absolute from the start of the file — including … the value-ref/string offsets", while the field tables
+said `name_off` and `attr_off` point "into string heap". The writer and the reader both treat them as heap-relative.
+The clause is now corrected to match the field tables and both programs: string references are relative to
+`string_off`, and every other offset is absolute.
+
+The evidence is this example's bytes. Its tensor names `(0,2)`, `(2,3)`, `(5,5)` and node strings `(10,2)`,
+`(12,3)`, `(15,2)` resolve inside the heap at 0x4E8 to `wawbcwdefgn0k=7n1` only when read relative to it. The first
+example does not discriminate: its heap is empty and every string reference has length 0, so it reads the same either
+way (the reviewer's qualification). Only this example's bytes support the heap-relative reading.
 
 ## Defect note (amendment 2026-06-01)
 

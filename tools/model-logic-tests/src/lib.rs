@@ -542,7 +542,13 @@ mod adr028_reader {
             Err(_) => {}
             Ok(parsed) => assert_ne!(parsed.header, header(&example_2())),
         }
-        // And two count fields (tensor_count 0x10, input_count 0x18).
+        // And two count fields (tensor_count 0x10, input_count 0x18). Both
+        // are 1 in example 1, so the swap is invisible there too.
+        let mut one_counts = example_1();
+        for i in 0..4 {
+            one_counts.swap(0x10 + i, 0x18 + i);
+        }
+        assert_eq!(one_counts, example_1());
         let mut counts = example_2();
         for i in 0..4 {
             counts.swap(0x10 + i, 0x18 + i);
