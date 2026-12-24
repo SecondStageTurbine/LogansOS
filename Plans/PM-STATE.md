@@ -620,4 +620,6 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 
 - Seat L, 21:27 UTC: 1021 answered at `claude/irq-window-primitive` `dd1d103a5` (7 commits from `af7849455`, the rebased round 3): R3.1 fixed in `kernel/src/log/stage_route.rs` with a host test that fails on the old expression; the comparator fixed, not narrowed (10 fixtures). 59 of 60 local scenarios at four CPUs; the one failure, `lapic_timer_tick_x2apic`, is put down to local QEMU 8.2.2 and the PM has asked for the same run on main. Its pitfall entry must be renumbered CP-118 to CP-127; the round-4 relay is queued when the renumbered head arrives.
 
-Next relay number: **1033**.
+- Seat L, 21:37 UTC: renumbered to CP-127; head `6dd25c38c`, round-4 range `af7849455..6dd25c38c`, relay 1033. `lapic_timer_tick_x2apic` fails 4 of 4 on plain main in the seat's container too (`apic_mode_not_x2apic`; local QEMU 8.2.2 boots in xAPIC mode), so it is not a finding against the branch.
+
+Next relay number: **1034**.
