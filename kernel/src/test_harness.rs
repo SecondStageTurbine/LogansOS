@@ -282,18 +282,24 @@ const SCENARIO: &str = "ai_latency_oracle";
 #[cfg(all(
     feature = "neo-test-xsave-ymm-context-switch",
     not(feature = "neo-test-xsave-ebx-understated"),
-    not(feature = "neo-test-xsave-ap-policy")
+    not(feature = "neo-test-xsave-ap-policy"),
+    not(feature = "neo-test-xsave-ymm-context-switch-signed")
 ))]
 const SCENARIO: &str = "xsave_ymm_context_switch";
+#[cfg(feature = "neo-test-xsave-ymm-context-switch-signed")]
+const SCENARIO: &str = "xsave_ymm_context_switch_signed";
 #[cfg(feature = "neo-test-xsave-ap-policy")]
 const SCENARIO: &str = "xsave_ap_policy";
 #[cfg(feature = "neo-test-xsave-ebx-understated")]
 const SCENARIO: &str = "xsave_ebx_understated";
 #[cfg(all(
     feature = "neo-test-irq-xmm-preserve",
-    not(feature = "neo-test-irq-xmm-preserve-fxsave")
+    not(feature = "neo-test-irq-xmm-preserve-fxsave"),
+    not(feature = "neo-test-irq-xmm-preserve-signed")
 ))]
 const SCENARIO: &str = "irq_xmm_preserve";
+#[cfg(feature = "neo-test-irq-xmm-preserve-signed")]
+const SCENARIO: &str = "irq_xmm_preserve_signed";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
 #[cfg(feature = "neo-test-exception-entry-flags")]
@@ -367,8 +373,13 @@ const SCENARIO: &str = "cap_survive_exit";
 const SCENARIO: &str = "cap_rooted_open";
 #[cfg(feature = "neo-test-mem-quota")]
 const SCENARIO: &str = "mem_quota";
-#[cfg(feature = "neo-test-kill-ready-in-kernel")]
+#[cfg(all(
+    feature = "neo-test-kill-ready-in-kernel",
+    not(feature = "neo-test-kill-ready-in-kernel-signed")
+))]
 const SCENARIO: &str = "kill_ready_in_kernel";
+#[cfg(feature = "neo-test-kill-ready-in-kernel-signed")]
+const SCENARIO: &str = "kill_ready_in_kernel_signed";
 #[cfg(feature = "neo-test-obj-quota")]
 const SCENARIO: &str = "obj_quota";
 #[cfg(feature = "neo-test-user-copy-bounds")]
@@ -50975,6 +50986,47 @@ mod signed_stack {
         done()
     }
 
+    /// The residency daemon's heartbeat as last read at an instant when
+    /// the inference stack was held, and as first read at one.
+    static BEAT_FIRST_HELD: AtomicU64 = AtomicU64::new(u64::MAX);
+    static BEAT_LAST_HELD: AtomicU64 = AtomicU64::new(0);
+
+    /// [`wait`], waking the residency daemon at every poll. The daemon
+    /// parks until it is kicked, so its heartbeat says something only if
+    /// someone kicks it: here the waiting thread does, and notes the
+    /// heartbeat each time it finds the stack held. A daemon that cannot
+    /// run while a signature check holds or waits for the stack (CP-63)
+    /// leaves the two readings equal.
+    fn wait_with_daemon(ticks: u64, done: impl Fn() -> bool) -> bool {
+        wait(ticks, || {
+            crate::ai::residency_daemon::kick();
+            if stack::is_busy() {
+                let beat = crate::ai::residency_daemon::heartbeat();
+                let _ = BEAT_FIRST_HELD.compare_exchange(
+                    u64::MAX,
+                    beat,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                BEAT_LAST_HELD.store(beat, Ordering::Release);
+            }
+            done()
+        })
+    }
+
+    fn daemon_beats_reset() {
+        BEAT_FIRST_HELD.store(u64::MAX, Ordering::Release);
+        BEAT_LAST_HELD.store(0, Ordering::Release);
+    }
+
+    /// Whole daemon cycles between two instants at which the stack was
+    /// held.
+    fn daemon_beats_while_held() -> u64 {
+        BEAT_LAST_HELD
+            .load(Ordering::Acquire)
+            .saturating_sub(BEAT_FIRST_HELD.load(Ordering::Acquire))
+    }
+
     /// What one syscall leg saw.
     struct Leg {
         ret: i64,
@@ -51529,16 +51581,16 @@ mod signed_stack {
         GO.store(false, Ordering::Release);
         CONTENDERS_DONE.store(0, Ordering::Release);
         let yields0 = stack::WAITER_YIELDS.load(Ordering::Acquire);
-        let beat0 = crate::ai::residency_daemon::heartbeat();
+        daemon_beats_reset();
         let ticks0 = TICKS.load(Ordering::Acquire);
         spawn_kernel("signed-stack-contender", contender, a);
         spawn_kernel("signed-stack-contender", contender, b);
         GO.store(true, Ordering::Release);
-        if !wait(60_000, || CONTENDERS_DONE.load(Ordering::Acquire) == 2) {
+        if !wait_with_daemon(60_000, || CONTENDERS_DONE.load(Ordering::Acquire) == 2) {
             fail("reason=stack_contenders_never_finished");
         }
         let yields = stack::WAITER_YIELDS.load(Ordering::Acquire) - yields0;
-        let beats = crate::ai::residency_daemon::heartbeat() - beat0;
+        let beats = daemon_beats_while_held();
         serial_println!(
             "install signed_stack contend cpus={},{} checks=8 wrong={} waiter_rounds={} ticks={} daemon_heartbeats={} stack_busy={}",
             a,
@@ -51554,6 +51606,9 @@ mod signed_stack {
         }
         if yields == 0 {
             fail("reason=stack_contenders_never_met");
+        }
+        if beats == 0 {
+            fail("reason=stack_daemon_heartbeat_stalled_under_contention");
         }
         if stack::is_busy() {
             fail("reason=stack_left_held_after_contention");
@@ -51687,7 +51742,7 @@ mod signed_stack {
             WRONG.store(0, Ordering::Release);
             CONTENDERS_DONE.store(0, Ordering::Release);
             let yields0 = stack::WAITER_YIELDS.load(Ordering::Acquire);
-            let beat0 = crate::ai::residency_daemon::heartbeat();
+            daemon_beats_reset();
             let ticks0 = TICKS.load(Ordering::Acquire);
             stack::PARK_ARMED.store(true, Ordering::Release);
             let (pid, page) = if generation_first {
@@ -51709,14 +51764,21 @@ mod signed_stack {
                 }
                 generation(&model)
             };
-            // The second arrival waits for the first, which is on the stack.
-            if !wait(2_000, || {
+            // The second arrival waits for the first, which is parked on
+            // the stack: it is held for the whole of this wait.
+            if !wait_with_daemon(2_000, || {
                 stack::WAITER_YIELDS.load(Ordering::Acquire) >= yields0 + 3
+                    && daemon_beats_while_held() >= 2
             }) {
-                fail("reason=stack_second_arrival_never_waited");
+                fail(if daemon_beats_while_held() < 2 {
+                    "reason=stack_daemon_heartbeat_stalled_behind_a_parked_holder"
+                } else {
+                    "reason=stack_second_arrival_never_waited"
+                });
             }
+            let beats_parked = daemon_beats_while_held();
             stack::PARK_ARMED.store(false, Ordering::Release);
-            if !wait(12_000, || {
+            if !wait_with_daemon(12_000, || {
                 generation_done(pid) && CONTENDERS_DONE.load(Ordering::Acquire) == 1
             }) {
                 fail("reason=stack_generation_and_verification_never_finished");
@@ -51734,7 +51796,7 @@ mod signed_stack {
                 WRONG.load(Ordering::Acquire),
                 stack::WAITER_YIELDS.load(Ordering::Acquire) - yields0,
                 TICKS.load(Ordering::Acquire).wrapping_sub(ticks0),
-                crate::ai::residency_daemon::heartbeat() - beat0
+                beats_parked
             );
             if got != alone {
                 fail("reason=stack_generation_changed_by_a_verification");
@@ -51815,8 +51877,12 @@ mod signed_stack {
             {
                 let water0 = stack::high_water();
                 verdicts();
+                // The residency daemon runs across both contention legs,
+                // which assert its heartbeat while the stack is held.
+                let daemon = crate::ai::residency_daemon::start();
                 let (waiter_rounds, _) = two_at_once();
                 let _ = against_generation();
+                crate::ai::residency_daemon::stop(daemon);
                 kill_waiting();
                 kill_holding();
                 kill_after_win();

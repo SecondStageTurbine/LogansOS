@@ -4606,6 +4606,31 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 1026, section 4.5 (`SIGNED_INSTALL_ON_SCENARIOS`): three
+    // existing discriminators, unchanged, on a kernel with `signed-install`
+    // on: the extended-state switch, the interrupt stubs' register saves,
+    // and the kill of a thread Ready inside a syscall.
+    TestScenario {
+        name: "xsave_ymm_context_switch_signed",
+        feature: "neo-test-xsave-ymm-context-switch-signed",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "irq_xmm_preserve_signed",
+        feature: "neo-test-irq-xmm-preserve-signed",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "kill_ready_in_kernel_signed",
+        feature: "neo-test-kill-ready-in-kernel-signed",
+        user_feature: Some("kill-ready-in-kernel-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         // The preview's WHPX boot #GP: CPUID.(0DH,0):EBX understates the
         // XSAVE area (576 with AVX enabled). The area must be sized from the
@@ -6409,6 +6434,18 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // each check (off in the list, on in the run), the lifecycle marker
         // on both, shootdowns answered across a whole list and a whole run.
         name: INSTALL_SIGNED_STACK_SCENARIO,
+        feature: "neo-test-signed-install-stack",
+        user_feature: Some("arthur-model-from-neofs"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Relay 1026, section 4.3: the same scenario, same kernel features,
+        // with the kernel built as the product image's is (opt-level 3, one
+        // codegen unit, core's UB checks off): the borrowed stack's
+        // high-water and canary and the caller's depth across the hashing,
+        // measured in optimised code.
+        name: INSTALL_SIGNED_STACK_PRODUCT_SCENARIO,
         feature: "neo-test-signed-install-stack",
         user_feature: Some("arthur-model-from-neofs"),
         ignored: false,
@@ -10503,7 +10540,14 @@ fn build_test_kernel(scenario: TestScenario, mode: ScenarioBundleMode) -> Result
         }
     }
 
-    build_member(
+    // A scenario that turns `signed-install` on without a signed medium
+    // still needs the kernel's trust anchor: the test root.
+    TEST_ANCHOR_FOR_BUILD.store(
+        SIGNED_INSTALL_ON_SCENARIOS.contains(&scenario.name),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    let product = PRODUCT_CODEGEN_SCENARIOS.contains(&scenario.name);
+    let built = build_member_at_opt_level(
         scenario.name,
         KERNEL_PACKAGE,
         KERNEL_BIN,
@@ -10511,8 +10555,30 @@ fn build_test_kernel(scenario: TestScenario, mode: ScenarioBundleMode) -> Result
         KERNEL_TARGET,
         &features,
         fxsave_kernel,
-    )
+        product.then_some(PRODUCT_IMAGE_KERNEL_OPT_LEVEL),
+        product.then_some(PRODUCT_IMAGE_UB_CHECKS_OFF),
+    );
+    TEST_ANCHOR_FOR_BUILD.store(false, std::sync::atomic::Ordering::SeqCst);
+    built
 }
+
+/// Scenarios whose kernel is an existing discriminator's with
+/// `signed-install` added (relay 1026, section 4.5). They install nothing.
+const SIGNED_INSTALL_ON_SCENARIOS: &[&str] = &[
+    "xsave_ymm_context_switch_signed",
+    "irq_xmm_preserve_signed",
+    "kill_ready_in_kernel_signed",
+];
+
+/// Scenarios whose kernel is built at the product image's code generation:
+/// its opt-level, one codegen unit and core's UB checks off. The features
+/// stay the scenario's own.
+const PRODUCT_CODEGEN_SCENARIOS: &[&str] = &[INSTALL_SIGNED_STACK_PRODUCT_SCENARIO];
+
+/// Set while `build_test_kernel` builds one of
+/// `SIGNED_INSTALL_ON_SCENARIOS`.
+static TEST_ANCHOR_FOR_BUILD: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The kernel feature that turns the block write guard off.
 const WRITE_GUARD_CONTROL_FEATURE: &str = "neo-test-block-write-guard-control";
@@ -10916,6 +10982,7 @@ fn boot_model_stage_for(name: &str) -> Result<Option<BootModelStage>, String> {
         | INSTALL_VERIFY_ONLY_SCENARIO
         | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
         | INSTALL_SIGNED_STACK_SCENARIO
+        | INSTALL_SIGNED_STACK_PRODUCT_SCENARIO
         | INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO
         | INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO
         | INSTALL_UNSIGNED_SCENARIO => (true, false, false, true),
@@ -13480,8 +13547,10 @@ fn build_member_at_opt_level(
         }
         // OT-129 rung 2b.3: the trust anchor a `signed-install` kernel is
         // built against. Test images only: the test root.
-        match signed_medium() {
-            Some(_) => {
+        let test_anchor = signed_medium().is_some()
+            || TEST_ANCHOR_FOR_BUILD.load(std::sync::atomic::Ordering::SeqCst);
+        match test_anchor.then_some(()) {
+            Some(()) => {
                 cmd.env(
                     install_manifest::ANCHOR_ENV,
                     install_manifest::test_anchor_path(),
@@ -17181,6 +17250,9 @@ const INSTALL_VERIFY_ONLY_CONTROL_SCENARIO: &str = "install_verify_only_control"
 const INSTALL_UNSIGNED_SCENARIO: &str = "install_unsigned";
 /// OT-129 rung 2b.3: the install syscalls on the inference stack.
 const INSTALL_SIGNED_STACK_SCENARIO: &str = "install_signed_stack";
+/// The same scenario on a kernel built at the product image's code
+/// generation (`PRODUCT_CODEGEN_SCENARIOS`).
+const INSTALL_SIGNED_STACK_PRODUCT_SCENARIO: &str = "install_signed_stack_product";
 /// ...and its control, the hashing window removed.
 const INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO: &str = "install_signed_stack_window_control";
 /// ...and the marker's control.
@@ -17204,6 +17276,7 @@ fn is_install_scenario(name: &str) -> bool {
             | INSTALL_VERIFY_ONLY_SCENARIO
             | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
             | INSTALL_SIGNED_STACK_SCENARIO
+            | INSTALL_SIGNED_STACK_PRODUCT_SCENARIO
             | INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO
             | INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO
             | INSTALL_UNSIGNED_SCENARIO
@@ -17235,7 +17308,7 @@ fn install_scenario_run_secs(name: &str) -> u64 {
         INSTALL_VERIFY_ONLY_SCENARIO | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO => 60,
         INSTALL_UNSIGNED_SCENARIO => 15,
         // Two whole checks of the medium, one per syscall.
-        INSTALL_SIGNED_STACK_SCENARIO => 120,
+        INSTALL_SIGNED_STACK_SCENARIO | INSTALL_SIGNED_STACK_PRODUCT_SCENARIO => 120,
         INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO => 40,
         INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO => 60,
         // The list's preflights, then one install and the installed boot.
@@ -17455,6 +17528,7 @@ fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), St
         INSTALL_VERIFY_ONLY_SCENARIO
         | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
         | INSTALL_SIGNED_STACK_SCENARIO
+        | INSTALL_SIGNED_STACK_PRODUCT_SCENARIO
         | INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO
         | INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO => Some(SignedMedium::Whole),
         INSTALL_UNSIGNED_SCENARIO => Some(SignedMedium::NoManifest),
@@ -17677,6 +17751,7 @@ fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), St
         INSTALL_VERIFY_ONLY_SCENARIO
         | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
         | INSTALL_SIGNED_STACK_SCENARIO
+        | INSTALL_SIGNED_STACK_PRODUCT_SCENARIO
         | INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO
         | INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO
         | INSTALL_UNSIGNED_SCENARIO => {
@@ -17700,7 +17775,7 @@ fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), St
                         "install_verify_only_control=ok the check was skipped and nothing altered was refused",
                     ],
                 ),
-                INSTALL_SIGNED_STACK_SCENARIO => (
+                INSTALL_SIGNED_STACK_SCENARIO | INSTALL_SIGNED_STACK_PRODUCT_SCENARIO => (
                     "signed-stack",
                     &[
                         "install signed_stack list ret=",
@@ -19059,6 +19134,8 @@ fn scenario_needs_qemu_max(scenario_name: &str) -> bool {
             | "arthur_memory_delegation"
             | "arthur_memory_forgetting"
             | "xsave_ymm_context_switch"
+            | "xsave_ymm_context_switch_signed"
+            | "irq_xmm_preserve_signed"
             | "xsave_ebx_understated"
             | "xsave_ap_policy"
             // CP-38: without AVX/XSAVE (qemu64) the xsave-fpu stub silently takes
@@ -19704,6 +19781,7 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         | INSTALL_VERIFY_ONLY_SCENARIO
         | INSTALL_VERIFY_ONLY_CONTROL_SCENARIO
         | INSTALL_SIGNED_STACK_SCENARIO
+        | INSTALL_SIGNED_STACK_PRODUCT_SCENARIO
         | INSTALL_SIGNED_STACK_WINDOW_CONTROL_SCENARIO
         | INSTALL_SIGNED_STACK_MARKER_CONTROL_SCENARIO
         | INSTALL_UNSIGNED_SCENARIO

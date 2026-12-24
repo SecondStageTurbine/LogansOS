@@ -1907,6 +1907,12 @@ neo-test-signed-install-stack = ["neo-test-signed-install", "neo-test-instrument
 # park must then lose its claim to a kill).
 neo-test-signed-install-stack-window-control = ["neo-test-signed-install-stack", "neo-test-signed-install-window-control"]
 neo-test-signed-install-stack-marker-control = ["neo-test-signed-install-stack", "neo-test-signed-install-marker-control"]
+# Relay 1026, section 4.5: three existing discriminators on a kernel with
+# `signed-install` on (the wide guard, the install arms under the lifecycle
+# marker). Each is its base scenario, unchanged.
+neo-test-xsave-ymm-context-switch-signed = ["neo-test-xsave-ymm-context-switch", "signed-install"]
+neo-test-irq-xmm-preserve-signed = ["neo-test-irq-xmm-preserve", "signed-install"]
+neo-test-kill-ready-in-kernel-signed = ["neo-test-kill-ready-in-kernel", "signed-install"]
 # B1c AAG J3/J4 (CP-65): force-kill of inference participants. Holder A parks
 # on the inference stack (BSP, preemptible); waiter B yields for the stack;
 # CPU 1 terminates B, then A, each while it sits Ready. Both must cancel

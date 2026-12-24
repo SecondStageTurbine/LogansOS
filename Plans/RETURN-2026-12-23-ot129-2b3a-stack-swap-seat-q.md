@@ -6,6 +6,10 @@ file and two host test files (4.7), so every kernel and userland byte is that he
 `docs/THINK-2026-12-13-ot129-2b3-install-admission.md` (revision 6, on `claude/ot129-pq-2b-think` at `b8575f2b5`).
 **No PR was opened and no CI was dispatched**, as ordered. Every run below is local QEMU (TCG, 4 CPUs, no KVM).
 
+**Relay 1026 (2026-12-24) failed the depth proof and the validation closure.** Section 9 is the answer to it.
+Where it replaces something in sections 2, 4 and 5, those sections say so; their text is otherwise left as the
+reviewer read it.
+
 ## 1. The range to review
 
 `3bcee89b2..` this commit. The build's own commits (the rest of the range is two merges of `main`, the second at
@@ -29,11 +33,11 @@ file and two host test files (4.7), so every kernel and userland byte is that he
 | Two install syscalls under `inference_syscall` on the inference stack | Done | `kernel/src/arch/x86_64/syscall.rs` (`install_syscall`); `kernel/src/signed_install.rs` (`check_under`) |
 | Hashing window at the hashing call site | Done | `signed_install.rs` (`hashing_window`) |
 | 1 MiB low unmapped extent, placement and guard tests | Done | `kernel/src/mm/inference_stack_logic.rs`; `tools/module-reclaim-logic-tests` runs the same functions under both extents (14 tests) |
-| Call-chain depth check and untouched-gap bound, each profile's final code generation | Done, with one declared account (4.2) | `tools/xtask/src/stack_depth.rs`; `cargo xtask stack-depth` |
+| Call-chain depth check and untouched-gap bound, each profile's final code generation | **Not met.** Relay 1026 failed the declared account; the check now fails on it (9.2, 9.3) | `tools/xtask/src/stack_depth.rs`; `cargo xtask stack-depth` |
 | Marker-only hook with its three asserted predicates | Done | `kernel/src/installer.rs` (`test_park`): refuses to park unless `park_holds == 0`, `park_owns_state` false, `admission_section` false |
 | Per-syscall interrupt-state assertions, LIST as the window-removed control | Done | `install_signed_stack`, `install_signed_stack_window_control` |
 | Device-park positive leg | Done | `install_signed_stack`, leg `device_wait` |
-| High-water and canary | Done in the gate's code generation only (4.3) | `install_signed_stack` |
+| High-water and canary | Done in the gate's code generation and, since relay 1026, the product's (9.4) | `install_signed_stack` |
 | Old separate stack and its feature removed | Done | `69ab34296` |
 | CP-74's summary names LIST | Done | `claude/ot129-pq-2b-think` `b8575f2b5` |
 | Kill-switch: feature off equals `main` | Shown (3) | |
@@ -71,6 +75,9 @@ reversed input. `check_inventory` is marked `#[inline(never)]` so the check can 
 
 ### 4.2 The timer's handler cannot be bounded by the check
 
+*Relay 1026 ruled on this departure: FAIL (F1). The account is gone and the check fails instead; the figures
+below that include a reserve are withdrawn. See 9.2 and 9.3.*
+
 `cargo xtask stack-depth` bounds the two entries on the stack and the hashing chain. It **cannot** bound the
 timer's Rust body, nor three other interrupt bodies (reschedule, AHCI, and in the product build xHCI and I2C-HID):
 they reach recursion (drop glue for sockets), indirect calls (lazy initialisers, the block log sink) and
@@ -95,6 +102,8 @@ The check is a command, not yet a gate step. Wiring it into CI changes `.github/
 
 ### 4.3 Measured figures are from the gate's code generation only
 
+*Since relay 1026 there is a run at the product's code generation: 9.4.*
+
 High-water mark of the borrowed stack after every leg: 64,972 B of 262,144 B, canary intact. The caller's own
 stack across the hashing, by fill scan: 23,132 B. That is the whole syscall chain in an unoptimised kernel plus
 whatever interrupts arrived; the hashing itself is at most 2,664 B of it. It leaves about 9.6 KiB of a 32 KiB
@@ -104,11 +113,16 @@ scenario with `signed-install`.
 
 ### 4.4 The residency daemon's heartbeat reads zero
 
+*Since relay 1026 the daemon runs in the contention legs and its heartbeat is asserted: 9.4.*
+
 The note asked for a heartbeat from the residency daemon across the contention legs. The daemon does not run in
 the install test kernel. The legs show ticks on the BSP and waiter rounds instead (10,000-odd rounds with two
 CPUs verifying, right verdicts).
 
 ### 4.5 `irq_xmm_preserve` and `kill_ready_in_kernel` were run as they are, not with the feature on
+
+*Wrong on one point, and corrected since relay 1026: their kernels can take `signed-install`; what they needed
+was a trust anchor at build time. They now run with the feature on, with the extended-state switch test: 9.4.*
 
 The note asked that they pass "with the feature on". Their kernels cannot take `signed-install` without an
 install medium. They were run unchanged, to show no regression. The evidence that extended state survives
@@ -193,3 +207,247 @@ that the bank might take, at the PM's choice of number:
 ## 8. Next
 
 The build review (core SMP, cross-family), then the second half of 2b.3, which waits on the write-guard build.
+
+## 9. Relay 1026: the answer
+
+Reviewer's RETURN: `Plans/RETURN-2026-12-23-ot129-2b3a-stack-swap-chad.md` on `main`. Verdict: FAIL the depth
+proof and the validation closure; no overflow was observed. I agree with F1, F2 and F3 as findings about the
+check. `main` was merged in first (9.6).
+
+### 9.1 What changed, in one table
+
+| Finding | State | Where |
+|---|---|---|
+| F1: unresolved asynchronous chains accepted | The check **fails** on them; no stand-in number | `tools/xtask/src/stack_depth.rs:1085` to `:1176` |
+| F1: an interrupt frame larger than the stack and its guard accepted | The gap takes the largest frame recorded anywhere in the image | `stack_depth.rs:1245`, `:1273` |
+| F2: hashing not bounded for the whole caller chain | Bounded from the base of the caller's stack, with an interrupt on top, against 32 KiB | `stack_depth.rs:852` (`above`), `:1331` |
+| F3: unannotated assembly guessed | A reviewed account, held to the code, or no number | `stack_depth.rs:80`, `:96`, `:660` |
+| 4.3: no optimised run | `install_signed_stack_product` | `tools/xtask/src/main.rs:6448`, `:10576` |
+| 4.4: heartbeat not asserted | Asserted in both contention legs | `kernel/src/test_harness.rs:51000`, `:51611`, `:51774`, `:51882` |
+| 4.5: IRQ and ready-kill not run with the feature | Three `_signed` scenarios | `kernel/Cargo.toml:1913`; `main.rs:4621`, `:10567` |
+| Item 3 wording | 9.5 | |
+| Item 8 list | 9.7 | |
+
+### 9.2 The check, as it now is
+
+**F1.** Every function that ends in `iretq` is classified: a maskable interrupt's entry (the timer, the
+`_interrupt_entry` and `_ipi_entry` stubs), an exception's entry, or a return to ring 3. Anything else that ends
+in `iretq` fails. Each maskable entry is bounded as a whole: its register saves and frame (an account, F3), one
+extended-state area, and its handler's entire call chain. An entry that cannot be bounded is a failure; the
+reserve is then reported as not bounded and no total includes one (`stack_depth.rs:1127`, `:1174`). A handler
+found by name with no stub above it also fails (`:1143`). The reviewer's two inputs are tests and fail:
+`reviewer_f1_an_unresolved_call_from_an_oversized_timer_frame_fails` (`:1697`) and
+`reviewer_f1_a_recursive_timer_handler_fails` (`:1755`).
+
+**F2.** `Graph::above` computes the deepest chain of direct callers from a stack's base down to the call into
+`check_inventory`. The total against the thread stack is that, plus the hashing's own chain, plus the reserve.
+A chain of callers is only known if every way into each caller is a direct call, so it fails on: a caller (or
+the target) whose address is stored in the image's data or loaded by its code; a caller with no caller that is
+not a stack's base (`syscall_entry` is the one base named); a cycle among the callers; a caller whose frame or
+stack pointer has no account. The image's data is scanned for code pointers at every byte offset
+(`code_pointers_in_data`, `:553`). The reviewer's input is a test (`:1816`): 16,000 under 20,000 fails with the
+exact total.
+
+**F3.** A function with no recorded frame gets a number only from an account in `ASSEMBLY` (`:96`), and the
+account is checked against the code each run: the body may push and subtract no more than the account says, may
+not grow the stack inside a loop, reserves an extended-state area exactly when the account says so, and loads
+`rsp` only by the instructions the account lists. A compiled function gets no allowance from an account by
+having a matching name. The reviewer's loop is a test (`:1925`): it fails with no account, and still fails under
+an accounted name. Accounts exist for the timer's entry, the device and IPI entries, the syscall entry, the two
+extended-state helpers and the three context switches. I read each against the product kernel's disassembly;
+the check holds each to both code generations on every run.
+
+Two things in the old check were bugs of the same family and are fixed: an `andq` with a negative immediate was
+not recognised as a constant alignment, and an operand's trailing `# symbol` comment hid a write to `rsp` from
+the parser, so the entry stubs' `sub FPU_SAVE_AREA_SIZE, %rsp` was never seen at all.
+
+**What the check takes on trust, printed on every run:** the extended-state area is 832 bytes (what CPUID
+reports for x87, SSE and AVX, the one mask the kernel enables; the kernel refuses no larger report); a thread
+stack is 32,768 bytes; one interrupt at a time on a stack. The last is not proved: a lock's conditional `sti`
+(restore the saved state) cannot be told from an unconditional one in disassembly. For each bound that holds,
+the check prints how large the area could be before it stops holding.
+
+### 9.3 What the honest check says about the kernel: NOT BOUNDED
+
+Run on both code generations at this head. **It fails on both, and that is a design question for the PM and
+J.c., not something this rung changed.** No kernel code was touched to make it pass.
+
+Bounded:
+
+| | Gate (dev) | Product |
+|---|---|---|
+| Anchor entry, with the switch | 61,376 B | 93,024 B |
+| Manifest entry, with the switch | 63,040 B | 94,688 B |
+| of the borrowed stack | 262,080 B | 262,080 B |
+| Largest frame recorded in the image; gap against 1,048,576 B | 43,640 B; 43,648 B | 51,832 B; 51,840 B |
+| Hashing: callers above it from `syscall_entry` | 20,143 B, 15 frames | 7,375 B, 4 frames |
+| Hashing: its own chain | 2,664 B | 1,368 B |
+| Hashing: synchronous total of a 32,768 B thread stack | 22,807 B | 8,743 B |
+| Interrupt entries bounded | 6 of 9, at most 1,687 B each | 6 of 11, at most 1,223 B each |
+
+Not bounded, with every reason the check gives:
+
+| Entry | Gate (dev) | Product |
+|---|---|---|
+| `timer_isr_entry` | 34 reasons | 22 reasons |
+| `reschedule_ipi_entry` | `sched::exit` and a scheduler closure never return | `sched::exit` never returns |
+| `ahci_msi_interrupt_entry` | an indirect call in a lazy initialiser | the same, inside `spin::Once` |
+| `xhci_msi_interrupt_entry` | bounded (1,511 B) | three indirect calls inside `spin::Once` |
+| `i2c_hid_interrupt_entry` | not in this build | 21 reasons, the timer's set |
+
+The timer's reasons, by kind (the handler runs the scheduler, which reaps, frees and logs):
+
+- **recursion:** the frame allocator (`Zone::allocate_block`, `free_block`), drop glue for `Box<Thread>` and
+  `Arc<Socket>`, `serial::_print`, `yield_now_recording`, BLAKE3's `compress_subtree_wide`;
+- **indirect calls:** the block log sink's device calls, `core::fmt::write`, drop of `dyn Inode` and of an
+  accelerator's storage, lazy initialisers of five tables;
+- **never returns, not a panic:** `sched::exit` and two scheduler closures;
+- **assembly with no account:** seven BLAKE3 routines.
+
+So the capacity claim for the borrowed stack stands on the synchronous chains only: at most 94,688 B used of
+262,080 B, leaving 167,392 B for an interrupt whose depth this check cannot state. The same handlers run today
+on every 32 KiB thread stack, on top of whatever that thread was doing, with the same absence of a bound; that
+is where the exposure is smallest in margin (9,961 B left in the dev kernel's install syscall), and it is on
+`main`, not introduced here. Whether an overflow is caught rather than silent is a separate property and it
+holds: no frame in either image is within a factor of twenty of the 1 MiB extent.
+
+**The ways forward I can see, for the decision** (none started):
+
+1. Bound the handlers for real: make the timer's path free of recursion and of unresolved indirect calls (reap
+   and free outside the interrupt, a table of the log sink's possible targets the check can read). Deep work in
+   the scheduler and allocator; SMP-core.
+2. Give interrupts their own stack while a thread is on a borrowed or nearly full stack, so the handler's depth
+   is charged to a stack sized for it. Changes the entry stubs and the switch; SMP-core.
+3. An enforced budget instead of a derived bound: the entry stub checks the room left below the interrupted
+   stack pointer and halts with a named message if it is under a fixed reserve, and the handlers' high-water is
+   measured against that reserve in the gate. That turns "cannot be bounded" into "is stopped, by name, before
+   it can matter", which is fail-stop but not a proof of availability.
+4. Accept the residual explicitly: record that handler depth is unbounded by analysis, that the guard makes an
+   overflow a halt and not corruption, and that the measured high-water is the evidence. That amends the design
+   note's requirement and is J.c.'s to decide.
+
+A cap on the extended-state area at boot (refuse to bring a CPU up if CPUID reports more than the account) would
+remove one of the three things taken on trust. It is one comparison in `arch/x86_64/fpu.rs`; I did not add it.
+
+### 9.4 The section 4 points
+
+**4.3, the optimised run.** `install_signed_stack_product` is the same scenario and the same kernel features
+with the kernel built as the product image's is: opt-level 3, one codegen unit, core's UB checks off
+(`PRODUCT_CODEGEN_SCENARIOS`). It is the test kernel at the product's code generation, not the product's feature
+set: a product-featured kernel does not run the test harness.
+
+| Measured, one run each | Gate (dev) | Product code generation |
+|---|---|---|
+| High-water of the borrowed stack, canary | 64,160 B, intact | 95,664 B, intact |
+| Static bound for the same chain, without an interrupt | 63,040 B | 94,688 B |
+| Caller's stack across the hashing (fill scan) | 23,132 B | 9,472 B |
+| Verdicts wrong under contention | 0 | 0 |
+
+Both high-water marks are above the static synchronous bound by about a thousand bytes: that is an interrupt's
+entry and handler on top of the deepest frame, which is what the reserve is for.
+
+**4.4, the heartbeat.** The residency daemon parks until it is kicked, so a counter read around a leg said
+nothing. The scenario now starts the daemon for the two contention legs and the waiting thread kicks it at every
+poll, noting the heartbeat each time it finds the stack held (`wait_with_daemon`). Asserted: with two CPUs
+verifying, at least one whole daemon cycle between two instants at which the stack was held; behind a holder
+parked on the stack with a second arrival waiting, at least two. Measured: 96 and 4, 4 (dev); 20 and 4, 4
+(product). **Shown to fail:** with the daemon not started (a local edit, not committed) the scenario fails with
+`reason=stack_daemon_heartbeat_stalled_under_contention`.
+
+**4.5, with the feature on.** `irq_xmm_preserve_signed`, `kill_ready_in_kernel_signed` and
+`xsave_ymm_context_switch_signed` are the three existing discriminators, unchanged, on a kernel with
+`signed-install` on (the wide guard, the install arms under the marker). All three pass. What they show is that
+the feature leaves those batteries intact. They do not interrupt a signature check at its deepest instruction
+with a register pattern live; nothing here does (9.7).
+
+### 9.5 Item 3: what a forced kill frees
+
+"Frees both stacks exactly once" is the relay line's wording (`Plans/RELAY-QUEUE.md`, relay 1026), not this
+build's, and the reviewer is right that it describes something that must not happen. There is one borrowed
+stack for the whole kernel. Its 64 frames are allocated at boot and never freed. A kill releases the **lease**
+on it, once, by the holder's own `Held` going out of scope after its check returns; and the thread's own kernel
+stack is reclaimed once, by the reaper, after the thread has switched off it. Nothing outside the holder
+releases the lease, and nothing frees the borrowed stack.
+
+### 9.6 The merge
+
+`main` at `ae3d866f5` was merged in. Rung 2a had landed there (`0e2420cc1`) as a rebased copy of this branch's
+own 2a commits, so eleven files conflicted as added on both sides. Each was compared between this branch's 2a
+tip (`c5edbbf3b`) and `main`: the ten code files are identical there, so this branch's later text was kept; the
+2a design note differs by one sentence and takes `main`'s; the lockfile takes `main`'s and regains this
+branch's three lines.
+
+### 9.7 What the local scenarios do not cover (the reviewer's item 8, carried, with what has changed)
+
+Still not covered:
+
+- a bound for the handlers (9.3): F1 is answered by a check that fails, not by a bound;
+- a sustained real-model generation against an install: the generation legs use the small fixture and two new
+  tokens, not the product model at load;
+- a real ring 3 `SYSCALL` and `IRET` around the install arms: the stand-in callers enter the dispatcher from
+  kernel threads with interrupts off, which tests the arms but not the transition or user register patterns;
+- forced migration of a holder with live frames on the borrowed stack, and unlike CPUs;
+- an interrupt injected at each instruction of the switch and return, or exactly at maximum depth, with a
+  register pattern live in the interrupted check;
+- both fault classes in the overflow-under-interrupts scenario: its oracle accepts either and a run need not
+  exercise both; and when it reports the timer's frame copy it does not check the saved instruction pointer;
+- recovery from a panic (there is none: the kernel halts), an all-CPU halt proof, a per-allocation count of
+  stack frees, a bound on kill latency when a device never completes, and starvation freedom of the yielding
+  lock;
+- a valid signed medium installed end to end, trust-record persistence and power-cut recovery: the second half
+  of 2b.3.
+
+Now covered, since the review: the optimised code generation's high-water and canary; the daemon's heartbeat;
+the IRQ, ready-kill and extended-state batteries with the feature on.
+
+Each scenario was run once per head. That is one observation each, not a rate.
+
+### 9.8 Weakened or allowed in this answer, for the standing item
+
+| What | Why |
+|---|---|
+| The extended-state account went from a 16 KiB ceiling to 832 B | The ceiling was a guess that made two areas alone fill a thread stack; 832 is the architectural size for the mask the kernel enables. It is printed as taken on trust, with the room each bound has |
+| The old test `assembly_without_a_recorded_frame_counts_what_it_pushes` is removed | It asserted the behaviour F3 fails. `reviewer_f3_assembly_without_an_account_fails` and `an_account_holds_the_assembly_to_it` replace it |
+| The rule "the hashing's own chain is under half a thread stack" is removed | Replaced by the whole chain against the whole stack, which is stricter |
+| `cargo xtask stack-depth` now exits non-zero on this kernel | That is F1's answer. It is a command, in no gate |
+| The three `_signed` scenarios' kernels are built against the test root | They install nothing; a `signed-install` kernel needs an anchor to compile |
+| Exceptions are listed, not bounded | A fault inside a check or the hashing is a fault in that code and stops the machine; the design note's "machine check's depth is part of the reserve" is not implemented. Say if it should fail instead |
+| Kernel clippy with a `neo-test-*` feature fails on dead code | So does `main`'s base feature, with the same 15 errors (`neo-test-irq-xmm-preserve`); those configurations are not linted in the gate |
+
+No test was ignored or loosened, and no timeout or budget was raised.
+
+### 9.9 Pitfalls consulted for what this answer touches
+
+Only test and host code changed, so the classes are few: **CP-63** (a waiter must not stall the daemon: now
+asserted, 9.4); **CP-74** (a depth bound is per chain and must fail when it cannot be made: 9.2); **CP-38 and
+CP-41** (extended state across an interrupt: the `_signed` runs); **CP-95** (a kill of a thread Ready in a
+syscall: `kill_ready_in_kernel_signed`). One for the bank, at the PM's choice of number: *a tool that prints
+"declared, not derived" and still exits zero has not failed; and a disassembly parser that drops what it cannot
+parse turns an unknown into a pass.*
+
+### 9.10 What was run for this answer
+
+Local QEMU (TCG, 4 CPUs) on the tree of this commit, 2026-12-24, each scenario once. **23 of 23 passed on the
+first attempt:** `install_signed_stack`, `install_signed_stack_product`, `install_signed_stack_marker_control`,
+`install_signed_stack_window_control`, `irq_xmm_preserve_signed`, `kill_ready_in_kernel_signed`,
+`xsave_ymm_context_switch_signed`, `irq_xmm_preserve`, `kill_ready_in_kernel`, `xsave_ymm_context_switch`,
+`install_verify_only`, `install_verify_only_control`, `install_unsigned`, `inference_stack_overflow`,
+`inference_stack_overflow_wide`, `inference_stack_overflow_irq`, `inference_stack_kill`,
+`inference_stack_kill_control`, `inference_stack_shootdown`, `inference_stack_shootdown_control`,
+`real_lm_generate_boot`, `install_refusals`, `install_fresh`. The four `_control` scenarios pass by showing the
+failure they exist to show. One further run, on a local edit that is not committed, failed as intended (9.4).
+
+By hand, the close-gate's parts (the script needs Docker, which this container lacks):
+
+- `cargo fmt --all --check`: clean.
+- `cargo test --workspace --exclude neoplutarch-kernel --no-fail-fast`: 199 result lines, 3,001 passed, 0
+  failed, 9 ignored (none of the nine is this branch's).
+- `cargo clippy --workspace --all-targets -- -D warnings`: clean.
+- Kernel clippy `-D warnings`: clean with default features and with `signed-install`.
+- `cargo xtask shard-coverage 8`: 613 scenarios, each in exactly one shard.
+- `cargo test -p xtask stack_depth`: 27 passed (11 before this answer; one removed, 17 added).
+- `cargo xtask stack-depth`: **exits 1 on both code generations**, as 9.3 describes.
+- No new source file, so no new SPDX header.
+
+No CI was dispatched and no PR was opened.
+
