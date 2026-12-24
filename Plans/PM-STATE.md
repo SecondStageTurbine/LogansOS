@@ -15,17 +15,14 @@ before any started. Seat D had been idle *because* of the rule.
 stack fix, `62fb5a160`), #172 (BE211 groundwork, `d99720b60`), #169 (EHCI E2, `e680e06bb`), #170 (EHCI E3,
 `4484d660a`, stacked on #169). #150 closed as superseded (Seat L).
 
-**Open PRs, in landing order:**
-- **#184–#188 + #134** (Seat M; all cleared, relays 533/534/536/542/543/449 plus the scrim relays 676/677): Seat M is
-  rebasing each and checking its head carries exactly the cleared content; then one shared batch run.
-- **#197** (A1b, Seat J; cleared at `44fa10ba0`, relay 682): its batch on main went red only with #172 present
-  (`desktop_windows_minimise_boot` hangs 4/4, run 47703428582; passes in 60 s on the pre-#172 branch). Seat J is
-  diagnosing; head now `e7dc39ec7`. A code change beyond the rebase needs a narrow re-check.
-- **#158** (Seat P, shared full batches; the landing-mode unlock): relay 659 FAIL item 3 (four-shard evidence has no
-  pre-reshard date check). Sent to Seat P 12-07.
-- **#193** (Seat P): review queued as relay 684. **#166**: Seat P dropping `tools/b9-property-pilot/` (relay 568's
-  last item). **#173** (docs-only runbook): PM to read and land. **#115** (orphaned since 11-13): Seat Q adopting,
-  branch-only rebase; it needs a cross-family review and a CP table.
+**Open PRs, in landing order (audit of all 40 open PRs, 2026-12-24 00:40 UTC; each checked against its review, its PR checks and a trial merge onto main):**
+- **Landed from the audit, 2026-12-24 04:02 to 04:40 UTC:** #247 `ee706c9f2` and #248 `636a4dd43` (lend-hang fix, relay 881 cleared the exact heads), #242 `69c9cd731` (sak-lock build guard, relay 766), #237 `014939b41` (pointer-order check, relay 727), #243 `16f772396` (ordered checks, relay 728), #212 `0e2420cc1` (OT-129 rung 2a signer, relays 750 and 751). For the four rebased ones the PM confirmed the code diff has the same patch id as the cleared commit.
+- **Cleared, but conflicts with main; the seat rebases, then its own run:** #215 (relay 926; `tools/xtask/src/main.rs`) and #235 K1 (`docs/BACKLOG.md`, `kernel/src/arch/x86_64/syscall.rs`), Seat D; #238 (`userland/neo-init/src/desktop_session.rs`) and the three stacked on it, #239, #240, #241; #209 (relay 876; stacked on #208); #219 (`Cargo.lock`); #230 (xtask); the audio stack #221, #222, #223, #224, #231 (xtask, `userland/libneo/src/lib.rs`), Seat O.
+- **Test-weakening guard red; the PR body needs its Weakened section:** #232 (code has the same patch id as the cleared `f01201398`, relay 785), #208 (relays 799, 816), #220, #213 (also conflicts), #255 (also conflicts).
+- **Merges clean and green, but the head differs from the cleared commit; the seat shows identity or it gets a narrow re-check:** #225 to #229 (OT-127, relay 691 cleared older commits), #216 (relay 807), #211 (relay 786).
+- **Review not passed, or tests red:** #217 (relay 829, one docs fail), #218 (relay 927, changes requested), #246 (relay 883, clip attribution and licence), #233 (three shards red; relay 870), #210 (relay 836, three fails on the follow-on), #214 (relay 870 item 1; conflicts), #245 (product build red; conflicts), #260 (`login_windows_open_with_yield` fails 4 of 4; conflicts).
+
+**Review box, 2026-12-24.** Relays 1021 to 1026 (queued 2026-12-23 19:16 UTC) have not returned; the last `codex/` push is 2026-12-13 16:45 UTC (relay 1020). Seat N, asked by J.c., cannot reach the box: no cloud session has a route to it. From `scripts/relay-runner.sh`: nothing restarts the runner after a reboot or a killed shell, and a relay that fails three tries is skipped for good. Either the runner has not run since 12-13, or it gave up on all six; its log says which. J.c. has the three commands to run. If the six were given up on, the PM re-queues them under new numbers.
 
 **Cleared branches waiting for landing mode to lift (part C below, still accurate):** plus Seat K's AMD rehearsal
 (`claude/ot123-amd-rehearsal` 86c89c7b6), Seat N's M1+GDN rebased (`claude/ot128-gdn-reserve` a0ae431f2, local QEMU
