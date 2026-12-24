@@ -622,4 +622,16 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 
 - Seat L, 21:37 UTC: renumbered to CP-127; head `6dd25c38c`, round-4 range `af7849455..6dd25c38c`, relay 1033. `lapic_timer_tick_x2apic` fails 4 of 4 on plain main in the seat's container too (`apic_mode_not_x2apic`; local QEMU 8.2.2 boots in xAPIC mode), so it is not a finding against the branch.
 
+### Re-checks returned, 2026-12-24 22:00 UTC (RETURN files banked in `Plans/`)
+
+| Relay | Work | Result | Next |
+|---|---|---|---|
+| 1027 | byte tests (`claude/neom-adr-oracle-test-2` `9e29531f6`) | all closed | Seat O opens the PR |
+| 1028 | codec-identity note `adb737f14` | clear to build at the narrower scope | Seat O builds it |
+| 1029 | print-sites `c114d8d34` | OPEN on 9c: an event outside the reported range is not compared | Seat J fixes the host oracle |
+| 1030 | 2b.3 depth checker `5beaa88e9` | F1, F2 and the scenarios closed; OPEN: F3 (AND/ADD/LEA on the stack pointer), the 832-byte cap in `fpu.rs`, machine-check depth, non-nesting is a premise | Seat Q; also bears on J.c.'s interrupt-stack decision |
+| 1031 | HDA re-arm `30361ad4e` | OPEN: (d) a schedule where the base delivers one FIFO error and the fix none; model coverage wording; one stale row | Seat O |
+| 1032 | PR #261 `9bf65511a` | passes except: logs not readable by the reviewer (PM verifies), `--logs` writes a cache (wording) | PM verifies, then lands |
+| 1033 | primitive round 4 `6dd25c38c` | R3.1 closed; OPEN on the comparator only (R4.1 trailing-immediate target, R4.2 exit code) | Seat L |
+
 Next relay number: **1034**.
