@@ -616,4 +616,6 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 
 - Seat O, 20:48 UTC: the 1024 plan is built at `claude/ot126-hda-rearm-race` `30361ad4e` (range `a96f0e50b..30361ad4e`, on #231's head; close-gated; three local scenarios 3 of 3 each at four CPUs; falsification tests shown failing in the broken form; B-28 cited, not built), re-check is relay 1031. O holds the codec build until relay 1028 returns.
 
-Next relay number: **1032**.
+- Seat P, 20:53 UTC: **PR #261** `claude/shard-timings-refresh` `9bf65511a` (full-alone; PR run 51664577680): `scripts/refresh-shard-timings.py` and the table rebuilt from ten green runs, 601 of 601 scenarios measured (was 558); 515 scenarios move shard. Review is relay 1032; lands after it and the PR run. Standing gap (PM to decide later): apply the 90% threshold on main only. First retry-visibility output: 5 pass-retried rows in ten runs (`wait_any_core` twice, `user_copy_fault`, `accel_migration_reservation`, `accel_model_residency`).
+
+Next relay number: **1033**.
