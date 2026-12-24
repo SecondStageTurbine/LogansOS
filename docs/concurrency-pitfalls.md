@@ -160,7 +160,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-116 | **A driver that starts its service thread from its boot probe, before the scheduler exists** (OT-126 rung 1A, 2026-12-04). Device probes run before `sched::init_bsp()`; a `sched::spawn` from one panics (`current_scheduler: cpu_id=0 not initialized`). The interrupt side has the mirror trap: the device can interrupt from the moment the probe enables it, long before any thread exists to service it | Any driver with a service thread and a boot-time probe | **Guarded (HD Audio):** the probe only publishes state; `start_service()` runs after `init_bsp`, once; the handler masks the controller on entry, so interrupts taken before the service exists leave it masked, not storming | **Yes (every `audio_hda_*` scenario boots through the probe; `audio_hda_codec_identity` requires the service's first re-enable, `rearms > 0`)** |
 | CP-117 | **A park that sleeps on work it already read** (park audit, 2026-12-07; #197's batch red). An event loop reads its input (consuming it), notes work for its next turn instead of doing it now, then parks on a wait set that no longer has anything ready: the work waits for an unrelated wake (a key, a client message, the idle deadline). On an idle desktop that is never | Any level-triggered event loop that consumes its wake source before it acts: the WM's session loop (`apps::turns` → pointer tick → park), Home's loops, the lock | **Guarded (WM, the one park rule):** every kind of read-but-not-done work is one `neo_atrium::park::PendingWork` variant; the loop's park deadline is 0 while any is pending; work that can't run in the next turn (the screen changed hands) is dropped or answered at that exit, never carried. Events with no wake source at all get a bounded watch, scoped to while they can happen, not a global tick (CP-58) | **Yes: `desktop_park_latch_boot` (H1), `login_windows_open_with_yield` (relay 739), `login_lock_no_pointer` (H6), `desktop_lens_exit_boot` (H3); each fails without its fix; host tests walk `PendingWork::ALL`** |
 | CP-122 | **Authority checked at lookup, used after the revoke returned** (OT-126 rung 1B, 2026-12-05). A syscall copies a handle's object out of the table (a transient `Arc`), then works outside the table lock; a revoke on another CPU removes the handle and returns, and the syscall then publishes through its copy. The object's lifetime is not its authority | Any handle whose object a syscall uses after dropping the table lock (streams, sockets, pipes) | **Designed out (audio streams):** table membership carries the count; the last removal clears ALIVE and waits out any publish already in its IF-off window; a publish starts only while ALIVE. No lock in the release path (CP-37), no hardware (the service stops the converter) | **Yes (`audio_hda_playback`: the stream revoked, then the cap above a second stream granted to another process: every later write and query is EBADF in both)** |
-| CP-124 | **A counter shared by an interrupt handler and thread context that brackets an MMIO write** (OT-126 codec-identity check, relay 903, 2026-12-13). Thread context bumps a counter around a register write; a handler on another CPU samples it around its own access and files an overlapped read as "raced". An overlap can also hide a real fault with the same value: a handler that never masked passed | The test kernel's HD Audio INTCTL read-back (`hda::handle_interrupt`, `intctl_enable!`); any handler that classifies its own read by a thread-side counter | **Guarded (exclude, don't classify):** the window protocol, a Dekker handshake (the writer waits out the handler's window; the handler lets an in-flight write land first, never waiting with its window open); bounded waits whose timeout fails the check; test kernels only | **Yes: `window_model.rs` walks every interleaving (the old scheme excuses a non-masking handler; with the window a read-back means exactly what the handler did; each half is needed); `audio_hda_codec_identity` (every read 0, each verb's own interrupt) and `audio_hda_isr_unmasked` (caught on every verb)** |
+| CP-124 | **A counter shared by an interrupt handler and thread context that brackets an MMIO write** (OT-126 codec-identity check, relay 903, 2026-12-13). Thread context bumps a counter around a register write; a handler on another CPU samples it around its own access and files an overlapped read as "raced". An overlap can also hide a real fault with the same value: a handler that never masked passed | The test kernel's HD Audio INTCTL read-back (`hda::handle_interrupt`, `intctl_enable!`); any handler that classifies its own read by a thread-side counter | **Guarded (take the check out of concurrency):** the handler's register effect is judged from a point where nothing else can run or write INTCTL (service paused, the driver lock held on the MSI CPU with interrupts off, the handler called directly); the earlier exclusion protocol (a Dekker handshake with bounded waits) was built, reviewed three rounds and retired; test kernels only | **Yes: `audio_hda_codec_identity` (INTCTL reads 0 after the direct call, `MASKS` +1) and `audio_hda_isr_unmasked` (a handler that skips the mask: INTCTL stays enabled, `MASKS` +0, caught)** |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. The bank has entries up to CP-112; #110 adds CP-113 and #115 adds CP-114 when they land.
 
@@ -5048,39 +5048,31 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     masked=1 (an earlier interrupt), raced=1, unmasked=0.
   - The overlap is real for a correct handler too. The handler counts itself (`IRQS`) on entry, before its mask, so
     the service can see that count and re-arm on another CPU between this handler's mask and its read-back.
-- **Guard (HD Audio, test kernels only): exclude the overlap instead of classifying it.**
-  - The writer increments the counter (odd), then waits while the handler's `ISR_WINDOW` flag is set, then writes,
-    then increments again.
-  - The handler sets `ISR_WINDOW`, then loads the counter. If the counter is odd, it clears the window, waits for the
-    write to land, and starts again; it never waits with the window open.
-  - All of it is SeqCst: each side stores, then loads the other's variable, so at least one sees the other (Dekker).
-    Either the writer waits out the handler's window, or the handler lets the write land before its mask. No enabling
-    write can land between the mask and the read-back, so a nonzero read-back means the mask did not take.
-  - **The exclusion holds only while no wait runs out.** A writer whose wait hits its bound writes anyway, and a
-    masking handler can then read nonzero. So both waits are bounded, every timeout is counted, and the check fails
-    on any timeout. The check reads the counts again after the controller is stopped: by then nothing enables
-    INTCTL, and a late interrupt entry returns before the window, so the counts are final (relay 920).
-  - **One budget for the handler, across its retries.** Per-wait bounds alone let a run of enabling writes, each
-    landing just before the handler's next check, keep it retrying forever with no timeout counted (relay 920).
-    The handler's spin count is declared once, spent on every retry, and running it out counts a timeout.
-  - In a non-test kernel the bracket expands to the bare write (a macro, so even unoptimised code is unchanged), and
-    the handler is the product handler.
+- **Guard (HD Audio, test kernels only): take the check out of concurrency.** The handler's effect on INTCTL is judged
+  once, from a point where nothing else can run or write the register
+  (`Plans/NOTE-2026-12-13-ot126-codec-identity-redesign.md`):
+  - the service is paused, and the pause is acknowledged with interrupts on;
+  - the driver lock is taken with a bounded `try_lock`, which restores IF between attempts. Interrupts are off on the
+    MSI's CPU only while the lock is held;
+  - under the lock: the CPU and the MSI routing are checked, INTCTL is enabled and read back, the handler is called
+    directly, and INTCTL is read again and restored. Nothing waits or prints under the lock.
+- **Why nothing can interleave.**
+  - The real handler can't run on this CPU (interrupts are off), and it can't run on another: the MSI targets this
+    CPU, read back under the lock.
+  - Every other INTCTL writer takes the driver lock.
+  - The controller changes INTCTL only on a reset, which only the driver triggers.
+- **What was retired, and why.** The first guard excluded the overlap rather than classifying it: a Dekker handshake
+  between the enabling writers and the handler's window, with bounded waits whose timeouts failed the check, a witness
+  ring per response, and a host model of the interleavings. It was built and reviewed for three rounds (relays 903,
+  911, 920 and 1008). Each round closed the interleaving named, and the next found another. Checking from one
+  isolated point has no interleavings to close.
+- **What is given up.** No interrupt is attributed to any response, and an MSI carries no identity. Real interrupts
+  show only that a message arrived, an entry executed the mask write, and the service re-armed afterwards.
 - **Discriminator.**
-  - `tools/audio-hda-logic-tests/src/window_model.rs` walks every interleaving of one handler and up to six
-    enabling writes, with every bounded wait able to take its escape at any step:
-    - the old classification excuses a handler that never masked;
-    - every compromised read-back comes with a timeout, so the verdict fails; with no timeout, the read-back is what
-      the handler did;
-    - a writer's timeout with the window open is in the walk, and is caught;
-    - without a total budget the handler's retries grow with the writes, all with no timeout; with it they stay
-      under the budget, and a run that hits it fails;
-    - removing either half of the protocol lets a compromised read through with no timeout.
-  - A host source test rejects the per-retry budget shape and requires the re-read after stop.
-  - In QEMU:
-    - `audio_hda_codec_identity` requires every read-back 0, no timeout (before and after stop), and for each of 4
-      verbs a handler entry that read the RIRB write pointer at that verb's own response slot. An older interrupt
-      read an older slot and can't be credited.
-    - `audio_hda_isr_unmasked` (a handler that skips its mask) must be caught the same way on every verb.
+  - `audio_hda_codec_identity`: after the direct call INTCTL reads 0, with `IRQS` +1 and `MASKS` +1, and real
+    `irqs`, `masks` and `rearms` above 0 before it.
+  - `audio_hda_isr_unmasked` (the control, a handler that skips the mask and its count): INTCTL stays at the
+    enabled value, with `IRQS` +1 and `MASKS` +0. The control passes because it caught the fault.
 - **How to find others.** A handler that reads a counter (or a generation, or a sequence number) that thread context
   bumps around a register access, and then decides what its own read means: `rg -n "fetch_add" kernel/src/drivers`
   next to a register write under a lock, with a load of the same atomic in an interrupt path. Ask: can the value the
@@ -5088,9 +5080,9 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   classify it.
 - **The general rule.** Overlap detection tells you a read can't be trusted; it never tells you the read is fine. To
   turn a read into a verdict, keep the writer out of the window, or retry until no write overlapped.
-- **Also found (product, not changed here).** The service can re-arm before a handler's mask lands: it re-arms on the
+- **Also found (product, fixed on its own branch, `claude/ot126-hda-rearm-race`).** The service can re-arm before a handler's mask lands: it re-arms on the
   count the handler bumped at entry. The mask then lands after the re-arm, and the controller stays masked with that
   interrupt already accounted for, so the next pass sees no new interrupt and doesn't re-arm. The driver keeps working
   by polling every tick, but without interrupts until something else re-arms it. Reported for its own change.
-- **Source.** Ours. The handshake is Dekker's two-flag mutual exclusion, read for the principle; Linux's seqlock
+- **Source.** Ours. The retired handshake was Dekker's two-flag mutual exclusion, read for the principle; Linux's seqlock
   readers retry rather than classify (`include/linux/seqlock.h`, principle only).

@@ -73,8 +73,9 @@ rule that out.
 - an HDA message that arrives meanwhile waits in the local APIC and runs after step 7;
 - several pending interrupts on one vector coalesce into one delivery:
   - the HDA handler reads status, not a count of messages, so it loses nothing;
-  - a timer tick folded into another is one lost tick count, which delays tick-sleep deadlines by at most the length
-    of the interval;
+  - timer ticks that fall while interrupts are off fold together, so several tick counts can be lost, not one
+    (relay 1028). Tick-sleep deadlines run late by about the interval's length. The work bound gives no number for
+    the ticks lost;
 - an NMI can still run; its handler doesn't touch the HDA.
 
 **Its effects on other CPUs.** Their own interrupts stay enabled, but two things on them can wait for CPU 0:
@@ -173,3 +174,35 @@ CPU placement keeps that race latent.
 - **Proof:** the kernel-text proof, and the close-gate.
 - **Code:** the cell's check adds about 40 lines; the removal takes out about 700 (the protocol, the model and its
   tests).
+
+## Built (2026-12-24, after relay 1028)
+Built as designed, on `claude/ot126-codec-identity-deterministic`.
+
+**Product:**
+- the handler's mask and its `MASKS` count sit in one block, skipped only by the control feature
+  `neo-test-audio-hda-isr-unmasked`;
+- the pause seam (`debug_pause_service`) moves from the revoke cell's feature to `neo-test`;
+- `hda::debug_isolated_mask_check` (test-only) runs steps 2-6: a bounded `try_lock` (1,000 attempts, yielding with
+  IF=1), the CPU and MSI-routing checks (`pci::msi_address_readback`, test-only), the enable and its read-back, the
+  direct call, the read and the restore. It returns its readings, and the harness prints them after the lock is
+  dropped.
+
+**Harness:** the shared helper `audio_hda_transport_irq_and_stop` keeps the four real verbs and their vendor-word
+checks, then runs the per-build verdict and the bounded waits, pause and post-check pass, from the table above. The
+no-IOMMU, IOMMU-not-driven and AMD-IOMMU cells share the helper, so they run the check too.
+
+**Removed:**
+- the window protocol, its counters and the `intctl_enable!` macro;
+- the witness ring and `debug_read_vendor_slot`;
+- the after-stop re-read and the per-verb masked-reading loop;
+- `window_model.rs` and its source test.
+
+CP-124 is updated to match.
+
+**Results (local QEMU, NEO_SMP=4):**
+
+| Cell | Result |
+|---|---|
+| `audio_hda_codec_identity` | 3/3 pass: `took=0xc0000000 after=0x0 irqs_delta=1 masks_delta=1` |
+| `audio_hda_isr_unmasked` (control) | 3/3 pass, caught: `took=0xc0000000 after=0xc0000000 irqs_delta=1 masks_delta=0` |
+| no_iommu, no_vtd, amd_iommu, admit_fail, storm, recovery, playback, bringup, bringup_capture, capture, revoke, dma_fault | pass |
