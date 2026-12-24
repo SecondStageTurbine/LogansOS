@@ -9,8 +9,11 @@ build adds **the primitive only**. No syscall calls `irq_window` or `with_irqs_o
 
 Relay 1021 closed F6.1, F6.2 and F3, and kept every earlier pass. It left two items open: R3.1 and the comparator's
 false equalities. Round 4 is the commits after round 3's ("relay 999 round 3"): "relay 1021 R3.1", "relay 1021,
-reloc-compare false equalities closed", and the report and CP-118 commits. The branch is rebased on main
-`ae3d866f5`, without conflicts. Line numbers are at this branch's tip.
+reloc-compare false equalities closed", the report and CP-118 commits, and "count main's two new boot-eth0 statics".
+The branch is rebased on main `12cfdfadc`, without conflicts. Main had gained two raw `spin::Mutex` statics
+(`EVIDENCE` in `usb/boot_eth0.rs`, `SEEN` in `usb/mod.rs`, both in `product` through `boot-eth0`); the lint refused
+them, and they are now counted like every other kernel lock. `setup_menu_net` (the boot-eth0 bring-up) and
+`usb_ethernet` pass locally on that commit. Line numbers are at this branch's tip.
 
 **Checks at this tip:** host tests 20 pass (`irq-window-logic-tests`); comparator fixtures 10/10; local QEMU at
 `NEO_SMP=4`, 60 scenarios, 59 pass. That covers the smoke list, the SMP, thread, kill, futex, TLB and timer
@@ -218,13 +221,13 @@ refers into it. That can report a difference that isn't one; it doesn't hide one
 - With the `d5dcbe10e` script, the absolute-value and anonymous-byte cases exit 0 (relay 1021's false equalities)
   and the truncated ELF exits 1.
 
-**The comparisons**, each of release `product` kernels. The first row is at this tip, rebased on main `ae3d866f5`.
+**The comparisons**, each of release `product` kernels. The first row is at this tip, rebased on main `12cfdfadc`.
 The others were measured before that rebase, so that only one round's change is in each pair: the round-4 tip is
 `0649d5459` there (on main `5e1e8f074`, the base relay 1021 reviewed).
 
 | Pair | Feature | `.text` | Result |
 |---|---|---|---|
-| This tip (rebased): off vs on | `syscall-irq-windows` | 0x125170 = 1,200,496 bytes, both; raw `.text` byte-identical | **IDENTICAL** (1,206 functions, 468 objects, 5,387,712 bytes, 31,025 relocations) |
+| This tip (rebased): off vs on | `syscall-irq-windows` | 0x1252f0 = 1,200,880 bytes, both; raw `.text` byte-identical | **IDENTICAL** (1,208 functions, 468 objects, 5,388,151 bytes, 31,026 relocations) |
 | Before the rebase: off vs on | `syscall-irq-windows` | 0x1248f0 = 1,198,320 bytes, both; raw `.text` byte-identical | **IDENTICAL** (1,206 functions, 463 objects, 5,384,931 bytes, 30,912 relocations) |
 | `d5dcbe10e` off vs round-4 tip off | off in both | 1,198,320 both | **1 record differs: `log::block_sink::write_fmt`** (1,983 → 1,972 bytes), the R3.1 fix |
 | `da9c786b8` off vs `d5dcbe10e` off (round 3) | off in both | **1,198,256 → 1,198,320** (0x1248b0 → 0x1248f0) | 515 records differ, explained below |
