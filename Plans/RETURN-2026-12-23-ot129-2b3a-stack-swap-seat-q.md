@@ -445,7 +445,7 @@ By hand, the close-gate's parts (the script needs Docker, which this container l
 - `cargo clippy --workspace --all-targets -- -D warnings`: clean.
 - Kernel clippy `-D warnings`: clean with default features and with `signed-install`.
 - `cargo xtask shard-coverage 8`: 613 scenarios, each in exactly one shard.
-- `cargo test -p xtask stack_depth`: 27 passed (11 before this answer; one removed, 17 added).
+- `cargo test -p xtask stack_depth`: 27 passed (12 before this answer; one removed, 16 added).
 - `cargo xtask stack-depth`: **exits 1 on both code generations**, as 9.3 describes.
 - No new source file, so no new SPDX header.
 
