@@ -80,8 +80,8 @@ That is the bad order, made certain rather than lucky.
   - `MASKS` and the service's count advanced together.
 - It passes only if the service re-arms after every forced interleaving.
 
-**Control.** The same cell built against today's `IRQS` delta (a second feature that keeps the old source) must fail
-with `reason=audio_hda_left_masked`. That shows the seam really produces the race and that the fix is what closes it.
+**Control.** The same cell built against today's `IRQS` delta (a second feature that keeps the old source) must
+observe `left_masked`, and passes when it does (`control=race_reproduced`). That shows the seam really produces the race and that the fix is what closes it.
 
 **Existing cells:** codec_identity, its control, storm (whose fruitless-interrupt count must still quarantine),
 recovery, playback, the bring-up and capture cells.
@@ -98,7 +98,7 @@ content is cited from those revisions, not inferred from the numbers.
 | CP | Its trap | This change | Discriminator |
 |---|---|---|---|
 | CP-72 (an edge-triggered line left asserted when the ISR returns) | An edge source that is still asserted at ISR exit never interrupts again. | **Not applicable as written.** HDA uses MSI, and the handler acknowledges every status bit it read. This race isn't the device's line; it's the driver re-enabling INTCTL before its own mask lands. The shared rule (re-check after the last acknowledgement, so no event is lost between acknowledgement and re-enable) is what the fix applies to the enable: the service re-enables only on a count published after the mask. | `audio_hda_rearm_race` and its off control (below). |
-| CP-75 (a level-triggered line EOI'd or unmasked while the device still asserts it) | Unmask while still asserted gives a storm. | **Guarded, unchanged.** The service re-enables only after a pass that made progress, and the storm gate quarantines after three fruitless passes. The fix changes which count the gate reads, not its rule: the gate gets the same deltas, later. | `audio_hda_storm` (fruitless interrupts must still quarantine, pending bounded); host `storm_gate_quarantines_after_three_fruitless_passes`. |
+| CP-75 (a level-triggered line EOI'd or unmasked while the device still asserts it) | Unmask while still asserted gives a storm. | **Guarded, unchanged.** The service re-enables on any pass whose delta is non-zero, progress or not, until the third consecutive pass without progress quarantines (the gate allows two fruitless re-arms; corrected after relay 1024). The fix changes which count the gate reads, not its rule: the gate gets the same deltas, later. | `audio_hda_storm` (fruitless interrupts must still quarantine, pending bounded); host `storm_gate_quarantines_after_three_fruitless_passes`. |
 | CP-76 (two writers interleaving on the I/O APIC's index/data pair) | An index/data register pair written from two contexts. | **Not applicable.** HDA's INTCTL is a direct 32-bit register, not an index/data pair; its enabling writers are serialised by the driver lock. Recorded because the ordering here is also between two writers (the handler's mask, the service's enable) of one register. | Review item. |
 | CP-116 (a driver that starts its service thread from its boot probe) | Interrupts taken before the service exists. | **Unchanged.** The handler still masks on entry; before the service runs, the controller stays masked. With the fix, an interrupt taken before the service exists bumps `MASKS` after its mask, and the service's first pass sees it and re-arms (the same `rearms > 0` that `audio_hda_codec_identity` requires). | `audio_hda_codec_identity` (`rearms > 0`), `audio_hda_no_iommu`. |
 | CP-122 (authority checked at lookup, used after the revoke returned; #231 @ `4834bae87`) | Publication after revoke. | **Not touched, and teardown checked.** The case relay 1007 names: the last handle closes while an interrupt is pending. Teardown runs `hw_stop` first, which removes the stream's bit from `intctl` under the driver lock. A later re-arm, on either count source, writes the current `intctl` without that bit, so pending mask credit can't restore a removed stream's interrupt. The fix changes only the count the service reads. | `audio_hda_playback` (revoke legs), `audio_hda_revoke`, `audio_hda_recovery`. |
@@ -124,9 +124,10 @@ How the old behaviour stays provable:
   default+audio-bringup-capture) must disassemble identically to the base commit, with addresses and anonymous
   symbol names masked. This is the same check as for the codec-identity change.
 - **The control proves the old path fails as it does today.** The control cell (`audio_hda_rearm_race_off`) is
-  `audio_hda_rearm_race` built with the off mode. With the seam forcing the interleaving, it must fail with
-  `reason=audio_hda_left_masked`. If it ever passes, the seam no longer reproduces the race, and the fix's test
-  proves nothing.
+  `audio_hda_rearm_race` built with the off mode. With the seam forcing the interleaving, it must observe the
+  controller left masked. It then *passes* (`control=race_reproduced`), as the other controls do (relay 1024
+  item 5). If it ever fails to see `left_masked`, the seam no longer reproduces the race, and the fix's test proves
+  nothing.
 - **On must fix it.** `audio_hda_rearm_race`, without the off mode, must re-arm after every forced interleaving.
 
 Why keep an off mode for a defect fix at all: the kill-switch rule asks that a change be switchable back to the
@@ -204,8 +205,13 @@ compared directly: a different feature set changes the crate's symbol hashes, an
 | default+audio-hda, fix | 1 differs: `audio_hda_interrupt_body` gains `mov 0x20(%rax),%ecx` (the INTCTL read-back) before `lock incq MASKS` |
 | default+audio-bringup-capture, fix | the same |
 
-The service's change doesn't show in that diff, because it only changes the address loaded: its one counter load
-reads `MASKS` instead of `IRQS` (`mov MASKS(%rip),%rcx`). On x86, Acquire and Relaxed loads are the same instruction.
+The comparison masks addresses, so it hides the service's change, which is semantic: its one counter load reads
+`MASKS` instead of `IRQS` (`mov MASKS(%rip),%rcx`). That makes two semantic changes in all, the handler's read-back and
+the service's load target (relay 1024 item 6, whose comparison kept named targets). On x86, Acquire and Relaxed loads
+are the same instruction.
+
+**Features.** Every new Cargo feature is test-only (it implies `neo-test`) except `audio-hda-rearm-on-entry`. That
+one is the deliberate product kill switch: with it on, the product text is today's.
 
 ## Plan for relay 1024 (Jarvis), 2026-12-24: not built yet, for the PM's word
 The review passes the mask race itself (item 1) and the handler's lock discipline (item 3). Below, for each failure,
@@ -283,3 +289,75 @@ third consecutive pass without progress quarantines. It does not re-arm "only af
 **Cost:** test, model and doc changes, plus the seam. The product handler and service are unchanged from
 `a96f0e50b`, and the kernel-text proof is re-run. Local QEMU: the race cell and its control, three runs each, plus the
 regression set. Close-gate. It stacks on #231 as before.
+
+## Built for relay 1024 (2026-12-24)
+The PM approved the plan above.
+
+**What this change claims: the mask race only.** A running controller with a mask pending is always re-armed
+eventually, by a pass that consumed that handler's mask count. It makes no claim about exactly-once status
+delivery across CPUs: that is backlog **B-28** (`docs/BACKLOG.md`, row added on main at `e619899f7`), pre-existing on
+the base, and not designed or built here.
+
+**Item 4, the model** (`tools/audio-hda-logic-tests/src/rearm_model.rs`), rewritten:
+- **The handler:** two entries, each with its whole tail: entry count, summary, posted mask, read-back (the fix),
+  mask count, leaf read, W1C, shadow OR. They run serialized (one CPU) and concurrent (two). The second entry needs
+  INTCTL enabled.
+- **The service:** the real `StormGate`, included from `hda_logic.rs`. Each pass loads the count, consumes as
+  `playback_pass` does (swap the shadow, OR in the leaf, note an overrun), then asks the gate. A re-arm stores 0 into
+  the shadow and posts the enable.
+- **A FIFO error** is raised at any point, or never.
+- **Search:** memoized, so the full interleaving space is counted. These counts are not comparable with the
+  reviewer's 3,141 and 197,712: their model had no status tail, no event and no gate. What agrees is the result in
+  kind (no stuck path with the fix; stuck paths in both broken forms).
+
+| Form | Terminal paths | Ending masked | Status lost | Status doubled |
+|---|---|---|---|---|
+| fix, serialized | 61,403,817 | 0 | 189,692 | 57,860,616 |
+| fix, concurrent | 15,839,869,424,286 | 0 | 12,963,707,008 | 15,634,897,617,432 |
+| off mode (entry count), concurrent | 481,453,948,091,008 | 223,961,334,636,845 | 540,564,873,243 | 473,761,676,647,899 |
+| mask count without the read-back, concurrent | 93,123,313,054,864 | 20,212,645,222,704 | 173,937,346,211 | 91,005,426,936,554 |
+
+**Falsification tests, each shown failing in its broken form:**
+- **Remove the read-back:** `without_the_read_back_the_mask_can_land_after_the_enable` asserts stuck runs appear
+  (20,212,645,222,704). The same assertion for the fix holds at 0.
+- **Break the gate:**
+  - with the real gate, three fruitless passes give Rearm, Rearm, Quarantine (a direct test of `StormGate`);
+  - in the model's gate wrapper, the real gate never re-arms after the third, while a gate that re-arms on every
+    delta does (`a_gate_that_always_re_arms_fails_the_gate_property`);
+  - the model's runs never reach three fruitless passes: they have two interrupts, so at most two non-zero deltas.
+    That is why the gate property is checked on the sequence and not on the model's runs.
+- **B-28:**
+  - `b28_lost_and_duplicate_status_are_reachable` passes today, on the off mode and the fix alike, and flips when
+    B-28 lands;
+  - `b28_known_failing_one_fifo_error_gives_exactly_one_overrun` and the reviewer's two replays
+    (`b28_known_failing_each_replay_gives_exactly_one_overrun`, on the real atomics, bit constants and
+    `abi_logic::Queue`) are `#[ignore]`d with the row's number. Run with `--ignored`, they fail. The non-ignored
+    `b28_replays_show_today_s_counts` pins today's 0 and 2.
+
+**Item 5, the cell:**
+- **Hold:** the seam records `MASKS` at its entry, and the hold is bounded by a TSC deadline (`4e9` cycles; CP-80)
+  instead of a spin count.
+- **Service:** it records the count each re-arm consumed (test-only, beside `REARMS`).
+- **Crediting:** a leg is credited only when this handler's own mask count is published (`MASKS` past its entry
+  value), then a re-arm has consumed it (consumed > entry value) with INTCTL reading enabled. Every held leg must be
+  credited (`rearmed == held`).
+- **Falsification cell:** `audio_hda_rearm_race_late_mask` (feature `neo-test-audio-hda-rearm-race-late-mask`). The
+  held handler waits three more passes after the hold is counted before masking, and records whether INTCTL read
+  enabled in that window. It did in every leg (4 of 4). So a cell crediting on INTCTL alone, the old cell, would have
+  credited each leg before its mask, and this cell credited each only after.
+
+**Results (local QEMU, NEO_SMP=4, three runs each):**
+
+| Cell | Result |
+|---|---|
+| `audio_hda_rearm_race` | 3/3 pass: `held=4 rearmed=4 left_masked=0 timeouts=0` |
+| `audio_hda_rearm_race_off` (control) | 3/3 pass: `held=1 left_masked=1` (the race reproduced) |
+| `audio_hda_rearm_race_late_mask` | 3/3 pass: `held=4 rearmed=4`, `early_window_enabled=4`; run 3 had `timeouts=2` (holds that saw no pass within the deadline), counted, reported and retried, not credited |
+| codec_identity, storm, recovery, playback, bringup, bringup_capture, capture, revoke, no_iommu, dma_fault | pass |
+
+**Kernel text, re-run at `c61e55ed6`** (release, `-Zlocation-detail=none`, base `4834bae87`; per function, addresses
+and hashes masked). The new seam and the service's consumed-count record are test-only, so the product text is the
+same as at `a96f0e50b`:
+- off mode: 1138 and 1178 functions, 0 differ;
+- fix: only `audio_hda_interrupt_body` (the read-back) differs under the mask, and the service's one counter load
+  targets `MASKS` instead of `IRQS`.
