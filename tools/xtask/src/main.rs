@@ -24071,6 +24071,32 @@ fn trace_range(line: &str, key: &str) -> Option<(u64, u64)> {
     Some((a.parse().ok()?, b.parse().ok()?))
 }
 
+/// `admission_traces_after_lock`'s decisions in trace-number order, as
+/// `run_admission_traces` (kernel/src/test_harness.rs) makes them: (kind,
+/// principal) for every number from the first leg's first. Omitted numbers
+/// keep their slot, so a line's position is its number minus the first.
+/// Change it with the fixture.
+fn after_lock_expected_events() -> Vec<(&'static str, u32)> {
+    let mut e = vec![("ADMITTED", 901), ("DEFERRED", 902), ("ADMITTED", 902)];
+    // Failed wakes: the holder admitted, then each gone principal admitted
+    // and withdrawn; four gone, then five.
+    for (holder, gone) in [(910u32, 4u32), (920, 5)] {
+        e.push(("ADMITTED", holder));
+        for k in 1..=gone {
+            e.push(("ADMITTED", holder + k));
+            e.push(("WITHDRAWN", holder + k));
+        }
+    }
+    // Ninth and many: the holder admitted, n deferrals of the next PID, then
+    // one cancellation's n withdrawals.
+    for (holder, n) in [(930u32, 9usize), (940, 40)] {
+        e.push(("ADMITTED", holder));
+        e.extend(std::iter::repeat_n(("DEFERRED", holder + 1), n));
+        e.extend(std::iter::repeat_n(("WITHDRAWN", holder + 1), n));
+    }
+    e
+}
+
 /// Print sites follow-up A.3, the host half:
 /// - every trace number in the scenario's range appears exactly once, as a
 ///   line or inside one omission range, and nothing outside it is claimed;
@@ -24079,12 +24105,16 @@ fn trace_range(line: &str, key: &str) -> Option<(u64, u64)> {
 ///   number order (a replay printed out of order fails); the omission lines
 ///   are exactly the designed ones (`2 more`, `1 more`, `32 more`), each
 ///   inside one leg, and inside its withdrawal range where the leg names one;
-///   every event in a withdrawal range is a WITHDRAWN;
+///   every event in a withdrawal range is a WITHDRAWN; and every event's kind
+///   and principal are the fixture's for its number;
 /// - `admission_traces_seq`: no omissions, and per principal (in number
 ///   order) every DEFERRED is followed by its ADMITTED, never another DEFERRED.
 fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
     let lines: Vec<TraceLine> = serial.lines().filter_map(parse_trace_line).collect();
     let ordered = scenario != "admission_traces_seq";
+    // The one-CPU fixture's decisions are fixed, so every number's event
+    // kind and principal is known (relay 1022 item 9c).
+    let expected = ordered.then(after_lock_expected_events);
     let mut leg_ranges: Vec<(TraceRange, Option<TraceRange>)> = Vec::new();
     let (lo, hi) = if scenario == "admission_traces_seq" {
         serial
@@ -24113,9 +24143,22 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
     let mut last_in_run = 0u64;
     for line in &lines {
         match line {
-            TraceLine::Event { seq, kind, .. } if *seq >= lo && *seq <= hi => {
+            TraceLine::Event {
+                seq,
+                kind,
+                principal,
+            } if *seq >= lo && *seq <= hi => {
                 if seen.insert(*seq, line).is_some() {
                     return Err(format!("seq {seq} printed twice"));
+                }
+                if let Some(expected) = &expected {
+                    let want = expected.get((seq - lo) as usize);
+                    if want != Some(&(*kind, *principal)) {
+                        return Err(format!(
+                            "seq {seq} is {kind} PID{principal}; the fixture makes {}",
+                            want.map_or("no event".to_string(), |(k, p)| format!("{k} PID{p}"))
+                        ));
+                    }
                 }
                 if ordered && *seq <= last_in_run {
                     return Err(format!("seq {seq} printed after seq {last_in_run}"));
@@ -24163,6 +24206,14 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
             }
             _ => {}
         }
+    }
+    if let Some(expected) = &expected
+        && (hi - lo + 1) as usize != expected.len()
+    {
+        return Err(format!(
+            "legs cover {lo}..{hi}; the fixture makes {} events",
+            expected.len()
+        ));
     }
     for s in lo..=hi {
         if !seen.contains_key(&s) {
@@ -33548,8 +33599,30 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
         );
         assert_eq!(
             check_admission_traces(scenario, &admitted_in_withdrawals),
-            Err("seq 34 is ADMITTED inside a withdrawal range".to_string())
+            Err("seq 34 is ADMITTED PID931; the fixture makes WITHDRAWN PID931".to_string())
         );
+        // Relay 1022 item 9c: the reviewer's two inputs. The failed-wake
+        // admission of PID911 at seq 5 with another principal, or as a
+        // withdrawal; both passed every earlier check.
+        let other_principal = ok.replace(five, &five.replace("PID911", "PID999"));
+        assert_eq!(
+            check_admission_traces(scenario, &other_principal),
+            Err("seq 5 is ADMITTED PID999; the fixture makes ADMITTED PID911".to_string())
+        );
+        let other_kind = ok.replace(five, &six.replace("seq=6", "seq=5"));
+        assert_eq!(
+            check_admission_traces(scenario, &other_kind),
+            Err("seq 5 is WITHDRAWN PID911; the fixture makes ADMITTED PID911".to_string())
+        );
+        // A deferral recorded for the wrong principal in the many leg, far
+        // from any omission.
+        let deferral = "seq=60 infer principal=PID941 device=0x80000007 DEFERRED";
+        assert!(ok.contains(deferral));
+        let wrong_deferral = ok.replace(deferral, &deferral.replace("PID941", "PID940"));
+        assert!(check_admission_traces(scenario, &wrong_deferral).is_err());
+        // A leg range one longer than the fixture's decisions.
+        let longer = ok.replace("leg=clear seq=124..123", "leg=clear seq=124..124");
+        assert!(check_admission_traces(scenario, &longer).is_err());
     }
 
     /// F7: xtask's module ceiling is the kernel's early-boot extent capacity.

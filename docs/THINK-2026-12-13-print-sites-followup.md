@@ -1,8 +1,11 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
-# THINK: the two print-site changes cut from serial phase A (r3)
+# THINK: the two print-site changes cut from serial phase A (r4)
 
 **Seat:** J. **Date:** 2026-12-13. **Base:** `main` 29661e733 (the admission, USB, accelerator and log files are
 unchanged since r1's base 2e4cf4b6f). **Status:** r2 cleared at `d6cfee614`; built on `claude/print-sites-build`.
+
+**r4** pins the after-lock fixture's exact events and says what the host checks don't establish (relay 1022,
+`Plans/RETURN-2026-12-23-print-sites-recheck-atlas.md`, items 9c and 12; section A.3).
 
 **r3** changes only the tests, after the build's review (relay 1016,
 `Plans/RETURN-2026-12-13-print-sites-build-atlas.md`: FAIL on item 9, controls that did not discriminate). The
@@ -178,6 +181,16 @@ owner record. `trace_line` counts the lines printed while that bit is set.
 The host check has a rejecting test for each (r3, `admission_after_lock_rejects_reversed_replay`): the first
 failed-wake pair printed as seq 6 then 5, an omission outside every leg, and an `ADMITTED` inside a withdrawal
 range.
+
+**Exact events (r4, relay 1022 item 9c).** The fixture's decisions are fixed, so the host check pins every
+number's event kind and principal (`after_lock_expected_events` in xtask, written from `run_admission_traces`'s
+own PIDs) and the legs' total length. The same test rejects the reviewer's two inputs: seq 5's failed-wake
+admission of PID911 with another principal, or as a withdrawal. Both passed the r3 checker.
+
+**What the host checks don't establish.** None of them shows that nothing prints while a lock is held. They read
+transcripts and replay injection lists; they don't read the source. A bare `serial_println!` added right after
+`QUEUES.lock()` in `complete` passes every host test (relay 1022 item 12). The guest fixture's raw-lock-bit count
+covers only trace events, not a bare print. A source scan for this is backlog B-29, not part of this build.
 
 **Control** (`-control`: print at record time, under the lock): it must FAIL with an under-lock count above 0.
 
