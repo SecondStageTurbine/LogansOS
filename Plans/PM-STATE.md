@@ -634,4 +634,15 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 | 1032 | PR #261 `9bf65511a` | passes except: logs not readable by the reviewer (PM verifies), `--logs` writes a cache (wording) | PM verifies, then lands |
 | 1033 | primitive round 4 `6dd25c38c` | R3.1 closed; OPEN on the comparator only (R4.1 trailing-immediate target, R4.2 exit code) | Seat L |
 
-Next relay number: **1034**.
+### Second round of answers, 2026-12-24 23:15 UTC
+
+- **Landed: #261** (shard timing table and its refresh script), landing run 51674832072. The PM re-derived the table from the 80 shard logs of the ten runs with the script's `--check`: no change (closes relay 1032's item 3).
+- Seat J: `claude/print-sites-build` `a59a19aff`, relay 1034. Rebases onto #261 for its close-gate.
+- Seat Q: checker `0b36ad7f0`, relay 1035. Reported against itself: the F2 pointer scan read zero bytes (now reads relocations); bounded installed entries are 3 of 6 (dev) and 4 of 9 (product). **PR #262** `claude/xsave-area-cap` `ec1e9d765` (PM decision: build the cap; FXSAVE fallback, never clamp, kill switch `xsave-area-uncapped`), relay 1038; full-alone. A separate interrupt stack would not carry the machine check: it needs its own IST slot (passed to J.c. with the open decision).
+- Seat O: `claude/ot126-hda-rearm-race` `f4f4ec48a`, relay 1036: the fix now moves only the INTCTL enable and clears the shadow where the base did (status delivery equal to the base schedule for schedule; the PM's "clear only the bits read" was shown worse in 2,313 schedules). Opening the byte-tests PR, then the codec build.
+- Seat L: `claude/irq-window-primitive` `787c1e6a8`, relay 1037: the off-mode claim now rests on a whole-image comparison (`image-compare.py`); the per-symbol script is a diagnostic.
+- **Open with J.c.:** the unbounded interrupt entries (PM recommends a per-CPU interrupt stack plus a machine-check IST stack as one work item, residual stated meanwhile).
+
+- Seat O, 23:17 UTC: **PR #263** byte tests (`claude/neom-adr-oracle-test-2` `e59bab9c0`, code tree equal to the cleared `9e29531f6`; relays 1025 and 1027), landing run fired. Codec-identity build `claude/ot126-codec-identity-deterministic` `2171bb971` (range `adb737f14..2171bb971`; 3 of 3 on the check and on its control at four CPUs), relay 1039.
+
+Next relay number: **1040**.
