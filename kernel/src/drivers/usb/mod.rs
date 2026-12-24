@@ -232,8 +232,8 @@ static CLAIMS: crate::sync::spin::Mutex<Vec<(u8, &'static str)>> =
 /// and the adapter kept on its own. Model ids and bus position only (no
 /// serial-number string).
 #[cfg(feature = "boot-eth0")]
-static SEEN: spin::Mutex<boot_eth0_logic::SeenLog> =
-    spin::Mutex::new(boot_eth0_logic::SeenLog::new());
+static SEEN: crate::sync::spin::Mutex<boot_eth0_logic::SeenLog> =
+    crate::sync::spin::Mutex::new(boot_eth0_logic::SeenLog::new());
 
 #[cfg(feature = "boot-eth0")]
 fn note_seen(device: &UsbDevice, host: boot_eth0_logic::UsbHost, claimed_by: Option<&'static str>) {
