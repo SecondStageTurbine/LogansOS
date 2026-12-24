@@ -73,6 +73,9 @@ pub(crate) mod repetition_logic;
 // the module and the `ap_poll` idle-loop hook entirely (kill-switch).
 #[cfg(feature = "threaded-matmul")]
 pub mod par_matmul;
+// OT-128 C0: the Zenbook measurement probe (default off, never in `product`).
+#[cfg(feature = "arthur-perf-probe")]
+pub mod perf_probe;
 // OT-34 F1: the pure fork-join barrier-decision policy (host-testable). Kept
 // separate from the kernel executor so a host KAT can prove the fail-stop rule
 // (claimed+unfinished+past-limit ⇒ Halt, never a return-that-frees-`out`).
