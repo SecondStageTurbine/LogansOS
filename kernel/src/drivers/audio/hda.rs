@@ -585,6 +585,13 @@ struct Controller {
     /// off mode).
     seen_irqs: u64,
     seen_answered: u32,
+    /// The entry count the last pass saw, and a gate fed entry deltas: the
+    /// fix re-arms on the mask count, but clears the stream status shadow
+    /// where the base did, on a pass this gate would re-arm on (relay 1031).
+    #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
+    entry_seen: u64,
+    #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
+    entry_gate: logic::StormGate,
     /// One ring recovery is allowed; a second failure quarantines.
     recovered: bool,
     /// The codec `identify` is reading, with its vendor and revision ids
@@ -1134,6 +1141,10 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
         gate: logic::StormGate::new(),
         seen_irqs: 0,
         seen_answered: 0,
+        #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
+        entry_seen: 0,
+        #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
+        entry_gate: logic::StormGate::new(),
         recovered: false,
         identifying: None,
         eapd_on: [None; 2],
@@ -1314,6 +1325,13 @@ fn service_pass(ctrl: &mut Controller) {
     let irqs = IRQS.load(Ordering::Relaxed);
     let delta = irqs.wrapping_sub(ctrl.seen_irqs);
     ctrl.seen_irqs = irqs;
+    #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
+    let entry_delta = {
+        let entries = IRQS.load(Ordering::Relaxed);
+        let d = entries.wrapping_sub(ctrl.entry_seen);
+        ctrl.entry_seen = entries;
+        d
+    };
 
     let mut drained = 0;
     if let (Some(corb), Some(rirb)) = (ctrl.corb.clone(), ctrl.rirb.clone())
@@ -1339,10 +1357,24 @@ fn service_pass(ctrl: &mut Controller) {
         return;
     }
 
-    match ctrl.gate.observe(delta, progress) {
+    let verdict = ctrl.gate.observe(delta, progress);
+    // The fix moves only the INTCTL enable. The stream status shadow is
+    // cleared where the base cleared it: on a pass whose entry count moved
+    // and that the base's gate would re-arm on. Clearing it at the fix's own
+    // (later) re-arm erases a status a handler ORed in after this pass
+    // consumed, which the base would have delivered (relay 1031 (d)).
+    // Exactly-once delivery across CPUs is backlog B-28.
+    #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
+    if verdict != logic::ServiceVerdict::Quarantine
+        && ctrl.entry_gate.observe(entry_delta, progress) == logic::ServiceVerdict::Rearm
+    {
+        IRQ_SDSTS.store(0, Ordering::Release);
+    }
+    match verdict {
         logic::ServiceVerdict::Idle => {}
         logic::ServiceVerdict::Rearm => {
             PENDING.store(0, Ordering::Release);
+            #[cfg(feature = "audio-hda-rearm-on-entry")]
             IRQ_SDSTS.store(0, Ordering::Release);
             REARMS.fetch_add(1, Ordering::Relaxed);
             // The race cell credits a leg only after a re-arm that consumed
