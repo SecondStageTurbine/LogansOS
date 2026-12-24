@@ -8,8 +8,18 @@ build adds **the primitive only**. No syscall calls `irq_window` or `with_irqs_o
 ## Round 4: relay 1021 (Janus), request changes; for the next reviewer
 
 Relay 1021 closed F6.1, F6.2 and F3, and kept every earlier pass. It left two items open: R3.1 and the comparator's
-false equalities. Round 4 is three commits on `d5dcbe10e`: "relay 1021 R3.1", "relay 1021, reloc-compare false
-equalities closed", and the report and CP-118 commit. Line numbers are at this branch's tip.
+false equalities. Round 4 is the commits after round 3's ("relay 999 round 3"): "relay 1021 R3.1", "relay 1021,
+reloc-compare false equalities closed", and the report and CP-118 commits. The branch is rebased on main
+`ae3d866f5`, without conflicts. Line numbers are at this branch's tip.
+
+**Checks at this tip:** host tests 20 pass (`irq-window-logic-tests`); comparator fixtures 10/10; local QEMU at
+`NEO_SMP=4`, 60 scenarios, 59 pass. That covers the smoke list, the SMP, thread, kill, futex, TLB and timer
+scenarios, the inference-stack set, `admission_park_kill_sink_held` (the CP-71 discriminator), and this build's
+`irq_window_primitive`, `irq_window_count_off_control`, `irq_window_nmi_unknown_gs` and `irq_window_pf_unknown_gs`. The
+one failure is `lapic_timer_tick_x2apic`, which this container's QEMU 8.2.2 can't run (CI's QEMU is 10.2.3). Controls,
+each failing as it must: `admission_park_kill_sink_held` with its control feature times out (4/4), so the stage-only
+section is still what keeps the kill from wedging; `irq_window_nmi_unknown_gs_control` times out; and
+`irq_window_pf_unknown_gs_control` fails its guest status.
 
 | Item | State | Where it is enforced | What shows it |
 |---|---|---|---|
@@ -208,12 +218,15 @@ refers into it. That can report a difference that isn't one; it doesn't hide one
 - With the `d5dcbe10e` script, the absolute-value and anonymous-byte cases exit 0 (relay 1021's false equalities)
   and the truncated ELF exits 1.
 
-**Three comparisons**, each of release `product` kernels:
+**The comparisons**, each of release `product` kernels. The first row is at this tip, rebased on main `ae3d866f5`.
+The others were measured before that rebase, so that only one round's change is in each pair: the round-4 tip is
+`0649d5459` there (on main `5e1e8f074`, the base relay 1021 reviewed).
 
 | Pair | Feature | `.text` | Result |
 |---|---|---|---|
-| This tip: off vs on | `syscall-irq-windows` | 0x1248f0 = 1,198,320 bytes, both; raw `.text` byte-identical | **IDENTICAL** (1,206 functions, 463 objects, 5,384,931 bytes, 30,912 relocations) |
-| `d5dcbe10e` off vs this tip off (round 4) | off in both | 1,198,320 both | **1 record differs: `log::block_sink::write_fmt`** (1,983 → 1,972 bytes), the R3.1 fix |
+| This tip (rebased): off vs on | `syscall-irq-windows` | 0x125170 = 1,200,496 bytes, both; raw `.text` byte-identical | **IDENTICAL** (1,206 functions, 468 objects, 5,387,712 bytes, 31,025 relocations) |
+| Before the rebase: off vs on | `syscall-irq-windows` | 0x1248f0 = 1,198,320 bytes, both; raw `.text` byte-identical | **IDENTICAL** (1,206 functions, 463 objects, 5,384,931 bytes, 30,912 relocations) |
+| `d5dcbe10e` off vs round-4 tip off | off in both | 1,198,320 both | **1 record differs: `log::block_sink::write_fmt`** (1,983 → 1,972 bytes), the R3.1 fix |
 | `da9c786b8` off vs `d5dcbe10e` off (round 3) | off in both | **1,198,256 → 1,198,320** (0x1248b0 → 0x1248f0) | 515 records differ, explained below |
 
 **Round 3's 515 differences, with the primitive off in both kernels:**
