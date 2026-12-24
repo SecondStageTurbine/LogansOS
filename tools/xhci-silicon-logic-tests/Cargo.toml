@@ -4,3 +4,7 @@ name = "xhci-silicon-logic-tests"
 version = "0.0.1"
 edition = "2024"
 license = "MPL-2.0"
+
+[features]
+# The path-`mod`'d logic gates the EHCI summary line on the kernel feature.
+usb-ehci = []

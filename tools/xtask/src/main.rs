@@ -61,6 +61,10 @@ mod persist_image;
 mod persist_scenarios;
 // OT-90 P2: QMP, QEMU's own report of why it stopped (power scenarios).
 mod qmp;
+// The one attempt loop, and what each failed attempt was.
+mod neo_test_retry;
+#[cfg(test)]
+mod neo_test_retry_tests;
 // OT-66 L1: the sign-in scenarios on the VM layout.
 mod login_scenarios;
 
@@ -98,6 +102,8 @@ mod i8042_tests;
 mod keymap_layout_tests;
 #[cfg(test)]
 mod keymap_tests;
+#[cfg(test)]
+mod ordered_checks_tests;
 #[cfg(test)]
 mod ot61_c05_tests;
 mod ot61_tls_gate;
@@ -342,6 +348,7 @@ const DESKTOP_EDITOR_READ_ONLY_REL: &str = "target/neo-test/desktop_editor_read_
 /// numbered captures (`HMP_CAPTURE_0` + n) go.
 const DESKTOP_LAUNCH_CHIP_BOOT_CAPTURE_REL: &str = "target/neo-test/launch_chip_boot.ppm";
 const DESKTOP_LAUNCH_HOME_BOOT_CAPTURE_REL: &str = "target/neo-test/launch_home_boot.ppm";
+const DESKTOP_YIELD_FRONT_BOOT_CAPTURE_REL: &str = "target/neo-test/yield_front_boot.ppm";
 const DESKTOP_LAUNCH_CHIP_CAPTURES_REL: &str = "target/neo-test/launch_chip_boot";
 const DESKTOP_APPS_HANG_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_hang_boot.ppm";
 const DESKTOP_APPS_STALL_BOOT_CAPTURE_REL: &str = "target/neo-test/desktop_apps_stall_boot.ppm";
@@ -1197,6 +1204,30 @@ const DESKTOP_LAUNCH_HOME_BOOT_HID_STEPS: &[SerialScriptStep] = &[
         &[HMP_PAUSE_1S, b'a', b'g', b'a', b'i', b'n', b'\n'],
     ),
 ];
+/// `desktop_yield_front_boot`: the terminal from Home, Super+Tab back to
+/// Arthur, then Esc. Arthur (`yield-delay-test`) reads it and sends his Yield
+/// 2 s later; Super+Tab in that gap puts the terminal in front before the WM
+/// reads the Yield. Home holds; `zz` resumes Arthur, and his second answer
+/// (`yy`) ends the session. The checks read the Spine: from Arthur's Yield
+/// on, the terminal's chip must no longer be lit as the front.
+const DESKTOP_YIELD_FRONT_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    step(b"DESKTOP home ready", b"terminal"),
+    step(b"DESKTOP home keystroke ascii=108\n", b"\n"),
+    step(
+        b"DESKTOP apps front client=3 via=launch",
+        &[HMP_PAUSE_1S, HMP_SUPER_TAB],
+    ),
+    step(
+        b"DESKTOP apps front client=0 via=sak-tab",
+        &[HMP_PAUSE_1S, 0x1b],
+    ),
+    step(b"DESKTOP arthur yield delayed ms=2000", &[HMP_SUPER_TAB]),
+    step(b"DESKTOP home hold client=arthur", b"zz\n"),
+    step(
+        b"DESKTOP arthur line=zz",
+        &[HMP_PAUSE_1S, HMP_PAUSE_1S, b'y', b'y', b'\n'],
+    ),
+];
 /// OT-88 A1a, per-client faults: the probe app exits 7 after its first key.
 /// The WM ends that client alone and gives the front back to Arthur, whose
 /// next line is exactly `again`.
@@ -1625,6 +1656,22 @@ const DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS: &[SerialScriptStep] = &[
     ),
     step(b"DESKTOP apps arthur failed code=24", b"a"),
 ];
+/// A1b review item 5 (`desktop_windows_arthur_hang_boot`): the same, but the
+/// `a` waits for Arthur's window to leave the set. The WM prints `arthur
+/// failed` before `win_remove(ARTHUR)` logs `removed` (neo-init
+/// `desktop_session.rs` 4655-4671), and the probe app, already in front,
+/// would print its key between the two (ordered-checks audit R7).
+const DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_HID_STEPS: &[SerialScriptStep] = &[
+    HOME_READY_TYPE,
+    HOME_TYPED_ENTER,
+    step(
+        b"DESKTOP arthur answer composited round=1",
+        b"open probe app\n",
+    ),
+    step(WINDOWS_ARTHUR_REMOVED, b"a"),
+];
+/// The line R7's key waits for, and its sequence requires.
+const WINDOWS_ARTHUR_REMOVED: &[u8] = b"DESKTOP windows removed client=0 n=0";
 /// PR #15 re-check 2: while the WM settles a reply Arthur never takes (his
 /// Yield, `atrium-apps-arthur-yield-hang`), its own input is still served: a
 /// Super+Tab typed then switches the front before the reply's deadline ends
@@ -1640,8 +1687,15 @@ const DESKTOP_APPS_ARTHUR_YIELD_HANG_BOOT_HID_STEPS: &[SerialScriptStep] = &[
         b"DESKTOP arthur hanging yield=never-received",
         &[HMP_SUPER_TAB],
     ),
-    step(b"DESKTOP apps arthur failed code=24", b"a"),
+    // Ordered-checks audit R6: not on `arthur failed`. After that line the WM
+    // moves the route to the probe app, which discards what it held, and only
+    // then prints its `front` line (neo-init `desktop_session.rs` 6238); an
+    // `a` typed before could reach Arthur's route or the discard and be lost,
+    // or reach the probe before the `front` line.
+    step(YIELD_HANG_PROBE_FRONT, b"a"),
 ];
+/// The line R6's key waits for, and its sequence requires.
+const YIELD_HANG_PROBE_FRONT: &[u8] = b"DESKTOP apps front client=1 via=arthur-failed";
 /// DI-1b resize: desktop_pointer_boot's script, then (after the clamped
 /// grab, the cursor at 332,462) to the moved frame's bottom-right corner
 /// handle: 7 × `mouse_move 124 0`, 3 × `mouse_move 0 124`, `mouse_move 6 0`
@@ -1785,7 +1839,7 @@ const fn desktop(
     }
 }
 
-const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
+const DESKTOP_SCENARIOS: [DesktopScenario; 73] = [
     DesktopScenario {
         band: Some(false),
         ..desktop(
@@ -2057,6 +2111,12 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
         DESKTOP_LAUNCH_HOME_BOOT_CAPTURE_REL,
         b"again\n",
     ),
+    desktop(
+        "desktop_yield_front_boot",
+        DESKTOP_YIELD_FRONT_BOOT_HID_STEPS,
+        DESKTOP_YIELD_FRONT_BOOT_CAPTURE_REL,
+        b"again\n",
+    ),
     // L1a.3: the terminal window.
     desktop(
         "desktop_terminal_shell_boot",
@@ -2193,7 +2253,7 @@ const DESKTOP_SCENARIOS: [DesktopScenario; 72] = [
     // A1b review item 5: the same, every shown window on screen.
     desktop(
         "desktop_windows_arthur_hang_boot",
-        DESKTOP_APPS_ARTHUR_HANG_BOOT_HID_STEPS,
+        DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_HID_STEPS,
         DESKTOP_WINDOWS_ARTHUR_HANG_BOOT_CAPTURE_REL,
         b"a",
     ),
@@ -5562,6 +5622,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // Arthur's Yield read after the front moved to the terminal: Home's
+        // resume makes him the front, so Super+Tab then goes to the terminal.
+        name: "desktop_yield_front_boot",
+        feature: "neo-test-desktop-yield-front-boot",
+        user_feature: Some("desktop-yield-front-boot-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // L1a.3: the terminal window from Home, its neo-shell on the grid,
         // `echo hi` round-tripped, the front back to Arthur.
         name: "desktop_terminal_shell_boot",
@@ -7071,6 +7140,37 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md): no COM1 in
+    // QEMU (`-serial none`; the transcript is debugcon 0xE9). The probe says
+    // absent, COM1 is never programmed, and the `uart: com1 absent` line
+    // reaches the boot mirror and a sink on disk 0 installed after the probe.
+    // Control: NEO_TEST_EXTRA_FEATURES=neo-test-serial-probe-absent-control
+    // (no probe; must FAIL uart_programmed).
+    TestScenario {
+        name: "serial_probe_absent",
+        feature: "neo-test-serial-probe-absent",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Serial phase A: QEMU's COM1 with the mirror on: the `uart: com1
+    // present` line exactly once on the UART, the mirror and the sink.
+    TestScenario {
+        name: "serial_probe_present",
+        feature: "neo-test-serial-probe-present",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Serial phase A: the sink degraded between install and the report's
+    // delivery: the attempt is recorded as failed (`probe_sink=failed`).
+    TestScenario {
+        name: "serial_probe_sink_failed",
+        feature: "neo-test-serial-probe-sink-failed",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // Key-eviction discriminator: real qemu-xhci + usb-kbd + usb-mouse driven by
     // HMP — `sendkey` per character with a `mouse_move` flood between every key —
     // while the in-kernel focused client is busy. Every keystroke must survive in
@@ -7315,6 +7415,20 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // neo-init writes NeoFS files and exits without fsync, with
+        // writeback held; the kernel then releases writeback and reaches
+        // the frame audit with a virtio-blk request in flight. The audit
+        // waits for the block layer and finds the frame count exactly at
+        // its baseline. Control (run by hand):
+        // NEO_TEST_EXTRA_FEATURES=neo-test-frame-audit-dirty-exit-control,
+        // under which the audit reads at once and panics "frame leak".
+        name: "frame_audit_dirty_exit",
+        feature: "neo-test-frame-audit-dirty-exit",
+        user_feature: Some("frame-audit-dirty-exit-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // The `.arthur` gate (docs/THINK-2026-12-04-arthur-private-tree-gate.md
         // §6): neo-init, the session root, lays out Arthur's tree, two homes'
         // trees and an attic tree with its every-tree cap; the mint is refused
@@ -7533,6 +7647,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         name: "usb_ehci_hs",
         feature: "neo-test-usb-ehci-hs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // Trap E6: the same stick read at 6 GiB, where the frame allocator's
+    // memory starts at 4 GiB; EHCI is 32-bit, so the arena must be placed low.
+    TestScenario {
+        name: "usb_ehci_hs_6g",
+        feature: "neo-test-usb-ehci-hs-6g",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -9710,6 +9833,11 @@ const PRODUCT_IMAGE_KERNEL_FEATURES: &[&str] = &[
     // PowerControl cap's alone. K6 stops only disks the write guard armed, so
     // the Zenbook's Windows NVMe is never touched.
     "power-cap",
+    // Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md): the COM1
+    // presence probe and its `uart: com1` line on the boot console, and what
+    // a print costs (the boot console's last line).
+    "serial-probe",
+    "serial-timing",
 ];
 
 /// The product image's kernel opt-level (Arthur latency NOTE, fix 1). The
@@ -11054,7 +11182,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-terminal-shell-boot-test")
         | Some("desktop-terminal-echo-boot-test")
         | Some("desktop-terminal-flood-boot-test")
-        | Some("desktop-launch-boot-test") => {
+        | Some("desktop-launch-boot-test")
+        | Some("desktop-yield-front-boot-test") => {
             vec!["atrium-terminal", "desktop-home-boot-test"]
         }
         // Audit H1: and the latch at Yield, and Home's parks counted.
@@ -11243,6 +11372,7 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("desktop-terminal-shell-boot-test")
         | Some("desktop-launch-boot-test")
         | Some("desktop-park-latch-boot-test")
+        | Some("desktop-yield-front-boot-test")
         | Some("desktop-windows-minimise-boot-test") => vec!["terminal-app"],
         Some("desktop-terminal-echo-boot-test") => vec!["terminal-test-echo"],
         // The login VM's WM has `desktop-resize` (`desktop-full`), so the
@@ -11341,9 +11471,9 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
         Some("arthur-real-brain-boot-3b") => vec!["arthur-real-brain-boot-3b"],
         Some("arthur-real-brain-boot-qwen35") => vec!["arthur-real-brain-boot-qwen35"],
         // L1a.3: the terminal's shell leaves the echo and the line to it.
-        Some("desktop-terminal-shell-boot-test") | Some("desktop-launch-boot-test") => {
-            vec!["terminal-child"]
-        }
+        Some("desktop-terminal-shell-boot-test")
+        | Some("desktop-launch-boot-test")
+        | Some("desktop-yield-front-boot-test") => vec!["terminal-child"],
         _ => Vec::new(),
     };
     let arthur_features: Vec<&str> = match feature {
@@ -11424,6 +11554,8 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             // OT-133: G carries the model's size, for the WM's
             // `arthur-contained`.
             "arthur-ready-size",
+            // OT-133 (a): for his pinned boot module, the pinned size.
+            "arthur-pinned-size",
         ],
         Some("desktop-session-boot-test")
         | Some("desktop-glass-boot-test")
@@ -11494,6 +11626,14 @@ fn build_user_with_feature(feature: Option<&str>) -> Result<(), String> {
             "desktop-home",
             "atrium-terminal",
             "atrium-launcher",
+        ],
+        // And the 2 s between reading his Esc and sending his Yield.
+        Some("desktop-yield-front-boot-test") => vec![
+            "desktop-session-boot-test",
+            "desktop-home",
+            "atrium-terminal",
+            "atrium-launcher",
+            "yield-delay-test",
         ],
         Some("desktop-apps-flood-boot-test") => vec![
             "desktop-session-boot-test",
@@ -14625,7 +14765,8 @@ fn take_qemu_runs() -> QemuTally {
 
 const TIMINGS_TSV_REL: &str = "target/neo-test/timings.tsv";
 const TIMINGS_SUMMARY_REL: &str = "target/neo-test/timings-summary.md";
-const TIMINGS_TSV_HEADER: &str = "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\tresult\n";
+const TIMINGS_TSV_HEADER: &str =
+    "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\tresult\tattempts\tfirst_failure\n";
 
 /// A scenario's outcome, as the timing table's `result` column records it
 /// (OT-58 THINK 2.5, the classification `batch-report` sorts by):
@@ -14634,6 +14775,10 @@ const TIMINGS_TSV_HEADER: &str = "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\t
 /// - `FAIL-build`: it failed before any QEMU run (its kernel, userland or
 ///   image build);
 /// - `FAIL-timeout`: its last QEMU run hit the scenario's timeout.
+///
+/// A pass that needed more than one attempt is `pass-retried`: still a pass,
+/// and counted and listed apart, with its first failure in the row's last
+/// column (`Plans/NOTE-2026-12-13-neo-test-retry-policy.md`).
 ///
 /// A row for a `--rerun-timeouts` re-run carries the same word after
 /// `rerun-` (`rerun-pass`, `rerun-FAIL-timeout`, ...).
@@ -14677,6 +14822,8 @@ struct ScenarioTiming {
     outcome: ScenarioOutcome,
     /// This row is a `--rerun-timeouts` re-run.
     rerun: bool,
+    /// Attempts the retry loop made, and the first failed one.
+    attempts: neo_test_retry::AttemptRecord,
 }
 
 impl ScenarioTiming {
@@ -14689,24 +14836,44 @@ impl ScenarioTiming {
         self.outcome == ScenarioOutcome::Pass
     }
 
+    /// Passed, and not on its first attempt.
+    fn passed_on_retry(&self) -> bool {
+        self.passed() && self.attempts.attempts > 1
+    }
+
     fn result(&self) -> String {
-        if self.rerun {
-            format!("rerun-{}", self.outcome.word())
+        let word = if self.passed_on_retry() {
+            "pass-retried"
         } else {
-            self.outcome.word().to_string()
+            self.outcome.word()
+        };
+        if self.rerun {
+            format!("rerun-{word}")
+        } else {
+            word.to_string()
+        }
+    }
+
+    /// The last column: the first failed attempt's class and message, or `-`.
+    fn first_failure(&self) -> String {
+        match &self.attempts.first_failure {
+            Some((class, message)) => format!("{}: {message}", class.word()),
+            None => "-".to_string(),
         }
     }
 }
 
 fn timings_tsv_row(t: &ScenarioTiming) -> String {
     format!(
-        "{}\t{:.1}\t{:.1}\t{:.1}\t{}\t{}\n",
+        "{}\t{:.1}\t{:.1}\t{:.1}\t{}\t{}\t{}\t{}\n",
         t.name,
         t.wall.as_secs_f64(),
         t.qemu.as_secs_f64(),
         t.build().as_secs_f64(),
         t.qemu_runs,
-        t.result()
+        t.result(),
+        t.attempts.attempts,
+        t.first_failure()
     )
 }
 
@@ -14718,35 +14885,65 @@ fn timings_summary(label: &str, rows: &[ScenarioTiming], markdown: bool) -> Stri
     let wall: Duration = rows.iter().map(|t| t.wall).sum();
     let qemu: Duration = rows.iter().map(|t| t.qemu).sum();
     let failed = rows.iter().filter(|t| !t.passed()).count();
+    let retried: Vec<&ScenarioTiming> = sorted
+        .iter()
+        .copied()
+        .filter(|t| t.passed_on_retry())
+        .collect();
     let mut out = String::new();
     if markdown {
         out.push_str(&format!(
-            "### neo-test timings, {label}\n\n{} scenario(s), {failed} failed; wall {:.0} s, QEMU {:.0} s, build and image {:.0} s\n\n\
-             | Scenario | Wall s | QEMU s | Build s | QEMU runs | Result |\n|---|---|---|---|---|---|\n",
+            "### neo-test timings, {label}\n\n{} scenario(s), {failed} failed, {} passed only after a retry; wall {:.0} s, QEMU {:.0} s, build and image {:.0} s\n\n",
             rows.len(),
+            retried.len(),
             wall.as_secs_f64(),
             qemu.as_secs_f64(),
             wall.saturating_sub(qemu).as_secs_f64(),
         ));
+        if !retried.is_empty() {
+            out.push_str("#### Passed only after a retry\n\n| Scenario | Attempts | First failure |\n|---|---|---|\n");
+            for t in &retried {
+                out.push_str(&format!(
+                    "| {} | {} | {} |\n",
+                    t.name,
+                    t.attempts.attempts,
+                    t.first_failure().replace('|', "\\|")
+                ));
+            }
+            out.push('\n');
+        }
+        out.push_str(
+            "| Scenario | Wall s | QEMU s | Build s | QEMU runs | Result | Attempts |\n|---|---|---|---|---|---|---|\n",
+        );
         for t in sorted {
             out.push_str(&format!(
-                "| {} | {:.1} | {:.1} | {:.1} | {} | {} |\n",
+                "| {} | {:.1} | {:.1} | {:.1} | {} | {} | {} |\n",
                 t.name,
                 t.wall.as_secs_f64(),
                 t.qemu.as_secs_f64(),
                 t.build().as_secs_f64(),
                 t.qemu_runs,
-                t.result()
+                t.result(),
+                t.attempts.attempts
             ));
         }
     } else {
         out.push_str(&format!(
-            "[xtask] neo-test timings, {label}: {} scenario(s), {failed} failed; wall {:.0}s qemu {:.0}s build+image {:.0}s\n",
+            "[xtask] neo-test timings, {label}: {} scenario(s), {failed} failed, {} passed only after a retry; wall {:.0}s qemu {:.0}s build+image {:.0}s\n",
             rows.len(),
+            retried.len(),
             wall.as_secs_f64(),
             qemu.as_secs_f64(),
             wall.saturating_sub(qemu).as_secs_f64(),
         ));
+        for t in &retried {
+            out.push_str(&format!(
+                "[xtask] passed only after a retry\t{}\tattempts={}\t{}\n",
+                t.name,
+                t.attempts.attempts,
+                t.first_failure()
+            ));
+        }
         for t in sorted {
             out.push_str("[xtask] timing\t");
             out.push_str(&timings_tsv_row(t));
@@ -14788,6 +14985,7 @@ fn run_scenarios_timed(
     let mut timed_out: Vec<TestScenario> = Vec::new();
     let mut timed_one = |scenario: TestScenario, rerun: bool, rows: &mut Vec<ScenarioTiming>| {
         let _ = take();
+        let _ = neo_test_retry::take_attempt_record();
         let start = Instant::now();
         let result = run(scenario);
         let tally = take();
@@ -14798,6 +14996,7 @@ fn run_scenarios_timed(
             qemu_runs: tally.runs,
             outcome: ScenarioOutcome::classify(result.is_ok(), tally),
             rerun,
+            attempts: neo_test_retry::take_attempt_record(),
         };
         if let Ok(mut f) = fs::OpenOptions::new().append(true).open(&tsv_path) {
             let _ = f.write_all(timings_tsv_row(&row).as_bytes());
@@ -15043,58 +15242,25 @@ fn run_test_scenario_with_retries(
         return run_two_boot_scenario_with_retries(scenario, run_vm_one_disk_scenario);
     }
 
-    let mut previous_error = None;
-
-    let attempts = test_scenario_attempts();
-
-    for attempt in 1..=attempts {
-        match run_test_scenario(scenario, attempt, mode)
-            .and_then(|observed| require_observed_pass(scenario, &observed))
-            .and_then(|()| validate_bare_metal_qemu_log_sink(scenario, mode))
-            .and_then(|()| {
-                if scenario.name == "neofs_large_write" {
-                    host_check_neofs_large_write()
-                } else if scenario.name == NEOFS_GROW_WRITE_SCENARIO {
-                    host_check_neofs_grow_write()
-                } else {
-                    Ok(())
-                }
-            }) {
-            Ok(()) => {
-                if attempt > 1 {
-                    eprintln!(
-                        "[xtask] neo-test: `{}` PASS after retry attempt {}/{}",
-                        scenario.name, attempt, attempts
-                    );
-                }
-                return Ok(());
-            }
-            Err(err) if attempt < attempts => {
-                eprintln!(
-                    "[xtask] neo-test: `{}` attempt {}/{} failed: {}",
-                    scenario.name, attempt, attempts, err
-                );
-                print_serial_tail(&err);
-                eprintln!(
-                    "[xtask] neo-test: retrying `{}` after transient QEMU failure candidate",
-                    scenario.name
-                );
-                previous_error = Some(err);
-            }
-            Err(err) => {
-                print_serial_tail(&err);
-                if let Some(previous) = previous_error {
-                    return Err(format!(
-                        "`{}` failed after {} attempts; last error: {}; previous error: {}",
-                        scenario.name, attempts, err, previous
-                    ));
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    unreachable!("attempt loop always returns")
+    neo_test_retry::run_attempts(
+        scenario.name,
+        neo_test_retry::Wording::QEMU,
+        |attempt| {
+            run_test_scenario(scenario, attempt, mode)
+                .and_then(|observed| require_observed_pass(scenario, &observed))
+                .and_then(|()| validate_bare_metal_qemu_log_sink(scenario, mode))
+                .and_then(|()| {
+                    if scenario.name == "neofs_large_write" {
+                        host_check_neofs_large_write()
+                    } else if scenario.name == NEOFS_GROW_WRITE_SCENARIO {
+                        host_check_neofs_grow_write()
+                    } else {
+                        Ok(())
+                    }
+                })
+        },
+        |_, err| print_serial_tail(err),
+    )
 }
 
 /// Lines of a failed attempt's serial log to print into the job log.
@@ -15168,105 +15334,48 @@ fn print_serial_tail(err: &str) {
 const SERIAL_WITNESS_LINES: usize = 150;
 
 fn run_aarch64_barrier_scenario_with_retries(scenario: TestScenario) -> Result<(), String> {
-    let mut previous_error = None;
-
-    let attempts = test_scenario_attempts();
-
-    for attempt in 1..=attempts {
-        match run_aarch64_barrier_scenario(scenario, attempt)
-            .and_then(|observed| require_observed_semihost_pass(scenario, &observed))
-        {
-            Ok(()) => {
-                if attempt > 1 {
-                    eprintln!(
-                        "[xtask] neo-test: `{}` aarch64 PASS after retry attempt {}/{}",
-                        scenario.name, attempt, attempts
-                    );
-                }
-                return Ok(());
-            }
-            Err(err) if attempt < attempts => {
-                eprintln!(
-                    "[xtask] neo-test: `{}` aarch64 attempt {}/{} failed: {}",
-                    scenario.name, attempt, attempts, err
-                );
-                eprintln!(
-                    "[xtask] neo-test: retrying `{}` after transient QEMU failure candidate",
-                    scenario.name
-                );
-                previous_error = Some(err);
-            }
-            Err(err) => {
-                if let Some(previous) = previous_error {
-                    return Err(format!(
-                        "`{}` failed after {} aarch64 attempts; last error: {}; previous error: {}",
-                        scenario.name, attempts, err, previous
-                    ));
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    unreachable!("attempt loop always returns")
+    neo_test_retry::run_attempts(
+        scenario.name,
+        neo_test_retry::Wording {
+            kind: " aarch64",
+            ..neo_test_retry::Wording::QEMU
+        },
+        |attempt| {
+            run_aarch64_barrier_scenario(scenario, attempt)
+                .and_then(|observed| require_observed_semihost_pass(scenario, &observed))
+        },
+        |_, err| print_serial_tail(err),
+    )
 }
 
 fn run_two_boot_scenario_with_retries(
     scenario: TestScenario,
     run: fn(TestScenario, usize) -> Result<(), String>,
 ) -> Result<(), String> {
-    let mut previous_error = None;
-
-    let attempts = test_scenario_attempts();
-
-    for attempt in 1..=attempts {
-        match run(scenario, attempt) {
-            Ok(()) => {
-                if attempt > 1 {
-                    eprintln!(
-                        "[xtask] neo-test: `{}` two-boot PASS after retry attempt {}/{}",
-                        scenario.name, attempt, attempts
-                    );
-                }
-                return Ok(());
+    neo_test_retry::run_attempts(
+        scenario.name,
+        neo_test_retry::Wording {
+            kind: " two-boot",
+            retrying: "with a freshly seeded persistence disk",
+            ..neo_test_retry::Wording::QEMU
+        },
+        |attempt| run(scenario, attempt),
+        |attempt, err| {
+            if err.contains("serial=") {
+                print_serial_tail(err);
+            } else {
+                // A timeout names no log: the first boot's (a hang is
+                // usually there; best-effort).
+                let boot1 = scenario_serial_log(&format!(
+                    "{}{}.attempt{}.boot1.serial.log",
+                    scenario.name,
+                    neo_test_run_id_suffix(),
+                    attempt
+                ));
+                print_serial_tail(&format!("{err}; serial={}", boot1.display()));
             }
-            Err(err) if attempt < attempts => {
-                eprintln!(
-                    "[xtask] neo-test: `{}` two-boot attempt {}/{} failed: {}",
-                    scenario.name, attempt, attempts, err
-                );
-                if err.contains("serial=") {
-                    print_serial_tail(&err);
-                } else {
-                    // A timeout names no log: the first boot's (a hang is
-                    // usually there; best-effort).
-                    let boot1 = scenario_serial_log(&format!(
-                        "{}{}.attempt{}.boot1.serial.log",
-                        scenario.name,
-                        neo_test_run_id_suffix(),
-                        attempt
-                    ));
-                    print_serial_tail(&format!("{err}; serial={}", boot1.display()));
-                }
-                eprintln!(
-                    "[xtask] neo-test: retrying `{}` with a freshly seeded persistence disk",
-                    scenario.name
-                );
-                previous_error = Some(err);
-            }
-            Err(err) => {
-                if let Some(previous) = previous_error {
-                    return Err(format!(
-                        "`{}` failed after {} two-boot attempts; last error: {}; previous error: {}",
-                        scenario.name, attempts, err, previous
-                    ));
-                }
-                return Err(err);
-            }
-        }
-    }
-
-    unreachable!("attempt loop always returns")
+        },
+    )
 }
 
 fn test_scenario_attempts() -> usize {
@@ -15996,47 +16105,37 @@ fn run_arthur_memory_scenario_with_retries(
     scenario: TestScenario,
     mode: ScenarioBundleMode,
 ) -> Result<(), String> {
-    let mut previous_error = None;
-    let attempts = test_scenario_attempts();
-    for attempt in 1..=attempts {
-        let result = run_test_scenario(scenario, attempt, mode)
-            .and_then(|observed| {
-                require_observed_pass(scenario, &observed)?;
-                require_serial_contains(
-                    scenario,
-                    &observed,
-                    "mode=on write=ok readback=ok corrupt=ephemeral",
-                    "Arthur memory feature-on boot must persist then fail-safe on corrupt input",
-                )
-            })
-            .and_then(|()| run_arthur_memory_off_boot(scenario, attempt, mode))
-            .and_then(|observed| {
-                require_observed_terminal_pass(scenario, &observed)?;
-                require_serial_contains(
-                    scenario,
-                    &observed,
-                    "mode=off no_persistence=true",
-                    "Arthur memory feature-off boot must remain ephemeral",
-                )
-            });
-        match result {
-            Ok(()) => return Ok(()),
-            Err(err) if attempt < attempts => {
-                eprintln!(
-                    "[xtask] neo-test: `{}` attempt {}/{} failed: {}",
-                    scenario.name, attempt, attempts, err
-                );
-                previous_error = Some(err);
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Err(previous_error.unwrap_or_else(|| {
-        format!(
-            "`{}` did not complete after {} attempt(s)",
-            scenario.name, attempts
-        )
-    }))
+    neo_test_retry::run_attempts(
+        scenario.name,
+        neo_test_retry::Wording {
+            // As this loop always did: the last attempt's own error.
+            bare_last_error: true,
+            ..neo_test_retry::Wording::QEMU
+        },
+        |attempt| {
+            run_test_scenario(scenario, attempt, mode)
+                .and_then(|observed| {
+                    require_observed_pass(scenario, &observed)?;
+                    require_serial_contains(
+                        scenario,
+                        &observed,
+                        "mode=on write=ok readback=ok corrupt=ephemeral",
+                        "Arthur memory feature-on boot must persist then fail-safe on corrupt input",
+                    )
+                })
+                .and_then(|()| run_arthur_memory_off_boot(scenario, attempt, mode))
+                .and_then(|observed| {
+                    require_observed_terminal_pass(scenario, &observed)?;
+                    require_serial_contains(
+                        scenario,
+                        &observed,
+                        "mode=off no_persistence=true",
+                        "Arthur memory feature-off boot must remain ephemeral",
+                    )
+                })
+        },
+        |_, err| print_serial_tail(err),
+    )
 }
 
 fn run_arthur_memory_off_boot(
@@ -16662,30 +16761,12 @@ fn run_ot90_durability_scenario(scenario: TestScenario, attempt: usize) -> Resul
 }
 
 fn run_ot90_power_scenario_with_retries(scenario: TestScenario) -> Result<(), String> {
-    let attempts = test_scenario_attempts();
-    let mut previous = None;
-    for attempt in 1..=attempts {
-        match run_ot90_power_scenario(scenario, attempt) {
-            Ok(()) => return Ok(()),
-            Err(err) if attempt < attempts => {
-                eprintln!(
-                    "[xtask] neo-test: `{}` attempt {}/{} failed: {}",
-                    scenario.name, attempt, attempts, err
-                );
-                previous = Some(err);
-            }
-            Err(err) => {
-                return Err(match previous {
-                    Some(p) => format!(
-                        "`{}` failed after {} attempts; last error: {}; previous error: {}",
-                        scenario.name, attempts, err, p
-                    ),
-                    None => err,
-                });
-            }
-        }
-    }
-    Err(format!("`{}`: no attempts ran", scenario.name))
+    neo_test_retry::run_attempts(
+        scenario.name,
+        neo_test_retry::Wording::QEMU,
+        |attempt| run_ot90_power_scenario(scenario, attempt),
+        |_, err| print_serial_tail(err),
+    )
 }
 
 fn run_reboot_persistence_scenario(scenario: TestScenario, attempt: usize) -> Result<(), String> {
@@ -17866,7 +17947,18 @@ fn run_install_scenario(scenario: TestScenario, attempt: usize) -> Result<(), St
     Ok(())
 }
 
+/// Build a scenario's kernel, userland and image. A failure is recorded as a
+/// build failure where it arises, whatever QEMU runs the attempt made before
+/// it (`neo_test_retry`).
 fn build_test_artifacts_for_scenario(
+    scenario: TestScenario,
+    mode: ScenarioBundleMode,
+) -> Result<(), String> {
+    build_test_artifacts_for_scenario_inner(scenario, mode)
+        .inspect_err(|_| neo_test_retry::record_build_failure())
+}
+
+fn build_test_artifacts_for_scenario_inner(
     scenario: TestScenario,
     mode: ScenarioBundleMode,
 ) -> Result<(), String> {
@@ -18043,6 +18135,14 @@ fn is_desktop_session_scenario(scenario_name: &str) -> bool {
 }
 
 fn build_test_artifacts_for_arthur_memory_off(
+    scenario: TestScenario,
+    mode: ScenarioBundleMode,
+) -> Result<(), String> {
+    build_test_artifacts_for_arthur_memory_off_inner(scenario, mode)
+        .inspect_err(|_| neo_test_retry::record_build_failure())
+}
+
+fn build_test_artifacts_for_arthur_memory_off_inner(
     scenario: TestScenario,
     mode: ScenarioBundleMode,
 ) -> Result<(), String> {
@@ -19493,7 +19593,7 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-kbd,bus=ehci0.0");
     }
 
-    if scenario.name == "usb_ehci_hs" {
+    if scenario.name == "usb_ehci_hs" || scenario.name == "usb_ehci_hs_6g" {
         // OT-123 E1: the same stick on an EHCI-only machine. QEMU's usb-ehci
         // offers high speed to usb-storage; there is no xHCI and no
         // companion, so only the EHCI driver can reach it.
@@ -19627,6 +19727,7 @@ fn qemu_memory_for_scenario(name: &str) -> &'static str {
         // A9-D: the desktop's planes beside the real-LM heap tier.
         | "desktop_busy_boot" => "4096M",
         "arthur_real_brain_boot_15b" => "6144M",
+        "usb_ehci_hs_6g" => "6144M",
         // Desktop S1: three full-screen 1080p planes + Arthur's showcase heap.
         name if is_desktop_session_scenario(name) => "2048M",
         // OT-66 L1: the desktop's planes plus the sign-in KDF's 64 MiB.
@@ -19712,6 +19813,14 @@ fn configure_serial_for_scenario(
     scenario_name: &str,
     serial_log: &Path,
 ) -> Result<Option<SerialScriptPlan>, String> {
+    // Serial phase A: no COM1 at all; the kernel writes its transcript to
+    // QEMU's debug console (0xE9), captured where the serial log would be.
+    if scenario_name == "serial_probe_absent" {
+        qemu.arg("-serial").arg("none");
+        qemu.arg("-debugcon")
+            .arg(format!("file:{}", serial_log.display()));
+        return Ok(None);
+    }
     let Some(script) = serial_script_for_scenario(scenario_name) else {
         qemu.arg("-serial")
             .arg(format!("file:{}", serial_log.display()));
@@ -19764,11 +19873,11 @@ fn captures_for_scenario(scenario_name: &str) -> &'static [(usize, &'static [u8]
 }
 
 fn reserve_tcp_addr(label: &str) -> Result<SocketAddr, String> {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").map_err(|e| format!("reserve {label} TCP port: {e}"))?;
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| neo_test_retry::host_error(format!("reserve {label} TCP port: {e}")))?;
     let addr = listener
         .local_addr()
-        .map_err(|e| format!("read {label} TCP addr: {e}"))?;
+        .map_err(|e| neo_test_retry::host_error(format!("read {label} TCP addr: {e}")))?;
     drop(listener);
     Ok(addr)
 }
@@ -20024,12 +20133,17 @@ fn drive_serial_script(plan: SerialScriptPlan) -> Result<(), String> {
             Err(_) if Instant::now() < connect_deadline => {
                 thread::sleep(Duration::from_millis(25));
             }
-            Err(e) => return Err(format!("connect serial chardev {}: {e}", plan.addr)),
+            Err(e) => {
+                return Err(neo_test_retry::host_error(format!(
+                    "connect serial chardev {}: {e}",
+                    plan.addr
+                )));
+            }
         }
     };
     stream
         .set_read_timeout(Some(Duration::from_millis(100)))
-        .map_err(|e| format!("set serial chardev read timeout: {e}"))?;
+        .map_err(|e| neo_test_retry::host_error(format!("set serial chardev read timeout: {e}")))?;
     let _ = stream.set_nodelay(true);
     let mut target = connect_command_target(plan.target, connect_deadline)?;
     HMP_KEYS_SENT.with(|sent| sent.set(0));
@@ -20242,15 +20356,23 @@ fn connect_command_target(
                     Err(_) if Instant::now() < connect_deadline => {
                         thread::sleep(Duration::from_millis(25));
                     }
-                    Err(e) => return Err(format!("connect QEMU HMP monitor {}: {e}", addr)),
+                    Err(e) => {
+                        return Err(neo_test_retry::host_error(format!(
+                            "connect QEMU HMP monitor {addr}: {e}"
+                        )));
+                    }
                 }
             };
             stream
                 .set_read_timeout(Some(Duration::from_millis(100)))
-                .map_err(|e| format!("set QEMU HMP read timeout: {e}"))?;
+                .map_err(|e| {
+                    neo_test_retry::host_error(format!("set QEMU HMP read timeout: {e}"))
+                })?;
             stream
                 .set_write_timeout(Some(Duration::from_millis(500)))
-                .map_err(|e| format!("set QEMU HMP write timeout: {e}"))?;
+                .map_err(|e| {
+                    neo_test_retry::host_error(format!("set QEMU HMP write timeout: {e}"))
+                })?;
             let _ = drain_monitor(&mut stream, Duration::from_millis(200));
             Ok(CommandTargetState::HmpKeyboard {
                 stream,
@@ -20720,7 +20842,7 @@ fn start_virtio_accel_host(scenario_name: &str) -> Result<VirtioAccelHostProcess
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
-        .map_err(|e| format!("launch {}: {e}", binary.display()))?;
+        .map_err(|e| neo_test_retry::host_error(format!("launch {}: {e}", binary.display())))?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if socket.exists() {
@@ -20732,20 +20854,20 @@ fn start_virtio_accel_host(scenario_name: &str) -> Result<VirtioAccelHostProcess
         }
         if let Some(status) = child
             .try_wait()
-            .map_err(|e| format!("poll virtio-accel host: {e}"))?
+            .map_err(|e| neo_test_retry::host_error(format!("poll virtio-accel host: {e}")))?
         {
-            return Err(format!(
+            return Err(neo_test_retry::host_error(format!(
                 "virtio-accel host exited before socket ready: {status}"
-            ));
+            )));
         }
         thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
     let _ = child.wait();
-    Err(format!(
+    Err(neo_test_retry::host_error(format!(
         "virtio-accel host did not create socket within 5s: {}",
         socket.display()
-    ))
+    )))
 }
 
 fn stop_virtio_accel_host(mut host: VirtioAccelHostProcess) {
@@ -20797,6 +20919,9 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "ot90_stuck_disk"
         || scenario.name == "ot90_stuck_sink_off"
         || scenario.name == "ot90_stuck_sink_restart"
+        || scenario.name == "serial_probe_absent"
+        || scenario.name == "serial_probe_present"
+        || scenario.name == "serial_probe_sink_failed"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -20807,6 +20932,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "graphics_vtd_domain"
         || scenario.name == "model_load_cascade"
         || scenario.name == "mount_authority"
+        || scenario.name == "frame_audit_dirty_exit"
         || scenario.name == "arthur_store_gate"
         || scenario.name == "desktop_arthur_scope"
         || scenario.name == "desktop_arthur_store"
@@ -21045,7 +21171,12 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         return Ok(vec![a, b, c, d, e]);
     }
     // #267: the sealed log-sink disk alone, as disk 0.
-    if scenario_name == "ot90_stuck_sink_off" || scenario_name == "ot90_stuck_sink_restart" {
+    if scenario_name == "ot90_stuck_sink_off"
+        || scenario_name == "ot90_stuck_sink_restart"
+        || scenario_name == "serial_probe_absent"
+        || scenario_name == "serial_probe_present"
+        || scenario_name == "serial_probe_sink_failed"
+    {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =
             prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
@@ -21794,6 +21925,7 @@ fn neofs_image_variant_for_scenario(scenario_name: &str) -> Option<&'static str>
         "phase3_neofs_writeback_worker_stop_join" => Some("normal"),
         "neo_shell_builtins" => Some("normal"),
         "mount_authority" => Some("normal"),
+        "frame_audit_dirty_exit" => Some("normal"),
         "arthur_store_gate" => Some("normal"),
         "phase3_neofs_writeback_reboot_after_drain" => Some("normal"),
         "phase3_neofs_writeback_crash_before_drain" => Some("normal"),
@@ -23653,24 +23785,29 @@ fn run_with_timeout_and_dump(
     label: &str,
     dump_target: Option<&Path>,
 ) -> Result<ExitStatus, String> {
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to launch QEMU for `{label}`: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        neo_test_retry::record_host_error();
+        format!("failed to launch QEMU for `{label}`: {e}")
+    })?;
     let start = Instant::now();
 
     loop {
-        if let Some(_status) = child
-            .try_wait()
-            .map_err(|e| format!("poll QEMU for `{label}`: {e}"))?
-        {
-            let output = child
-                .wait_with_output()
-                .map_err(|e| format!("collect QEMU output for `{label}`: {e}"))?;
+        if let Some(_status) = child.try_wait().map_err(|e| {
+            neo_test_retry::record_host_error();
+            format!("poll QEMU for `{label}`: {e}")
+        })? {
+            let output = child.wait_with_output().map_err(|e| {
+                neo_test_retry::host_error(format!("collect QEMU output for `{label}`: {e}"))
+            })?;
             if !output.stderr.is_empty() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 eprintln!("[xtask] qemu stderr for `{label}`:\n{stderr}");
             }
             record_qemu_run(start.elapsed(), false);
+            neo_test_retry::record_qemu_end(match output.status.code() {
+                Some(code) => neo_test_retry::QemuEnd::Code(code),
+                None => neo_test_retry::QemuEnd::Signal,
+            });
             eprintln!(
                 "[xtask] neo-test: `{label}` qemu elapsed={:.1}s status={} budget={}s",
                 start.elapsed().as_secs_f64(),
@@ -23683,13 +23820,16 @@ fn run_with_timeout_and_dump(
         if start.elapsed() >= timeout {
             let elapsed = start.elapsed();
             record_qemu_run(elapsed, true);
+            neo_test_retry::record_qemu_end(neo_test_retry::QemuEnd::Timeout);
             if let Some(dump_path) = dump_target {
                 attempt_timeout_monitor_dump(label, dump_path);
             }
             let _ = child.kill();
-            let output = child
-                .wait_with_output()
-                .map_err(|e| format!("collect timed-out QEMU output for `{label}`: {e}"))?;
+            let output = child.wait_with_output().map_err(|e| {
+                neo_test_retry::host_error(format!(
+                    "collect timed-out QEMU output for `{label}`: {e}"
+                ))
+            })?;
             if !output.stderr.is_empty() {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 eprintln!("[xtask] qemu stderr for timed-out `{label}`:\n{stderr}");
@@ -23935,6 +24075,194 @@ fn parse_test_serial(serial: &str, scenario_name: &str) -> ParsedSerial {
     }
 }
 
+/// Serial phase A: one `serial-timing:` line's fields, parsed (every value
+/// required, numbers numeric).
+#[derive(Debug, PartialEq, Eq)]
+struct SerialTiming {
+    at: String,
+    uart_n: u64,
+    uart_total: u64,
+    uart_worst: u64,
+    mirror_n: u64,
+    mirror_total: u64,
+    mirror_worst: u64,
+    tsc_hz: u64,
+    tsc_invariant: u64,
+    probe_mirror: String,
+    probe_sink: String,
+    summary_mirror_failed: u64,
+}
+
+fn parse_serial_timing(line: &str) -> Result<SerialTiming, String> {
+    let rest = line
+        .strip_prefix("serial-timing: ")
+        .ok_or_else(|| format!("not a timing line: `{line}`"))?;
+    // `uart` and `mirror` scope the following n/total/worst fields.
+    let mut scope = "";
+    let mut fields = std::collections::BTreeMap::new();
+    for word in rest.split_whitespace() {
+        if word == "uart" || word == "mirror" {
+            scope = word;
+            continue;
+        }
+        let (key, value) = word
+            .split_once('=')
+            .ok_or_else(|| format!("bad field `{word}` in `{line}`"))?;
+        let key = match key {
+            "n" | "total_us" | "worst_us" | "total_cycles" | "worst_cycles"
+                if !scope.is_empty() =>
+            {
+                let k = key.replace("_us", "").replace("_cycles", "");
+                format!("{scope}_{k}")
+            }
+            _ => key.to_string(),
+        };
+        if fields.insert(key.clone(), value.to_string()).is_some() {
+            return Err(format!("field `{key}` twice in `{line}`"));
+        }
+    }
+    let text = |k: &str| -> Result<String, String> {
+        fields
+            .get(k)
+            .cloned()
+            .ok_or_else(|| format!("no `{k}` in `{line}`"))
+    };
+    let num = |k: &str| -> Result<u64, String> {
+        text(k)?
+            .parse::<u64>()
+            .map_err(|_| format!("`{k}` is not a number in `{line}`"))
+    };
+    let t = SerialTiming {
+        at: text("at")?,
+        uart_n: num("uart_n")?,
+        uart_total: num("uart_total")?,
+        uart_worst: num("uart_worst")?,
+        mirror_n: num("mirror_n")?,
+        mirror_total: num("mirror_total")?,
+        mirror_worst: num("mirror_worst")?,
+        tsc_hz: num("tsc_hz")?,
+        tsc_invariant: num("tsc_invariant")?,
+        probe_mirror: text("probe_mirror")?,
+        probe_sink: text("probe_sink")?,
+        summary_mirror_failed: num("summary_mirror_failed")?,
+    };
+    if t.tsc_invariant > 1 {
+        return Err(format!("tsc_invariant is not 0 or 1 in `{line}`"));
+    }
+    for (k, v) in [
+        ("probe_mirror", &t.probe_mirror),
+        ("probe_sink", &t.probe_sink),
+    ] {
+        if !matches!(v.as_str(), "ok" | "failed" | "none") {
+            return Err(format!("`{k}={v}` is not ok/failed/none in `{line}`"));
+        }
+    }
+    if t.uart_worst > t.uart_total || t.mirror_worst > t.mirror_total {
+        return Err(format!("a worst exceeds its total in `{line}`"));
+    }
+    if (t.uart_n == 0) != (t.uart_total == 0) || (t.mirror_n == 0) != (t.mirror_total == 0) {
+        return Err(format!(
+            "a count and its total disagree about zero in `{line}`"
+        ));
+    }
+    Ok(t)
+}
+
+/// Serial phase A: the host-visible half of `serial_probe_*`.
+/// - the probe line on the UART: exactly one `present` line when present
+///   (the probe's own delivery; nothing replays it there), none in the
+///   absent scenario's debugcon transcript (only `_print` writes that);
+/// - the exit timing line, exactly once and parsed: the UART half counted
+///   only with a UART, the mirror half counted, the probe's mirror delivery
+///   `ok`, its sink delivery `ok` (`failed` in `serial_probe_sink_failed`),
+///   and the stopped-mirror summary counted once;
+/// - with a UART, exactly one `mirror=not-drawn summary_mirror_failed=1`.
+fn check_serial_probe_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    let present = scenario != "serial_probe_absent";
+    let probe_lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("uart: com1 "))
+        .collect();
+    let exits: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("serial-timing: at=exit "))
+        .collect();
+    if exits.len() != 1 {
+        return Err(format!(
+            "{} `serial-timing: at=exit` lines (want 1)",
+            exits.len()
+        ));
+    }
+    let t = parse_serial_timing(exits[0])?;
+    // Every not-drawn notice on the transcript, and whether each is exactly
+    // the one expected (count 1).
+    let not_drawn_lines: Vec<&str> = serial
+        .lines()
+        .filter(|l| l.starts_with("serial-timing: mirror=not-drawn"))
+        .collect();
+    let not_drawn_exact = not_drawn_lines
+        .iter()
+        .all(|l| *l == "serial-timing: mirror=not-drawn summary_mirror_failed=1");
+    let not_drawn = not_drawn_lines.len();
+    if present {
+        if probe_lines.len() != 1 || !probe_lines[0].starts_with("uart: com1 present scr_ok=1 ") {
+            return Err(format!(
+                "{:?}: want exactly one `uart: com1 present scr_ok=1` line",
+                probe_lines
+            ));
+        }
+        if t.uart_n == 0 {
+            return Err(format!("the UART half was not counted: `{}`", exits[0]));
+        }
+        if not_drawn != 1 || !not_drawn_exact {
+            return Err(format!(
+                "`mirror=not-drawn` UART lines {not_drawn_lines:?} (want exactly one, with summary_mirror_failed=1)"
+            ));
+        }
+    } else {
+        if !probe_lines.is_empty() {
+            return Err(format!(
+                "{} `uart: com1` lines in the debugcon transcript (want 0: it is delivered directly)",
+                probe_lines.len()
+            ));
+        }
+        if t.uart_n != 0 || t.uart_total != 0 {
+            return Err(format!(
+                "a UART half was counted with no UART: `{}`",
+                exits[0]
+            ));
+        }
+        // The notice is UART-only and there is no UART, so the debugcon
+        // transcript has none; the kernel requires it once in the sink.
+        if not_drawn != 0 {
+            return Err(format!(
+                "`mirror=not-drawn` lines {not_drawn_lines:?} with no UART (want none on debugcon)"
+            ));
+        }
+    }
+    if t.mirror_n == 0 {
+        return Err(format!("the mirror half was not counted: `{}`", exits[0]));
+    }
+    if t.probe_mirror != "ok" {
+        return Err(format!("probe_mirror={} (want ok)", t.probe_mirror));
+    }
+    let want_sink = if scenario == "serial_probe_sink_failed" {
+        "failed"
+    } else {
+        "ok"
+    };
+    if t.probe_sink != want_sink {
+        return Err(format!("probe_sink={} (want {want_sink})", t.probe_sink));
+    }
+    if t.summary_mirror_failed != 1 {
+        return Err(format!(
+            "summary_mirror_failed={} (want 1: the stopped-mirror summary)",
+            t.summary_mirror_failed
+        ));
+    }
+    Ok(())
+}
+
 fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
     if observed.exit_status.code() != Some(qemu_debug_exit_status(TEST_EXIT_SUCCESS)) {
         return Err(format!(
@@ -23946,6 +24274,22 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     }
     require_parked_by_default(scenario, observed)?;
     require_observed_terminal_pass(scenario, observed)?;
+    // Serial phase A: the probe line exactly once on each recipient that can
+    // be read from the host (the kernel checks the mirror and the sink).
+    if scenario.name == "serial_probe_present"
+        || scenario.name == "serial_probe_absent"
+        || scenario.name == "serial_probe_sink_failed"
+    {
+        let serial = fs::read_to_string(&observed.serial_log)
+            .map_err(|e| format!("read {}: {e}", observed.serial_log.display()))?;
+        check_serial_probe_transcript(scenario.name, &serial).map_err(|e| {
+            format!(
+                "`{}`: {e}; serial={}",
+                scenario.name,
+                observed.serial_log.display()
+            )
+        })?;
+    }
     // OT-90 P2: the kill-switch build has no power module, so boot logs no plan.
     if scenario.name == "ot90_kill_switch_off" {
         require_serial_absent(
@@ -24704,20 +25048,36 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         }
         eprintln!("[xtask] {}: {line}", scenario.name);
         require_drag_outside(scenario, line, scenario.name == "desktop_drag_perf_boot")?;
-        // The budget (TCG, GitHub-hosted runners). With the fixes, gates
-        // 41480459303 and 41498408639 measured frames 30-44 ms mean, 40-60 ms
-        // max, and the release's move 1.40 s and 3.08 s on the same code (the
-        // runners differ by about 2.2x). Before any fix: 122 ms mean / 160 ms
-        // max, the move 2.3-5.7 s. The frame budget keeps about 2x over the
-        // worst fixed run; the move's catches a return of the old blur and
+        // The budget (TCG, GitHub-hosted runners) judges the MEAN frame, with
+        // a looser bound on the worst one. Measured over 51 passing CI runs
+        // (2026-12-06 to 12-13, the fixed code): mean 22.5-66.9 ms (median
+        // 38.75), worst frame 40-130 ms (130 once; the WM clock ticks every
+        // 10 ms, so single frames come in 20 ms steps), release move
+        // 1.32-3.46 s. Before any fix: 122 ms mean / 160 ms max, the move
+        // 2.3-5.7 s; the control (no fix) measures a 251 ms mean. One frame
+        // stalled by a shared runner moves the max, not the mean, so the mean
+        // is the verdict: 90 ms is 1.35x the worst measured mean and below
+        // the unfixed 122 ms. The worst frame keeps a bound against a
+        // genuine stall (a full-screen blur in one frame): 200 ms, about
+        // 1.5x the worst measured (relay 1001: 250 ms left more room for a
+        // regression to hide between the two bounds). The move's catches a return of the old blur and
         // repaint on a fast runner without failing the slow one.
         if scenario.name == "desktop_drag_perf_boot" {
-            const FRAME_US_MAX: u64 = 100_000;
+            const FRAME_US_MEAN_MAX: u64 = 90_000;
+            const FRAME_US_WORST_MAX: u64 = 200_000;
             const RELEASE_MOVE_US_MAX: u64 = 6_000_000;
-            let (frame_max, release) = (field("frame_us_max="), field("release_move_us="));
-            if frame_max > FRAME_US_MAX || release > RELEASE_MOVE_US_MAX {
+            let (mean, worst, release) = (
+                field("frame_us_mean="),
+                field("frame_us_max="),
+                field("release_move_us="),
+            );
+            if mean > FRAME_US_MEAN_MAX
+                || worst > FRAME_US_WORST_MAX
+                || release > RELEASE_MOVE_US_MAX
+            {
                 return Err(format!(
-                    "`{}`: over the drag budget (frame max {frame_max} us <= {FRAME_US_MAX}, \
+                    "`{}`: over the drag budget (frame mean {mean} us <= {FRAME_US_MEAN_MAX}, \
+                     worst frame {worst} us <= {FRAME_US_WORST_MAX}, \
                      release move {release} us <= {RELEASE_MOVE_US_MAX}): {line}",
                     scenario.name
                 ));
@@ -24794,17 +25154,23 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         )?;
     }
     if scenario.name == "desktop_pointer_boot" || scenario.name == "desktop_resize_boot" {
+        // Two processes print these lines, so each one's order is checked on
+        // its own lines only: under load either process's line can reach the
+        // serial first. The two are tied by content instead: the WM's
+        // forwards and Arthur's presses, paired in order by `local=`.
+        const WHY: &str = "the WM must escape on the SAK, refocus on a click it consumes, \
+            forward the next click to Arthur at exact local coordinates, and move the window \
+            by a title-band drag without telling the client";
         require_serial_sequence(
             scenario,
             observed,
             &[
+                // The WM's lines.
                 "DESKTOP pointer route claimed authority=input-system policy=wm",
-                "DESKTOP arthur input_system claim=EPERM forward=EPERM sak=EPERM activate=EPERM",
                 // Janus DS-1b: the SAK is honoured while the broker waits for
                 // a withheld proof (before the deadline refuses it). Enter on
                 // the WM's own focus then refocuses Arthur (checked below; it
                 // may land before or after the deadline).
-                "DESKTOP arthur launch module=probe proof=withheld",
                 "DESKTOP launchcap awaiting-proof module=2 value=0",
                 "DESKTOP pointer escape focus=spine via=sak",
                 "DESKTOP launchcap proof-timeout module=2 value=3000",
@@ -24812,19 +25178,32 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 // instead of blocking short of the reply).
                 "DESKTOP launchcap revoked module=2 value=0",
                 "DESKTOP launchcap refused module=2 value=7",
-                "DESKTOP arthur launch module=probe refused=no-proof",
-                "DESKTOP arthur answer composited round=1",
                 "DESKTOP pointer escape focus=spine via=sak",
                 "DESKTOP pointer focus client=arthur via=click",
                 "DESKTOP pointer forward client=arthur phase=down local=278,169",
-                "DESKTOP arthur pointer buttons=1 phase=1 local=278,169",
-                "DESKTOP arthur pointer buttons=0 phase=3 local=278,169",
                 // DI-1b: a real usb-mouse title-band drag moves the frame by
                 // exactly the drag, re-blurs once (5 at build + 1), leaves no
                 // residue, and the client is never told: its next click is
                 // still window-relative.
                 "DESKTOP pointer move from=674,337 to=554,397 client_at=562,431 blur_regions_total=6 residue_pixels=0",
                 "DESKTOP pointer forward client=arthur phase=down local=278,31",
+                // The grab that is dragged off the window's left edge.
+                "DESKTOP pointer forward client=arthur phase=down local=278,31",
+                "DESKTOP home hold client=arthur",
+            ],
+            WHY,
+        )?;
+        require_serial_sequence(
+            scenario,
+            observed,
+            &[
+                // Arthur's lines.
+                "DESKTOP arthur input_system claim=EPERM forward=EPERM sak=EPERM activate=EPERM",
+                "DESKTOP arthur launch module=probe proof=withheld",
+                "DESKTOP arthur launch module=probe refused=no-proof",
+                "DESKTOP arthur answer composited round=1",
+                "DESKTOP arthur pointer buttons=1 phase=1 local=278,169",
+                "DESKTOP arthur pointer buttons=0 phase=3 local=278,169",
                 "DESKTOP arthur pointer buttons=1 phase=1 local=278,31",
                 "DESKTOP arthur pointer buttons=0 phase=3 local=278,31",
                 // A grab dragged 508 px left, past the client's left edge
@@ -24832,10 +25211,11 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 // negative offset that would reveal the window's position.
                 "DESKTOP arthur pointer buttons=1 phase=1 local=278,31",
                 "DESKTOP arthur pointer buttons=0 phase=3 local=0,31",
-                "DESKTOP home hold client=arthur",
             ],
-            "the WM must escape on the SAK, refocus on a click it consumes, forward the next click to Arthur at exact local coordinates, and move the window by a title-band drag without telling the client",
+            WHY,
         )?;
+        forwards_paired(&read_serial(observed)?)
+            .map_err(|e| format!("`{}`: {e}; {WHY}", scenario.name))?;
         require_serial_contains(
             scenario,
             observed,
@@ -25056,6 +25436,10 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "PROBEAPP key code=5 count=2",
                 // Served while he still floods.
                 "DESKTOP apps front client=0 via=sak-tab",
+                // Ordered by a timer, not a call (ordered-checks audit): Arthur
+                // floods for 10 s from his launch reply (neo-arthur `main.rs`
+                // 1759-1790), and the probe's key and the Super+Tab must land
+                // inside it. The margin is those 10 s against two HID steps.
                 "DESKTOP arthur flood done commits=",
                 "DESKTOP arthur line=again\n",
             ],
@@ -25087,19 +25471,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         require_serial_sequence(
             scenario,
             observed,
-            &[
-                "DESKTOP windows open client=0 frame=",
-                "DESKTOP windows open client=1 frame=706,369,656,442",
-                "DESKTOP apps front client=1 via=launch",
-                "DESKTOP apps client hung client=0",
-                "DESKTOP apps arthur failed code=24 wait=",
-                "DESKTOP windows removed client=0 n=0",
-                "PROBEAPP key code=4 count=1",
-                "DESKTOP windows removed client=1 n=0",
-                "DESKTOP apps client ended client=1 value=7",
-                "DESKTOP session end client=arthur contained=24",
-                "DESKTOP home return client=arthur exit=0",
-            ],
+            WINDOWS_ARTHUR_HANG_LINES,
             "A1b review item 5: a hung Arthur's window leaves the set; the probe app's goes when it ends",
         )?;
     }
@@ -25112,6 +25484,11 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "DESKTOP apps front client=1 via=launch",
                 "DESKTOP arthur hanging reply=never-received",
                 // His owed reply untaken past the deadline: he alone ends.
+                // Ordered by a timer (ordered-checks audit): Arthur prints
+                // `hanging` after the send that starts the WM's reply clock,
+                // and the WM declares him hung REPLY_NS (5 s) later (neo-init
+                // `desktop_session.rs` 4281). The margin is those 5 s against
+                // one serial write.
                 "DESKTOP apps client hung client=0",
                 // Killed, then the WM's line with its wait's result. (The
                 // kernel's "terminated ... via sys_kill" is printed inside
@@ -25148,23 +25525,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         require_serial_sequence(
             scenario,
             observed,
-            &[
-                "DESKTOP apps client connected client=1 value=1",
-                "DESKTOP apps front client=1 via=launch",
-                "DESKTOP arthur hanging yield=never-received",
-                // Taken during the settle (without the WM's input service
-                // there, the chord would wait until after he is ended).
-                "DESKTOP apps front client=0 via=sak-tab",
-                "DESKTOP apps client hung client=0",
-                " via sys_kill",
-                "DESKTOP apps arthur failed code=24 wait=",
-                "DESKTOP apps front client=1 via=arthur-failed",
-                "PROBEAPP key code=4 count=1",
-                "DESKTOP apps released client=1 closed=6 failed=0",
-                "DESKTOP apps client ended client=1 value=7",
-                "DESKTOP session end client=arthur contained=24",
-                "DESKTOP home return client=arthur exit=0",
-            ],
+            YIELD_HANG_LINES,
             "PR #15 re-check 2: the WM's input is served while Arthur's reply is settled",
         )?;
     }
@@ -25343,6 +25704,9 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     if scenario.name == "desktop_launch_home_boot" {
         launch_home_checks(scenario, observed)?;
     }
+    if scenario.name == "desktop_yield_front_boot" {
+        yield_front_checks(scenario, observed)?;
+    }
     // OT-tick-1 step 1 (relay 381): the scenario is a measurement, so its
     // readings go into the job log whether it passed or not (a cloud seat
     // can't read the run's artifacts).
@@ -25422,66 +25786,18 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         || scenario.name == "desktop_idle_parks"
         || scenario.name == "desktop_idle_spins"
     {
-        require_serial_sequence(
+        // Ordered-checks audit R1: Arthur's yield is printed after the call
+        // the WM's hold answers, so it is checked in Arthur's order, and tied
+        // to the WM's holds by count (`yields_answered`).
+        require_split_sequence(
             scenario,
             observed,
-            &[
-                "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
-                "DESKTOP session boot compositor=neo-init policy=userland-wm",
-                "DESKTOP material=glass cause=default",
-                // Home's intent field plus the four glass boxes: five blurs, once.
-                "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=5 owner=wm stale_pixels=0",
-                "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
-                // The WM reads only its OWN focus's keys while Home is shown.
-                "DESKTOP home keystroke ascii=104",
-                "DESKTOP home keystroke ascii=112",
-                "DESKTOP home intent submitted target=arthur",
-                // Chad DS-1ab F1: the launch is one `HANDOFF` — Arthur takes
-                // the route and the intent (logging it before its discard
-                // ack), and only then is the window view presented. Every
-                // view switch presents everything it repainted.
-                "DESKTOP arthur intent bytes=13",
-                "DESKTOP view switch=window stale_pixels=0",
-                "DESKTOP view switch=window residue_pixels=0",
-                // DS-1b: the broker's LaunchCap — granted, refused, and the
-                // pinned ADVISORY status (a direct spawn still succeeds).
-                "DESKTOP launchcap minted client=arthur allow=probe advisory=true",
-                "DESKTOP launchcap granted module=2 value=1",
-                "DESKTOP arthur launch module=probe granted=true",
-                "DESKTOP launchcap refused module=1 value=10",
-                "DESKTOP arthur launch module=arthur refused=not-permitted",
-                "DESKTOP launchcap refused module=2 value=7",
-                "DESKTOP arthur launch module=probe refused=cap-required",
-                "DESKTOP launchcap advisory direct_spawn=allowed exit=1",
-                "DESKTOP arthur line=hello desktop",
-                "DESKTOP arthur answer composited round=1",
-                // Esc: OP_YIELD_FOCUS. Home holds the live Arthur.
-                "DESKTOP arthur yield focus=home held=true",
-                "DESKTOP view switch=hold stale_pixels=0",
-                "DESKTOP view switch=hold residue_pixels=0",
-                "DESKTOP home hold client=arthur focus=wm-home",
-                "DESKTOP home chip selected=1",
-                "DESKTOP home chip selected=0",
-                "DESKTOP home keystroke ascii=97",
-                "DESKTOP home intent submitted target=arthur",
-                // The same Arthur resumes with the new intent (no respawn):
-                // the route, then the intent, then the view (Chad F1). (The
-                // resume's residue line and Arthur's line come from two
-                // processes; checked below.)
-                "DESKTOP home resume client=arthur intent_bytes=005",
-                "DESKTOP arthur line=again",
-                "DESKTOP answer composited surface=arthur full_scene=wm_owned",
-                " reblurs_during_typing=0",
-                "DESKTOP session end client=arthur exit=0",
-                "DESKTOP view switch=home stale_pixels=0",
-                "DESKTOP view switch=home residue_pixels=0",
-                "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=",
-                // Codex DS-1a F2: the empty field's placeholder and caret, exact.
-                "DESKTOP field exact=field_oracle state=empty_focused placeholder=yes caret=yes masked=glyph_window_only",
-                "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
-            ],
+            HOME_ROUND_LINES,
+            &[ARTHUR_YIELD],
             "DS-1 must boot into Home, take the intent on the WM's own focus, launch Arthur with it, return the keyboard to Home on exit, never re-blur, and read back the Home view against the independent oracle",
         )?;
+        yields_answered(&read_serial(observed)?)
+            .map_err(|e| format!("`{}`: {e}", scenario.name))?;
         // Five blurs at build; DI-1b's one window move adds exactly one, and
         // each of its two resizes one more.
         require_serial_contains(
@@ -25637,122 +25953,17 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "desktop_motion_rm_boot" => Some(MotionProfile::Reduced),
             _ => None,
         };
-        // The Lens's own surface: its frame blurred once more at build.
-        let mut lines: Vec<&str> = vec![
-            "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
-            "DESKTOP session boot compositor=neo-init policy=userland-wm",
-            "DESKTOP material=glass cause=default",
-            // The four glass boxes, Home's intent field and the Lens frame:
-            // six blurs, once.
-            "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
-            "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
-            "DESKTOP home intent submitted target=arthur",
-            // Chad DS-1ab F1: the launch's window view after Arthur's intent.
-            "DESKTOP arthur intent bytes=13",
-            "DESKTOP view switch=window stale_pixels=0",
-            "DESKTOP view switch=window residue_pixels=0",
-            // DS-1c widens Arthur's LaunchCap to the Lens; DS-1b's probes and
-            // the pinned ADVISORY spawn are unchanged.
-            "DESKTOP launchcap minted client=arthur allow=probe,lens advisory=true",
-            "DESKTOP launchcap granted module=2 value=1",
-            "DESKTOP launchcap refused module=1 value=10",
-            "DESKTOP launchcap refused module=2 value=7",
-            "DESKTOP launchcap advisory direct_spawn=allowed exit=1",
-            "DESKTOP arthur answer composited round=1",
-            "DESKTOP arthur yield focus=home held=true",
-            "DESKTOP home hold client=arthur focus=wm-home",
-            "DESKTOP home keystroke ascii=108",
-            "DESKTOP home intent submitted target=arthur",
-            // #47: the route, then the intent (Arthur discards and acks),
-            // then the view: the resume's residue line follows.
-            "DESKTOP home resume client=arthur intent_bytes=006",
-            "DESKTOP arthur line=list /",
-            // Arthur's read-only action blooms the Lens through its LaunchCap;
-            // the broker lends it `/` (LOOKUP|READDIR) only.
-            "DESKTOP lens bloomed path=/ rights=lookup,readdir focus=none",
-            "DESKTOP launchcap granted module=3 value=0",
-            "DESKTOP arthur lens opened path=/",
-            "DESKTOP answer composited surface=arthur full_scene=wm_owned",
-        ];
-        if pointer {
-            lines.extend([
-                // A click on the Lens's chip switches to it; one on Arthur's
-                // chip switches back (both consumed by the WM).
-                "DESKTOP pointer press at=42,156",
-                "DESKTOP pointer select target=lens via=click at=42,156",
-                "DESKTOP pointer press at=42,78",
-                "DESKTOP pointer focus client=arthur via=click",
-            ]);
-        } else {
-            lines.extend([
-                // The keyboard: Esc holds Arthur, Tab Tab reaches the Lens's
-                // chip, Enter switches to the Lens, Tab back to Arthur.
-                "DESKTOP arthur yield focus=home held=true",
-                "DESKTOP home hold client=arthur focus=wm-home",
-                "DESKTOP home chip selected=1",
-                "DESKTOP home chip selected=2",
-                "DESKTOP view switch=lens stale_pixels=0",
-                "DESKTOP view switch=lens residue_pixels=0",
-                "DESKTOP lens view shown selected=lens via=chip focus=wm-home",
-                "DESKTOP lens view left to=arthur via=tab",
-                "DESKTOP home resume client=arthur intent_bytes=000",
-                "DESKTOP view switch=resume residue_pixels=0",
-            ]);
-        }
-        lines.extend([
-            " reblurs_during_typing=0",
-            // The Lens ends with the session's intent.
-            "DESKTOP lens ended exit=0",
-            "DESKTOP session end client=arthur exit=0",
-            "DESKTOP view switch=home stale_pixels=0",
-            "DESKTOP view switch=home residue_pixels=0",
-            "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=6",
-            "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
-        ]);
-        if pointer {
-            // Claimed right after the material, before the first frame.
-            lines.insert(
-                3,
-                "DESKTOP pointer route claimed authority=input-system policy=wm",
-            );
-        }
-        if let Some(profile) = motion {
-            // Read once at boot, with the scene; the first hold stops at its
-            // mid frame (the capture) until the harness's key.
-            lines.insert(3, profile.boot_line());
-            let at = lines
-                .iter()
-                .position(|l| l.starts_with("DESKTOP home hold client=arthur"))
-                .ok_or("no hold line")?;
-            lines.insert(at, profile.hold_line());
-        }
-        if fault {
-            // Chad DS-1c F1: two blooms fail after the Lens committed (each
-            // Lens killed and reaped, its handles released); before the
-            // third, nothing the WM held for them is left.
-            let at = lines
-                .iter()
-                .position(|l| l.starts_with("DESKTOP lens bloomed"))
-                .ok_or("no bloom line")?;
-            lines.splice(
-                at..at,
-                [
-                    "DESKTOP lens failed stage=130",
-                    "DESKTOP launchcap spawn-failed module=3 value=130",
-                    "DESKTOP arthur lens refused path=/",
-                    "DESKTOP lens failed stage=130",
-                    "DESKTOP launchcap spawn-failed module=3 value=130",
-                    "DESKTOP arthur lens refused path=/",
-                    "DESKTOP lens leak-check failed_blooms=2 handles_leaked=0 maps_leaked=0\n",
-                ],
-            );
-        }
-        require_serial_sequence(
+        let lines = lens_round_lines(pointer, fault, motion)?;
+        // Ordered-checks audit: Arthur's yields race the WM's holds (as R1).
+        require_split_sequence(
             scenario,
             observed,
             &lines,
+            &[ARTHUR_YIELD],
             "DS-1c must bloom the read-only Lens from Arthur's `list /`, switch to it and back (Spine chip: keyboard, or a click), end it with the session, never re-blur, and return Home",
         )?;
+        yields_answered(&read_serial(observed)?)
+            .map_err(|e| format!("`{}`: {e}", scenario.name))?;
         require_serial_contains(
             scenario,
             observed,
@@ -25792,57 +26003,19 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         }
     }
     if scenario.name == "desktop_full_boot" {
-        require_serial_sequence(
+        // Ordered-checks audit R3 (as R1) and R4: the WM logs a forward after
+        // `sys_input_pointer_forward` returns, so Arthur's press is checked in
+        // Arthur's order and tied to the forward by `forwards_paired`.
+        require_split_sequence(
             scenario,
             observed,
-            &[
-                "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
-                "DESKTOP session boot compositor=neo-init policy=userland-wm",
-                "DESKTOP material=glass cause=default",
-                "DESKTOP pointer route claimed authority=input-system policy=wm",
-                // The four glass boxes, Home's field and the Lens frame.
-                "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
-                "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
-                "DESKTOP home intent submitted target=arthur",
-                "DESKTOP arthur intent bytes=13",
-                "DESKTOP launchcap minted client=arthur allow=probe,lens advisory=true",
-                "DESKTOP arthur answer composited round=1",
-                // No Lens yet: the frame alone moves (one blur), its Lens
-                // geometry left for the next bloom.
-                "DESKTOP pointer move from=674,337 to=974,397 client_at=982,431 blur_regions_total=7 residue_pixels=0\n",
-                "DESKTOP arthur yield focus=home held=true",
-                "DESKTOP home hold client=arthur focus=wm-home",
-                "DESKTOP home resume client=arthur intent_bytes=006",
-                "DESKTOP arthur line=list /",
-                // No room beside the moved window: the bloom slides it first
-                // (one move, one blur) to the group clamp's origin ...
-                "DESKTOP pointer move from=974,397 to=826,397 client_at=834,431 blur_regions_total=8 residue_pixels=0\n",
-                "DESKTOP lens slide from=974,397 to=826,397 lens_at=1514,397",
-                // ... and the Lens, shown there, re-blurs its glass once.
-                "DESKTOP lens bloomed path=/ rights=lookup,readdir focus=none",
-                "DESKTOP launchcap granted module=3 value=0",
-                "DESKTOP arthur lens opened path=/",
-                // Docked: the title band still drags the window; the Lens
-                // follows (frame + Lens blurs), its picture intact.
-                "DESKTOP pointer move from=826,397 to=626,357 client_at=634,391 blur_regions_total=11 residue_pixels=0 lens_at=1314,357 lens_mismatch=0",
-                // A corner resize: the Lens follows the right edge, its own
-                // size fixed (frame + Lens blurs).
-                "DESKTOP pointer resize request edges=RB size=760x460 serial=1 published=mailbox",
-                "DESKTOP pointer resize from=640x400 to=760x460 frame_at=626,357 serial=1 blur_regions_total=13 residue_pixels=0 client_mismatch=0 footer_rule=yes lens_at=1434,357 lens_mismatch=0",
-                "DESKTOP arthur configure size=760x460 serial=1",
-                "DESKTOP pointer forward client=arthur phase=down local=564,264",
-                "DESKTOP arthur pointer buttons=1 phase=1 local=564,264",
-                "DESKTOP arthur pointer buttons=0 phase=3 local=564,264",
-                " reblurs_during_typing=0",
-                "DESKTOP lens ended exit=0",
-                "DESKTOP session end client=arthur exit=0",
-                "DESKTOP view switch=home stale_pixels=0",
-                "DESKTOP view switch=home residue_pixels=0",
-                "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=13\n",
-                "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
-            ],
+            FULL_ROUND_LINES,
+            &[ARTHUR_YIELD, FULL_ROUND_PRESS],
             "DL-1: with every desktop feature on, a bloom must slide a moved window so the Lens fits, and the docked Lens must move with a title-band drag and follow a corner resize, its picture intact, no residue, blurs only for the frame changes",
         )?;
+        let serial = read_serial(observed)?;
+        yields_answered(&serial).map_err(|e| format!("`{}`: {e}", scenario.name))?;
+        forwards_paired(&serial).map_err(|e| format!("`{}`: {e}", scenario.name))?;
         require_serial_contains(
             scenario,
             observed,
@@ -26317,50 +26490,16 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         require_framebuffer_capture(scenario, SETUP_MENU_SKIP_CAPTURE_REL)?;
     }
     if scenario.name == "desktop_intro_boot" {
-        require_serial_sequence(
+        // Ordered-checks audit R2: as R1.
+        require_split_sequence(
             scenario,
             observed,
-            &[
-                "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
-                "DESKTOP session boot compositor=neo-init policy=userland-wm",
-                "DESKTOP material=glass cause=default",
-                "DESKTOP pointer route claimed authority=input-system policy=wm",
-                // The cards are opaque: no blur beyond the Lens build's six.
-                "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
-                "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
-                // QEMU has no NeoFS: the USB-only variant, every session.
-                "DESKTOP intro shown variant=ready usb=1 rows=7 persistent=0",
-                // The first key ends the intro, then types.
-                "DESKTOP intro closed via=key",
-                "DESKTOP home keystroke ascii=104",
-                "DESKTOP home keystroke ascii=112",
-                // `help` + Enter: the WM's card, not an intent.
-                "DESKTOP help shown via=typed rows=6",
-                "DESKTOP help closed via=esc",
-                "DESKTOP help shown via=click rows=6",
-                "DESKTOP help closed via=key",
-                "DESKTOP home intent submitted target=arthur",
-                "DESKTOP arthur intent bytes=13",
-                "DESKTOP arthur line=hello desktop",
-                "DESKTOP arthur answer composited round=1",
-                "DESKTOP arthur yield focus=home held=true",
-                // The held Home shows the hint: residue holds with it masked.
-                "DESKTOP view switch=hold residue_pixels=0",
-                "DESKTOP home hold client=arthur focus=wm-home",
-                "DESKTOP home chip selected=1",
-                "DESKTOP home chip selected=0",
-                "DESKTOP home resume client=arthur intent_bytes=005",
-                "DESKTOP arthur line=again",
-                "DESKTOP session end client=arthur exit=0",
-                "DESKTOP view switch=home stale_pixels=0",
-                "DESKTOP view switch=home residue_pixels=0",
-                "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=6\n",
-                "DESKTOP field exact=field_oracle state=empty_focused placeholder=yes caret=yes masked=glyph_window_only",
-                "DESKTOP intro hint exact=column_pattern rows=1 masked=hint_box",
-                "DESKTOP readback full_screen=1920x1080 material=glass_home_hint oracle=scene_oracle.py",
-            ],
+            INTRO_ROUND_LINES,
+            &[ARTHUR_YIELD],
             "the intro must show at session start and end at the first key; `help` (typed) and the hint (clicked) must show the help card without reaching Arthur; DS-1's round must follow and Home end with the hint",
         )?;
+        yields_answered(&read_serial(observed)?)
+            .map_err(|e| format!("`{}`: {e}", scenario.name))?;
         // `help` is the WM's: Arthur is spawned once, for `hello desktop`,
         // after both help cards, and never receives the word.
         let serial = read_serial(observed)?;
@@ -26492,33 +26631,15 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         require_clock_capture(scenario, DESKTOP_CLOCK_BOOT_CAPTURE_REL, false)?;
     }
     if scenario.name == "arthur_compositor" {
-        require_serial_sequence(
+        // Ordered-checks audit R5: the compositor's greeting line and Arthur's
+        // `surface_resident` both follow the same `G` rendezvous, so neither is
+        // ordered against the other: the greeting is checked in the
+        // compositor's order (neo-init `arthur_compositor.rs`).
+        require_split_sequence(
             scenario,
             observed,
-            &[
-                "SHOWCASE neofs mount=readwrite model_blob=out_of_band",
-                "SHOWCASE scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
-                "SHOWCASE boot framebuffer=ready owner=g1-compositor",
-                "SHOWCASE compositor up protocol=ADR-073 input=ADR-074",
-                "SHOWCASE surface created role=TEXT client=arthur cap=dedicated-channel",
-                "SHOWCASE bypass client_present=EPERM buffer=self-created-fresh authority=gpu-submit client_cap=absent",
-                "SHOWCASE seam buffer=client-rw compositor-ro-nx attach=accepted",
-                "SHOWCASE scanout compositor_present=allowed authority=gpu-submit compositor_cap=held backend=software",
-                "SHOWCASE greeting composited surface=arthur compositor_event_bytes=0",
-                "SHOWCASE memory stage=surface_resident used_bytes=",
-                "vocab_load tokens=151936",
-                "model_load start path=/neofs/model-qwen2.5-0.5b.neom",
-                "SHOWCASE memory stage=model_resident used_bytes=",
-                // The footer names the model from the path it was loaded from.
-                "ARTHUR footer model=\"Qwen2.5 0.5B\"",
-                "SHOWCASE footprint discriminator=model-plus-compositor source=qwen2.5-0.5b",
-                "SHOWCASE model resident with_compositor=true source=neofs",
-                "SHOWCASE slice=A greeting=composited qemu_gate=ready",
-                "SHOWCASE surface destroyed client=arthur registry_alive=false",
-                "SHOWCASE slice=A pass render_seam=proven input=not_exercised",
-                "SHOWCASE bypass_oracle client_present=EPERM framebuffer_unchanged=true poison=0x00d123e4 destination=0,0",
-                "SHOWCASE pixel_oracle text=Arthur font=Inter px=22 window=28x20 within_bounds=560/560 coverage_slack=2/255 destination=64,64 source=shared-pixel-buffer",
-            ],
+            COMPOSITOR_SLICE_A_LINES,
+            &[COMPOSITOR_GREETING],
             "Arthur compositor Slice A must prove the ordered boot, client-owned surface, backend-independent scanout authority, denied fresh-buffer bypass with unchanged framebuffer, authorized compositor present, model footprint discriminator, model residency, and composited-pixel seam",
         )?;
         require_serial_absent(
@@ -28116,6 +28237,494 @@ fn require_serial_sequence(
     Ok(())
 }
 
+/// Arthur's line when he yields the keyboard to Home (`OP_YIELD_FOCUS`). He
+/// prints it after the call returns, and the WM's hold lines follow its reply
+/// (neo-arthur `main.rs` 1614-1617; neo-init `desktop_session.rs` 3408, then
+/// `home::hold`), so it is never ordered against them.
+const ARTHUR_YIELD: &str = "DESKTOP arthur yield focus=home held=true";
+/// The WM's hold of Arthur, printed at the end of `home::hold`.
+const WM_HOLD: &str = "DESKTOP home hold client=arthur focus=wm-home";
+/// `desktop_full_boot`'s forwarded press, as Arthur prints it (R4).
+const FULL_ROUND_PRESS: &str = "DESKTOP arthur pointer buttons=1 phase=1 local=564,264";
+/// The compositor's line after Arthur's `G` (R5).
+const COMPOSITOR_GREETING: &str =
+    "SHOWCASE greeting composited surface=arthur compositor_event_bytes=0";
+
+/// The first of `needles` missing from `serial` in order (each after the
+/// end of the one before), or `Ok`. `require_serial_sequence`'s order, on a
+/// string, for the host tests.
+fn sequence_in<'a>(serial: &str, needles: &[&'a str]) -> Result<(), &'a str> {
+    let mut from = 0usize;
+    for needle in needles {
+        match serial[from..].find(needle) {
+            Some(at) => from += at + needle.len(),
+            None => return Err(needle),
+        }
+    }
+    Ok(())
+}
+
+/// Ordered-checks audit (2026-12-07, R1-R5): `lines` is one sequence that
+/// mixes processes, and each line of `racing` is printed after the call that
+/// lets another process print a line next to it. A racing line leaves the
+/// mixed order and is checked in its own process's order instead: with the
+/// lines of `lines` that share its prefix (`DESKTOP arthur ` or `SHOWCASE `),
+/// less those another process prints. Every line is still required; only the
+/// racing boundaries are not ordered.
+fn split_sequence(serial: &str, lines: &[&str], racing: &[&str]) -> Result<(), String> {
+    for r in racing {
+        if !lines.contains(r) {
+            return Err(format!("racing line `{r}` is not in the sequence"));
+        }
+    }
+    let mixed: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| !racing.contains(l))
+        .collect();
+    sequence_in(serial, &mixed).map_err(|l| format!("did not contain ordered `{l}`"))?;
+    for r in racing {
+        let own: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| same_process(l, r))
+            .collect();
+        sequence_in(serial, &own).map_err(|l| {
+            format!("did not contain `{l}` in its own process's order (with `{r}`)")
+        })?;
+    }
+    Ok(())
+}
+
+/// Whether `line` is printed by the same process as `racing`: Arthur's lines
+/// start `DESKTOP arthur `; the compositor's `SHOWCASE` lines are all but
+/// Arthur's own (`SHOWCASE memory`, `SHOWCASE footprint`) and the kernel's
+/// (the oracles, the gate, the NeoFS mount).
+fn same_process(line: &str, racing: &str) -> bool {
+    if racing.starts_with("DESKTOP arthur ") {
+        return line.starts_with("DESKTOP arthur ");
+    }
+    if racing.starts_with("SHOWCASE ") {
+        const NOT_COMPOSITOR: &[&str] = &[
+            "SHOWCASE memory ",
+            "SHOWCASE footprint ",
+            "SHOWCASE neofs ",
+            "SHOWCASE scanout gate=",
+            "SHOWCASE bypass_oracle ",
+            "SHOWCASE pixel_oracle ",
+        ];
+        return line.starts_with("SHOWCASE ")
+            && !NOT_COMPOSITOR.iter().any(|p| line.starts_with(p));
+    }
+    false
+}
+
+fn require_split_sequence(
+    scenario: TestScenario,
+    observed: &ObservedTest,
+    lines: &[&str],
+    racing: &[&str],
+    detail: &str,
+) -> Result<(), String> {
+    split_sequence(&read_serial(observed)?, lines, racing).map_err(|e| {
+        format!(
+            "`{}` serial {e} ({detail}); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        )
+    })
+}
+
+/// Arthur's yields and the WM's holds, tied by count (no line carries a token
+/// both print): at least one yield, and a hold for each. The WM may hold more
+/// often than Arthur yields (Home's own `hold` when a chip is chosen,
+/// `desktop_session.rs` 11019), never less.
+fn yields_answered(serial: &str) -> Result<(), String> {
+    let yields = serial.matches(ARTHUR_YIELD).count();
+    let holds = serial.matches(WM_HOLD).count();
+    if yields == 0 {
+        return Err("Arthur never yielded the keyboard".into());
+    }
+    if holds < yields {
+        return Err(format!(
+            "Arthur yielded {yields} times and the WM held him {holds} times"
+        ));
+    }
+    Ok(())
+}
+
+/// DS-1's round, shared by the Home, icons, pointer, resize and idle
+/// scenarios (`require_observed_pass`).
+const HOME_ROUND_LINES: &[&str] = &[
+    "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
+    "DESKTOP session boot compositor=neo-init policy=userland-wm",
+    "DESKTOP material=glass cause=default",
+    // Home's intent field plus the four glass boxes: five blurs, once.
+    "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=5 owner=wm stale_pixels=0",
+    "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
+    // The WM reads only its OWN focus's keys while Home is shown.
+    "DESKTOP home keystroke ascii=104",
+    "DESKTOP home keystroke ascii=112",
+    "DESKTOP home intent submitted target=arthur",
+    // Chad DS-1ab F1: the launch is one `HANDOFF` — Arthur takes
+    // the route and the intent (logging it before its discard
+    // ack), and only then is the window view presented. Every
+    // view switch presents everything it repainted.
+    "DESKTOP arthur intent bytes=13",
+    "DESKTOP view switch=window stale_pixels=0",
+    "DESKTOP view switch=window residue_pixels=0",
+    // DS-1b: the broker's LaunchCap — granted, refused, and the
+    // pinned ADVISORY status (a direct spawn still succeeds).
+    "DESKTOP launchcap minted client=arthur allow=probe advisory=true",
+    "DESKTOP launchcap granted module=2 value=1",
+    "DESKTOP arthur launch module=probe granted=true",
+    "DESKTOP launchcap refused module=1 value=10",
+    "DESKTOP arthur launch module=arthur refused=not-permitted",
+    "DESKTOP launchcap refused module=2 value=7",
+    "DESKTOP arthur launch module=probe refused=cap-required",
+    "DESKTOP launchcap advisory direct_spawn=allowed exit=1",
+    "DESKTOP arthur line=hello desktop",
+    "DESKTOP arthur answer composited round=1",
+    // Esc: OP_YIELD_FOCUS. Home holds the live Arthur.
+    "DESKTOP arthur yield focus=home held=true",
+    "DESKTOP view switch=hold stale_pixels=0",
+    "DESKTOP view switch=hold residue_pixels=0",
+    "DESKTOP home hold client=arthur focus=wm-home",
+    "DESKTOP home chip selected=1",
+    "DESKTOP home chip selected=0",
+    "DESKTOP home keystroke ascii=97",
+    "DESKTOP home intent submitted target=arthur",
+    // The same Arthur resumes with the new intent (no respawn):
+    // the route, then the intent, then the view (Chad F1). (The
+    // resume's residue line and Arthur's line come from two
+    // processes; checked below.)
+    "DESKTOP home resume client=arthur intent_bytes=005",
+    "DESKTOP arthur line=again",
+    "DESKTOP answer composited surface=arthur full_scene=wm_owned",
+    " reblurs_during_typing=0",
+    "DESKTOP session end client=arthur exit=0",
+    "DESKTOP view switch=home stale_pixels=0",
+    "DESKTOP view switch=home residue_pixels=0",
+    "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=",
+    // Codex DS-1a F2: the empty field's placeholder and caret, exact.
+    "DESKTOP field exact=field_oracle state=empty_focused placeholder=yes caret=yes masked=glyph_window_only",
+    "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
+];
+
+/// The intro session's round (`desktop_intro_boot`).
+const INTRO_ROUND_LINES: &[&str] = &[
+    "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
+    "DESKTOP session boot compositor=neo-init policy=userland-wm",
+    "DESKTOP material=glass cause=default",
+    "DESKTOP pointer route claimed authority=input-system policy=wm",
+    // The cards are opaque: no blur beyond the Lens build's six.
+    "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
+    "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
+    // QEMU has no NeoFS: the USB-only variant, every session.
+    "DESKTOP intro shown variant=ready usb=1 rows=7 persistent=0",
+    // The first key ends the intro, then types.
+    "DESKTOP intro closed via=key",
+    "DESKTOP home keystroke ascii=104",
+    "DESKTOP home keystroke ascii=112",
+    // `help` + Enter: the WM's card, not an intent.
+    "DESKTOP help shown via=typed rows=6",
+    "DESKTOP help closed via=esc",
+    "DESKTOP help shown via=click rows=6",
+    "DESKTOP help closed via=key",
+    "DESKTOP home intent submitted target=arthur",
+    "DESKTOP arthur intent bytes=13",
+    "DESKTOP arthur line=hello desktop",
+    "DESKTOP arthur answer composited round=1",
+    "DESKTOP arthur yield focus=home held=true",
+    // The held Home shows the hint: residue holds with it masked.
+    "DESKTOP view switch=hold residue_pixels=0",
+    "DESKTOP home hold client=arthur focus=wm-home",
+    "DESKTOP home chip selected=1",
+    "DESKTOP home chip selected=0",
+    "DESKTOP home resume client=arthur intent_bytes=005",
+    "DESKTOP arthur line=again",
+    "DESKTOP session end client=arthur exit=0",
+    "DESKTOP view switch=home stale_pixels=0",
+    "DESKTOP view switch=home residue_pixels=0",
+    "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=6\n",
+    "DESKTOP field exact=field_oracle state=empty_focused placeholder=yes caret=yes masked=glyph_window_only",
+    "DESKTOP intro hint exact=column_pattern rows=1 masked=hint_box",
+    "DESKTOP readback full_screen=1920x1080 material=glass_home_hint oracle=scene_oracle.py",
+];
+
+/// DL-1's round with every desktop feature on (`desktop_full_boot`).
+const FULL_ROUND_LINES: &[&str] = &[
+    "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
+    "DESKTOP session boot compositor=neo-init policy=userland-wm",
+    "DESKTOP material=glass cause=default",
+    "DESKTOP pointer route claimed authority=input-system policy=wm",
+    // The four glass boxes, Home's field and the Lens frame.
+    "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
+    "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
+    "DESKTOP home intent submitted target=arthur",
+    "DESKTOP arthur intent bytes=13",
+    "DESKTOP launchcap minted client=arthur allow=probe,lens advisory=true",
+    "DESKTOP arthur answer composited round=1",
+    // No Lens yet: the frame alone moves (one blur), its Lens
+    // geometry left for the next bloom.
+    "DESKTOP pointer move from=674,337 to=974,397 client_at=982,431 blur_regions_total=7 residue_pixels=0\n",
+    "DESKTOP arthur yield focus=home held=true",
+    "DESKTOP home hold client=arthur focus=wm-home",
+    "DESKTOP home resume client=arthur intent_bytes=006",
+    "DESKTOP arthur line=list /",
+    // No room beside the moved window: the bloom slides it first
+    // (one move, one blur) to the group clamp's origin ...
+    "DESKTOP pointer move from=974,397 to=826,397 client_at=834,431 blur_regions_total=8 residue_pixels=0\n",
+    "DESKTOP lens slide from=974,397 to=826,397 lens_at=1514,397",
+    // ... and the Lens, shown there, re-blurs its glass once.
+    "DESKTOP lens bloomed path=/ rights=lookup,readdir focus=none",
+    "DESKTOP launchcap granted module=3 value=0",
+    "DESKTOP arthur lens opened path=/",
+    // Docked: the title band still drags the window; the Lens
+    // follows (frame + Lens blurs), its picture intact.
+    "DESKTOP pointer move from=826,397 to=626,357 client_at=634,391 blur_regions_total=11 residue_pixels=0 lens_at=1314,357 lens_mismatch=0",
+    // A corner resize: the Lens follows the right edge, its own
+    // size fixed (frame + Lens blurs).
+    "DESKTOP pointer resize request edges=RB size=760x460 serial=1 published=mailbox",
+    "DESKTOP pointer resize from=640x400 to=760x460 frame_at=626,357 serial=1 blur_regions_total=13 residue_pixels=0 client_mismatch=0 footer_rule=yes lens_at=1434,357 lens_mismatch=0",
+    "DESKTOP arthur configure size=760x460 serial=1",
+    "DESKTOP pointer forward client=arthur phase=down local=564,264",
+    "DESKTOP arthur pointer buttons=1 phase=1 local=564,264",
+    "DESKTOP arthur pointer buttons=0 phase=3 local=564,264",
+    " reblurs_during_typing=0",
+    "DESKTOP lens ended exit=0",
+    "DESKTOP session end client=arthur exit=0",
+    "DESKTOP view switch=home stale_pixels=0",
+    "DESKTOP view switch=home residue_pixels=0",
+    "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=13\n",
+    "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
+];
+
+/// Arthur compositor Slice A (`arthur_compositor`).
+const COMPOSITOR_SLICE_A_LINES: &[&str] = &[
+    "SHOWCASE neofs mount=readwrite model_blob=out_of_band",
+    "SHOWCASE scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
+    "SHOWCASE boot framebuffer=ready owner=g1-compositor",
+    "SHOWCASE compositor up protocol=ADR-073 input=ADR-074",
+    "SHOWCASE surface created role=TEXT client=arthur cap=dedicated-channel",
+    "SHOWCASE bypass client_present=EPERM buffer=self-created-fresh authority=gpu-submit client_cap=absent",
+    "SHOWCASE seam buffer=client-rw compositor-ro-nx attach=accepted",
+    "SHOWCASE scanout compositor_present=allowed authority=gpu-submit compositor_cap=held backend=software",
+    "SHOWCASE greeting composited surface=arthur compositor_event_bytes=0",
+    "SHOWCASE memory stage=surface_resident used_bytes=",
+    "vocab_load tokens=151936",
+    "model_load start path=/neofs/model-qwen2.5-0.5b.neom",
+    "SHOWCASE memory stage=model_resident used_bytes=",
+    // The footer names the model from the path it was loaded from.
+    "ARTHUR footer model=\"Qwen2.5 0.5B\"",
+    "SHOWCASE footprint discriminator=model-plus-compositor source=qwen2.5-0.5b",
+    "SHOWCASE model resident with_compositor=true source=neofs",
+    "SHOWCASE slice=A greeting=composited qemu_gate=ready",
+    "SHOWCASE surface destroyed client=arthur registry_alive=false",
+    "SHOWCASE slice=A pass render_seam=proven input=not_exercised",
+    "SHOWCASE bypass_oracle client_present=EPERM framebuffer_unchanged=true poison=0x00d123e4 destination=0,0",
+    "SHOWCASE pixel_oracle text=Arthur font=Inter px=22 window=28x20 within_bounds=560/560 coverage_slack=2/255 destination=64,64 source=shared-pixel-buffer",
+];
+
+/// DS-1c's Lens round (`desktop_lens_boot` and its pointer, fault and motion
+/// variants).
+fn lens_round_lines(
+    pointer: bool,
+    fault: bool,
+    motion: Option<MotionProfile>,
+) -> Result<Vec<&'static str>, String> {
+    // The Lens's own surface: its frame blurred once more at build.
+    let mut lines: Vec<&'static str> = vec![
+        "DESKTOP scanout gate=armed backend=software authority=gpu-submit compositor=neo-init",
+        "DESKTOP session boot compositor=neo-init policy=userland-wm",
+        "DESKTOP material=glass cause=default",
+        // The four glass boxes, Home's intent field and the Lens frame:
+        // six blurs, once.
+        "DESKTOP scene full_screen=1920x1080 s3=atrium client_at=682,371 blur_regions=6 owner=wm stale_pixels=0",
+        "DESKTOP home ready focus=wm-home input=adr074-own field=intent",
+        "DESKTOP home intent submitted target=arthur",
+        // Chad DS-1ab F1: the launch's window view after Arthur's intent.
+        "DESKTOP arthur intent bytes=13",
+        "DESKTOP view switch=window stale_pixels=0",
+        "DESKTOP view switch=window residue_pixels=0",
+        // DS-1c widens Arthur's LaunchCap to the Lens; DS-1b's probes and
+        // the pinned ADVISORY spawn are unchanged.
+        "DESKTOP launchcap minted client=arthur allow=probe,lens advisory=true",
+        "DESKTOP launchcap granted module=2 value=1",
+        "DESKTOP launchcap refused module=1 value=10",
+        "DESKTOP launchcap refused module=2 value=7",
+        "DESKTOP launchcap advisory direct_spawn=allowed exit=1",
+        "DESKTOP arthur answer composited round=1",
+        "DESKTOP arthur yield focus=home held=true",
+        "DESKTOP home hold client=arthur focus=wm-home",
+        "DESKTOP home keystroke ascii=108",
+        "DESKTOP home intent submitted target=arthur",
+        // #47: the route, then the intent (Arthur discards and acks),
+        // then the view: the resume's residue line follows.
+        "DESKTOP home resume client=arthur intent_bytes=006",
+        "DESKTOP arthur line=list /",
+        // Arthur's read-only action blooms the Lens through its LaunchCap;
+        // the broker lends it `/` (LOOKUP|READDIR) only.
+        "DESKTOP lens bloomed path=/ rights=lookup,readdir focus=none",
+        "DESKTOP launchcap granted module=3 value=0",
+        "DESKTOP arthur lens opened path=/",
+        "DESKTOP answer composited surface=arthur full_scene=wm_owned",
+    ];
+    if pointer {
+        lines.extend([
+            // A click on the Lens's chip switches to it; one on Arthur's
+            // chip switches back (both consumed by the WM).
+            "DESKTOP pointer press at=42,156",
+            "DESKTOP pointer select target=lens via=click at=42,156",
+            "DESKTOP pointer press at=42,78",
+            "DESKTOP pointer focus client=arthur via=click",
+        ]);
+    } else {
+        lines.extend([
+            // The keyboard: Esc holds Arthur, Tab Tab reaches the Lens's
+            // chip, Enter switches to the Lens, Tab back to Arthur.
+            "DESKTOP arthur yield focus=home held=true",
+            "DESKTOP home hold client=arthur focus=wm-home",
+            "DESKTOP home chip selected=1",
+            "DESKTOP home chip selected=2",
+            "DESKTOP view switch=lens stale_pixels=0",
+            "DESKTOP view switch=lens residue_pixels=0",
+            "DESKTOP lens view shown selected=lens via=chip focus=wm-home",
+            "DESKTOP lens view left to=arthur via=tab",
+            "DESKTOP home resume client=arthur intent_bytes=000",
+            "DESKTOP view switch=resume residue_pixels=0",
+        ]);
+    }
+    lines.extend([
+        " reblurs_during_typing=0",
+        // The Lens ends with the session's intent.
+        "DESKTOP lens ended exit=0",
+        "DESKTOP session end client=arthur exit=0",
+        "DESKTOP view switch=home stale_pixels=0",
+        "DESKTOP view switch=home residue_pixels=0",
+        "DESKTOP home return client=arthur exit=0 focus=wm-home blur_regions_total=6",
+        "DESKTOP readback full_screen=1920x1080 material=glass_home oracle=scene_oracle.py",
+    ]);
+    if pointer {
+        // Claimed right after the material, before the first frame.
+        lines.insert(
+            3,
+            "DESKTOP pointer route claimed authority=input-system policy=wm",
+        );
+    }
+    if let Some(profile) = motion {
+        // Read once at boot, with the scene; the first hold stops at its
+        // mid frame (the capture) until the harness's key.
+        lines.insert(3, profile.boot_line());
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("DESKTOP home hold client=arthur"))
+            .ok_or("no hold line")?;
+        lines.insert(at, profile.hold_line());
+    }
+    if fault {
+        // Chad DS-1c F1: two blooms fail after the Lens committed (each
+        // Lens killed and reaped, its handles released); before the
+        // third, nothing the WM held for them is left.
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("DESKTOP lens bloomed"))
+            .ok_or("no bloom line")?;
+        lines.splice(
+            at..at,
+            [
+                "DESKTOP lens failed stage=130",
+                "DESKTOP launchcap spawn-failed module=3 value=130",
+                "DESKTOP arthur lens refused path=/",
+                "DESKTOP lens failed stage=130",
+                "DESKTOP launchcap spawn-failed module=3 value=130",
+                "DESKTOP arthur lens refused path=/",
+                "DESKTOP lens leak-check failed_blooms=2 handles_leaked=0 maps_leaked=0\n",
+            ],
+        );
+    }
+    Ok(lines)
+}
+
+/// A1b review item 5 (`desktop_windows_arthur_hang_boot`).
+const WINDOWS_ARTHUR_HANG_LINES: &[&str] = &[
+    "DESKTOP windows open client=0 frame=",
+    "DESKTOP windows open client=1 frame=706,369,656,442",
+    "DESKTOP apps front client=1 via=launch",
+    "DESKTOP apps client hung client=0",
+    "DESKTOP apps arthur failed code=24 wait=",
+    "DESKTOP windows removed client=0 n=0",
+    "PROBEAPP key code=4 count=1",
+    "DESKTOP windows removed client=1 n=0",
+    "DESKTOP apps client ended client=1 value=7",
+    "DESKTOP session end client=arthur contained=24",
+    "DESKTOP home return client=arthur exit=0",
+];
+
+/// PR #15 re-check 2 (`desktop_apps_arthur_yield_hang_boot`).
+const YIELD_HANG_LINES: &[&str] = &[
+    "DESKTOP apps client connected client=1 value=1",
+    "DESKTOP apps front client=1 via=launch",
+    "DESKTOP arthur hanging yield=never-received",
+    // Taken during the settle (without the WM's input service
+    // there, the chord would wait until after he is ended).
+    "DESKTOP apps front client=0 via=sak-tab",
+    // Held after Arthur's `hanging yield` by the WM's 5 s reply deadline
+    // (REPLY_NS), as in `desktop_apps_arthur_hang_boot` (ordered-checks audit).
+    "DESKTOP apps client hung client=0",
+    " via sys_kill",
+    "DESKTOP apps arthur failed code=24 wait=",
+    "DESKTOP apps front client=1 via=arthur-failed",
+    "PROBEAPP key code=4 count=1",
+    "DESKTOP apps released client=1 closed=6 failed=0",
+    "DESKTOP apps client ended client=1 value=7",
+    "DESKTOP session end client=arthur contained=24",
+    "DESKTOP home return client=arthur exit=0",
+];
+
+/// The WM's forwarded presses and the client's received presses, tied by
+/// content rather than by serial position (the two are printed by different
+/// processes): the nth `DESKTOP pointer forward client=arthur phase=down
+/// local=X` is the nth `DESKTOP arthur pointer buttons=1 phase=1 local=X`,
+/// and there are exactly as many presses as forwards (every press the client
+/// gets is forwarded, the drag's grab included; a title-band press is the
+/// WM's and reaches neither list). A press lost, duplicated, moved or
+/// reordered fails.
+fn forwards_paired(serial: &str) -> Result<(), String> {
+    fn locals<'a>(serial: &'a str, prefix: &str) -> Vec<&'a str> {
+        serial
+            .lines()
+            .filter_map(|l| l.split_once(prefix).map(|(_, rest)| rest))
+            .map(|rest| rest.split_whitespace().next().unwrap_or(""))
+            .collect()
+    }
+    let forwards = locals(
+        serial,
+        "DESKTOP pointer forward client=arthur phase=down local=",
+    );
+    let presses = locals(serial, "DESKTOP arthur pointer buttons=1 phase=1 local=");
+    if forwards.is_empty() {
+        return Err("the WM forwarded no press".into());
+    }
+    if presses.len() != forwards.len() {
+        return Err(format!(
+            "the WM forwarded {} presses ({forwards:?}) and the client received {} ({presses:?})",
+            forwards.len(),
+            presses.len()
+        ));
+    }
+    for (n, (f, p)) in forwards.iter().zip(&presses).enumerate() {
+        if f != p {
+            return Err(format!(
+                "forward {} was at local={f} but the client's press {} was at local={p}",
+                n + 1,
+                n + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn require_framebuffer_capture(
     scenario: TestScenario,
     capture_rel: &'static str,
@@ -28705,6 +29314,59 @@ fn launch_home_checks(scenario: TestScenario, observed: &ObservedTest) -> Result
             "DESKTOP apps client ended client=3 value=0",
         ],
         "A2: Home's `terminal` intent",
+    )
+}
+
+/// Arthur's Yield read after the front moved to the terminal: the WM makes
+/// him the front at the Yield (`via=yield`), so from then on (before Home
+/// holds, and after its resume) the Spine shows the terminal in the
+/// background. Without that, the WM still took the
+/// terminal for the front while Arthur had the keyboard: its chip stayed lit
+/// as the front, the title band named it, and Super+Tab "switched" to Arthur.
+fn yield_front_checks(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP apps front client=3 via=launch",
+            "DESKTOP apps front client=0 via=sak-tab",
+            "DESKTOP arthur yield delayed ms=2000",
+            "DESKTOP apps front client=3 via=sak-tab",
+            "DESKTOP arthur yield focus=home held=true",
+            "DESKTOP home hold client=arthur",
+            "DESKTOP home resume client=arthur",
+            "DESKTOP arthur line=zz",
+            "DESKTOP arthur line=yy",
+            "DESKTOP session end client=arthur exit=0",
+        ],
+        "Arthur's Yield after the front moved to the terminal",
+    )?;
+    // What the user sees: from Arthur's Yield on (before Home holds, and so
+    // after the resume), the terminal's chip is no longer lit as the front.
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP apps front client=3 via=sak-tab",
+            "DESKTOP arthur yield focus=home held=true",
+            "DESKTOP apps chip look app=terminal look=background",
+            "DESKTOP home hold client=arthur",
+            "DESKTOP home resume client=arthur",
+            "DESKTOP session end client=arthur exit=0",
+        ],
+        "at Arthur's Yield the terminal's chip is still lit as the front: the WM takes the terminal for the front while Arthur is held, and still after his resume, when he has the keyboard",
+    )?;
+    // Why: the front became Arthur's at his Yield, before Home held.
+    require_serial_sequence(
+        scenario,
+        observed,
+        &[
+            "DESKTOP apps front client=3 via=sak-tab",
+            "DESKTOP apps front client=0 via=yield",
+            "DESKTOP apps chip look app=terminal look=background",
+            "DESKTOP home hold client=arthur",
+        ],
+        "the front is made Arthur's at his Yield, before Home holds",
     )
 }
 
@@ -32476,6 +33138,71 @@ mod tests {
     /// F7: xtask's module ceiling is the kernel's early-boot extent capacity.
     /// R1-4: the provisioning header goes only to a regular file.
     #[test]
+    fn serial_probe_transcripts_are_parsed_and_counted_exactly() {
+        let exit = "serial-timing: at=exit uart n=40 total_us=100 worst_us=9 mirror n=9 total_us=50 worst_us=8 tsc_hz=1000 tsc_invariant=1 probe_mirror=ok probe_sink=ok summary_mirror_failed=1\n";
+        let nd = "serial-timing: mirror=not-drawn summary_mirror_failed=1\n";
+        let present = format!("uart: com1 present scr_ok=1 lsr=0x60\nx\n{nd}{exit}");
+        assert_eq!(
+            check_serial_probe_transcript("serial_probe_present", &present),
+            Ok(())
+        );
+        // Relay 944's bogus transcript.
+        let bogus = "uart: com1 present scr_ok=1 lsr=0x60\nserial-timing: at=exit uart n=bogus mirror n=bogus\n";
+        assert!(check_serial_probe_transcript("serial_probe_present", bogus).is_err());
+        // Missing fields, a non-number, a bad enum, worst above total.
+        for bad in [
+            exit.replace(" tsc_hz=1000", ""),
+            exit.replace("total_us=100", "total_us=x"),
+            exit.replace("probe_sink=ok", "probe_sink=maybe"),
+            exit.replace("worst_us=9", "worst_us=900"),
+            exit.replace(" summary_mirror_failed=1", " summary_mirror_failed=0"),
+        ] {
+            let t = format!("uart: com1 present scr_ok=1 lsr=0x60\n{nd}{bad}");
+            assert!(
+                check_serial_probe_transcript("serial_probe_present", &t).is_err(),
+                "{bad}"
+            );
+        }
+        // The probe line twice, or the not-drawn line missing.
+        let twice = format!(
+            "uart: com1 present scr_ok=1 lsr=0x60\nuart: com1 present scr_ok=1 lsr=0x60\n{nd}{exit}"
+        );
+        assert!(check_serial_probe_transcript("serial_probe_present", &twice).is_err());
+        let no_nd = format!("uart: com1 present scr_ok=1 lsr=0x60\n{exit}");
+        assert!(check_serial_probe_transcript("serial_probe_present", &no_nd).is_err());
+        // Relay 962 3B: a notice with the wrong count, or two notices.
+        let ten = present.replace(
+            "mirror=not-drawn summary_mirror_failed=1",
+            "mirror=not-drawn summary_mirror_failed=10",
+        );
+        assert!(check_serial_probe_transcript("serial_probe_present", &ten).is_err());
+        let two_notices = present.replace(
+            nd,
+            &format!("{nd}serial-timing: mirror=not-drawn summary_mirror_failed=2\n"),
+        );
+        assert!(check_serial_probe_transcript("serial_probe_present", &two_notices).is_err());
+        // Absent: no probe line, no UART half.
+        let absent_exit = exit.replace(
+            "uart n=40 total_us=100 worst_us=9",
+            "uart n=0 total_us=0 worst_us=0",
+        );
+        assert_eq!(
+            check_serial_probe_transcript("serial_probe_absent", &absent_exit),
+            Ok(())
+        );
+        assert!(check_serial_probe_transcript("serial_probe_absent", exit).is_err());
+        let leaked = format!("uart: com1 absent scr_ok=0 lsr=0xff\n{absent_exit}");
+        assert!(check_serial_probe_transcript("serial_probe_absent", &leaked).is_err());
+        // Sink failed: only `probe_sink=failed` passes.
+        assert!(check_serial_probe_transcript("serial_probe_sink_failed", &present).is_err());
+        let failed = present.replace("probe_sink=ok", "probe_sink=failed");
+        assert_eq!(
+            check_serial_probe_transcript("serial_probe_sink_failed", &failed),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn log_sink_header_writes_only_regular_files() {
         let dir = std::env::temp_dir().join(format!("xtask-header-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -32704,6 +33431,7 @@ mod tests {
                 ScenarioOutcome::Fail
             },
             rerun: false,
+            attempts: neo_test_retry::AttemptRecord::default(),
         }
     }
 
@@ -32819,33 +33547,100 @@ mod tests {
     fn timings_rows_and_summary_match_hand_written_bytes() {
         assert_eq!(
             TIMINGS_TSV_HEADER,
-            "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\tresult\n"
+            "scenario\twall_s\tqemu_s\tbuild_s\tqemu_runs\tresult\tattempts\tfirst_failure\n"
         );
-        let a = timing("alpha", 12_340, 4_000, 1, true);
-        let b = timing("beta", 30_050, 21_000, 2, false);
-        assert_eq!(timings_tsv_row(&a), "alpha\t12.3\t4.0\t8.3\t1\tpass\n");
-        assert_eq!(timings_tsv_row(&b), "beta\t30.1\t21.0\t9.1\t2\tFAIL\n");
+        let mut a = timing("alpha", 12_340, 4_000, 1, true);
+        a.attempts.attempts = 1;
+        let mut b = timing("beta", 30_050, 21_000, 2, false);
+        b.attempts = neo_test_retry::AttemptRecord {
+            attempts: 2,
+            first_failure: Some((
+                neo_test_retry::AttemptFailure::GuestFailStatus,
+                "`beta` emitted FAIL".to_string(),
+            )),
+        };
+        assert_eq!(
+            timings_tsv_row(&a),
+            "alpha\t12.3\t4.0\t8.3\t1\tpass\t1\t-\n"
+        );
+        assert_eq!(
+            timings_tsv_row(&b),
+            "beta\t30.1\t21.0\t9.1\t2\tFAIL\t2\tguest-fail-status: `beta` emitted FAIL\n"
+        );
         // QEMU longer than the wall (can't happen, but never underflows).
         assert_eq!(
             timings_tsv_row(&timing("odd", 1_000, 2_000, 1, true)),
-            "odd\t1.0\t2.0\t0.0\t1\tpass\n"
+            "odd\t1.0\t2.0\t0.0\t1\tpass\t0\t-\n"
         );
 
         let rows = [a, b];
         assert_eq!(
             timings_summary("shard 2/4", &rows, false),
-            "[xtask] neo-test timings, shard 2/4: 2 scenario(s), 1 failed; wall 42s qemu 25s build+image 17s\n\
-             [xtask] timing\tbeta\t30.1\t21.0\t9.1\t2\tFAIL\n\
-             [xtask] timing\talpha\t12.3\t4.0\t8.3\t1\tpass\n"
+            "[xtask] neo-test timings, shard 2/4: 2 scenario(s), 1 failed, 0 passed only after a retry; wall 42s qemu 25s build+image 17s\n\
+             [xtask] timing\tbeta\t30.1\t21.0\t9.1\t2\tFAIL\t2\tguest-fail-status: `beta` emitted FAIL\n\
+             [xtask] timing\talpha\t12.3\t4.0\t8.3\t1\tpass\t1\t-\n"
         );
         assert_eq!(
             timings_summary("shard 2/4", &rows, true),
             "### neo-test timings, shard 2/4\n\n\
-             2 scenario(s), 1 failed; wall 42 s, QEMU 25 s, build and image 17 s\n\n\
-             | Scenario | Wall s | QEMU s | Build s | QEMU runs | Result |\n\
-             |---|---|---|---|---|---|\n\
-             | beta | 30.1 | 21.0 | 9.1 | 2 | FAIL |\n\
-             | alpha | 12.3 | 4.0 | 8.3 | 1 | pass |\n"
+             2 scenario(s), 1 failed, 0 passed only after a retry; wall 42 s, QEMU 25 s, build and image 17 s\n\n\
+             | Scenario | Wall s | QEMU s | Build s | QEMU runs | Result | Attempts |\n\
+             |---|---|---|---|---|---|---|\n\
+             | beta | 30.1 | 21.0 | 9.1 | 2 | FAIL | 2 |\n\
+             | alpha | 12.3 | 4.0 | 8.3 | 1 | pass | 1 |\n"
+        );
+    }
+
+    /// A pass that needed a retry says so: its own result word, a count in
+    /// both summaries, its own line and table with the first failure, and
+    /// still a pass (`Plans/NOTE-2026-12-13-neo-test-retry-policy.md`).
+    #[test]
+    fn a_retried_pass_is_named_and_counted() {
+        let mut clean = timing("alpha", 12_340, 4_000, 1, true);
+        clean.attempts.attempts = 1;
+        let mut retried = timing("beta", 30_050, 21_000, 3, true);
+        retried.attempts = neo_test_retry::AttemptRecord {
+            attempts: 3,
+            first_failure: Some((
+                neo_test_retry::AttemptFailure::HostAssertion,
+                "over the budget | 130000 us".to_string(),
+            )),
+        };
+        assert!(retried.passed() && retried.passed_on_retry() && !clean.passed_on_retry());
+        assert_eq!(
+            timings_tsv_row(&retried),
+            "beta\t30.1\t21.0\t9.1\t3\tpass-retried\t3\thost-assertion: over the budget | 130000 us\n"
+        );
+        // A failure that was retried is a failure, not a retried pass.
+        let mut failed = timing("gamma", 1_000, 500, 4, false);
+        failed.attempts.attempts = 4;
+        assert!(!failed.passed_on_retry());
+        assert!(timings_tsv_row(&failed).contains("\tFAIL\t4\t"));
+        // A re-run row keeps its prefix.
+        let mut rerun = retried.clone();
+        rerun.rerun = true;
+        assert!(timings_tsv_row(&rerun).contains("\trerun-pass-retried\t3\t"));
+
+        let rows = [clean, retried];
+        assert_eq!(
+            timings_summary("shard 2/8", &rows, false),
+            "[xtask] neo-test timings, shard 2/8: 2 scenario(s), 0 failed, 1 passed only after a retry; wall 42s qemu 25s build+image 17s\n\
+             [xtask] passed only after a retry\tbeta\tattempts=3\thost-assertion: over the budget | 130000 us\n\
+             [xtask] timing\tbeta\t30.1\t21.0\t9.1\t3\tpass-retried\t3\thost-assertion: over the budget | 130000 us\n\
+             [xtask] timing\talpha\t12.3\t4.0\t8.3\t1\tpass\t1\t-\n"
+        );
+        assert_eq!(
+            timings_summary("shard 2/8", &rows, true),
+            "### neo-test timings, shard 2/8\n\n\
+             2 scenario(s), 0 failed, 1 passed only after a retry; wall 42 s, QEMU 25 s, build and image 17 s\n\n\
+             #### Passed only after a retry\n\n\
+             | Scenario | Attempts | First failure |\n\
+             |---|---|---|\n\
+             | beta | 3 | host-assertion: over the budget \\| 130000 us |\n\n\
+             | Scenario | Wall s | QEMU s | Build s | QEMU runs | Result | Attempts |\n\
+             |---|---|---|---|---|---|---|\n\
+             | beta | 30.1 | 21.0 | 9.1 | 3 | pass-retried | 3 |\n\
+             | alpha | 12.3 | 4.0 | 8.3 | 1 | pass | 1 |\n"
         );
     }
 
@@ -32948,11 +33743,11 @@ mod tests {
         row.outcome = ScenarioOutcome::BuildFail;
         assert_eq!(
             timings_tsv_row(&row),
-            "gamma\t5.0\t0.0\t5.0\t0\tFAIL-build\n"
+            "gamma\t5.0\t0.0\t5.0\t0\tFAIL-build\t0\t-\n"
         );
         row.outcome = ScenarioOutcome::Timeout;
         row.rerun = true;
-        assert!(timings_tsv_row(&row).ends_with("\trerun-FAIL-timeout\n"));
+        assert!(timings_tsv_row(&row).ends_with("\trerun-FAIL-timeout\t0\t-\n"));
     }
 
     /// OT-58 THINK 2.5 (Dexter #47 item 2.4): `--rerun-timeouts` re-runs each
@@ -35150,5 +35945,67 @@ PROBEAPP idling before exit ms=2000
             "docs/SDK-ABI.md rows name syscall(s) the kernel does not define: {}",
             stale.join(", ")
         );
+    }
+}
+
+#[cfg(test)]
+mod forwards_paired_tests {
+    use super::forwards_paired;
+
+    const FWD_A: &str = "DESKTOP pointer forward client=arthur phase=down local=278,169";
+    const FWD_B: &str = "DESKTOP pointer forward client=arthur phase=down local=278,31";
+    const PRESS_A: &str = "DESKTOP arthur pointer buttons=1 phase=1 local=278,169";
+    const PRESS_B: &str = "DESKTOP arthur pointer buttons=1 phase=1 local=278,31";
+
+    #[test]
+    fn the_wm_line_first_pairs() {
+        let serial = [FWD_A, PRESS_A, FWD_B, PRESS_B, FWD_B, PRESS_B].join("\n");
+        assert_eq!(forwards_paired(&serial), Ok(()));
+    }
+
+    /// desktop_pointer_boot attempt 2 (2026-12-07, under host load): the
+    /// client's line reached the serial before the WM's.
+    #[test]
+    fn the_client_line_first_pairs() {
+        let serial = [PRESS_A, FWD_A, PRESS_B, FWD_B, PRESS_B, FWD_B].join("\n");
+        assert_eq!(forwards_paired(&serial), Ok(()));
+    }
+
+    #[test]
+    fn a_press_at_other_coordinates_fails() {
+        let serial = [
+            FWD_A,
+            "DESKTOP arthur pointer buttons=1 phase=1 local=278,170",
+        ]
+        .join("\n");
+        assert!(
+            forwards_paired(&serial)
+                .unwrap_err()
+                .contains("local=278,170")
+        );
+    }
+
+    #[test]
+    fn a_forward_the_client_never_got_fails() {
+        let serial = [FWD_A, PRESS_A, FWD_B].join("\n");
+        assert!(forwards_paired(&serial).unwrap_err().contains("received 1"));
+    }
+
+    /// Jarvis 718: a press delivered twice must fail.
+    #[test]
+    fn a_duplicated_press_fails() {
+        let serial = [FWD_A, FWD_B, PRESS_A, PRESS_B, PRESS_B, PRESS_B].join("\n");
+        assert!(forwards_paired(&serial).unwrap_err().contains("received 4"));
+    }
+
+    #[test]
+    fn swapped_presses_fail() {
+        let serial = [FWD_A, FWD_B, PRESS_B, PRESS_A].join("\n");
+        assert!(forwards_paired(&serial).is_err());
+    }
+
+    #[test]
+    fn no_forward_fails() {
+        assert!(forwards_paired(PRESS_A).is_err());
     }
 }

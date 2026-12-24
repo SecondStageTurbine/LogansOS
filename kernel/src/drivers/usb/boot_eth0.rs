@@ -229,7 +229,9 @@ pub fn debug_status() -> BootEth0Status {
 
 /// Keep the outcome for `evidence_summary` (counts only: no addresses).
 fn record(status: BootEth0Status, attempts: u32, stats: &PumpStats) {
-    let tx_complete = super::cdc_ecm::debug_primary_io().map_or(0, |io| io.tx_completions);
+    // Lock-free (relay 1004 (1)): the evidence point must not wait on the
+    // driver's device lock.
+    let (tx_complete, ep_errors) = super::cdc_ecm::summary_counts();
     *EVIDENCE.lock() = boot_eth0_logic::Evidence {
         status,
         attempts,
@@ -239,6 +241,7 @@ fn record(status: BootEth0Status, attempts: u32, stats: &PumpStats) {
         acks: stats.dhcp_ack,
         tx_complete,
         fence_refusals: crate::drivers::dma_arena::fence_refusals(),
+        ep_errors,
     };
 }
 

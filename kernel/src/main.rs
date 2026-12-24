@@ -31,6 +31,23 @@
 ))]
 compile_error!("integrated Arthur must render through its G1 surface, not framebuffer-console");
 
+// Park audit H6 (relay 746): `sak-lock` latches Super+L and keeps it from
+// every client, but only `atrium-pointer-forward` gives the WM a way to take
+// it (`SYS_INPUT_SAK_TAKE`) or to wait on it (`WAIT_KIND_SAK`). A desktop
+// kernel with the one and not the other swallows the lock chord: nothing
+// reads it, and the session never locks from the keyboard. `sak-lock-route`
+// (the product image's) and `sak-grants` with it are unaffected; `sak-lock`
+// or `sak-grants` without the pointer route, in a `desktop-session` kernel,
+// is refused here.
+#[cfg(all(
+    feature = "sak-lock",
+    feature = "desktop-session",
+    not(feature = "atrium-pointer-forward")
+))]
+compile_error!(
+    "`sak-lock` in a `desktop-session` kernel requires `atrium-pointer-forward` (use `sak-lock-route`): without it Super+L is latched and nothing can take it"
+);
+
 extern crate alloc;
 
 // Phase 7.5 BUILD-V: ACPI/DMAR discovery for the VT-d driver. Compiled only
@@ -66,8 +83,9 @@ mod boot_modules;
 #[cfg(feature = "boot-time")]
 #[allow(dead_code)]
 mod boot_time_logic;
-// One of its two pin tables is live per build (test or product).
-#[cfg(feature = "model-boot-module")]
+// One of its two pin tables is live per build (test or product). Compiled in
+// every kernel (pure, allocation-free consts and functions): the heap tier
+// reads the pinned 0.5B's size from it (OT-133 (a)).
 #[allow(dead_code)]
 mod boot_model_logic;
 #[allow(dead_code)] // driver probe/debug APIs are forward-declared across hardware phases
@@ -415,6 +433,11 @@ fn spawn_neo_init() -> i32 {
     // flight accounting, and the debug_assert below catches any leak.
     let baseline_frames = mm::frames_in_use();
     mm::frame_audit("baseline-pre-spawn");
+    // Mark the frame-backed DMA buffers that exist now. The audit below
+    // reads its frame count only when none allocated after this is still
+    // live: see `frames_after_block_idle`.
+    #[cfg(feature = "neo-test")]
+    crate::drivers::block::dma::debug_mark_frame_buffers();
 
     // Trusted root capabilities are installed only into neo-init, assembled
     // COMPOSITIONALLY (OT-61 C1.1 blocker D): each enabled root authority
@@ -518,12 +541,33 @@ fn spawn_neo_init() -> i32 {
     // sys_exit which routes through sched::exit; the reaper drains the
     // zombie queue and removes the Process from the registry.
     while process::any_user_process() {
+        // `tick_preempt_ring3` measures a rotation of exactly three ring-3
+        // processes on the BSP: this thread parks for 10 s per check (longer
+        // than the 5 s measurement) instead of being a fourth runnable thread
+        // there. Its control keeps the old yield loop.
+        #[cfg(all(
+            feature = "neo-test-tick-preempt-ring3",
+            not(feature = "neo-test-tick-preempt-ring3-spin-waiter")
+        ))]
+        sched::tick_sleep::sleep_ticks(1000);
         // OT-22: with the multiplex, sleep a tick per check instead of
         // yield-spinning, so an idle desktop leaves the BSP to its idle
         // thread (this loop was the last spinner on it). Off: as before.
-        #[cfg(feature = "wait-multiplex")]
+        #[cfg(all(
+            feature = "wait-multiplex",
+            any(
+                not(feature = "neo-test-tick-preempt-ring3"),
+                feature = "neo-test-tick-preempt-ring3-spin-waiter"
+            )
+        ))]
         sched::wait_any::sleep_ticks(1);
-        #[cfg(not(feature = "wait-multiplex"))]
+        #[cfg(all(
+            not(feature = "wait-multiplex"),
+            any(
+                not(feature = "neo-test-tick-preempt-ring3"),
+                feature = "neo-test-tick-preempt-ring3-spin-waiter"
+            )
+        ))]
         sched::yield_now();
         sched::reap_and_drain();
     }
@@ -540,8 +584,40 @@ fn spawn_neo_init() -> i32 {
     serial_println!("[ kernel ] proc: neo-init exit code {}", exit_code);
 
     crate::drivers::net::virtio_net::service_all();
-    mm::frame_audit("final-post-reap");
+    // `frame_audit_dirty_exit`: neo-init left NeoFS blocks dirty with
+    // writeback held. Let it go and arrive here with a write in flight.
+    #[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+    crate::test_harness::frame_audit_dirty_exit_start_writeback();
+    #[cfg(all(
+        feature = "neo-test",
+        not(feature = "neo-test-frame-audit-dirty-exit-control")
+    ))]
+    let final_frames = frames_after_block_idle();
+    // Without `neo-test` there is no buffer count to wait on, and the
+    // control reads the way the audit used to: once, at once.
+    #[cfg(any(
+        not(feature = "neo-test"),
+        feature = "neo-test-frame-audit-dirty-exit-control"
+    ))]
     let final_frames = mm::frames_in_use();
+    // The control says what the frames above the baseline are.
+    #[cfg(feature = "neo-test-frame-audit-dirty-exit-control")]
+    serial_println!(
+        "[ frame-audit ] control: read at once: {} frames above the baseline; {} frame-backed DMA buffers allocated since it are live ({})",
+        final_frames as i64 - baseline_frames as i64,
+        crate::drivers::block::dma::debug_frame_buffers_since_mark(),
+        match crate::drivers::block::dma::debug_frames_when_quiet() {
+            Some((frames, live)) if frames == final_frames => {
+                if frames - baseline_frames == live {
+                    "a quiet read: every extra frame is one of those buffers"
+                } else {
+                    "a quiet read: the counts differ"
+                }
+            }
+            _ => "buffers were changing during the read",
+        }
+    );
+    mm::frame_audit("final-post-reap");
     debug_assert!(
         final_frames == baseline_frames,
         "frame leak: baseline={} final={} (delta=+{})",
@@ -1055,6 +1131,12 @@ extern "C" fn _kernel_start() -> ! {
         }
     }
 
+    // `tick_preempt_ring3`'s boot-busy control: the boot thread keeps the BSP
+    // for the first second, before neo-init exists (boot-time work).
+    #[cfg(feature = "neo-test-tick-preempt-ring3-boot-busy")]
+    while arch::x86_64::timer::TICKS.load(core::sync::atomic::Ordering::Relaxed) < 100 {
+        core::hint::spin_loop();
+    }
     #[cfg(feature = "neo-test")]
     test_harness::run_selected_scenario(spawn_neo_init);
 
@@ -1119,6 +1201,10 @@ extern "C" fn _kernel_start() -> ! {
                 .map(|r| r.address as u64)
                 .unwrap_or(0),
         );
+        // Serial phase A: what a print cost during boot, as the boot
+        // console's last line (on the photo on a laptop).
+        #[cfg(feature = "serial-timing")]
+        drivers::console::serial::timing::boot_summary();
         // The compositor owns the screen from here: stop the boot mirror.
         #[cfg(feature = "fb-progress-console")]
         drivers::fb::progress::stop();
@@ -1279,4 +1365,81 @@ pub(crate) fn root_inherited_caps() -> alloc::vec::Vec<sched::process::Inherited
         parent: None,
     });
     caps
+}
+
+/// How long the frame audit waits for block requests in flight to finish:
+/// 3,000 timer ticks (30 s at the nominal 100 Hz).
+#[cfg(feature = "neo-test")]
+const BLOCK_IDLE_BOUND_TICKS: u64 = 3_000;
+/// The same wait counted in passes, for a kernel whose tick has stopped
+/// (CP-69): far more than 3,000 ticks' worth, and still an end.
+#[cfg(feature = "neo-test")]
+const BLOCK_IDLE_BOUND_PASSES: u64 = 2_000_000_000;
+
+/// The frame count for the audit after neo-init is reaped, read when the
+/// block layer has no request in flight.
+///
+/// A block request holds frames while it is in flight: its DMA buffers
+/// (`drivers::block::dma`). neo-init can exit with NeoFS blocks dirty, and
+/// the writeback worker, a kernel thread, is then still writing them. A
+/// frame count read at that moment is one to three frames high, and it is
+/// not a leak: the request frees them when it completes
+/// (`Plans/NOTE-2026-12-13-frame-audit-and-writeback.md`).
+///
+/// So the count is read only at a moment when no frame-backed DMA buffer
+/// is being allocated or freed and **none allocated since the baseline is
+/// still live** (`debug_frames_when_quiet`). That is by identity: a buffer
+/// from before the baseline being freed does not make room for a new one
+/// that is kept. The audit stays exact: the count returned is still
+/// compared with the baseline for equality. If that moment does not come
+/// within [`BLOCK_IDLE_BOUND_TICKS`], this panics, and says a buffer
+/// allocated since the baseline is still held; it does not call that a
+/// frame leak, and the frame audit is not run.
+#[cfg(feature = "neo-test")]
+#[cfg_attr(feature = "neo-test-frame-audit-dirty-exit-control", allow(dead_code))]
+fn frames_after_block_idle() -> u64 {
+    use crate::arch::x86_64::timer::TICKS;
+    use crate::drivers::block::dma;
+    use core::sync::atomic::Ordering::Relaxed;
+
+    let start = TICKS.load(Relaxed);
+    let deadline = start.saturating_add(BLOCK_IDLE_BOUND_TICKS);
+    let mut passes = 0u64;
+    loop {
+        if let Some((frames, 0)) = dma::debug_frames_when_quiet() {
+            serial_println!(
+                "[ kernel ] frame: block layer idle after {} passes, {} ticks (bound {} ticks)",
+                passes,
+                TICKS.load(Relaxed) - start,
+                BLOCK_IDLE_BOUND_TICKS
+            );
+            #[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+            crate::test_harness::frame_audit_dirty_exit_waited(passes);
+            return frames;
+        }
+        // `frame_audit_dirty_exit` holds its request in flight until the
+        // audit has seen it: the first busy read lets it go.
+        #[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+        if passes == 0 {
+            crate::test_harness::frame_audit_dirty_exit_seen_busy();
+        }
+        let ticks_out = TICKS.load(Relaxed) >= deadline;
+        if ticks_out || passes >= BLOCK_IDLE_BOUND_PASSES {
+            panic!(
+                "block layer not idle: {} frame-backed DMA buffers allocated since the baseline are \
+                 still live after {} ticks and {} passes. The bound that ran out: {}. A request is \
+                 still in flight, or a buffer was never released. The frame audit was not run.",
+                dma::debug_frame_buffers_since_mark(),
+                TICKS.load(Relaxed) - start,
+                passes,
+                if ticks_out {
+                    "3000 timer ticks"
+                } else {
+                    "2000000000 passes (the timer tick did not reach its bound)"
+                }
+            );
+        }
+        passes += 1;
+        sched::yield_now();
+    }
 }

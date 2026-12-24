@@ -645,6 +645,8 @@ const SCENARIO: &str = "desktop_launch_chip_boot";
 const SCENARIO: &str = "desktop_park_latch_boot";
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
 const SCENARIO: &str = "desktop_launch_home_boot";
+#[cfg(feature = "neo-test-desktop-yield-front-boot")]
+const SCENARIO: &str = "desktop_yield_front_boot";
 #[cfg(feature = "neo-test-desktop-terminal-echo-boot")]
 const SCENARIO: &str = "desktop_terminal_echo_boot";
 #[cfg(feature = "neo-test-desktop-terminal-flood-boot")]
@@ -779,6 +781,9 @@ const DESKTOP_PASS: &str = "desktop_launch_chip_boot=ok view=home clients=arthur
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
 const DESKTOP_PASS: &str =
     "desktop_launch_home_boot=ok view=home clients=arthur,terminal intent=home_terminal";
+#[cfg(feature = "neo-test-desktop-yield-front-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_yield_front_boot=ok view=home clients=arthur,terminal front=arthur_from_yield";
 #[cfg(feature = "neo-test-desktop-terminal-shell-boot")]
 const DESKTOP_PASS: &str = "desktop_terminal_shell_boot=ok view=home clients=arthur,terminal child=neo-shell stdio=pipes_and_term_page keys=front_client_only terminal_end=with_session";
 #[cfg(feature = "neo-test-desktop-terminal-echo-boot")]
@@ -983,6 +988,12 @@ const SCENARIO: &str = "audio_hda_off";
 const SCENARIO: &str = "iwl_be211_absent";
 #[cfg(feature = "neo-test-i2c-hid-absent")]
 const SCENARIO: &str = "i2c_hid_absent";
+#[cfg(feature = "neo-test-serial-probe-absent")]
+const SCENARIO: &str = "serial_probe_absent";
+#[cfg(feature = "neo-test-serial-probe-present")]
+const SCENARIO: &str = "serial_probe_present";
+#[cfg(feature = "neo-test-serial-probe-sink-failed")]
+const SCENARIO: &str = "serial_probe_sink_failed";
 #[cfg(feature = "neo-test-input-queue-flood")]
 const SCENARIO: &str = "input_queue_flood";
 #[cfg(feature = "neo-test-hid-contention")]
@@ -1150,6 +1161,8 @@ const SCENARIO: &str = "net_dial_cap_kill_switch";
 const SCENARIO: &str = "tensor_create_query_drop";
 #[cfg(feature = "neo-test-mount-authority")]
 const SCENARIO: &str = "mount_authority";
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+const SCENARIO: &str = "frame_audit_dirty_exit";
 #[cfg(feature = "neo-test-arthur-store-gate")]
 const SCENARIO: &str = "arthur_store_gate";
 
@@ -1243,8 +1256,13 @@ const SCENARIO: &str = "vtd_fence";
 const SCENARIO: &str = "graphics_vtd_domain";
 #[cfg(feature = "neo-test-usb-storage-read")]
 const SCENARIO: &str = "usb_storage_read";
-#[cfg(feature = "neo-test-usb-ehci-hs")]
+#[cfg(all(
+    feature = "neo-test-usb-ehci-hs",
+    not(feature = "neo-test-usb-ehci-hs-6g")
+))]
 const SCENARIO: &str = "usb_ehci_hs";
+#[cfg(feature = "neo-test-usb-ehci-hs-6g")]
+const SCENARIO: &str = "usb_ehci_hs_6g";
 #[cfg(feature = "neo-test-usb-ehci-hid")]
 const SCENARIO: &str = "usb_ehci_hid";
 #[cfg(feature = "neo-test-usb-storage-unplug")]
@@ -1735,6 +1753,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-tcp-listen-bounds",
     feature = "neo-test-exit-codes-bounded",
     feature = "neo-test-mount-authority",
+    feature = "neo-test-frame-audit-dirty-exit",
     feature = "neo-test-arthur-store-gate",
     feature = "neo-test-user-copy-fault",
     feature = "neo-test-vault-phase-b",
@@ -1821,6 +1840,9 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-off",
     feature = "neo-test-iwl-be211-absent",
     feature = "neo-test-i2c-hid-absent",
+    feature = "neo-test-serial-probe-absent",
+    feature = "neo-test-serial-probe-present",
+    feature = "neo-test-serial-probe-sink-failed",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
     feature = "neo-test-wait-any-core",
@@ -2236,6 +2258,9 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-audio-hda-off",
         feature = "neo-test-iwl-be211-absent",
         feature = "neo-test-i2c-hid-absent",
+        feature = "neo-test-serial-probe-absent",
+        feature = "neo-test-serial-probe-present",
+        feature = "neo-test-serial-probe-sink-failed",
         feature = "neo-test-ipc-rendezvous-translate-fault",
         feature = "neo-test-phase3-pci-virtio-blk-probe-smoke",
         feature = "neo-test-phase3-virtio-blk-raw-rw-smoke",
@@ -2741,6 +2766,66 @@ fn strict_bare_metal_halt(display_reason: &'static str, frame_reason: &'static s
     );
     crate::log::flush();
     crate::arch::halt_forever();
+}
+
+/// `frame_audit_dirty_exit`: NeoFS blocks dirty when neo-init was reaped, the
+/// virtio-blk request's DMA buffers seen in flight just before the audit, and
+/// the passes the audit waited (`u64::MAX`: it never reported).
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+static FRAME_AUDIT_DIRTY_AT_EXIT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+static FRAME_AUDIT_IN_FLIGHT_BUFFERS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+static FRAME_AUDIT_WAITED_PASSES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// `frame_audit_dirty_exit`, called just before the frame audit: record how
+/// many blocks neo-init left dirty, hold virtio-blk's completions, release
+/// the writeback hold, and return once a request is in flight. With
+/// completions held that request **stays** in flight, on one CPU or
+/// several, so the audit's first read meets its buffers every time. The
+/// audit lets it go when it has seen it
+/// ([`frame_audit_dirty_exit_seen_busy`]).
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+pub fn frame_audit_dirty_exit_start_writeback() {
+    use core::sync::atomic::Ordering;
+    let dirty = crate::fs::debug_neofs_cache_stats().map_or(0, |stats| stats.dirty_blocks);
+    FRAME_AUDIT_DIRTY_AT_EXIT.store(dirty, Ordering::Release);
+    crate::drivers::block::virtio_blk::debug_set_completion_hold(true);
+    if crate::fs::debug_neofs_set_writeback_hold(false).is_err() {
+        return;
+    }
+    for _ in 0..10_000_000u64 {
+        let in_flight = crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers();
+        if in_flight != 0 {
+            FRAME_AUDIT_IN_FLIGHT_BUFFERS.store(in_flight, Ordering::Release);
+            serial_println!(
+                "[ frame-audit ] {} blocks dirty at exit; writeback released; a request with {} DMA buffers is in flight",
+                dirty,
+                in_flight
+            );
+            return;
+        }
+        crate::sched::yield_now();
+    }
+}
+
+/// `frame_audit_dirty_exit`: the audit's first read found the block layer
+/// busy. Let the held request complete (the interrupt for it has been and
+/// gone, so its completion is taken here).
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+pub fn frame_audit_dirty_exit_seen_busy() {
+    crate::drivers::block::virtio_blk::debug_set_completion_hold(false);
+    crate::drivers::block::virtio_blk::handle_interrupt();
+}
+
+/// `frame_audit_dirty_exit`: the audit found the block layer idle after
+/// `passes` passes.
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+pub fn frame_audit_dirty_exit_waited(passes: u64) {
+    FRAME_AUDIT_WAITED_PASSES.store(passes, core::sync::atomic::Ordering::Release);
 }
 
 pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
@@ -4234,6 +4319,79 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-tick-preempt-ring3")]
     {
         let exit_code = _ipc_smoke();
+        // The limit (neo-init's `tick_preempt::MAX_GAP_NS`) is computed for a
+        // rotation of exactly the three ring-3 processes on the BSP. The window
+        // is the scenario's own (neo-init marks the start, C the end); the
+        // kernel counted every BSP tick in it (`tick_preempt_phase`). Each
+        // check fails by name, before the gap verdict.
+        use crate::sched::scheduler::tick_preempt_phase as phase;
+        let w = phase::summary();
+        serial_println!(
+            "TICKPRE window starts={} ends={} ticks={} delivered={} pids={:?} closer={} close_refused={} ran={:?} marker_ticks={} foreign_ticks={} foreign_pid={} over_ticks={}",
+            w.starts,
+            w.ends,
+            w.ticks,
+            w.delivered,
+            w.pids,
+            w.closer,
+            w.close_refused,
+            w.ran,
+            w.marker_ticks,
+            w.foreign_ticks,
+            w.foreign_pid,
+            w.over_ticks
+        );
+        let fail_named = |reason: &str| -> ! {
+            serial_println!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
+            debug_exit(EXIT_FAILURE);
+        };
+        // One window, opened and closed by the scenario, three members.
+        if w.starts != 1 || w.ends != 1 || w.pids.contains(&0) {
+            fail_named("tick_preempt_ring3_no_phase");
+        }
+        // Relay 960 item 1: closed by the measuring process it named, and by
+        // no one else.
+        if w.close_refused != 0 || !w.pids.contains(&w.closer) {
+            fail_named("tick_preempt_ring3_window_closed_by_other");
+        }
+        if w.ticks < phase::MIN_TICKS {
+            fail_named("tick_preempt_ring3_phase_short");
+        }
+        if w.ticks > phase::LOG_TICKS as u64 {
+            fail_named("tick_preempt_ring3_phase_long");
+        }
+        // Relay 960 item 2: every tick delivered in the window was counted.
+        if w.ticks.abs_diff(w.delivered) > phase::EDGE_SLACK {
+            fail_named("tick_preempt_ring3_tick_count_mismatch");
+        }
+        // Nothing but the three (and, briefly, the marker on its way to
+        // blocking) held the BSP or was runnable beside them.
+        if w.foreign_ticks != 0
+            || w.marker_ticks > phase::MARKER_ALLOWANCE
+            || w.over_ticks > phase::MARKER_ALLOWANCE
+        {
+            fail_named("tick_preempt_ring3_runnable_set");
+        }
+        // Relay 960 item 3: each of the three got at least 1/5 of the ticks of
+        // each fifth of the window. Fair is 1/3; a one-tick overrun (C, A, A,
+        // B) still leaves 1/4. A ratio of one clock's ticks: no tick duration
+        // or sampling enters it. Starvation for a whole segment (about 100
+        // ticks) fails wherever in the window it falls.
+        let n = w.ticks as usize;
+        for seg in 0..phase::SEGMENTS {
+            let (ran, len) = phase::segment(n, seg);
+            serial_println!("TICKPRE segment {} len={} ran={:?}", seg, len, ran);
+            if ran.iter().any(|&r| r * phase::SHARE_DEN < len) {
+                fail_named("tick_preempt_ring3_thread_starved");
+            }
+        }
+        // The marker-linger control is vacuous unless the lingering marker
+        // showed as a fourth runnable thread at more ticks than a plain run's
+        // one (the marker still in the ready ring at the window's first tick).
+        #[cfg(feature = "neo-test-tick-preempt-ring3-marker-linger")]
+        if w.marker_ticks + w.over_ticks <= 1 {
+            fail_named("tick_preempt_ring3_control_vacuous");
+        }
         if exit_code == 0 {
             pass("tick_preempt_ring3=ok spinners=2 compute_worst_gap<=40ms");
         }
@@ -5863,6 +6021,12 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_iwl_be211_absent();
     #[cfg(feature = "neo-test-i2c-hid-absent")]
     run_i2c_hid_absent();
+    #[cfg(any(
+        feature = "neo-test-serial-probe-absent",
+        feature = "neo-test-serial-probe-present",
+        feature = "neo-test-serial-probe-sink-failed"
+    ))]
+    run_serial_probe();
 
     #[cfg(feature = "neo-test-input-queue-flood")]
     run_input_queue_flood();
@@ -5986,6 +6150,103 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             exit_code
         );
         debug_exit(EXIT_FAILURE);
+    }
+
+    // The frame audit after neo-init exits with NeoFS blocks dirty. Writeback
+    // is held while neo-init runs, so every block it writes is still dirty
+    // when it exits; the audit (in `spawn_neo_init`) then lets writeback go
+    // and is reached with a write in flight
+    // (`frame_audit_dirty_exit_start_writeback`). The audit must wait for the
+    // block layer and then find the frame count exactly at its baseline.
+    #[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+    {
+        use core::sync::atomic::Ordering;
+        if crate::fs::mount_neofs_from_device0_readwrite().is_err() {
+            fail("reason=frame_audit_dirty_exit_mount_neofs_rw_failed");
+        }
+        if crate::fs::debug_neofs_set_writeback_hold(true).is_err() {
+            fail("reason=frame_audit_dirty_exit_hold_failed");
+        }
+        // Returns only if the audit was clean: a mismatch panics there.
+        let exit_code = _ipc_smoke();
+        if exit_code != 0 {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=frame_audit_dirty_exit_user code={}",
+                SCENARIO,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+        let dirty = FRAME_AUDIT_DIRTY_AT_EXIT.load(Ordering::Acquire);
+        let in_flight = FRAME_AUDIT_IN_FLIGHT_BUFFERS.load(Ordering::Acquire);
+        let passes = FRAME_AUDIT_WAITED_PASSES.load(Ordering::Acquire);
+        if dirty == 0 {
+            fail("reason=frame_audit_dirty_exit_nothing_dirty_at_exit");
+        }
+        if in_flight == 0 {
+            fail("reason=frame_audit_dirty_exit_no_request_in_flight");
+        }
+        // `u64::MAX`: the audit never reported. 0: its first read was
+        // already quiet, so the wait was not exercised.
+        if passes == u64::MAX || passes == 0 {
+            fail("reason=frame_audit_dirty_exit_audit_did_not_wait_for_the_block_layer");
+        }
+        // The replacement sequence (relay 853, item 1; relay 867): a
+        // buffer from before the mark is freed while a newer one is kept.
+        // The count of buffers allocated since the mark must stay at one,
+        // so a quiet read is not a zero and the audit would not accept it;
+        // only when the newer one goes is it zero.
+        {
+            use crate::drivers::block::dma::{
+                DmaBuffer, debug_frames_when_quiet, debug_mark_frame_buffers,
+            };
+            let quiet = || {
+                (0..1_000_000u32)
+                    .find_map(|_| debug_frames_when_quiet())
+                    .unwrap_or((u64::MAX, u64::MAX))
+            };
+            let Ok(old) = DmaBuffer::alloc_zeroed(4096) else {
+                fail("reason=frame_audit_replacement_alloc_failed");
+            };
+            debug_mark_frame_buffers();
+            let (frames_at_mark, live_at_mark) = quiet();
+            let Ok(new) = DmaBuffer::alloc_zeroed(4096) else {
+                fail("reason=frame_audit_replacement_alloc_failed");
+            };
+            drop(old);
+            let (frames_replaced, live_replaced) = quiet();
+            drop(new);
+            let (frames_after, live_after) = quiet();
+            serial_println!(
+                "[ frame-audit ] replacement: at the mark {} frames, {} since it; old freed and new kept: {} frames, {} since it; new freed: {} frames, {} since it",
+                frames_at_mark,
+                live_at_mark,
+                frames_replaced,
+                live_replaced,
+                frames_after,
+                live_after
+            );
+            // The frame count alone cannot tell: it is back where it was.
+            if live_at_mark != 0 || frames_replaced != frames_at_mark {
+                fail("reason=frame_audit_replacement_setup");
+            }
+            if live_replaced != 1 {
+                fail("reason=frame_audit_replacement_hidden_by_a_freed_old_buffer");
+            }
+            if live_after != 0 || frames_after + 1 != frames_at_mark {
+                fail("reason=frame_audit_replacement_not_zero_after_the_new_buffer_went");
+            }
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FRAME_AUDIT_DIRTY_EXIT name={} dirty_blocks_at_exit={} in_flight_dma_buffers_at_audit={} waited_passes={}",
+            SCENARIO,
+            dirty,
+            in_flight,
+            passes
+        );
+        pass(
+            "frame_audit=clean dirty_at_exit=1 request_in_flight_at_audit=1 block_idle_wait=1 replacement=counted",
+        );
     }
 
     // The `.arthur` gate (THINK §6): neo-init's legs and four workers.
@@ -6169,6 +6430,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-usb-storage-read")]
     run_usb_storage_read();
 
+    #[cfg(feature = "neo-test-usb-ehci-hs-6g")]
+    check_ehci_arena_below_4g();
     #[cfg(feature = "neo-test-usb-ehci-hs")]
     run_usb_storage_read();
 
@@ -11548,14 +11811,29 @@ pub fn syscall_msr_trap(kind: SyscallMsrTrap, sf: &InterruptStackFrame, err: u64
         // No `serial_println!`: this CPU may already hold the serial lock.
         // SAFETY: COM1 was initialized at boot; polled writes only.
         let mut com1 = unsafe { uart_16550::SerialPort::new(0x3F8) };
-        for part in [
+        // Serial phase A: an absent COM1 is never written.
+        #[cfg(feature = "serial-probe")]
+        let parts_to_write: &[&str] = if crate::drivers::console::serial::presence::uart_present() {
+            &[
+                "NEO_TEST/1 event=FAIL name=",
+                SCENARIO,
+                " reason=trap_in_trap_hook\n",
+            ]
+        } else {
+            &[]
+        };
+        #[cfg(not(feature = "serial-probe"))]
+        let parts_to_write: &[&str] = &[
             "NEO_TEST/1 event=FAIL name=",
             SCENARIO,
             " reason=trap_in_trap_hook\n",
-        ] {
+        ];
+        for part in parts_to_write.iter().copied() {
             for &b in part.as_bytes() {
                 com1.send(b);
             }
+            #[cfg(feature = "neo-test-serial-probe-hooks")]
+            crate::drivers::console::serial::note_com1_write();
         }
         write_debug_exit_port(EXIT_FAILURE);
         crate::arch::halt_forever();
@@ -19145,6 +19423,35 @@ fn check_ehci_queue_heads(min_async: usize, min_periodic: usize) {
             n_periodic,
             bad
         );
+        debug_exit(EXIT_FAILURE);
+    }
+}
+
+/// Trap E6 at 6 GiB. The precondition: the frame allocator's memory starts at
+/// or above 4 GiB (QEMU q35 puts 2 GiB low and 4 GiB high), so its arena block
+/// would be out of the 32-bit EHCI's reach. The claim: the arena lies below
+/// 4 GiB anyway. The stick read that follows proves EHCI was driven.
+#[cfg(feature = "neo-test-usb-ehci-hs-6g")]
+fn check_ehci_arena_below_4g() {
+    const G4: u64 = 1 << 32;
+    let (start, _) = crate::mm::with_frame_alloc(|fa| fa.primary_span());
+    let arena = crate::drivers::dma_arena::bounds();
+    serial_println!(
+        "USB_EHCI_6G allocator_start={:#x} arena={:?}",
+        start,
+        arena.map(|(b, l)| (b as *const u8, l))
+    );
+    let reason = if start < G4 {
+        Some("allocator_below_4g_precondition_not_met")
+    } else {
+        match arena {
+            None => Some("arena_unset"),
+            Some((b, l)) if b.checked_add(l).is_none_or(|end| end > G4) => Some("arena_above_4g"),
+            Some(_) => None,
+        }
+    };
+    if let Some(reason) = reason {
+        serial_println!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
         debug_exit(EXIT_FAILURE);
     }
 }
@@ -32729,6 +33036,120 @@ fn run_ps2_key_repeat() -> ! {
     pass("ps2_key_repeat=ok held=repeats(k>=500ms+k/30s) release=stops escape=no_repeat");
 }
 
+/// Serial phase A, `serial_probe_absent` / `serial_probe_present`
+/// (`docs/THINK-2026-12-13-serial-phase-a.md` section 1.2). The probe's
+/// verdict (the scenario's premise: absent with QEMU's `-serial none`,
+/// present otherwise), its report delivered exactly once to each recipient
+/// (the UART when present, the boot mirror, then the sink installed here on
+/// virtio disk 0, its sealed header provisioned by xtask), the line exactly
+/// once in the sink, and no COM1 write after the probe when absent. The boot
+/// summary's acknowledged mirror write is exercised too. The control
+/// (`neo-test-serial-probe-absent-control`) skips the probe: COM1 is
+/// written and FAILs `com1_written_after_probe`.
+#[cfg(any(
+    feature = "neo-test-serial-probe-absent",
+    feature = "neo-test-serial-probe-present",
+    feature = "neo-test-serial-probe-sink-failed"
+))]
+fn run_serial_probe() -> ! {
+    use crate::drivers::block::DmaBuffer;
+    use crate::drivers::console::serial::{self, presence};
+    use crate::log::block_sink::{
+        BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE, HEADER_SIZE,
+    };
+    let want_present = !cfg!(feature = "neo-test-serial-probe-absent");
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device.clone(), DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+    let mirror_summary = serial::timing::boot_summary_for_test();
+    // The summary's failure accounting: with the mirror stopped, a second
+    // boot summary is not drawn, is counted (`summary_mirror_failed=1` in the
+    // exit line, which xtask parses) and says so on the UART when present.
+    crate::drivers::fb::progress::stop();
+    let second_summary = serial::timing::boot_summary_for_test();
+    crate::log::flush();
+    let (uart, mirror, sink_n) = presence::deliveries_for_test();
+    let (mirror_failed, sink_failed) = presence::failures_for_test();
+    let want_sink_failed = cfg!(feature = "neo-test-serial-probe-sink-failed");
+    let writes = serial::com1_writes_after_probe_for_test();
+    // The region's first 4 KiB of data, in one read (as the sink reads its
+    // header).
+    let block = device.geometry().logical_block_size as u64;
+    let lba = (DEFAULT_REGION_OFFSET + HEADER_SIZE as u64) / block;
+    let buffer = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=sink_dma"));
+    if device
+        .read_block(lba, core::slice::from_ref(&buffer))
+        .is_err()
+    {
+        fail("reason=sink_read");
+    }
+    // SAFETY: filled by the read; not shared with a request.
+    let bytes = unsafe { buffer.as_slice() };
+    let count = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
+    let in_sink = count(b"uart: com1 ");
+    // The stopped-mirror summary's own notice, in the sink: every
+    // `mirror=not-drawn` occurrence, and how many are exactly the one
+    // expected line (count 1, the line's end).
+    let not_drawn_any = count(b"mirror=not-drawn");
+    let not_drawn_exact = count(b"serial-timing: mirror=not-drawn summary_mirror_failed=1\n");
+    serial_println!(
+        "serial_probe verdict={:?} deliveries uart={} mirror={} sink={} failed mirror={} sink={} sink_lines={} sink_not_drawn={}/{} com1_writes_after_probe={} boot_summary_mirror={} second_summary_mirror={}",
+        presence::verdict_for_test(),
+        uart,
+        mirror,
+        sink_n,
+        mirror_failed,
+        sink_failed,
+        in_sink,
+        not_drawn_exact,
+        not_drawn_any,
+        writes,
+        mirror_summary,
+        second_summary
+    );
+    if !want_present && writes != 0 {
+        fail("reason=com1_written_after_probe");
+    }
+    if presence::verdict_for_test() != Some(want_present) {
+        fail("reason=premise_verdict");
+    }
+    let want_uart = if want_present { 1 } else { 0 };
+    let (want_sink, want_sink_failed_n, want_lines) = if want_sink_failed {
+        (0, 1, 0)
+    } else {
+        (1, 0, 1)
+    };
+    if uart != want_uart
+        || mirror != 1
+        || sink_n != want_sink
+        || mirror_failed != 0
+        || sink_failed != want_sink_failed_n
+    {
+        fail("reason=delivery_counts");
+    }
+    if in_sink != want_lines {
+        fail("reason=sink_line_count");
+    }
+    // Relay 962 3B: the not-drawn notice reaches a healthy sink exactly once
+    // (absent UART included: there the sink is its only immediate carrier);
+    // a degraded sink has none.
+    if not_drawn_any != want_lines || not_drawn_exact != want_lines {
+        fail("reason=sink_not_drawn_count");
+    }
+    if !mirror_summary {
+        fail("reason=boot_summary_not_drawn");
+    }
+    if second_summary {
+        fail("reason=stopped_mirror_drew_summary");
+    }
+    pass("deliveries=exact");
+}
+
 /// I2C-HID touchpad lane: the driver on a machine that is not the Zenbook
 /// (QEMU's DSDT is `BOCHS`/`BXPCDSDT`). The quirk must not match and
 /// nothing may be probed; then two proofs that need no device:
@@ -46299,6 +46720,9 @@ pub(crate) fn login_cut_fired(step: u64, op: &[u8], lba: u64) -> ! {
 }
 
 fn debug_exit(code: u32) -> ! {
+    // Serial phase A: the run's print cost, before the exit.
+    #[cfg(feature = "serial-timing")]
+    crate::drivers::console::serial::timing::summary("exit");
     if code == EXIT_SUCCESS {
         crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     } else if code == EXIT_FAILURE {

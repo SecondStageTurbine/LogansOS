@@ -231,6 +231,17 @@ i2c-hid-bar-assign = ["i2c-hid-touchpad"]
 # log on a target with no serial port). Enabled by `xtask iso --with-model`
 # and bare-metal bundles; feature-off ⇒ not compiled (byte-identical).
 fb-progress-console = []
+# Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md). `serial-probe`:
+# test COM1 (scratch register, saved and restored; LSR not all ones) before
+# programming it; no COM1 writes after the probe when it is absent, and the
+# verdict line (`uart: com1 present|absent`) is delivered once to each of the
+# UART (when present), the boot mirror and a block log sink, as each becomes
+# ready. `serial-timing`: TSC counters for the UART and mirror halves of a
+# print, summarised as the boot console's last line (written to the mirror
+# with an acknowledged write) and at test exit. Both in image A; off => not
+# compiled (today's code).
+serial-probe = []
+serial-timing = []
 # L7.1: the boot-time numbers. The kernel stamps the TSC at entry and at
 # desktop start, reads the firmware's boot timestamps (FPDT/FBPT), prints
 # one `[ boot ] time:` line as the boot console's last, and serves them
@@ -920,6 +931,12 @@ neo-test-wait-claim-park-control = ["neo-test-exit-codes-bounded"]
 neo-test-mount-authority = ["neo-test", "mount-authority"]
 # Revert-check: every process passes the authority check, as before.
 neo-test-mount-authority-control = ["neo-test-mount-authority"]
+# frame_audit_dirty_exit: neo-init exits with NeoFS blocks dirty and a write
+# in flight; the frame audit waits for the block layer and is then exact.
+neo-test-frame-audit-dirty-exit = ["neo-test"]
+# Its control, run by hand: the audit reads at once, as it did before, and
+# reports the in-flight request's frames as a leak.
+neo-test-frame-audit-dirty-exit-control = ["neo-test-frame-audit-dirty-exit"]
 # The `.arthur` gate's revert-check (THINK §4): a caller holding no
 # `ArthurStore` passes the path rule and the ancestor walk. A bound cap is
 # still checked against its tree, so the cross-account leg reads the same.
@@ -1075,6 +1092,24 @@ neo-test-audio-hda-off = ["neo-test"]
 # `i2c_hid_probed_without_match`.
 neo-test-i2c-hid-absent = ["neo-test", "i2c-hid-touchpad", "atrium-input-routing"]
 neo-test-i2c-hid-absent-control = ["neo-test-i2c-hid-absent"]
+# Serial phase A (docs/THINK-2026-12-13-serial-phase-a.md). The hooks both
+# probe scenarios share (delivery counters, the post-probe COM1 write count);
+# not a scenario.
+neo-test-serial-probe-hooks = ["serial-probe", "serial-timing", "fb-progress-console"]
+# `serial_probe_absent`: QEMU with no COM1 (transcript on debugcon 0xE9). The
+# probe says absent, no COM1 write after it, and the verdict line is delivered
+# exactly once to the mirror and to a sink installed later. Control: no probe
+# (must FAIL com1_written_after_probe).
+neo-test-serial-probe-absent = ["neo-test", "neo-test-serial-probe-hooks"]
+neo-test-serial-probe-absent-control = ["neo-test-serial-probe-absent"]
+# `serial_probe_present`: QEMU's COM1 with the mirror on; the line exactly once
+# on the UART, the mirror and the sink.
+neo-test-serial-probe-present = ["neo-test", "neo-test-serial-probe-hooks"]
+# Control: the mirror gets two deliveries; the exact counts must FAIL it.
+neo-test-serial-probe-duplicate-control = ["neo-test-serial-probe-present"]
+# `serial_probe_sink_failed`: the sink is degraded between install and the
+# report's delivery; the attempt is recorded as failed (sink=0 failed=1).
+neo-test-serial-probe-sink-failed = ["neo-test", "neo-test-serial-probe-hooks"]
 neo-test-arthur-console = ["neo-test", "framebuffer-console", "usb-hid"]
 neo-test-v1-console-liveness = ["neo-test", "framebuffer-console", "usb-hid"]
 # Atrium G1 compositor slice-1 (Rung 0, OT-63/OT-52): the two ratified kernel
@@ -1400,6 +1435,9 @@ neo-test-desktop-terminal-shell-boot = ["neo-test-desktop-pointer", "neo-test-ap
 neo-test-desktop-park-latch-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-desktop-launch-chip-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-desktop-launch-home-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
+# Arthur yields after the front moved to the terminal: the resume makes him
+# the front (Super+Tab then goes to the terminal, not to him).
+neo-test-desktop-yield-front-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-desktop-terminal-echo-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 neo-test-desktop-terminal-flood-boot = ["neo-test-desktop-pointer", "neo-test-app-chips", "ipc-try-send", "close-object-handles", "pipe"]
 # OT-67 E2: the DS-1 session with the editor as a second client
@@ -1601,8 +1639,33 @@ neo-test-tick-diag = ["neo-test"]
 # OT-tick-1 (relay 381): two ring-3 spinners and a compute process on the BSP;
 # the compute process's worst gap between runs must stay within ~3 ticks. With
 # the diagnostic above, so a red run shows why. `browser-runtime` for the
-# compute process's SYS_CLOCK_GETTIME.
-neo-test-tick-preempt-ring3 = ["neo-test", "neo-test-tick-diag", "browser-runtime"]
+# compute process's SYS_CLOCK_GETTIME. `tick-sleep`: the boot thread's wait for
+# neo-init parks instead of yield-spinning on the BSP, so the runnable set is
+# the three processes the limit is computed for (the #218 red, 2026-12-13); the
+# scenario fails `runnable_set` if the BSP ever samples another.
+neo-test-tick-preempt-ring3 = ["neo-test", "neo-test-tick-diag", "browser-runtime", "tick-sleep"]
+# Control: the boot thread yield-spins on the BSP as before (a fourth runnable
+# thread): must FAIL tick_preempt_ring3_runnable_set.
+neo-test-tick-preempt-ring3-spin-waiter = ["neo-test-tick-preempt-ring3"]
+# Control: a ring-3 thread is preempted only on every second tick (each slice
+# doubles): must FAIL tick_preempt_ring3_starved.
+neo-test-tick-preempt-ring3-slow-preempt = ["neo-test-tick-preempt-ring3"]
+# Control: the second spinner (pid 3) stays ready but is passed over whenever
+# another thread is ready: must FAIL tick_preempt_ring3_thread_starved.
+neo-test-tick-preempt-ring3-starve-spinner = ["neo-test-tick-preempt-ring3"]
+# Control (relay 960's schedule): the same from the window's 300th tick on, as
+# if the spinner were parked late; its whole share stays at 1/5, its last two
+# segments get none: must FAIL tick_preempt_ring3_thread_starved.
+neo-test-tick-preempt-ring3-starve-late = ["neo-test-tick-preempt-ring3"]
+# Control (relay 939 schedule b): after recording the start mark, the syscall
+# keeps neo-init runnable (a yield loop) for a tick before returning: the
+# marker still runnable beside A, B, C. Must PASS within the marker allowance;
+# fails tick_preempt_ring3_control_vacuous unless the marker showed at more
+# ticks than a plain run's one.
+neo-test-tick-preempt-ring3-marker-linger = ["neo-test-tick-preempt-ring3"]
+# Control: the boot thread holds the BSP for its first 100 ticks, before
+# neo-init exists (boot-time work, before the window): must PASS.
+neo-test-tick-preempt-ring3-boot-busy = ["neo-test-tick-preempt-ring3"]
 neo-test-lapic-timer = ["neo-test", "lapic-timer"]
 neo-test-lapic-timer-x2apic = ["neo-test-lapic-timer"]
 # lapic_timer_demote: the first armed mode is silent (masked), so it must be
@@ -2524,6 +2587,9 @@ neo-test-usb-storage-read = ["neo-test-phase3-fat32", "usb-storage"]
 # xHCI): the EHCI driver enumerates it at high speed and msc reads it through
 # usb::host (docs/THINK-2026-12-04-ehci-80e3.md).
 neo-test-usb-ehci-hs = ["neo-test-phase3-fat32", "usb-storage", "usb-ehci"]
+# Trap E6 at 6 GiB: the same stick read with the frame allocator's memory above
+# 4 GiB, so the 32-bit EHCI is driven only if the arena was placed below it.
+neo-test-usb-ehci-hs-6g = ["neo-test-usb-ehci-hs"]
 # OT-123 E1: a usb-mouse and a usb-kbd on QEMU usb-ehci (no xHCI): real HMP
 # motion, a click and a key arrive through the EHCI interrupt queues.
 neo-test-usb-ehci-hid = ["neo-test", "usb-hid-mouse", "usb-ehci"]

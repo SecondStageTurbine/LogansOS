@@ -39,6 +39,12 @@ pub const QWEN25_05B: ModelPin = ModelPin {
     blake3: hex32(b"1cfd06dc7fe42710f8fab7d337a681ac5527a46e5b2ba6204e929f210055cd4d"),
 };
 
+/// The size in bytes of the file [`QWEN25_05B`] pins (its digest fixes the
+/// bytes, so it fixes the size). One constant, used by the kernel's 0.5B heap
+/// tier and by Arthur's sized `G` (libneo includes this file), so the two can
+/// never differ.
+pub const QWEN25_05B_BYTES: u64 = 669_799_936;
+
 /// The models a product kernel will load from a boot module.
 pub const PRODUCT_PINS: &[ModelPin] = &[QWEN25_05B];
 

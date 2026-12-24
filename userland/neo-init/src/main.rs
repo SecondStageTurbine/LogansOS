@@ -47,6 +47,7 @@
         feature = "socket-teardown-test",
         feature = "exit-codes-test",
         feature = "mount-authority-test",
+        feature = "frame-audit-dirty-exit-test",
         feature = "arthur-store-test",
         feature = "user-copy-fault-test",
         feature = "interface-cap-derive-revoke",
@@ -260,6 +261,11 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "mount-authority-test")]
 fn run_selected_scenario() -> i32 {
     mount_authority_tests::run()
+}
+
+#[cfg(feature = "frame-audit-dirty-exit-test")]
+fn run_selected_scenario() -> i32 {
+    frame_audit_dirty_exit_tests::run()
 }
 
 #[cfg(feature = "arthur-store-test")]
@@ -2186,6 +2192,7 @@ mod gpu_glass_slice6_tests {
     feature = "socket-teardown-test",
     feature = "exit-codes-test",
     feature = "mount-authority-test",
+    feature = "frame-audit-dirty-exit-test",
     feature = "arthur-store-test",
     feature = "user-copy-fault-test",
     feature = "interface-cap-derive-revoke",
@@ -2700,18 +2707,37 @@ mod tick_preempt {
     /// Three runnable processes share the BSP and a fair rotation gives each
     /// one tick (10 ms) in three. The worker reads the monotonic clock, which
     /// counts 100 Hz ticks, so a gap is measured in whole ticks:
-    /// - 2 other slices: the compute process's last read is in its own tick
-    ///   T, and the two spinners run in T+1 and T+2;
-    /// - + 1 tick of read quantization: its next read is in tick T+3, so the
+    /// - the other RUNNABLE - 1 = 2 slices: the compute process's last read is
+    ///   in its own tick T, and the two spinners run in T+1 and T+2;
+    /// - one tick of read quantization: its next read is in tick T+3, so the
     ///   steady state reads 30 ms;
-    /// - + 1 tick of slack = 40 ms.
+    /// - one tick of slack, for 40 ms in all.
     ///
-    /// This used to be 30 ms, which sat on the steady state with no slack:
-    /// one late tick on a slow runner read 40 ms and failed (the shard-5 reds
-    /// of 2026-12-06). A starved rotation still fails: a fourth runnable
-    /// thread reads 50 ms. A host that stalls the guest for two ticks or more
-    /// can still exceed the limit; that is the residual of an emulated clock.
-    pub const MAX_GAP_NS: u64 = 40_000_000;
+    /// The kernel checks that the BSP's runnable set really was these
+    /// RUNNABLE processes and no kernel thread (`tick_preempt_ring3_runnable_set`):
+    /// until 2026-12-13 the boot thread's yield loop was a fourth, unmodelled,
+    /// at every sample, which left no slack and made the verdict follow the
+    /// runner's speed (30 ms locally, 40 ms on #213's run, 60 ms on #218's).
+    /// A host that stalls the guest for two ticks or more can still exceed
+    /// the limit; that is the residual of an emulated clock.
+    ///
+    /// **The contract, precisely** (relays 927, 939 and 960): the scenario
+    /// bounds how long the compute process waits for the BSP, and the kernel
+    /// requires each of the three to hold the BSP for at least 1/5 of the
+    /// ticks of each fifth of the window this scenario declares
+    /// (`tick_preempt_ring3_thread_starved`; fair is 1/3). What that floor
+    /// still cannot see: starvation shorter than a segment (about 100 ticks of
+    /// a 500-tick window), and an uneven split inside a segment that still
+    /// leaves each member a fifth of it. It does not bound each slice: a
+    /// spinner that overruns its slice by one tick (C, A, A, B: a 40 ms gap) is
+    /// within the one tick of slack and passes. Pinning every slice to one tick
+    /// would make the verdict follow the runner's tick timing again, which is
+    /// what this limit's derivation removes.
+    pub const RUNNABLE: u64 = 3;
+    pub const TICK_NS: u64 = 10_000_000;
+    pub const MAX_GAP_NS: u64 = (RUNNABLE - 1 + 2) * TICK_NS;
+    /// `tick_preempt_ring3` kernels only (`kernel/src/arch/x86_64/syscall.rs`).
+    const SYS_TEST_TICK_PHASE: u64 = 0xF10;
 
     fn say(m: &[u8]) {
         let _ = sys_write(1, m.as_ptr(), m.len());
@@ -2743,6 +2769,14 @@ mod tick_preempt {
         let Ok((_, a)) = worker(1) else { return 10 };
         let Ok((_, b)) = worker(1) else { return 11 };
         let Ok((chan, c)) = worker(2) else { return 12 };
+        // The measurement window (relay 939): A, B and C exist; the kernel
+        // takes them as its set (every live user process but this one) and
+        // counts every BSP tick until C closes the window.
+        // SAFETY: SYS_TEST_TICK_PHASE takes scalars only.
+        if unsafe { libneo::raw3(SYS_TEST_TICK_PHASE, 0, 0, 0) } != 0 {
+            say(b"TICKPRE window start refused\n");
+            return 14;
+        }
         let mut result = [0u8; 16];
         let got = sys_recv(chan, &mut result);
         let _ = sys_kill(a);
@@ -7496,6 +7530,57 @@ mod mem_quota_tests {
         sys_write(1, line.as_ptr(), line.len());
     }
 
+    /// Reads of `sys_mem_info` before an unsettled account fails. A read is
+    /// a few microseconds, so this allows well over the reaper's uncharge.
+    const SETTLE_READS: u32 = 1_000_000;
+
+    fn dec(out: &mut [u8; 20], mut v: u64) -> &[u8] {
+        let mut i = out.len();
+        loop {
+            i -= 1;
+            out[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+            if v == 0 {
+                return &out[i..];
+            }
+        }
+    }
+
+    fn say_frames(what: &[u8], used: u64, baseline: u64, reads: u32) {
+        let (mut a, mut b, mut c) = ([0u8; 20], [0u8; 20], [0u8; 20]);
+        say(b"[ mem-quota ] ");
+        say(what);
+        say(b" used=");
+        say(dec(&mut a, used));
+        say(b" baseline=");
+        say(dec(&mut b, baseline));
+        say(b" reads=");
+        say(dec(&mut c, u64::from(reads)));
+        say(b"\n");
+    }
+
+    /// Poll init's account until it is back at `baseline`: Err(700) if it
+    /// never gets there, Err(702) if it ever reads below it, Err(701) if the
+    /// syscall fails.
+    fn settle_to(baseline: u64) -> Result<(), i32> {
+        let mut used = 0;
+        for reads in 1..=SETTLE_READS {
+            used = sys_mem_info().map_err(|_| 701)?.used_frames;
+            if used < baseline {
+                say_frames(b"FAILED below baseline", used, baseline, reads);
+                return Err(702);
+            }
+            if used == baseline {
+                if reads > 1 {
+                    say_frames(b"settled after the wait", used, baseline, reads);
+                }
+                return Ok(());
+            }
+        }
+        say_frames(b"FAILED never settled", used, baseline, SETTLE_READS);
+        Err(700)
+    }
+
     /// Spawn a worker (budgeted when `budget` is `Some`) and send it `role`.
     fn child(role: u8, budget: Option<u64>) -> Result<(Handle, ProcessHandle), i32> {
         let (mine, theirs) = sys_chan_create().map_err(|_| 1)?;
@@ -7619,11 +7704,16 @@ mod mem_quota_tests {
             return 630;
         }
 
-        // Every child is gone: init's account is back where it started.
-        match sys_mem_info() {
-            Ok(i) if i.used_frames == baseline => {}
-            Ok(_) => return 700,
-            Err(_) => return 701,
+        // Every child is gone: init's account returns to where it started.
+        // `sys_wait` returns once the exit code is available, which is before
+        // the reaper drops the child's `Pmap` and uncharges its frames (they
+        // are charged up the account chain to init). So the account settles
+        // shortly after the wait, and this polls for it. It fails if the
+        // account never settles (700), or goes below the baseline (702). The
+        // kernel's own check after every process is reaped (`root_used=0`,
+        // `underflows=0`) stays strict. No yield syscall: this kernel has none.
+        if let Err(code) = settle_to(baseline) {
+            return code;
         }
         say(b"[ mem-quota ] PASS: every trip was local; the account is back to its baseline\n");
         0
@@ -10250,6 +10340,54 @@ mod exit_codes_tests {
                 code
             }
         }
+    }
+}
+
+/// The `frame_audit_dirty_exit` scenario: write eight files of 32 KiB under
+/// `/neofs`, close them, and exit **without `fsync`**. The kernel holds
+/// writeback for this scenario, so every block written is still dirty when
+/// this process is reaped. Returns 0, or the first failed step.
+#[cfg(feature = "frame-audit-dirty-exit-test")]
+mod frame_audit_dirty_exit_tests {
+    use super::*;
+    use libneo::{FileRights, OPEN_CREATE_REGULAR, sys_close, sys_open};
+
+    const FILES: [&str; 8] = [
+        "/neofs/dirty-exit-0.bin",
+        "/neofs/dirty-exit-1.bin",
+        "/neofs/dirty-exit-2.bin",
+        "/neofs/dirty-exit-3.bin",
+        "/neofs/dirty-exit-4.bin",
+        "/neofs/dirty-exit-5.bin",
+        "/neofs/dirty-exit-6.bin",
+        "/neofs/dirty-exit-7.bin",
+    ];
+    const CHUNK: [u8; 4096] = [0xD1; 4096];
+    const CHUNKS_PER_FILE: usize = 8;
+
+    pub fn run() -> i32 {
+        for (index, path) in FILES.iter().enumerate() {
+            let file = match sys_open(
+                path,
+                OPEN_CREATE_REGULAR,
+                FileRights::READ.union(FileRights::WRITE),
+            ) {
+                Ok(file) => file,
+                Err(_) => return 10 + index as i32,
+            };
+            for _ in 0..CHUNKS_PER_FILE {
+                if sys_write(file.0, CHUNK.as_ptr(), CHUNK.len()) != CHUNK.len() as i64 {
+                    let _ = sys_close(file);
+                    return 30 + index as i32;
+                }
+            }
+            if sys_close(file) != 0 {
+                return 50 + index as i32;
+            }
+        }
+        let line = b"[ frame-audit ] wrote 8 files of 32 KiB under /neofs; exiting without fsync\n";
+        sys_write(1, line.as_ptr(), line.len());
+        0
     }
 }
 

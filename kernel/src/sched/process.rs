@@ -5021,8 +5021,9 @@ pub fn name_of(pid: ProcessId) -> Option<&'static str> {
 /// True iff any non-kernel process is currently registered. Phase 1.4
 /// uses this from main's wait loop to detect when neo-init has been
 /// fully reaped. O(N) walk; N ≤ 1 in Phase 1.4.
-/// OT-90 P3a (K1): the pids of every user process registered now.
-#[cfg(feature = "power-clean")]
+/// OT-90 P3a (K1): the pids of every user process registered now. Also
+/// `tick_preempt_ring3`'s window set (`SYS_TEST_TICK_PHASE`).
+#[cfg(any(feature = "power-clean", feature = "neo-test-tick-preempt-ring3"))]
 pub fn user_pids() -> Vec<ProcessId> {
     let n = without_interrupts(|| PROCESSES.lock().len());
     let mut out = Vec::with_capacity(n + 4);

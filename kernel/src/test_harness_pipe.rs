@@ -995,13 +995,30 @@ fn run_pipe_park_kill() -> ! {
         });
         pt_settle();
         let stale = pipe.parked_for_test(End::Read);
+        // The killed victims' tokens, still in the list.
+        let stale_tokens = pipe.parked_tokens_for_test(End::Read);
         pt_reset();
         let mut live = [0u32; PARK_MAX];
         for l in live.iter_mut() {
             *l = pt_reader(&pipe, 16, 0).0;
         }
+        // The old wait (`parked_for_test == PARK_MAX`) already holds here,
+        // before any live reader has run: the stale tokens alone satisfy it,
+        // and the extra reader then found a free slot and parked (the 9-in-113
+        // `pipe_full_extra_stranded` retries). Logged, not a verdict.
+        let old_wait_on_stale = pipe.parked_for_test(End::Read) == PARK_MAX
+            && pipe.parked_tokens_for_test(End::Read) == stale_tokens;
+        serial_println!(
+            "PIPE full old_wait_satisfied_by_stale_tokens={}",
+            u8::from(old_wait_on_stale)
+        );
+        // Only live readers satisfy this: PARK_MAX parked and none of them a
+        // victim's stale token (the first live reader to find the list full
+        // purges every stale token, then each live reader parks).
         pt_until("reason=pipe_full_live_never_parked", || {
-            pipe.parked_for_test(End::Read) == PARK_MAX
+            let now = pipe.parked_tokens_for_test(End::Read);
+            now.iter().flatten().count() == PARK_MAX
+                && !now.iter().flatten().any(|t| stale_tokens.contains(&Some(*t)))
         });
         let (extra, _) = pt_reader(&pipe, 16, 0);
         let extra_r = pt_finish("reason=pipe_full_extra_stranded", extra);

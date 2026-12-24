@@ -26,9 +26,10 @@
 /// Default kernel heap: 4 MiB.
 pub const HEAP_SIZE_DEFAULT: usize = 4 * 1024 * 1024;
 /// The pinned 0.5B `.neom`, rounded up to whole MiB: 669,799,936 B (Q8_0,
-/// `boot_model_logic::QWEN25_05B`) is 638.77 MiB, so 639 MiB. It
+/// `boot_model_logic::QWEN25_05B_BYTES`) is 638.77 MiB, so 639 MiB. It
 /// was 463 MiB for the Q4_K_M's 485,489,152 B.
-pub const REAL_BRAIN_05B_STAGING_MIB: usize = 639;
+pub const REAL_BRAIN_05B_STAGING_MIB: usize =
+    crate::boot_model_logic::QWEN25_05B_BYTES.div_ceil(1 << 20) as usize;
 /// What the 0.5B tier keeps beside the staging buffer: 305 MiB, the headroom
 /// the 0.5B load has had since B1 (768 MiB - 463 MiB under Q4_K_M).
 pub const REAL_BRAIN_05B_HEADROOM_MIB: usize = 305;
