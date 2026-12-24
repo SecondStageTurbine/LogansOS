@@ -233,7 +233,7 @@ loaded, so they are not compared. Any malformed, truncated or out-of-range input
 same entry point. Both builds being the same image is what "the feature adds no code" means.
 
 **At this tip, off vs on: IDENTICAL.** 3 `PT_LOAD` segments, 1,413,648 loaded file bytes, 15 allocated sections.
-The two ELF files themselves differ (SHA-256 `e3d96bff…` and `89fae0d0…`), in parts that aren't loaded. Positive
+The two ELF files themselves differ, in parts that aren't loaded. Positive
 control: the same off build with `UNKNOWN_GS` changed from 2 to 4 gives DIFFERENT (`PT_LOAD 0` from `0xffffffff800c5fde`,
 and `.text`).
 
