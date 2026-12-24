@@ -605,4 +605,9 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - 1025 byte tests (Seat O): one missing assertion; otherwise PASS. String offsets relative to the heap confirmed.
 - 1026 2b.3 stack swap (Seat Q): FAIL on the depth checker (F1 to F3) and validation; the swap code itself passes.
 
-Next relay number: **1027**.
+
+**Answers, 2026-12-24 (Seats L, J, O, Q woken by J.c. to answer their findings only):**
+- Seat O, 20:13 UTC: 1025 answered on a NEW branch `claude/neom-adr-oracle-test-2` `9e29531f6` (rebased; the old branch stays at `f14befa47`), re-check is relay 1027; 1023 note revised at `adb737f14`, re-check is relay 1028; 1024 plan at `claude/ot126-hda-rearm-race` `f7a2989ac`. **PM call on the plan: build it.** FAIL 4 (model) and FAIL 5 (scenario credit) are fixed in this change; FAIL 2 (exactly-once status delivery across CPUs, already so on the base) is split out as backlog **B-28**; the change claims the mask race only.
+- Backlog numbers: B-27 is PR #235's, B-28 the HDA status item, **B-29 Seat J's print-under-lock source scan; next free B-30.**
+
+Next relay number: **1029**.
