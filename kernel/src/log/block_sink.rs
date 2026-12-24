@@ -702,9 +702,11 @@ fn on_stage_only_cpu() -> bool {
     // The mask is zero outside a kill, so early boot (GS not yet wired) never
     // reads the CPU id.
     // Relay 999 F6: and never while GS can't be trusted (a fatal trap after
-    // the unknown-GS mark): that line is then written, not staged.
+    // the unknown-GS mark, or an AP bringup that never published READY).
+    // Relay 1021 R3.1: then the line is STAGED, not written: this CPU may be the
+    // one in the section, and only the stage path is safe there.
     let mask = STAGE_ONLY_CPUS.load(Ordering::Acquire);
-    mask != 0 && crate::sync::held::per_cpu_is_ready() && mask & cpu_bit() != 0
+    super::stage_route::must_stage(mask, crate::sync::held::per_cpu_is_ready(), cpu_bit)
 }
 
 /// Stage a line without waiting or flushing: both locks are tried once, and a

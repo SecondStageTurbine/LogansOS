@@ -12,6 +12,48 @@
 #[path = "../../../kernel/src/sync/held.rs"]
 pub mod held;
 
+#[path = "../../../kernel/src/log/stage_route.rs"]
+pub mod stage_route;
+
+/// Relay 1021 R3.1: a stage-only section stays stage-only while GS is
+/// unknown. `kernel/src/log/stage_route.rs` mounted unchanged.
+#[cfg(test)]
+mod stage_route_tests {
+    use super::stage_route::must_stage;
+
+    fn unread() -> u64 {
+        panic!("read the CPU id while GS is unknown or no section is open")
+    }
+
+    /// The R3.1 case: CPU 0 is in a fault-kill's stage-only section and another
+    /// CPU has marked GS unknown. CPU 0's next line must still be staged, and
+    /// the decision must not read GS. At `d5dcbe10e` this returned false: the
+    /// line took the blocking, flushing path the section forbids.
+    #[test]
+    fn open_section_with_gs_unknown_stages_without_reading_gs() {
+        assert!(must_stage(0b1, false, unread));
+        assert!(must_stage(0b100, false, unread));
+        assert!(must_stage(u64::MAX, false, unread));
+    }
+
+    /// With no section open anywhere, nothing stages and GS is never read,
+    /// ready or not (early boot, the fatal-trap print).
+    #[test]
+    fn no_section_never_stages_and_never_reads_gs() {
+        assert!(!must_stage(0, true, unread));
+        assert!(!must_stage(0, false, unread));
+    }
+
+    /// With GS readable, only a CPU inside the section stages (the parent's
+    /// behaviour, unchanged).
+    #[test]
+    fn gs_ready_stages_only_the_cpu_in_the_section() {
+        assert!(must_stage(0b10, true, || 0b10));
+        assert!(!must_stage(0b10, true, || 0b01));
+        assert!(must_stage(0b11, true, || 0b01));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::held::{Charge, LIMIT, POISON, charge_to, discharge_from, is_poisoned};
