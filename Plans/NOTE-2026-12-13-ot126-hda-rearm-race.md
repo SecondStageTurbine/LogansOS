@@ -206,3 +206,80 @@ compared directly: a different feature set changes the crate's symbol hashes, an
 
 The service's change doesn't show in that diff, because it only changes the address loaded: its one counter load
 reads `MASKS` instead of `IRQS` (`mov MASKS(%rip),%rcx`). On x86, Acquire and Relaxed loads are the same instruction.
+
+## Plan for relay 1024 (Jarvis), 2026-12-24: not built yet, for the PM's word
+The review passes the mask race itself (item 1) and the handler's lock discipline (item 3). Below, for each failure,
+is what this change does, what goes to a separate backlog item, and the test that would show the answer wrong.
+Pitfall bank consulted: CP-14 (a lost wake from publish/consume order), CP-78 (status published before the
+data it stands for), CP-80 (a wait bounded by spin iterations) and CP-75 (the gate's rule).
+
+**Item 2, exactly-once status delivery across CPUs: split into a backlog item, not fixed here.** The reviewer's two
+traces are real and already exist on the base:
+- **lost:** the handler publishes its re-arm credit before it reads and clears the stream status, and the service's
+  re-arm then stores 0 into `IRQ_SDSTS` over the handler's later OR;
+- **duplicate:** the service reads the hardware leaf while the handler is about to W1C-clear it and publish the same
+  bit.
+
+Neither needs this change, and both need handler and service on different CPUs, which today's product topology
+doesn't allow (item 1). Fixing them means one owner per status bit:
+- either the handler alone clears and publishes, and the service only swaps the shadow; or the service alone reads
+  hardware;
+- the credit is published after the status, not before;
+- the unconditional shadow clear at re-arm goes away.
+
+That changes the polling path too (poll mode has no handler), so it is a design of its own, with its own review.
+**Backlog item:** "HDA stream/RIRB status: exactly-once delivery when handler and service run on different CPUs".
+- **Falsification test:** the reviewer's operation replays, made permanent host tests over the real atomics and
+  `abi_logic::Queue`. One FIFO error must give exactly one overrun: today the lost trace gives 0 and the duplicate
+  trace gives 2, and both tests are marked as known failures until the item lands.
+- **On QEMU:** a cell with the MSI on CPU 1 that injects a FIFO error inside a held handler window and requires
+  exactly one `EPIPE`.
+
+**This change narrows its own claim to match.** The note and the PR claim only the mask race: a running controller
+with interrupts pending is always re-armed eventually. They do not claim exactly-once status delivery across CPUs.
+
+**Item 4, the host model: fixed here, by narrowing and by adding what was missing.**
+- **The handler gets its whole tail:** summary read, leaf read, W1C, shadow OR, `PENDING`.
+- **The service gets the real gate:** `StormGate::observe` itself, included from `hda_logic.rs`, not "any delta
+  re-arms". It also gets the running check, and the end-state helper gets the same rule.
+- **Two handlers, serialized and concurrent.** The reviewer's own counts (3,141 and 197,712 terminal paths) are a
+  cross-check for the mask-liveness property.
+- **What it asserts:**
+  - mask liveness: no stuck path for the fix; stuck paths for the off mode and for the mask without read-back;
+  - the gate: three fruitless passes give Rearm, Rearm, Quarantine and no enable after it;
+  - status delivery: the lost and duplicate traces are *reachable*, on base and fix alike, as a test that will flip
+    when the backlog item lands.
+- **Falsification test:**
+  - remove the read-back from the fixed handler, and the stuck-path count must go from 0 to non-zero;
+  - make the gate re-arm on the third fruitless pass, and the gate assertion must fail;
+  - give status a single owner in the model, and the reachability test must flip.
+
+**Item 5, the scenario can credit a re-arm before its interrupt has masked: fixed here.**
+- **The cause:** the cell accepts `intctl == enabled` as soon as `HELD` advances, and on the last leg the held handler
+  hasn't masked yet.
+- **The fix:** the seam records `MASKS` at its own entry. A leg is credited only when all three hold:
+  - `MASKS` has passed that value, so this handler's mask was published;
+  - `REARMS` has advanced after that;
+  - INTCTL reads enabled.
+- It also adds the assertion the note promised: across each leg, `MASKS` and the service's consumption advance
+  together.
+- **CP-80:** the seam's 50,000,000-spin bound becomes a TSC deadline, so its length doesn't depend on the CPU.
+- **Falsification test:** a test-only delay between the seam's `HELD` increment and the mask (a second seam flag).
+  The old cell passes with it; the new cell must keep waiting and credit the leg only after the mask and a later
+  re-arm. With the fix off, the control must still see `left_masked`.
+
+**The control's contract (item 5's second half): wording fixed here.** The control *passes* when it observes the
+defect (`control=race_reproduced`). The note's "must fail with `reason=audio_hda_left_masked`" is corrected to say
+so.
+
+**Item 6, "all new features are test-only": wording fixed here.** Every new feature is test-only except
+`audio-hda-rearm-on-entry`. That one is the deliberate product kill switch, and with it on the product text is
+today's. The kernel-text paragraph also names the service's change: its counter load targets `MASKS` instead of
+`IRQS`. That is a semantic change even though the instruction is the same.
+
+**The CP-75 row: corrected here.** The service re-arms on any pass whose delta is non-zero, progress or not, until the
+third consecutive pass without progress quarantines. It does not re-arm "only after a pass that made progress".
+
+**Cost:** test, model and doc changes, plus the seam. The product handler and service are unchanged from
+`a96f0e50b`, and the kernel-text proof is re-run. Local QEMU: the race cell and its control, three runs each, plus the
+regression set. Close-gate. It stacks on #231 as before.
