@@ -291,9 +291,12 @@ const SCENARIO: &str = "xsave_ap_policy";
 const SCENARIO: &str = "xsave_ebx_understated";
 #[cfg(all(
     feature = "neo-test-irq-xmm-preserve",
-    not(feature = "neo-test-irq-xmm-preserve-fxsave")
+    not(feature = "neo-test-irq-xmm-preserve-fxsave"),
+    not(feature = "neo-test-xsave-area-over-cap")
 ))]
 const SCENARIO: &str = "irq_xmm_preserve";
+#[cfg(feature = "neo-test-xsave-area-over-cap")]
+const SCENARIO: &str = "xsave_area_over_cap";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
 #[cfg(feature = "neo-test-exception-entry-flags")]
@@ -48113,9 +48116,36 @@ fn run_irq_xmm_preserve() -> ! {
     const TIMER_VECTOR: u8 = crate::arch::x86_64::pic::PIC_VECTOR_BASE;
     // `irq_xmm_preserve` runs under `-cpu max`; with `xsave-fpu` the stub must
     // take the real XSAVE/XRSTOR path, not the FXSAVE fallback (CP-38).
+    // `xsave_area_over_cap`: CPUID asked 16,384 bytes for x87|SSE|AVX. The
+    // boot CPU must have refused it: FXSAVE's 512-byte area, the x87|SSE
+    // mask, and AVX off in XCR0 (FXSAVE does not save the upper halves).
+    // The legs below then run on that fallback.
+    #[cfg(feature = "neo-test-xsave-area-over-cap")]
+    {
+        use crate::arch::x86_64::fpu;
+        let (refused, xcr0) = fpu::over_cap_for_test();
+        serial_println!(
+            "xsave_area_over_cap: refused={} xsave={} area={} mask=0x{:x} xcr0=0x{:x}",
+            refused,
+            fpu::xsave_active(),
+            fpu::save_area_size(),
+            fpu::xstate_mask(),
+            xcr0
+        );
+        if fpu::xsave_active() || fpu::save_area_size() != 512 {
+            fail("reason=area_over_cap_published");
+        }
+        if refused != 16_384 {
+            fail("reason=over_cap_area_not_recorded");
+        }
+        if fpu::xstate_mask() != 0x3 || xcr0 != 0x3 {
+            fail("reason=avx_left_on_under_fxsave");
+        }
+    }
     #[cfg(all(
         feature = "xsave-fpu",
-        not(feature = "neo-test-irq-xmm-preserve-fxsave")
+        not(feature = "neo-test-irq-xmm-preserve-fxsave"),
+        not(feature = "neo-test-xsave-area-over-cap")
     ))]
     if !crate::arch::x86_64::fpu::xsave_active() {
         serial_println!(

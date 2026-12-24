@@ -799,6 +799,17 @@ neo-test-xsave-ebx-understated-control = ["neo-test-xsave-ebx-understated", "tes
 # that answers 576 (the `cpu-*` modes). Never in an image.
 test-xsave-ebx-576 = ["xsave-fpu"]
 test-xsave-ebx-trusted = ["xsave-fpu"]
+# The XSAVE area cap's kill-switch: with it, an area larger than
+# x87|SSE|AVX's 832 bytes is published as before the cap, and the kernel is
+# byte for byte the one before it. Never in an image.
+xsave-area-uncapped = ["xsave-fpu"]
+# `xsave_area_over_cap`: CPUID.(0DH,0):EBX answers 16,384 with XCR0 =
+# x87|SSE|AVX. The boot CPU must refuse that area, save with FXSAVE and
+# turn AVX off; `irq_xmm_preserve`'s legs then run on the fallback. Control:
+# NEO_TEST_EXTRA_FEATURES=xsave-area-uncapped (the area is published, as
+# before: must FAIL).
+test-xsave-ebx-16384 = ["xsave-fpu"]
+neo-test-xsave-area-over-cap = ["neo-test-irq-xmm-preserve", "test-xsave-ebx-16384"]
 # #52 review item 1: the FPU save policy is the boot CPU's, fixed once
 # published. The first AP checked needs 64 bytes more than it (stays
 # offline), the second 64 bytes less (comes online; the policy must not
