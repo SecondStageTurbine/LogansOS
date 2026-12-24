@@ -451,3 +451,118 @@ By hand, the close-gate's parts (the script needs Docker, which this container l
 
 No CI was dispatched and no PR was opened.
 
+## 10. Relay 1030: the second answer (checker only)
+
+Reviewer's RETURN: `Plans/RETURN-2026-12-24-ot129-2b3a-depth-recheck-chad.md` on `main`. F1, F2, 4.3, 4.4, 4.5
+and the list in 9.3 are closed. Open were F3 (two ways of lowering `rsp` that no account was held to), the
+machine check (absent from the inventory), and the premises. This answer changes one file,
+`tools/xtask/src/stack_depth.rs`. No kernel code, test harness or scenario changed, so no QEMU run was repeated.
+
+### 10.1 F3: every constant lowering of `rsp` is read
+
+The parser no longer waves through an instruction for its mnemonic (`stack_depth.rs:486`):
+
+| Instruction into `rsp` | Now |
+|---|---|
+| `add $-n` | A subtraction of `n` |
+| `sub $-n` | Raises `rsp`; nothing counted |
+| `lea -n(%rsp)` | A subtraction of `n`. With an index register: a run-time move, which fails |
+| `and $-2^k` | An alignment: up to `2^k - 1` bytes, added up per function |
+| `and` with any other mask | A run-time move, which fails |
+| `mov %rbp` and `lea -n(%rbp)` | Allowed only after the function has done `mov %rsp, %rbp`; `n` is held to the frame |
+| `lea +n(%rbp)`, `xchg` with `rsp` | A run-time move, which fails |
+| `pop %rsp` | Allowed once per stack switch of the accounted shape in the same function; otherwise fails |
+
+An account gains `align`, the total alignment its function may apply, and is held to it (`:836`); what was
+"pushes" now holds every constant lowering. A compiled function's recorded frame gains its own alignment, and
+`rsp` set further below its frame pointer than its frame goes fails. The gap takes the largest single step of
+any kind. The reviewer's two inputs are tests and fail: `reviewer_f3_an_alignment_wider_than_the_account_fails`
+(`:2259`) and `reviewer_f3_a_downward_lea_is_held_to_the_account` (`:2284`). Each form in the table has a case in
+`every_way_of_lowering_the_stack_pointer_is_read` (`:2305`).
+
+On the two real kernels this changes no figure and adds no failure: no function in either image aligns by more
+than its account, and none uses the refused forms.
+
+### 10.2 The machine check: the inventory is the interrupt table
+
+The inventory no longer starts from functions that end in `iretq`. It starts from the function that fills the
+interrupt table (`IDT_BUILDER`, `:237`): every code address that function loads is an installed handler
+(`:1273`). The assembly stubs are loaded through words of data, so the image's data is read for them; and since
+the kernel is position-independent, **a pointer in its data is written at load from a relative relocation, and
+the file's bytes there are zero**. The check now reads those relocations. That also repairs something I claimed
+in 9.2 and had not delivered: the scan for "a caller reached through a pointer" (F2) saw only pointers present
+in the file's bytes. With relocations read, the hashing's caller chain is unchanged on both kernels: none of its
+callers is pointed at.
+
+Each installed entry is then one of:
+
+- a maskable interrupt's entry: bounded, as before;
+- **the machine check, or the shutdown's stop IPI** (`ARRIVES_AND_HALTS`, `:243`): asynchronous, on the
+  interrupted stack, never returns. Bounded like an interrupt, and part of the reserve; not bounded is a failure;
+- the non-maskable interrupt and the double fault (`OWN_STACK`, `:247`): counted, and **taken on trust** as
+  having stacks of their own, because the stack index is written into the table at run time;
+- a synchronous fault: counted, not in the reserve;
+- anything else the builder loads: a failure.
+
+In the other direction, a function that ends in `iretq` and that the table does not reach fails if anything in
+the image holds its address, and is reported as "not installed" if nothing does (`:1380`). That found something:
+**the `virtio_blk` and `virtio_accel` stubs, and in the dev kernel the `xhci` stub, are in the image and not
+installed in these builds.** Section 9.3 counted them as bounded entries. They cannot arrive, so they are no
+longer counted. A machine-check handler that no installed entry reaches fails by name (`:1402`), which is the
+reviewer's fixture: `reviewer_h_a_machine_check_path_is_part_of_the_reserve` (`:2188`).
+
+What it says about the kernel:
+
+| | Gate (dev) | Product |
+|---|---|---|
+| Installed entries | 24 | 28 |
+| Maskable, bounded | 3: shootdown, NVMe, spurious (at most 1,687 B) | 4: those and `i8042` (at most 1,223 B) |
+| Maskable, not bounded | 3: timer, reschedule, AHCI | 5: those, xHCI, I2C-HID |
+| Machine check | **not bounded**: `machine_check` never returns and is not a panic path | 479 B: its shim (79) and its own frame (392) |
+| Synchronous faults; own-stack entries | 15; 2 | 16; 2 |
+| Stubs in the image, not installed | 3 | 2 |
+
+The product figure needs its limit said: in that build `machine_check` calls only panic entry points, and the
+check does not follow a chain into the panic handler (an overflow on a path that is already a halt is a halt).
+So 479 B is the handler's frame before it starts to halt, not the depth of the halt's printing. In the dev build
+the handler reaches `fatal_kernel_trap`, which is not a panic entry by name, and the check refuses it. The
+machine check is therefore one more entry with no bound in the dev kernel, beside the five in 9.3.
+
+### 10.3 The premises
+
+- **One interrupt at a time:** still printed as taken on trust, still not proved. The reviewer's fixture (a
+  timer handler that does `sti; nop; retq`) is a test that passes with no failure and says so in its name and
+  comment: `reviewer_g_nesting_is_a_premise_the_check_prints_and_does_not_prove` (`:2406`).
+- **Own stacks for the non-maskable interrupt and the double fault:** a fourth premise, now printed.
+- **832 bytes:** unchanged, still not enforced. The cap is not added; the PM has asked for a note on it first.
+
+### 10.4 Corrections to section 9
+
+- 9.2 said the image's data is scanned for code pointers. It was, but in a position-independent image that
+  finds almost none. Fixed in 10.2.
+- 9.3's table said 6 of 9 (dev) and 6 of 11 (product) entries are bounded. Three and two of those are stubs
+  that are not installed. Of installed maskable entries, 3 of 6 and 4 of 9 are bounded.
+- 9.3 said catching an overflow "holds" because the largest recorded frame is small. The reviewer is right that
+  recorded frames alone did not cover assembly. With 10.1 the gap covers every constant step in assembly too
+  (largest: 895 B, an entry stub's alignment and extended-state area), and fails on any run-time one outside an
+  account. It still rests on the 832-byte premise.
+
+### 10.5 Weakened or allowed in this answer
+
+| What | Why |
+|---|---|
+| The test `an_iretq_this_check_does_not_know_fails` is replaced by `the_inventory_is_what_the_interrupt_table_installs` | The rule it tested changed: an `iretq` function fails only if something holds its address. The new test covers both outcomes, an unknown installed entry, and no table |
+| An interrupt stub nothing refers to is "not installed", not a failure | It cannot be entered. Before, such stubs were counted as bounded entries |
+| A halting handler's chain is not followed into the panic handler | The existing rule (`PANIC_PATHS`), now also deciding the product machine check's figure; said in 10.2 |
+
+No test was ignored, and no budget or timeout was raised.
+
+### 10.6 What was run
+
+- `cargo test -p xtask`: 358 passed, 0 failed, 1 ignored (main's). The depth check's own: 34 (27 before; one
+  replaced, seven added).
+- `cargo clippy -p xtask --all-targets -- -D warnings`: clean. `cargo fmt --all --check`: clean.
+- `cargo xtask stack-depth --elf` on both kernels built for section 9 (the kernel is unchanged since): exits 1
+  on both, with 4 failures (dev) and 5 (product), as the table in 10.2 gives.
+- Nothing else: no kernel build, no QEMU, no workspace-wide run. Only this one host file changed.
+

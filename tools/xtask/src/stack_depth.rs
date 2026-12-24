@@ -60,9 +60,6 @@ const ENTRY_PROLOGUE: u64 = 24;
 /// bound stops holding.
 pub const XSAVE_AREA: u64 = 832;
 
-/// The most an entry stub's `andq $-0x40, %rsp` can drop the stack pointer.
-const XSAVE_ALIGN: u64 = 63;
-
 /// A kernel thread's stack (`sched/thread.rs`, `STACK_SIZE`, outside the
 /// one test configuration that enlarges it). **Taken on trust:** this tool
 /// does not read that constant.
@@ -72,8 +69,10 @@ pub const THREAD_STACK: u64 = 32 * 1024;
 const FPU_AREA_SYMBOL: &str = "<FPU_SAVE_AREA_SIZE>";
 
 /// A reviewed account for hand-written assembly, which has no recorded
-/// frame. The check holds each account to the code: the function may push
-/// and subtract no more than `pushes` in total, may not grow the stack
+/// frame. The check holds each account to the code: the function may
+/// lower the stack pointer by constants (pushes, subtractions, additions
+/// of a negative, `lea` below `rsp`) by no more than `pushes` in total,
+/// may align it down by no more than `align` in total, may not do either
 /// inside a loop, may reserve an extended-state area exactly when `xsave`
 /// says so, and may load the stack pointer only by the instructions in
 /// `loads`. Assembly with no account fails the check.
@@ -81,8 +80,12 @@ struct Assembly {
     /// The symbol, or its ending when `suffix` is set.
     name: &'static str,
     suffix: bool,
-    /// Every `push` and every `sub $n, %rsp` in the body, added up.
+    /// Every constant lowering of `rsp` in the body, added up: each
+    /// `push`, `sub $n`, `add $-n` and `lea -n(%rsp)`.
     pushes: u64,
+    /// Every constant alignment in the body, added up: `and $-n, %rsp`
+    /// can lower `rsp` by up to `n - 1`.
+    align: u64,
     /// What is on the stack that the body's own instructions do not show:
     /// the interrupt frame and the alignment the CPU applies before it.
     extra: u64,
@@ -102,6 +105,7 @@ const ASSEMBLY: &[Assembly] = &[
         name: "timer_isr_entry",
         suffix: false,
         pushes: 17 * 8,
+        align: 63,
         extra: 40,
         xsave: true,
         loads: &["movq %r10, %rsp"],
@@ -114,6 +118,7 @@ const ASSEMBLY: &[Assembly] = &[
         name: "_interrupt_entry",
         suffix: true,
         pushes: 19 * 8,
+        align: 63,
         extra: 48,
         xsave: true,
         loads: &[],
@@ -122,6 +127,7 @@ const ASSEMBLY: &[Assembly] = &[
         name: "_ipi_entry",
         suffix: true,
         pushes: 19 * 8,
+        align: 63,
         extra: 48,
         xsave: true,
         loads: &[],
@@ -133,6 +139,7 @@ const ASSEMBLY: &[Assembly] = &[
         name: "syscall_entry",
         suffix: false,
         pushes: 17 * 8 + 16,
+        align: 63,
         extra: 0,
         xsave: true,
         loads: &["movq %gs:0x0, %rsp", "movq %rbx, %rsp"],
@@ -141,6 +148,7 @@ const ASSEMBLY: &[Assembly] = &[
         name: "fpu_save_area_asm",
         suffix: false,
         pushes: 0,
+        align: 0,
         extra: 0,
         xsave: false,
         loads: &[],
@@ -149,7 +157,30 @@ const ASSEMBLY: &[Assembly] = &[
         name: "fpu_restore_area_asm",
         suffix: false,
         pushes: 0,
+        align: 0,
         extra: 0,
+        xsave: false,
+        loads: &[],
+    },
+    // An exception's shim: the flags word. Those for a vector with an
+    // error code also align the stack for the handler's ABI. Above it the
+    // CPU's alignment, its five-word frame and the error code.
+    Assembly {
+        name: "kernel::arch::x86_64::idt::IDT::{closure#0}::shim",
+        suffix: false,
+        pushes: 8,
+        align: 15,
+        extra: 56,
+        xsave: false,
+        loads: &[],
+    },
+    // The page fault's: the flags word and `rax` for the user-copy test.
+    Assembly {
+        name: "kernel::arch::x86_64::idt::page_fault_shim",
+        suffix: false,
+        pushes: 16,
+        align: 15,
+        extra: 56,
         xsave: false,
         loads: &[],
     },
@@ -160,6 +191,7 @@ const ASSEMBLY: &[Assembly] = &[
         name: "context_switch",
         suffix: false,
         pushes: 7 * 8,
+        align: 0,
         extra: 0,
         xsave: false,
         loads: &["movq %r8, %rsp"],
@@ -168,6 +200,7 @@ const ASSEMBLY: &[Assembly] = &[
         name: "context_switch_with_release1",
         suffix: false,
         pushes: 7 * 8,
+        align: 0,
         extra: 0,
         xsave: false,
         loads: &["movq %r10, %rsp"],
@@ -176,6 +209,7 @@ const ASSEMBLY: &[Assembly] = &[
         name: "context_switch_with_release2",
         suffix: false,
         pushes: 7 * 8,
+        align: 0,
         extra: 0,
         xsave: false,
         loads: &["movq %r10, %rsp"],
@@ -190,12 +224,27 @@ const STACK_BASES: &[&str] = &["syscall_entry"];
 /// leave for ring 3.
 const RETURNS_TO_USER: &[&str] = &["enter_userspace_trampoline", "syscall_exit_iretq"];
 
-/// Exception entries (vectors below 32). An exception inside a signature
-/// check or the hashing is a fault in that code, not an event that arrives
-/// from outside, and in ring 0 it stops the machine; the non-maskable
-/// interrupt and the double fault have stacks of their own. They are
-/// listed in the report and are not part of the asynchronous reserve.
+/// Exception entries (vectors below 32) and their handlers. A synchronous
+/// fault inside a signature check or the hashing is a fault in that code,
+/// not an event that arrives from outside, and in ring 0 it stops the
+/// machine: those are counted in the report and are not part of the
+/// asynchronous reserve.
 const EXCEPTION_ENTRIES: &str = "kernel::arch::x86_64::idt::";
+
+/// The function that fills the interrupt table (`idt.rs`, the `IDT`
+/// static's initialiser, however the compiler names its pieces). Every
+/// code address it loads is an installed handler.
+const IDT_BUILDER: &str = "kernel::arch::x86_64::idt::IDT::{closure#0}";
+
+/// Handlers that arrive asynchronously on the interrupted stack and never
+/// return: the machine check (no stack of its own, `idt.rs`) and the
+/// shutdown's stop IPI. They run on that stack before they halt, so their
+/// depth is part of the reserve (design note, 3.1; relay 1030, h).
+const ARRIVES_AND_HALTS: &[&str] = &["::machine_check", "::stop_ipi"];
+
+/// Handlers `idt.rs` gives a stack of their own. **Taken on trust:** the
+/// stack index is set in the table at run time and is not read here.
+const OWN_STACK: &[&str] = &["::double_fault", "::nmi"];
 
 /// Functions that never return and end in the panic handler, which halts
 /// the machine (the kernel aborts on panic). A chain is not followed into
@@ -237,8 +286,23 @@ struct Function {
     pushed: u64,
     /// Where those instructions are.
     grows_at: Vec<u64>,
-    /// The largest single `sub $n, %rsp`.
-    largest_sub: u64,
+    /// The largest single constant lowering of `rsp`: a subtraction, an
+    /// addition of a negative, a `lea` below `rsp`, an alignment mask.
+    largest_step: u64,
+    /// What the constant alignments (`and $-n, %rsp`) can lower `rsp` by,
+    /// added up.
+    aligned: u64,
+    /// `mov %rsp, %rbp` seen: `rbp` is this function's frame pointer.
+    frame_pointer: bool,
+    /// The furthest below the frame pointer `rsp` is set (`lea -n(%rbp),
+    /// %rsp`).
+    below_frame_pointer: u64,
+    /// `pop %rsp`.
+    pops_rsp: u32,
+    /// Stack switches of the accounted shape.
+    switches: u32,
+    /// Code addresses this function loads or names outside a transfer.
+    loads_code: BTreeSet<u64>,
     /// Jumps that stay inside the function: (from, to).
     jumps: Vec<(u64, u64)>,
     /// Ends in `iretq`.
@@ -270,6 +334,15 @@ pub struct Graph {
 
 fn hex(text: &str) -> Option<u64> {
     u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()
+}
+
+/// A signed hexadecimal number as the disassembler writes one: `0x40`,
+/// `-0x40`.
+fn signed(text: &str) -> Option<i64> {
+    match text.strip_prefix('-') {
+        Some(rest) => hex(rest).and_then(|n| i64::try_from(n).ok()).map(|n| -n),
+        None => hex(text).and_then(|n| i64::try_from(n).ok()),
+    }
 }
 
 fn squeeze(text: &str) -> String {
@@ -338,17 +411,20 @@ pub fn parse_disassembly(text: &str) -> Graph {
         let target = || args.split_whitespace().next().and_then(hex);
         let transfer = op.starts_with("call") || op.starts_with('j');
         if !transfer {
+            let mut seen = Vec::new();
             if let Some(value) = comment.split_whitespace().next().and_then(hex) {
-                graph.constants.insert(value);
+                seen.push(value);
             }
             for operand in args.split(',') {
                 let operand = operand.trim();
                 if let Some(n) = operand.strip_prefix("$-").and_then(hex) {
-                    graph.constants.insert((n as i64).wrapping_neg() as u64);
+                    seen.push((n as i64).wrapping_neg() as u64);
                 } else if let Some(n) = operand.strip_prefix('$').and_then(hex) {
-                    graph.constants.insert(n);
+                    seen.push(n);
                 }
             }
+            graph.constants.extend(seen.iter().copied());
+            function.loads_code.extend(seen);
         }
         if op.starts_with("ret") || op.starts_with("sysret") {
             function.returns = true;
@@ -363,6 +439,7 @@ pub fn parse_disassembly(text: &str) -> Graph {
                 // holds its shape, and what it calls is an entry. The call
                 // stays indirect, so no bound passes through it.
                 function.dynamic_rsp.retain(|site| site != SWITCH[1]);
+                function.switches += 1;
             }
             match (args.starts_with('*'), target()) {
                 (false, Some(to)) => {
@@ -394,26 +471,68 @@ pub fn parse_disassembly(text: &str) -> Graph {
         } else if op.starts_with("push") {
             function.pushed += 8;
             function.grows_at.push(here);
-        } else if args.ends_with("%rsp") && !args.starts_with("%rsp") {
-            // An instruction that writes `rsp`.
-            let amount = args
-                .strip_prefix('$')
-                .and_then(|a| a.split(',').next())
-                .and_then(hex);
-            match (op, amount) {
-                ("subq", Some(n)) => {
-                    function.pushed += n;
-                    function.largest_sub = function.largest_sub.max(n);
+        } else if squeeze(code) == "movq %rsp, %rbp" {
+            function.frame_pointer = true;
+        } else if squeeze(code) == "popq %rsp" {
+            function.pops_rsp += 1;
+        } else if op.starts_with("xchg") && args.contains("%rsp") {
+            function.dynamic_rsp.push(squeeze(code));
+        } else if args.ends_with("%rsp")
+            && !args.starts_with("%rsp")
+            && !op.starts_with("cmp")
+            && !op.starts_with("test")
+        {
+            // An instruction that writes `rsp`. Every constant lowering is
+            // counted (relay 1030, F3): none is waved through for being an
+            // addition, a mask or a `lea`.
+            let source = args
+                .rsplit_once(',')
+                .map_or("", |(source, _)| source.trim());
+            let immediate = source.strip_prefix('$').and_then(signed);
+            // `lea n(%rsp)` or `lea n(%rbp)`, no index.
+            let displaced = |base: &str| {
+                source
+                    .strip_suffix(base)
+                    .and_then(|d| if d.is_empty() { Some(0) } else { signed(d) })
+            };
+            let lower = |function: &mut Function, by: i64| {
+                if by > 0 {
+                    let by = by as u64;
+                    function.pushed += by;
+                    function.largest_step = function.largest_step.max(by);
                     function.grows_at.push(here);
                 }
-                // Added back, or aligned down by a constant (at most the
-                // mask's low bits, which the accounts carry).
-                ("addq" | "andq", _) if args.starts_with('$') => {}
+            };
+            match (op, immediate) {
+                ("subq", Some(n)) => lower(function, n),
+                ("addq", Some(n)) => lower(function, n.saturating_neg()),
+                // Aligned down to a power of two: up to the mask's low
+                // bits. Any other mask is not an alignment.
+                ("andq", Some(mask)) if mask < 0 && (mask.unsigned_abs()).is_power_of_two() => {
+                    let by = mask.unsigned_abs() - 1;
+                    function.aligned += by;
+                    function.largest_step = function.largest_step.max(by);
+                    function.grows_at.push(here);
+                }
                 ("subq", None) if args.contains("(%rip)") && comment.contains(FPU_AREA_SYMBOL) => {
                     function.xsave_reserves += 1;
                 }
-                ("leaq", _) if args.contains("(%rsp)") || args.contains("(%rbp)") => {}
-                ("movq", _) if args.starts_with("%rbp") => {}
+                ("leaq", None) if displaced("(%rsp)").is_some() => {
+                    let by = displaced("(%rsp)").expect("matched");
+                    lower(function, by.saturating_neg());
+                }
+                // Back to the frame pointer, or to a fixed distance below
+                // it (`frame` holds that distance to the frame).
+                ("leaq", None) if function.frame_pointer && displaced("(%rbp)").is_some() => {
+                    let by = displaced("(%rbp)").expect("matched");
+                    if by > 0 {
+                        function.dynamic_rsp.push(squeeze(code));
+                    } else {
+                        function.below_frame_pointer =
+                            function.below_frame_pointer.max(by.unsigned_abs());
+                    }
+                }
+                ("movq", None) if function.frame_pointer && source == "%rbp" => {}
                 _ => function.dynamic_rsp.push(squeeze(code)),
             }
         }
@@ -476,12 +595,15 @@ pub fn parse_stack_sizes(section: &[u8]) -> Result<BTreeMap<u64, u64>, String> {
 /// One section of an ELF file.
 pub struct Section<'a> {
     pub name: &'a [u8],
+    pub kind: u32,
     pub flags: u64,
     pub addr: u64,
     pub data: &'a [u8],
 }
 
 const SHT_NOBITS: u32 = 8;
+const SHT_RELA: u32 = 4;
+const R_X86_64_RELATIVE: u64 = 8;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
 
@@ -527,6 +649,7 @@ pub fn elf_sections(elf: &[u8]) -> Result<Vec<Section<'_>>, String> {
         };
         sections.push(Section {
             name,
+            kind,
             flags: u64_at(header(index) + 8)?,
             addr: u64_at(header(index) + 0x10)?,
             data,
@@ -547,25 +670,44 @@ pub fn elf_section<'a>(elf: &'a [u8], wanted: &str) -> Result<&'a [u8], String> 
 }
 
 /// Every 8-byte value in the loaded data (at any offset) that points into
-/// the code: vtables, statics holding function pointers, tables of
-/// handlers. A function whose address is among them can be reached through
-/// a pointer.
-pub fn code_pointers_in_data(elf: &[u8]) -> Result<BTreeSet<u64>, String> {
+/// the code, and every relative relocation that will write one, by the
+/// address it is stored at: vtables, statics holding
+/// function pointers, tables of handlers, the global offset table. A
+/// function whose address is among the values can be reached through a
+/// pointer.
+pub fn code_pointers_in_data(elf: &[u8]) -> Result<BTreeMap<u64, u64>, String> {
     let sections = elf_sections(elf)?;
     let code: Vec<(u64, u64)> = sections
         .iter()
         .filter(|s| s.flags & SHF_EXECINSTR != 0)
         .map(|s| (s.addr, s.addr + s.data.len() as u64))
         .collect();
-    let mut found = BTreeSet::new();
+    let mut found = BTreeMap::new();
     for section in &sections {
-        if section.flags & SHF_ALLOC == 0 || section.flags & SHF_EXECINSTR != 0 {
+        if section.flags & SHF_ALLOC == 0
+            || section.flags & SHF_EXECINSTR != 0
+            || section.kind == SHT_RELA
+        {
             continue;
         }
-        for window in section.data.windows(8) {
+        for (offset, window) in section.data.windows(8).enumerate() {
             let value = u64::from_le_bytes(window.try_into().expect("8 bytes"));
             if code.iter().any(|(from, to)| (*from..*to).contains(&value)) {
-                found.insert(value);
+                found.insert(section.addr + offset as u64, value);
+            }
+        }
+    }
+    // The kernel is position-independent: a pointer in its data is
+    // written when it is loaded, from a relative relocation whose addend
+    // is the link-time address. The file's own bytes there may be zero.
+    for section in sections.iter().filter(|s| s.kind == SHT_RELA) {
+        for entry in section.data.chunks_exact(24) {
+            let word = |at: usize| u64::from_le_bytes(entry[at..at + 8].try_into().expect("8"));
+            let (offset, info, addend) = (word(0), word(8), word(16));
+            if info & 0xffff_ffff == R_X86_64_RELATIVE
+                && code.iter().any(|(from, to)| (*from..*to).contains(&addend))
+            {
+                found.insert(offset, addend);
             }
         }
     }
@@ -660,7 +802,16 @@ impl Graph {
     fn frame(&self, addr: u64, sizes: &BTreeMap<u64, u64>) -> Result<u64, String> {
         let function = &self.functions[&addr];
         if let Some(size) = sizes.get(&addr) {
-            return Ok(*size);
+            // A recorded frame does not include what an alignment of the
+            // stack pointer can add to it.
+            let size = *size + function.aligned;
+            if function.below_frame_pointer > size + function.pushed {
+                return Err(format!(
+                    "{} sets the stack pointer {} bytes below its frame pointer; its frame is {size}",
+                    function.name, function.below_frame_pointer
+                ));
+            }
+            return Ok(size);
         }
         let Some(account) = Self::account(function) else {
             return Err(format!(
@@ -680,12 +831,23 @@ impl Graph {
                 function.name, function.pushed, account.pushes
             ));
         }
-        let area = if account.xsave {
-            XSAVE_ALIGN + XSAVE_AREA
-        } else {
-            0
-        };
-        Ok(account.pushes + account.extra + area)
+        if function.aligned > account.align {
+            return Err(format!(
+                "{} aligns the stack pointer down by up to {} bytes; its account allows {}",
+                function.name, function.aligned, account.align
+            ));
+        }
+        if function.below_frame_pointer > account.pushes + account.align {
+            return Err(format!(
+                "{} sets the stack pointer {} bytes below its frame pointer; its account \
+                 allows {}",
+                function.name,
+                function.below_frame_pointer,
+                account.pushes + account.align
+            ));
+        }
+        let area = if account.xsave { XSAVE_AREA } else { 0 };
+        Ok(account.pushes + account.align + account.extra + area)
     }
 
     /// Every way a function moves the stack pointer that its frame or its
@@ -705,6 +867,13 @@ impl Graph {
                     function.name
                 ));
             }
+        }
+        if function.pops_rsp > function.switches {
+            problems.push(format!(
+                "{} pops the stack pointer {} time(s) outside a stack switch",
+                function.name,
+                function.pops_rsp - function.switches
+            ));
         }
         let expected = u32::from(account.is_some_and(|a| a.xsave));
         if function.xsave_reserves != expected {
@@ -1064,7 +1233,7 @@ fn is_interrupt_handler(name: &str) -> bool {
 pub fn check(
     disassembly: &str,
     sizes: &BTreeMap<u64, u64>,
-    pointers_in_data: &BTreeSet<u64>,
+    pointers_in_data: &BTreeMap<u64, u64>,
 ) -> Report {
     use inference_stack_logic as stack;
     let graph = parse_disassembly(disassembly);
@@ -1083,39 +1252,90 @@ pub fn check(
         Err(e) => failures.push(e),
     }
 
-    // What a maskable interrupt adds below the interrupted stack pointer:
-    // every entry stub, with its handler's whole chain.
+    // What can arrive on the interrupted stack, from the interrupt table
+    // the kernel installs: every handler address its builder loads. (Not
+    // from which functions end in `iretq`: a handler that never returns,
+    // the machine check's, has none.)
     let mut reserve: Option<u64> = Some(0);
     let mut entries_seen = 0;
-    let mut exceptions = 0;
+    let mut faults = 0;
+    let mut own_stack = 0;
     let mut handled: BTreeSet<u64> = BTreeSet::new();
-    for (addr, function) in &graph.functions {
+    let builders: BTreeSet<u64> = graph
+        .functions
+        .iter()
+        .filter(|(_, f)| f.name.contains(IDT_BUILDER) && !f.name.ends_with("::shim"))
+        .map(|(addr, _)| *addr)
+        .collect();
+    // An address the builder names is a handler's, or a word of data
+    // that holds one (an entry stub written in assembly is reached
+    // through the global offset table).
+    let installed: BTreeSet<u64> = builders
+        .iter()
+        .flat_map(|addr| graph.functions[addr].loads_code.iter().copied())
+        .map(|named| pointers_in_data.get(&named).copied().unwrap_or(named))
+        .filter(|addr| graph.functions.contains_key(addr) && !builders.contains(addr))
+        .collect();
+    if installed.is_empty() {
+        reserve = None;
+        failures.push(
+            "no interrupt table was found: no function that builds it loads a handler's address"
+                .into(),
+        );
+    }
+    // A handler the builder names and an installed shim also reaches is
+    // counted once, through the shim.
+    let behind_a_shim: BTreeSet<u64> = installed
+        .iter()
+        .flat_map(|addr| graph.functions[addr].callees.iter().copied())
+        .collect();
+    for addr in &installed {
+        let function = &graph.functions[addr];
         let name = function.name.as_str();
-        if !function.iret {
-            continue;
-        }
-        if RETURNS_TO_USER.contains(&name) {
-            continue;
-        }
-        if !is_interrupt_entry(name) {
-            if name.starts_with(EXCEPTION_ENTRIES) {
-                exceptions += 1;
-            } else {
-                failures.push(format!(
-                    "{name} ends in `iretq` and is not an entry this check knows"
-                ));
-                reserve = None;
-            }
-            continue;
-        }
-        entries_seen += 1;
+        handled.insert(*addr);
         handled.extend(function.callees.iter().copied());
+        if behind_a_shim.contains(addr) {
+            continue;
+        }
+        // An exception's handler: the entry itself, or what its shim
+        // reaches.
+        let reaches = |ending: &str| {
+            std::iter::once(addr)
+                .chain(function.callees.iter())
+                .any(|a| {
+                    graph.functions.get(a).is_some_and(|f| {
+                        f.name.starts_with(EXCEPTION_ENTRIES) && f.name.ends_with(ending)
+                    })
+                })
+        };
+        let what = if is_interrupt_entry(name) {
+            entries_seen += 1;
+            "interrupt"
+        } else if !name.starts_with(EXCEPTION_ENTRIES) {
+            reserve = None;
+            failures.push(format!(
+                "the interrupt table's builder loads the address of {name}, which is not an \
+                 entry this check knows"
+            ));
+            continue;
+        } else if ARRIVES_AND_HALTS.iter().any(|ending| reaches(ending)) {
+            // Asynchronous, on the interrupted stack, and it runs there
+            // before it halts: part of the reserve.
+            entries_seen += 1;
+            "machine check or stop entry"
+        } else if OWN_STACK.iter().any(|ending| reaches(ending)) {
+            own_stack += 1;
+            continue;
+        } else {
+            faults += 1;
+            continue;
+        };
         match graph.bound(*addr, sizes) {
             Ok(bound) => {
                 largest_frame = largest_frame.max(bound.largest_frame);
                 reserve = reserve.map(|r| r.max(bound.depth));
                 lines.push(format!(
-                    "interrupt {name}: {} bytes below the interrupted stack pointer, over {} \
+                    "{what} {name}: {} bytes below the interrupted stack pointer, over {} \
                      frames ({} functions reachable)",
                     bound.depth,
                     bound.chain.len(),
@@ -1126,13 +1346,73 @@ pub fn check(
                 largest_frame = largest_frame.max(why.largest_frame);
                 reserve = None;
                 failures.push(format!(
-                    "interrupt {name} cannot be bounded: {}",
+                    "{what} {name} cannot be bounded: {}",
                     reasons(&why.reasons)
                 ));
-                lines.push(format!("interrupt {name}: NOT BOUNDED, every reason:"));
+                lines.push(format!("{what} {name}: NOT BOUNDED, every reason:"));
                 lines.extend(why.reasons.iter().map(|w| format!("    {}", short(w))));
             }
         }
+    }
+    // The other direction: a function that returns from an interrupt and
+    // that the table does not reach. If nothing in the image holds its
+    // address it cannot be entered (a stub for a vector this build does
+    // not install); if something does, it is installed by a route this
+    // check did not read.
+    let mut not_installed = 0;
+    for (addr, function) in &graph.functions {
+        if !function.iret
+            || RETURNS_TO_USER.contains(&function.name.as_str())
+            || handled.contains(addr)
+        {
+            continue;
+        }
+        let referenced =
+            graph.constants.contains(addr) || pointers_in_data.values().any(|v| v == addr);
+        if referenced {
+            reserve = None;
+            failures.push(format!(
+                "{} ends in `iretq`, its address is held somewhere in the image, and the \
+                 interrupt table this check read does not reach it",
+                function.name
+            ));
+        } else {
+            not_installed += 1;
+            handled.extend(function.callees.iter().copied());
+        }
+    }
+    if not_installed > 0 {
+        lines.push(format!(
+            "{not_installed} interrupt stub(s) are in the image and not installed: nothing \
+             holds their address"
+        ));
+    }
+    // A handler that arrives and halts, by name, that no installed entry
+    // reaches: its depth would be missing from the reserve.
+    for (addr, function) in &graph.functions {
+        let named = function.name.starts_with(EXCEPTION_ENTRIES)
+            && ARRIVES_AND_HALTS
+                .iter()
+                .any(|ending| function.name.ends_with(ending));
+        if !named || handled.contains(addr) {
+            continue;
+        }
+        reserve = None;
+        let mut why = vec![format!(
+            "{} is reached from no entry the interrupt table installs",
+            function.name
+        )];
+        match graph.bound(*addr, sizes) {
+            Ok(bound) => largest_frame = largest_frame.max(bound.largest_frame),
+            Err(unbounded) => {
+                largest_frame = largest_frame.max(unbounded.largest_frame);
+                why.push(format!(
+                    "it cannot be bounded: {}",
+                    reasons(&unbounded.reasons)
+                ));
+            }
+        }
+        failures.push(why.join("; "));
     }
     // A handler by name with no entry stub above it: the stub is how its
     // saves and its extended-state area are counted.
@@ -1162,13 +1442,16 @@ pub fn check(
         failures.push("the kernel has no interrupt entries by the names this check knows".into());
     }
     lines.push(format!(
-        "exception entries: {exceptions}, not in the reserve (a fault in ring 0 stops the \
-         machine; the non-maskable interrupt and the double fault have their own stacks)"
+        "interrupt table: {} entries installed; {faults} are synchronous faults, not in the \
+         reserve (a fault inside a check is a fault in that code, and in ring 0 it stops the \
+         machine); {own_stack} are the non-maskable interrupt and the double fault, taken as \
+         having stacks of their own (`idt.rs` sets them; the image is not read for it)",
+        installed.difference(&behind_a_shim).count()
     ));
     match reserve {
         Some(reserve) => lines.push(format!(
-            "asynchronous reserve: {reserve} bytes (the deepest of {entries_seen} interrupt \
-             entries, one at a time)"
+            "asynchronous reserve: {reserve} bytes (the deepest of {entries_seen} entries \
+             that arrive on the interrupted stack, one at a time)"
         )),
         None => lines.push(
             "asynchronous reserve: NOT BOUNDED (see the failures); no total below includes it"
@@ -1242,20 +1525,24 @@ pub fn check(
     // Every frame recorded anywhere in the image counts, reached by a
     // chain above or not, and so does every reviewed account and every
     // single subtraction in assembly without one.
-    let recorded = sizes.values().copied().max().unwrap_or(0);
+    let mut recorded = sizes.values().copied().max().unwrap_or(0);
     let mut assembly = 0;
     for (addr, function) in &graph.functions {
-        if sizes.contains_key(addr) {
+        if let Some(size) = sizes.get(addr) {
+            recorded = recorded.max(size + function.aligned);
             continue;
         }
-        assembly = assembly.max(function.largest_sub);
+        assembly = assembly.max(function.largest_step);
         if let Some(account) = Graph::account(function) {
             if account.xsave {
-                assembly = assembly.max(XSAVE_ALIGN + XSAVE_AREA);
+                assembly = assembly.max(account.align + XSAVE_AREA);
             }
             continue;
         }
-        if !function.dynamic_rsp.is_empty() || function.xsave_reserves != 0 {
+        if !function.dynamic_rsp.is_empty()
+            || function.xsave_reserves != 0
+            || function.pops_rsp > function.switches
+        {
             failures.push(format!(
                 "{} sets the stack pointer at run time and has no reviewed account, so the \
                  largest gap in the image is not known",
@@ -1278,7 +1565,7 @@ pub fn check(
 
     // The inventory's hashing, on the caller's own stack: everything above
     // it from the stack's base, its own chain, and an interrupt.
-    let mut pointed_at: BTreeSet<u64> = pointers_in_data.clone();
+    let mut pointed_at: BTreeSet<u64> = pointers_in_data.values().copied().collect();
     pointed_at.extend(graph.constants.iter().copied());
     pointed_at.retain(|addr| graph.functions.contains_key(addr));
     let hashing = graph.entries(|name| name == "signed_manifest_core::fresh::check_inventory");
@@ -1351,7 +1638,8 @@ pub fn check(
     lines.push(format!(
         "taken on trust: the extended-state area is {XSAVE_AREA} bytes (what CPUID reports \
          for x87, SSE and AVX; the kernel refuses no larger report); a thread stack is \
-         {THREAD_STACK} bytes; one interrupt at a time on a stack (an interrupt gate masks \
+         {THREAD_STACK} bytes; the non-maskable interrupt and the double fault have stacks \
+         of their own; one interrupt at a time on a stack (an interrupt gate masks \
          the next, and this check does not prove that no handler turns interrupts back on)"
     ));
     Report { lines, failures }
@@ -1640,6 +1928,10 @@ mod tests {
    17007:\tsubq\t$0x8, %rsp
    1700b:\tcallq\t*%rdx
    1700d:\tretq
+
+000000000001f000 <<{IDT_BUILDER} as core::ops::function::FnOnce<()>>::call_once>:
+   1f000:\tleaq\t-0xa007(%rip), %rax # 0x15000 <timer_isr_entry>
+   1f007:\tretq
 "
         )
     }
@@ -1655,8 +1947,8 @@ mod tests {
         ])
     }
 
-    fn none() -> BTreeSet<u64> {
-        BTreeSet::new()
+    fn none() -> BTreeMap<u64, u64> {
+        BTreeMap::new()
     }
 
     fn failed_with(report: &Report, needle: &str) -> bool {
@@ -1787,26 +2079,349 @@ mod tests {
         assert!(failed_with(&report, "a thread stack has 32768"));
     }
 
+    /// The fixture's interrupt table also installing `more`, each given as
+    /// (address, name) and loaded by the builder.
+    fn installing(more: &[(u64, &str)]) -> String {
+        let mut loads = String::new();
+        for (at, (addr, name)) in more.iter().enumerate() {
+            loads.push_str(&format!(
+                "   1f0{:02x}:\tleaq\t0x0(%rip), %rax # {addr:#x} <{name}>\n",
+                0x10 + at
+            ));
+        }
+        whole().replace("   1f007:\tretq", &format!("{loads}   1f0f0:\tretq"))
+    }
+
+    const SHIM: &str = "kernel::arch::x86_64::idt::IDT::{closure#0}::shim";
+
     #[test]
-    fn an_iretq_this_check_does_not_know_fails() {
-        let text = whole() + "\n0000000000018000 <mystery_vector>:\n   18000:\tiretq\n";
-        let report = check(&text, &whole_sizes(), &none());
+    fn the_inventory_is_what_the_interrupt_table_installs() {
+        // Returns from an interrupt, the table does not reach it, and
+        // something holds its address.
+        let stray = "\n0000000000018000 <mystery_vector>:\n   18000:\tiretq\n";
+        let holder = "\n000000000001c000 <holder>:\n   1c000:\tleaq\t0x0(%rip), %rax # 0x18000 <mystery_vector>\n   1c007:\tretq\n";
+        let report = check(&(whole() + stray + holder), &whole_sizes(), &none());
+        assert!(
+            failed_with(
+                &report,
+                "mystery_vector ends in `iretq`, its address is held somewhere in the image, \
+                 and the interrupt table this check read does not reach it"
+            ),
+            "{:#?}",
+            report.failures
+        );
+        // Held in data instead.
+        let report = check(
+            &(whole() + stray),
+            &whole_sizes(),
+            &BTreeMap::from([(0x9_0200, 0x18000)]),
+        );
         assert!(failed_with(
             &report,
-            "mystery_vector ends in `iretq` and is not an entry this check knows"
+            "mystery_vector ends in `iretq`, its address is held"
         ));
-        // An exception entry is listed, and a return to ring 3 is neither.
-        let text = whole()
-            + "\n0000000000018000 <kernel::arch::x86_64::idt::page_fault_shim>:\n   18000:\tiretq\n\
-               \n0000000000019000 <syscall_exit_iretq>:\n   19000:\tiretq\n";
-        let report = check(&text, &whole_sizes(), &none());
+        // Nothing holds its address: a stub this build does not install.
+        let report = check(&(whole() + stray), &whole_sizes(), &none());
         assert_eq!(report.failures, Vec::<String>::new());
         assert!(
             report
                 .lines
                 .iter()
-                .any(|l| l.starts_with("exception entries: 1,"))
+                .any(|l| l.starts_with("1 interrupt stub(s) are in the image and not installed"))
         );
+        // Installed, and not an entry this check knows.
+        let text = installing(&[(0x18000, "mystery_vector")])
+            + "\n0000000000018000 <mystery_vector>:\n   18000:\tiretq\n";
+        let report = check(&text, &whole_sizes(), &none());
+        assert!(failed_with(
+            &report,
+            "the interrupt table's builder loads the address of mystery_vector"
+        ));
+        // A synchronous fault's shim and the double fault's are counted;
+        // a return to ring 3 is not an entry.
+        let text = installing(&[(0x18000, SHIM), (0x18100, SHIM)])
+            + &format!(
+                "\n0000000000018000 <{SHIM}>:\n   18000:\tpushfq\n   18001:\tjmp\t0x1a000 <kernel::arch::x86_64::idt::divide_error>\n\
+                 \n0000000000018100 <{SHIM}>:\n   18100:\tpushfq\n   18101:\tjmp\t0x1a100 <kernel::arch::x86_64::idt::double_fault>\n\
+                 \n0000000000019000 <syscall_exit_iretq>:\n   19000:\tiretq\n\
+                 \n000000000001a000 <kernel::arch::x86_64::idt::divide_error>:\n   1a000:\tud2\n\
+                 \n000000000001a100 <kernel::arch::x86_64::idt::double_fault>:\n   1a100:\tud2\n"
+            );
+        let report = check(&text, &whole_sizes(), &none());
+        assert_eq!(report.failures, Vec::<String>::new());
+        assert!(
+            report.lines.iter().any(|l| l
+                .starts_with("interrupt table: 3 entries installed; 1 are synchronous faults")
+                && l.contains("; 1 are the non-maskable interrupt and the double fault")),
+            "{:#?}",
+            report.lines
+        );
+        // No table at all.
+        let text = whole().replace(IDT_BUILDER, "somewhere::else");
+        let report = check(&text, &whole_sizes(), &none());
+        assert!(failed_with(&report, "no interrupt table was found"));
+    }
+
+    #[test]
+    fn an_entry_installed_through_a_word_of_data_is_found() {
+        // As the kernel's assembly stubs are: the builder loads the word
+        // at 0x90100, which holds the timer entry's address.
+        let text = whole().replace(
+            "leaq\t-0xa007(%rip), %rax # 0x15000 <timer_isr_entry>",
+            "movq\t0x710f9(%rip), %rax # 0x90100 <_GLOBAL_OFFSET_TABLE_+0x100>",
+        );
+        // Without the data, the builder installs nothing this check sees.
+        let report = check(&text, &whole_sizes(), &none());
+        assert!(failed_with(&report, "no interrupt table was found"));
+        let report = check(
+            &text,
+            &whole_sizes(),
+            &BTreeMap::from([(0x9_0100, 0x15000)]),
+        );
+        assert_eq!(report.failures, Vec::<String>::new());
+    }
+
+    /// Relay 1030, h, the reviewer's input: a machine-check handler with a
+    /// 512 KiB frame that never returns, appended to the passing fixture.
+    /// It has no `iretq`, so an inventory of returns never saw it.
+    #[test]
+    fn reviewer_h_a_machine_check_path_is_part_of_the_reserve() {
+        const HANDLER: &str = "kernel::arch::x86_64::idt::machine_check";
+        let handler = format!(
+            "\n0000000000018000 <{HANDLER}>:\n   18000:\tsubq\t$0x80000, %rsp\n   18007:\tud2\n"
+        );
+        let mut sizes = whole_sizes();
+        sizes.insert(0x18000, 524_288);
+        // As given: nothing installs it.
+        let report = check(&(whole() + &handler), &sizes, &none());
+        assert!(
+            failed_with(
+                &report,
+                &format!("{HANDLER} is reached from no entry the interrupt table installs")
+            ),
+            "{:#?}",
+            report.failures
+        );
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with("asynchronous reserve: NOT BOUNDED"))
+        );
+        // Installed through its shim, halting in a panic: bounded, and
+        // too deep for the borrowed stack and for a thread's.
+        let shim = format!(
+            "\n0000000000018100 <{SHIM}>:\n   18100:\tpushfq\n   18101:\tpopfq\n   18102:\tjmp\t0x18000 <{HANDLER}>\n"
+        );
+        let panics = handler.replace(
+            "   18007:\tud2",
+            "   18007:\tcallq\t0x1b000 <core::panicking::panic_fmt>\n   1800c:\tud2",
+        ) + "\n000000000001b000 <core::panicking::panic_fmt>:\n   1b000:\tud2\n";
+        let text = installing(&[(0x18100, SHIM)]) + &shim + &panics;
+        sizes.insert(0x1b000, 24);
+        let report = check(&text, &sizes, &none());
+        assert!(failed_with(&report, "bytes; the stack has 262080"));
+        assert!(failed_with(&report, "a thread stack has 32768"));
+        // With a frame that fits, it is the reserve when it is the
+        // deepest: the shim's account (8 pushed, 15 of alignment, 56 from
+        // the CPU), the jump's 8, the handler's 2,000. What a function
+        // that only panics calls is not followed (`PANIC_PATHS`).
+        sizes.insert(0x18000, 2_000);
+        let report = check(&text, &sizes, &none());
+        assert_eq!(report.failures, Vec::<String>::new());
+        let reserve = 8 + 15 + 56 + 8 + 2_000;
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with(&format!("asynchronous reserve: {reserve} bytes"))),
+            "{:#?}",
+            report.lines
+        );
+        // A handler that halts some other way has no bound.
+        let spins = handler.replace("ud2", "jmp\t0x18007 <x>");
+        let text = installing(&[(0x18100, SHIM)]) + &shim + &spins;
+        let report = check(&text, &sizes, &none());
+        assert!(
+            failed_with(
+                &report,
+                &format!("{HANDLER} never returns and is not a known panic path")
+            ),
+            "{:#?}",
+            report.failures
+        );
+    }
+
+    /// Relay 1030, F3, the reviewer's first input: the timer entry's
+    /// alignment mask widened from 64 bytes to 2 MiB. Any immediate `and`
+    /// into `rsp` used to be waved through.
+    #[test]
+    fn reviewer_f3_an_alignment_wider_than_the_account_fails() {
+        let text = whole().replace(
+            "   15004:\tandq\t$-0x40, %rsp",
+            "   15004:\tandq\t$-0x200000, %rsp",
+        );
+        let report = check(&text, &whole_sizes(), &none());
+        assert!(
+            failed_with(
+                &report,
+                "timer_isr_entry aligns the stack pointer down by up to 2097151 bytes; its \
+                 account allows 63"
+            ),
+            "{:#?}",
+            report.failures
+        );
+        assert!(failed_with(
+            &report,
+            "a frame of 2097151 bytes could step over the 1048576-byte unmapped extent"
+        ));
+    }
+
+    /// F3, the reviewer's second input: accounted assembly that lowers
+    /// `rsp` by 2 MiB with `lea`, writes, and restores. `frame` used to
+    /// answer 0.
+    #[test]
+    fn reviewer_f3_a_downward_lea_is_held_to_the_account() {
+        let text = whole().replace(
+            "   16000:\tretq",
+            "   16000:\tcallq\t0x18000 <fpu_save_area_asm>\n   16005:\tretq",
+        ) + "\n0000000000018000 <fpu_save_area_asm>:\n   18000:\tleaq\t-0x200000(%rsp), %rsp\n   18008:\tmovb\t$0x0, (%rsp)\n   1800c:\tleaq\t0x200000(%rsp), %rsp\n   18014:\tretq\n";
+        let report = check(&text, &whole_sizes(), &none());
+        assert!(
+            failed_with(
+                &report,
+                "fpu_save_area_asm pushes 2097152 bytes; its account allows 0"
+            ),
+            "{:#?}",
+            report.failures
+        );
+        assert!(failed_with(
+            &report,
+            "a frame of 2097152 bytes could step over the 1048576-byte unmapped extent"
+        ));
+    }
+
+    #[test]
+    fn every_way_of_lowering_the_stack_pointer_is_read() {
+        let f = |body: &str| {
+            let text = format!("0000000000001000 <f>:\n{body}");
+            parse_disassembly(&text).functions[&0x1000].clone()
+        };
+        // An addition of a negative is a subtraction.
+        let add = f("    1000:\taddq\t$-0x1000, %rsp\n    1007:\taddq\t$0x1000, %rsp\n");
+        assert_eq!((add.pushed, add.largest_step), (0x1000, 0x1000));
+        assert!(add.dynamic_rsp.is_empty());
+        // A subtraction of a negative is not.
+        assert_eq!(f("    1000:\tsubq\t$-0x80, %rsp\n").pushed, 0);
+        // `lea` below and above `rsp`.
+        let lea = f("    1000:\tleaq\t-0x28(%rsp), %rsp\n    1005:\tleaq\t0x28(%rsp), %rsp\n");
+        assert_eq!((lea.pushed, lea.grows_at.len()), (0x28, 1));
+        // `lea` with an index is a run-time amount.
+        assert_eq!(
+            f("    1000:\tleaq\t(%rsp,%rax,8), %rsp\n").dynamic_rsp,
+            ["leaq (%rsp,%rax,8), %rsp"]
+        );
+        // A mask that is not an alignment, and one that is.
+        assert_eq!(
+            f("    1000:\tandq\t$0xfff, %rsp\n").dynamic_rsp,
+            ["andq $0xfff, %rsp"]
+        );
+        assert_eq!(
+            f("    1000:\tandq\t$-0x30, %rsp\n").dynamic_rsp,
+            ["andq $-0x30, %rsp"]
+        );
+        let and = f("    1000:\tandq\t$-0x10, %rsp\n    1004:\tandq\t$-0x40, %rsp\n");
+        assert_eq!((and.aligned, and.largest_step), (15 + 63, 63));
+        // The frame pointer: only once the function has set it.
+        assert_eq!(
+            f("    1000:\tmovq\t%rbp, %rsp\n").dynamic_rsp,
+            ["movq %rbp, %rsp"]
+        );
+        assert_eq!(
+            f("    1000:\tleaq\t-0x28(%rbp), %rsp\n").dynamic_rsp,
+            ["leaq -0x28(%rbp), %rsp"]
+        );
+        let framed = f(
+            "    1000:\tmovq\t%rsp, %rbp\n    1003:\tleaq\t-0x28(%rbp), %rsp\n    1007:\tmovq\t%rbp, %rsp\n",
+        );
+        assert!(framed.dynamic_rsp.is_empty());
+        assert_eq!(framed.below_frame_pointer, 0x28);
+        assert_eq!(
+            f("    1000:\tmovq\t%rsp, %rbp\n    1003:\tleaq\t0x28(%rbp), %rsp\n").dynamic_rsp,
+            ["leaq 0x28(%rbp), %rsp"]
+        );
+        // An exchange, either way round; a pop; a comparison writes nothing.
+        assert_eq!(
+            f("    1000:\txchgq\t%rsp, %rax\n").dynamic_rsp,
+            ["xchgq %rsp, %rax"]
+        );
+        assert_eq!(f("    1000:\tpopq\t%rsp\n").pops_rsp, 1);
+        let cmp = f("    1000:\tcmpq\t%rax, %rsp\n    1003:\ttestq\t%rsp, %rsp\n");
+        assert!(cmp.dynamic_rsp.is_empty());
+    }
+
+    #[test]
+    fn a_compiled_function_is_held_to_its_frame_too() {
+        // Its alignment is added to its recorded frame.
+        let text = "\
+0000000000001000 <f>:
+    1000:\tmovq\t%rsp, %rbp
+    1003:\tandq\t$-0x40, %rsp
+    1007:\tsubq\t$0x100, %rsp
+    100e:\tleaq\t-0x28(%rbp), %rsp
+    1012:\tretq
+";
+        let graph = parse_disassembly(text);
+        assert_eq!(
+            graph.bound(0x1000, &sizes(&[(0x1000, 296)])).unwrap().depth,
+            296 + 63
+        );
+        // `rsp` set further below the frame pointer than the frame goes.
+        let far = text.replace("-0x28(%rbp)", "-0x100000(%rbp)");
+        let why = parse_disassembly(&far)
+            .bound(0x1000, &sizes(&[(0x1000, 296)]))
+            .unwrap_err();
+        assert_eq!(
+            why.reasons,
+            ["f sets the stack pointer 1048576 bytes below its frame pointer; its frame is 359"]
+        );
+        // A pop of `rsp` with no stack switch in the function.
+        let pop = text.replace("leaq\t-0x28(%rbp), %rsp", "popq\t%rsp");
+        let why = parse_disassembly(&pop)
+            .bound(0x1000, &sizes(&[(0x1000, 296)]))
+            .unwrap_err();
+        assert_eq!(
+            why.reasons,
+            ["f pops the stack pointer 1 time(s) outside a stack switch"]
+        );
+    }
+
+    /// Relay 1030, g, the reviewer's input: a timer handler that turns
+    /// interrupts on before it returns. **This passes, and that is the
+    /// limit this test records:** the check takes "one interrupt at a
+    /// time on a stack" as a premise and prints it; it does not prove it.
+    /// A second interrupt arriving after the `sti` would stack on the
+    /// first, and the reserve below counts one.
+    #[test]
+    fn reviewer_g_nesting_is_a_premise_the_check_prints_and_does_not_prove() {
+        let text = whole().replace(
+            "   16000:\tretq",
+            "   16000:\tsti\n   16001:\tnop\n   16002:\tretq",
+        );
+        let report = check(&text, &whole_sizes(), &none());
+        assert_eq!(report.failures, Vec::<String>::new());
+        let reserve = 136 + 40 + 63 + 832 + 8 + 200;
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with(&format!("asynchronous reserve: {reserve} bytes")))
+        );
+        assert!(report.lines.iter().any(|l| {
+            l.starts_with("taken on trust:")
+                && l.contains("one interrupt at a time on a stack")
+                && l.contains("does not prove that no handler turns interrupts back on")
+        }));
     }
 
     /// F2, the reviewer's input: a 16,000-byte hashing frame under a
@@ -1846,7 +2461,11 @@ mod tests {
     #[test]
     fn a_caller_reached_through_a_pointer_fails() {
         // Its address is in the data: a vtable, a table of handlers.
-        let report = check(&whole(), &whole_sizes(), &BTreeSet::from([0x11000]));
+        let report = check(
+            &whole(),
+            &whole_sizes(),
+            &BTreeMap::from([(0x9_0100, 0x11000)]),
+        );
         assert!(
             failed_with(&report, "syscall_dispatch can be reached through a pointer"),
             "{:#?}",
@@ -1905,7 +2524,7 @@ mod tests {
         let mut sizes = whole_sizes();
         sizes.insert(0x18000, 1000);
         let graph = parse_disassembly(&text);
-        let above = graph.above(0x12000, &sizes, &none()).unwrap();
+        let above = graph.above(0x12000, &sizes, &BTreeSet::new()).unwrap();
         assert_eq!(above.depth, 152 + 63 + 832 + 8 + 168 + 8 + 1000 + 8);
         assert_eq!(
             above
@@ -2058,7 +2677,7 @@ mod tests {
     /// the names.
     #[test]
     fn code_pointers_are_found_in_loaded_data_only() {
-        let names = b"\0.text\0.data\0.note\0.shstrtab\0";
+        let names = b"\0.text\0.data\0.note\0.shstrtab\0.rela.dyn\0";
         let text = [0x90u8; 8];
         // In the data: a pointer into the code at an odd offset, and a
         // value just past the code's end.
@@ -2077,6 +2696,16 @@ mod tests {
         let text_at = place(&text);
         let data_at = place(&data);
         let note_at = place(&note);
+        // Two relocations: a relative one that writes a code pointer at
+        // 0x402100 (where the file holds nothing), and one of another
+        // type with the same addend.
+        let mut rela = Vec::new();
+        for (offset, kind) in [(0x40_2100u64, R_X86_64_RELATIVE), (0x40_2108, 1)] {
+            rela.extend_from_slice(&offset.to_le_bytes());
+            rela.extend_from_slice(&kind.to_le_bytes());
+            rela.extend_from_slice(&0x40_1006u64.to_le_bytes());
+        }
+        let rela_at = place(&rela);
         let names_at = place(names);
         let table = elf.len() as u64;
         let mut header = |name: u32, kind: u32, flags: u64, addr: u64, at: (u64, u64)| {
@@ -2094,15 +2723,16 @@ mod tests {
         header(7, 1, SHF_ALLOC | 1, 0x40_2000, data_at);
         header(13, 7, 0, 0, note_at);
         header(19, 3, 0, 0, names_at);
+        header(29, SHT_RELA, SHF_ALLOC, 0x40_3000, rela_at);
         elf[0x28..0x30].copy_from_slice(&table.to_le_bytes());
         elf[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
-        elf[0x3c..0x3e].copy_from_slice(&5u16.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&6u16.to_le_bytes());
         elf[0x3e..0x40].copy_from_slice(&4u16.to_le_bytes());
         assert_eq!(elf_section(&elf, ".data").unwrap(), data);
         assert!(elf_section(&elf, ".stack_sizes").is_err());
         assert_eq!(
             code_pointers_in_data(&elf).unwrap(),
-            BTreeSet::from([0x40_1004])
+            BTreeMap::from([(0x40_2003, 0x40_1004), (0x40_2100, 0x40_1006)])
         );
     }
 }
