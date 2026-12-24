@@ -592,3 +592,17 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 **Boot time (J.c.: 128 s "is not good").** Seat K's breakdown of the emulated, contended run with the evidence holds on: Home ready at 119.8 s = firmware 5.1, bootloader loading about 740 MB 26.5, kernel init 1.5, model digest 7.8, model build 7.9, USB input wait 5, two evidence holds 60, session to Home 5.1. No phase has been measured on real hardware. Queued builds (PM call): start the session before the model preload, with the old order as the kill-switch; per-phase boot timings on the on-screen summary; later, load the model from disk after install.
 
 **Relays queued:** 1021 to 1026. Next number: **1027**.
+
+### Review box fixed; relays 1021 to 1026 returned, 2026-12-24
+
+**Cause:** the Codex CLI's refresh token for the box's review account was revoked; every relay failed in seconds and each was given up on after three tries. The runner itself was alive. **Fix (J.c., 16:50 UTC):** as the review account, put the runner's PATH in the shell (Codex lives under the account's `.local/node/bin`, which a login shell lacks), `codex logout`, `codex login --device-auth`, then remove `tries-<id>` for the skipped relays in the workers folder's `.relay-runner`. The runner's log is `.relay-runner/log` there. Two old relays for a reviewer with no folder on the box (559, 560) are retried every cycle and are noise.
+
+**All six returned within the hour; none clears. RETURNs banked under `Plans/RETURN-2026-12-23-*.md`:**
+- 1021 primitive r3 (Seat L): OPEN. New R3.1 is a regression with the primitive off: the log sink's readiness gate sends stage-only logging down the blocking path. The comparator still has false equalities.
+- 1022 print-sites (Seat J): OPEN on 9c (exact event and principal checking). Item 12 (a source scan for a print under a lock) was the PM's own addition to the checklist, not a claim of the branch; **PM call: not required for this PR, recorded as a backlog candidate.**
+- 1023 codec-identity redesign (Seat O): changes required (interrupt-off bound; the control contradicts the shared counter).
+- 1024 HDA re-arm (Seat O): FAIL (cross-CPU status handoff, model, scenario oracle). The mask race itself is closed.
+- 1025 byte tests (Seat O): one missing assertion; otherwise PASS. String offsets relative to the heap confirmed.
+- 1026 2b.3 stack swap (Seat Q): FAIL on the depth checker (F1 to F3) and validation; the swap code itself passes.
+
+Next relay number: **1027**.
