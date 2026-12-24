@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MPL-2.0
-# Relay 999/1021: known-answer fixtures for reloc-compare.py. Each pair is two
+# Relay 999/1021/1033: known-answer fixtures for image-compare.py (the
+# off-mode evidence) and reloc-compare.py (the per-symbol diagnostic). Each pair is two
 # tiny ELFs linked with --emit-relocs; the expected exit status is 0 (equal),
 # 1 (different) or 2 (error). Needs GNU as and ld.
 set -u
 here=$(cd "$(dirname "$0")" && pwd)
 cmp="$here/reloc-compare.py"
+img="$here/image-compare.py"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fails=0
@@ -20,10 +22,10 @@ build() {
   ld -m elf_x86_64 --emit-relocs -e f -o "$work/$name.elf" "$work/$name.o" "$@" || exit 2
 }
 
-# expect STATUS LABEL A B
+# expect STATUS LABEL A B [tool]
 expect() {
-  local want=$1 label=$2 out got
-  out=$(python3 -I "$cmp" "$work/$3.elf" "$work/$4.elf" 2>&1)
+  local want=$1 label=$2 out got tool=${5:-$cmp}
+  out=$(python3 -I "$tool" "$work/$3.elf" "$work/$4.elf" 2>&1)
   got=$?
   if [ "$got" = "$want" ]; then
     echo "ok   $label (exit $got)"
@@ -109,6 +111,46 @@ head -c 100 "$work/base.elf" > "$work/trunc.elf"
 expect 2 "truncated ELF" base trunc
 printf 'not an elf' > "$work/junk.elf"
 expect 2 "not an ELF" junk base
+
+# Relay 1033 R4.1: a PC-relative field followed by an immediate. The load
+# reaches .Lblob (S + A + 5), past the sized `prefix` at S + A.
+cmpimm() {
+  printf '%s\n' "$fn" \
+    'f: cmpb $7, .Lblob(%rip)' \
+    '   sete %al' \
+    '   movzbl %al, %eax' \
+    '   ret' \
+    '.size f, .-f' \
+    '.section .rodata' \
+    '.globl prefix' \
+    '.type prefix,@object' \
+    'prefix: .byte 42' \
+    '.size prefix, .-prefix' \
+    ".Lblob: .byte $1"
+}
+build cmpimm7 "$(cmpimm 7)"
+build cmpimm8 "$(cmpimm 8)"
+expect 1 "relay 1033 R4.1: trailing immediate, referenced byte 7 -> 8" cmpimm7 cmpimm8
+expect 0 "trailing immediate, same byte" cmpimm7 cmpimm7
+
+# Relay 1033 R4.2: e_shoff = 0xffffffffffffffff.
+cp "$work/base.elf" "$work/bigshoff.elf"
+printf '\xff\xff\xff\xff\xff\xff\xff\xff' | dd of="$work/bigshoff.elf" bs=1 seek=40 conv=notrunc status=none
+expect 2 "relay 1033 R4.2: e_shoff out of range" base bigshoff
+
+# image-compare.py: the loaded image, byte for byte.
+expect 0 "image: same ELF" base base "$img"
+expect 0 "image: same trailing-immediate image" cmpimm7 cmpimm7 "$img"
+expect 1 "image: immediate 1 -> 2" base imm "$img"
+expect 1 "image: absolute value 1 -> 2" abs1 abs2 "$img"
+expect 1 "image: anonymous byte 40" anon1 anon2 "$img"
+expect 1 "image: trailing-immediate referenced byte" cmpimm7 cmpimm8 "$img"
+expect 2 "image: truncated ELF" base trunc "$img"
+expect 2 "image: not an ELF" junk base "$img"
+expect 2 "image: e_shoff out of range" base bigshoff "$img"
+cp "$work/base.elf" "$work/bigphoff.elf"
+printf '\xff\xff\xff\xff\xff\xff\xff\x7f' | dd of="$work/bigphoff.elf" bs=1 seek=32 conv=notrunc status=none
+expect 2 "image: e_phoff out of range" base bigphoff "$img"
 
 if [ "$fails" -ne 0 ]; then
   echo "$fails fixture(s) failed"

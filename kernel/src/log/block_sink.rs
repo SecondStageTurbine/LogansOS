@@ -681,6 +681,12 @@ pub fn panic_flush() {
 /// at IF=0 where a `SINK` holder may be preempted on this same CPU (the ring-3
 /// exception kill). Call with interrupts disabled. Returns whether this CPU
 /// was already in a section.
+///
+/// Precondition (relay 1033): this CPU's own kernel GS is valid, because the
+/// bit is found from this CPU's id. The global readiness state is not
+/// consulted: a remote fatal mark doesn't invalidate this CPU's base, and the
+/// identity is needed to keep the mask right. A caller on an entry path that
+/// can run with an unknown local GS must establish kernel GS first.
 pub fn enter_stage_only() -> bool {
     let bit = cpu_bit();
     STAGE_ONLY_CPUS.fetch_or(bit, Ordering::AcqRel) & bit != 0

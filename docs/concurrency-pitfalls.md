@@ -5085,9 +5085,11 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   and flushes inline at IF=0. A second route needs no trap at all: an AP bringup that never publishes
   READY leaves every later stage-only section unprotected.
 - **The rule.** When a guard can't tell whether this CPU is in a restricted section, it takes the
-  restricted (safe) path, not the normal one. The safe path here never waits and never does block I/O,
-  so taking it on a CPU that wasn't in a section costs only durability (a staged line written later, or
-  a drop, counted). The normal path taken inside a section costs the contract.
+  restricted (safe) path, not the normal one. The safe path here never waits and never does block I/O.
+  Its durability contract is stage-or-counted-drop, not lossless: a line is staged for a later
+  `flush_pending`, or, with the staging buffer full or a sink lock busy, dropped and counted. Taking it
+  on a CPU that wasn't in a section costs only that. The normal path taken inside a section costs the
+  contract.
 - **Guard.** `kernel/src/log/stage_route.rs::must_stage(mask, gs_ready, own_bit)`: no section open
   anywhere → not staged, GS never read; a section open and GS unknown → staged, GS never read; GS
   readable → staged only on a CPU in the section. Pure, so the host tests mount it unchanged.

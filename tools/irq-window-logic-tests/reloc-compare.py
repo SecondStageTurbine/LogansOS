@@ -1,47 +1,42 @@
 # SPDX-License-Identifier: MPL-2.0
-"""Relay 999: compare two kernels symbol by symbol, by their bytes.
+"""A DIAGNOSTIC: which functions and objects differ between two kernels.
 
 Usage: python3 reloc-compare.py A.elf B.elf
 
-Both kernels must be linked with `--emit-relocs`, so each keeps its link-time
-relocation records. For every sized function and data object, the script
-compares:
+This is not the off-mode evidence; `image-compare.py` is (relay 1033: the
+claim rests on the loaded image being byte-identical). This script answers the
+follow-up question when two images do differ: which symbols changed, and how.
 
-- the symbol's bytes, exactly, except the bytes a relocation record covers.
-  Those bytes are the only ones the linker fills in, and they are where the
-  layout differs between the two builds;
-- the symbol's relocation list, exactly: each record's offset in the symbol, its
-  type, and what it refers to.
-  - A named, sized function or object is compared by its name, with the crate
-    hash normalized, plus the addend. Its contents are its own record.
-  - An absolute symbol (SHN_ABS) is compared by its name, its value and the
-    addend (relay 1021: a changed absolute value was a false equality).
-  - Any other target (section-relative, or a named label with no size) is
-    resolved by the address it reaches (S + A, plus 4 for a 4-byte PC-relative
-    field) to the sized symbol covering it, plus the offset. A
-    named label placed past its section's end (a linker-script marker such as
-    `__kernel_image_end`) is compared by name, addend, section, and its distance
-    past that section's end.
-  - An address no sized symbol covers is anonymous data. It is compared by the
-    WHOLE gap it falls in (from the previous sized symbol, or the section start,
-    to the next, or the section end): the section name, the gap's length, a
-    SHA-256 of its bytes, and the offset into it (relay 1021: a 32-byte sample
-    missed a change at byte 40). A .bss gap has no bytes: section, length and
-    offset.
-  - An address in no section is an error, not an equal token.
+Both kernels must be linked with `--emit-relocs`. For every sized function
+and data object it compares the size, the bytes outside relocated fields, and
+each relocation's offset, type and target:
+  - a named, sized function or object: its normalized name plus the addend
+    (its contents are its own record);
+  - an absolute symbol: name, value and addend;
+  - an undefined symbol: name and addend;
+  - a named label past its section's end (`__kernel_image_end`): name, addend,
+    section, and its distance past the section's end;
+  - anything else, named by S + A (never by a guess at the instruction's
+    length): when every byte of [S + A, S + A + 8] lies in sized symbols, each
+    of those symbols with S + A's offset from its start (their bytes are their
+    own records); otherwise the section, the offset into it, and a SHA-256 of
+    the whole section. The address reached is S + A + k, k from 0 to 8, fixed
+    by the instruction's own (compared) bytes, so it is inside that window.
 
 Symbol names are normalized only for the crate hash (`Cs<hash>_`) and the
-legacy `17h<hash>E` suffix. Two symbols that normalize to the same key are an
-error, as are a parse failure (any malformed or truncated input), an unknown
-relocation type, an unmapped target and an empty symbol set.
+legacy `17h<hash>E` suffix. Two symbols that normalize to the same key, an
+unknown relocation type, an unmapped target, an empty symbol set and any
+malformed, truncated or out-of-range input are errors.
 
-What IDENTICAL proves: every sized function and object has the same size, the
-same bytes outside relocated fields, and relocations of the same types at the
-same offsets to equal targets as defined above. It does not compare bytes that
-no relocation and no sized symbol reaches, nor section or segment layout.
+Known limits, as a diagnostic: it reports by symbol, so bytes outside every
+sized symbol are seen only through the references to them, and the
+whole-section rule reports a reference as different whenever anything else in
+that section changed. It can over-report; it is not used to claim equality.
 
-Exit status: 0 only if the two kernels have the same symbols and every one is
-equal; 1 on a difference; 2 on an error. It prints every difference.
+It prints the records that differ in their own bytes or targets first, then
+those that differ only through a reference into a section that changed
+somewhere. Exit status: 0 if no symbol differs; 1 on a difference; 2 on an
+error.
 """
 
 import bisect
@@ -68,10 +63,6 @@ RELOC_SIZE = {
     42: 4,  # REX_GOTPCRELX
 }
 
-# 4-byte PC-relative types: the field sits at the end of the instruction (or
-# before a short immediate), so S + A is 4 bytes short of the address reached.
-PCREL4 = {2, 4, 9, 41, 42}
-
 STT_OBJECT, STT_FUNC, STT_SECTION = 1, 2, 3
 SHN_UNDEF, SHN_ABS = 0, 0xFFF1
 SHT_SYMTAB, SHT_RELA, SHT_NOBITS = 2, 4, 8
@@ -97,6 +88,9 @@ class Elf:
             die(f"{path}: not a little-endian ELF64")
         (shoff,) = struct.unpack_from("<Q", d, 0x28)
         shentsize, shnum, shstrndx = struct.unpack_from("<HHH", d, 0x3A)
+        # Relay 1033 R4.2: every table must lie inside the file.
+        if shentsize != 64 or shoff + shnum * 64 > len(d) or shstrndx >= shnum:
+            die(f"{path}: section table out of range")
         self.sections = []
         for i in range(shnum):
             o = shoff + i * shentsize
@@ -119,7 +113,7 @@ class Elf:
             self.symbols.append(
                 dict(name=self.cstr(names["off"] + n), type=info & 0xF, shndx=shndx, value=value, size=size)
             )
-        self.gap_cache = {}
+        self.section_hash = {}
         self.relocs = []
         for s in self.sections:
             if s["type"] != SHT_RELA or s["link"] != self.sections.index(st):
@@ -167,12 +161,9 @@ class Elf:
                 best = s
         return best
 
-    def gap(self, addr, shndx):
-        """The anonymous gap holding `addr`: (section, start, end).
-
-        The target symbol's own section is used when it has one, so a
-        PC-relative addend (S + A is a few bytes before the data it reaches)
-        still names the right section; the address is clamped into it."""
+    def in_section(self, addr, shndx):
+        """A target no single sized symbol holds: its section, its offset
+        from the section start, and a SHA-256 of the whole section."""
         sec = None
         if 0 < shndx < len(self.sections) and self.sections[shndx]["addr"]:
             sec = self.sections[shndx]
@@ -183,31 +174,16 @@ class Elf:
         lo, hi = sec["addr"], sec["addr"] + sec["size"]
         if not lo - 16 <= addr <= hi + 16:
             die(f"relocation target {addr:#x} is outside its section {sec['name']}")
-        addr = min(max(addr, lo), hi)
-        i = bisect.bisect_right(self.starts, addr)
-        start = lo
-        for s in reversed(self.named[:i]):
-            end = s["value"] + s["size"]
-            if end <= addr:
-                start = max(start, end)
-                break
-        nxt = self.starts[i] if i < len(self.starts) else hi
-        return sec, start, min(max(nxt, addr), hi)
-
-    def anon(self, addr, shndx):
-        sec, start, end = self.gap(addr, shndx)
-        key = (start, end)
-        if key not in self.gap_cache:
+        key = sec["name"]
+        if key not in self.section_hash:
             if sec["type"] == SHT_NOBITS:
-                digest = "nobits"
+                self.section_hash[key] = ("nobits", sec["size"])
             else:
-                o = sec["off"] + start - sec["addr"]
-                blob = self.data[o : o + (end - start)]
-                if len(blob) != end - start:
-                    die(f"section {sec['name']} is truncated")
-                digest = hashlib.sha256(blob).hexdigest()
-            self.gap_cache[key] = digest
-        return ("anon", sec["name"], end - start, self.gap_cache[key], addr - start)
+                blob = self.data[sec["off"] : sec["off"] + sec["size"]]
+                if len(blob) != sec["size"]:
+                    die(f"section {key} is truncated")
+                self.section_hash[key] = (sec["size"], hashlib.sha256(blob).hexdigest())
+        return ("section", key, addr - lo, self.section_hash[key])
 
     def target(self, symidx, addend, typ):
         sym = self.symbols[symidx]
@@ -225,12 +201,23 @@ class Elf:
                 # page-aligned after .bss): by name, addend, section and its
                 # distance past the section's end.
                 return ("label-past", norm(sym["name"]), addend, sec["name"], sym["value"] - hi)
-        # The address reached: S + A, plus 4 for a 4-byte PC-relative field.
-        addr = sym["value"] + addend + (4 if typ in PCREL4 else 0)
-        cov = self.covering(addr)
-        if cov is None:
-            return self.anon(addr, sym["shndx"])
-        return ("in", norm(cov["name"]), addr - cov["value"])
+        # Relay 1033 R4.1: the address an instruction reaches is S + A + k, where
+        # k (0 for an absolute field; 4 plus any trailing immediate, so at most
+        # 8, for a PC-relative one) is fixed by the instruction's own bytes,
+        # which are compared separately. So the target is named by S + A, never
+        # by a guess at k: inside one sized symbol if [S + A, S + A + 8] lies
+        # wholly in it, otherwise as an offset into its section, with the
+        # whole section's bytes hashed.
+        base = sym["value"] + addend
+        held = []
+        a = base
+        while a <= base + 8:
+            cov = self.covering(a)
+            if cov is None:
+                return self.in_section(base, sym["shndx"])
+            held.append((norm(cov["name"]), base - cov["value"]))
+            a = cov["value"] + cov["size"]
+        return ("in", tuple(held))
 
     def table(self):
         out = {}
@@ -265,7 +252,7 @@ def load(path):
         return Elf(path).table()
     except SystemExit:
         raise
-    except (OSError, struct.error, IndexError, ValueError, KeyError) as e:
+    except Exception as e:  # any failure to read or parse is an error, never a verdict
         die(f"{path}: malformed or truncated ELF ({type(e).__name__}: {e})")
 
 
@@ -277,6 +264,22 @@ def main():
     only_a = sorted(k[1] for k in set(a) - set(b))
     only_b = sorted(k[1] for k in set(b) - set(a))
     diff = sorted(k[1] for k in set(a) & set(b) if a[k] != b[k])
+    # A record whose only difference is a whole-section reference: it is
+    # reported apart, because that section changed somewhere, not
+    # necessarily here.
+    def via_section(k):
+        (sa, ba, ra), (sb, bb, rb) = a[k], b[k]
+        if sa != sb or ba != bb or len(ra) != len(rb):
+            return False
+        for x, y in zip(ra, rb):
+            if x == y:
+                continue
+            if x[:2] != y[:2] or x[2][0] != "section" or y[2][0] != "section" or x[2][:3] != y[2][:3]:
+                return False
+        return True
+    keys = {k[1]: k for k in set(a) & set(b)}
+    own = [n for n in diff if not via_section(keys[n])]
+    sect = [n for n in diff if via_section(keys[n])]
     funcs = sum(1 for k in a if k[0] == STT_FUNC)
     objs = sum(1 for k in a if k[0] == STT_OBJECT)
     nbytes = sum(v[0] for v in a.values())
@@ -286,10 +289,15 @@ def main():
         print(f"only in A: {name}")
     for name in only_b:
         print(f"only in B: {name}")
-    for name in diff:
+    for name in own:
         print(f"differs: {name}")
+    for name in sect:
+        print(f"differs only through a changed section: {name}")
     if only_a or only_b or diff:
-        print(f"RESULT: DIFFERENT ({len(only_a)} only in A, {len(only_b)} only in B, {len(diff)} differ)")
+        print(
+            f"RESULT: DIFFERENT ({len(only_a)} only in A, {len(only_b)} only in B, {len(own)} differ in their own"
+            f" bytes or targets, {len(sect)} only through a changed section)"
+        )
         sys.exit(1)
     print("RESULT: IDENTICAL")
 
