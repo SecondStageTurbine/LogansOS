@@ -103,7 +103,7 @@ content is cited from those revisions, not inferred from the numbers.
 | CP-116 (a driver that starts its service thread from its boot probe) | Interrupts taken before the service exists. | **Unchanged.** The handler still masks on entry; before the service runs, the controller stays masked. With the fix, an interrupt taken before the service exists bumps `MASKS` after its mask, and the service's first pass sees it and re-arms (the same `rearms > 0` that `audio_hda_codec_identity` requires). | `audio_hda_codec_identity` (`rearms > 0`), `audio_hda_no_iommu`. |
 | CP-122 (authority checked at lookup, used after the revoke returned; #231 @ `4834bae87`) | Publication after revoke. | **Not touched, and teardown checked.** The case relay 1007 names: the last handle closes while an interrupt is pending. Teardown runs `hw_stop` first, which removes the stream's bit from `intctl` under the driver lock. A later re-arm, on either count source, writes the current `intctl` without that bit, so pending mask credit can't restore a removed stream's interrupt. The fix changes only the count the service reads. | `audio_hda_playback` (revoke legs), `audio_hda_revoke`, `audio_hda_recovery`. |
 | CP-123 (a serial print under a driver lock; `ea24e440d`) | A wait under the driver lock. | **Not applicable.** The fix adds one MMIO read in the handler (no lock) and no print anywhere. | `audio_hda_bringup_capture_churn` (START hold bound) stays armed. |
-| CP-124 (a counter shared by an interrupt handler and thread context that brackets an MMIO write; `0b6a8b20e`) | Classifying a read by a thread-side counter can excuse a fault. | **Applies to the method, and avoided.** The fix doesn't classify: the service consumes a count the handler publishes after a non-posted read-back of its own mask (Release), loaded with Acquire. It records this race as CP-124's product finding. The test-only window protocol there is independent, and is unchanged by this fix. | `audio_hda_rearm_race` (on) and `audio_hda_rearm_race_off` (must fail with `audio_hda_left_masked`), plus a host model of both count sources. |
+| CP-124 (a counter shared by an interrupt handler and thread context that brackets an MMIO write; `0b6a8b20e`) | Classifying a read by a thread-side counter can excuse a fault. | **Applies to the method, and avoided.** The fix doesn't classify: the service consumes a count the handler publishes after a non-posted read-back of its own mask (Release), loaded with Acquire. It records this race as CP-124's product finding. The test-only window protocol there is independent, and is unchanged by this fix. | `audio_hda_rearm_race` (on) and `audio_hda_rearm_race_off` (must observe `left_masked`, and passes when it does: `control=race_reproduced`), plus a host model of both count sources. |
 | Release/Acquire on a count (CP-9, store→load reordering) | A count read before the write it stands for. | **Guarded.** On x86 the `lock add` orders the earlier MMIO read and the mask write before the count is published, and the read-back makes the mask non-posted first. The Release/Acquire states the order for other architectures. | Review item; the host model. |
 
 **Teardown rows (relay 1007).** Closing the last handle while an interrupt is pending removes that stream's bit
@@ -305,7 +305,10 @@ the base, and not designed or built here.
 - **The service:** the real `StormGate`, included from `hda_logic.rs`. Each pass loads the count, consumes as
   `playback_pass` does (swap the shadow, OR in the leaf, note an overrun), then asks the gate. A re-arm stores 0 into
   the shadow and posts the enable.
-- **A FIFO error** is raised at any point, or never.
+- **A FIFO error** is raised at any point, or never. *Corrected after relay 1031:* the first version of this model
+  had no run without an error, and it couldn't select the stream before the error. The version at `2c24f3185` has
+  both: runs with no error are terminal and counted, and the stream's BCIS can already be set at the start. It also
+  no longer counts a FIFO error as progress.
 - **Search:** memoized, so the full interleaving space is counted. These counts are not comparable with the
   reviewer's 3,141 and 197,712: their model had no status tail, no event and no gate. What agrees is the result in
   kind (no stuck path with the fix; stuck paths in both broken forms).
@@ -361,3 +364,94 @@ same as at `a96f0e50b`:
 - off mode: 1138 and 1178 functions, 0 differ;
 - fix: only `audio_hda_interrupt_body` (the read-back) differs under the mask, and the service's one counter load
   targets `MASKS` instead of `IRQS`.
+
+## Relay 1031 (Jarvis): (d) fixed in this change, item 4 narrowed, item 6 corrected (2026-12-24)
+
+**(d): the fix lost a status the base delivered. Fixed here.** The reviewer's schedule:
+- one handler on CPU A, with the stream already selected by BCIS;
+- three service passes on CPU B;
+- one FIFO error.
+
+The base delivers the error at the third pass. The fix, as reviewed, delivers none. Its re-arm comes one pass later,
+after the handler has ORed the error into `IRQ_SDSTS`, and that re-arm's `IRQ_SDSTS.store(0)` erases it. So
+"B-28 already exists on the base" did not cover this: the change made one interleaving worse.
+
+Two corrections were tried, and the matched model decided between them:
+- **Clear only the bits the pass consumed: still worse.** It is worse than the base in 2,313 one-handler schedules.
+  It fixes the reviewer's loss, but loses the base's de-duplication: the base's earlier clear also drops a handler's
+  late OR of a bit its pass had already counted from the hardware leaf, and the fix's later pass then counts it
+  again.
+- **Clear where the base cleared: no worse, and no better.** The shadow is cleared on a pass whose entry count moved
+  and that the base's gate would re-arm on. A second `StormGate`, fed entry deltas, decides it (`entry_gate`). The fix
+  moves only the INTCTL enable.
+
+| Variant | Matched schedules, 1 handler | Worse than the base | Better | 2 handlers: worse / better |
+|---|---|---|---|---|
+| reviewed fix (store 0 at its own re-arm) | 411,840 | 4,401 | 9,301 | 1,154,519,398 / 2,307,401,229 |
+| clear only consumed bits | 411,840 | 2,313 | 3,665 | 669,552,025 / 1,165,731,733 |
+| **clear at the base's point (built)** | 411,840 | **0** | **0** | **0 / 0** (of 70,114,902,000) |
+
+"Worse" means the base delivers the FIFO error exactly once and the variant doesn't. "Better" is the reverse.
+
+**What this makes the change claim:** within the matched model, the fix's stream status delivery is the base's,
+schedule for schedule. The mask race is closed, and status handoff is neither better nor worse than before.
+Exactly-once delivery across CPUs is still backlog B-28.
+
+**Tests** (`tools/audio-hda-logic-tests/src/rearm_model.rs`):
+- `the_reviewed_fix_loses_a_status_the_base_delivered` (falsification: worse > 0);
+- `clearing_only_consumed_bits_is_still_worse_somewhere`;
+- `clearing_at_the_base_s_point_delivers_what_the_base_delivers` (worse = better = 0, one handler or two);
+- `matched_replay::reviewer_schedule_base_one_reviewed_fix_zero_corrected_fix_one`: the reviewer's schedule on the
+  real atomics, `StormGate` and `abi_logic::Queue`, giving base 1, reviewed fix 0, corrected fix 1.
+
+**The matched model's limits.**
+- INTCTL writes land at once, so it says nothing about posted-write ordering; that is the mask model's job.
+- FIFOE is never progress, and the second handler may enter at any time after the first. That way every step exists
+  in both variants and the schedules stay matched.
+- It compares delivery counts only, not timing.
+
+**Item 4: the mask model, narrowed to what it establishes.** The model at `2c24f3185` now has:
+- runs with no FIFO error (counted as `quiet`);
+- a BCIS summary cause;
+- FIFOE not counted as progress;
+- the shadow cleared at the base's point.
+
+What it establishes is narrower than "every interleaving of the handler and service". It establishes:
+- *mask liveness*: across every interleaving of two handler entries (serialized or concurrent), three service
+  passes, posted INTCTL writes and at most one FIFO error, the fix never ends with a running controller masked. Both
+  broken forms do;
+- *B-28's reachability*: lost and doubled status are reachable in this abstraction.
+
+It is not a one-to-one model of the driver:
+- the W1C lands at once;
+- there is no ring drain, answer or playback progress, so the gate's progress input is always false;
+- there is no stop, quarantine path or EOI;
+- it has at most two interrupts, so the gate's third fruitless pass is never reached in it. That property is checked
+  on the pass sequence instead.
+
+| Form | Terminal paths | No error | Ending masked |
+|---|---|---|---|
+| fix, serialized | 127,024,790 | 4,217,156 | 0 |
+| fix, concurrent | 32,755,710,339,228 | 1,075,971,490,656 | 0 |
+| off mode, concurrent | 997,489,076,292,390 | 34,581,180,110,374 | 464,035,585,204,408 |
+| mask count without the read-back, concurrent | 192,980,074,398,744 | 6,733,448,289,016 | 41,886,939,064,496 |
+
+**Item 6:** the CP-124 row of the pitfall table now says the off cell passes when it observes `left_masked`.
+
+**Results at `2c24f3185`** (local QEMU, NEO_SMP=4):
+- `audio_hda_rearm_race`: 3/3 pass, `held=4 rearmed=4 left_masked=0 timeouts=0`;
+- `audio_hda_rearm_race_off`: 3/3 pass, `held=1 left_masked=1` (the race reproduced);
+- `audio_hda_rearm_race_late_mask`: 3/3 pass, `held=4 rearmed=4 early_window_enabled=4`;
+- codec_identity, storm, recovery, playback, bringup, bringup_capture, capture, revoke, no_iommu and dma_fault all
+  pass;
+- host: 141 pass, plus 2 ignored known-failing (B-28), which fail when run with `--ignored`.
+
+**Kernel text at `2c24f3185`** (against `4834bae87`, the same method as before):
+- off mode: 1138 and 1178 functions, 0 differ;
+- the fix changes three functions in the audio-bringup-capture build:
+  - `audio_hda_interrupt_body` (the read-back);
+  - `hda::service_thread` (the `MASKS` load and the entry gate, with `service_pass` inlined into it);
+  - `_kernel_start`, where the inlined bring-up initialises the controller's two new fields (`entry_seen`,
+    `entry_gate`), with the register allocation that follows from that;
+- the audio-hda build also differs in `<rflags::InternalBitFlags as Debug>::fmt`, but only in trailing `int3`
+  alignment padding, not in code.
