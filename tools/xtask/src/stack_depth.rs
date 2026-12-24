@@ -8,16 +8,31 @@
 //! extent below the stack. This check reads the final code generation: the
 //! per-function frame sizes rustc records (`-Z emit-stack-sizes`, the
 //! `.stack_sizes` section) and the call graph from the linked kernel's
-//! disassembly. For each entry on the borrowed stack it computes the
-//! greatest depth live at once along any call chain, and it **fails on
-//! anything it cannot bound**: a cycle, an indirect call, an indirect jump
-//! that is not a jump table, a function with no recorded frame, a call
-//! into nowhere, a stack pointer moved by a run-time amount, or a function
-//! that never returns and is not a known panic path.
+//! disassembly. It bounds three things, and **fails on anything it cannot
+//! bound**:
 //!
-//! What it does not see: what an interrupt adds on the interrupted stack.
-//! That is the asynchronous reserve, stated below as explicit accounts and
-//! reported next to the measured high-water mark.
+//! 1. each signature check's call chain on the borrowed stack;
+//! 2. what a maskable interrupt adds below the interrupted stack pointer:
+//!    every entry stub that ends in `iretq`, with its register saves, its
+//!    extended-state area and the whole call chain of its handler;
+//! 3. the hashing on the caller's own stack, from the base of that stack:
+//!    every chain of callers that reaches `check_inventory`, the hashing's
+//!    own chain below it, and an interrupt on top.
+//!
+//! Not bounded means: a cycle, an indirect call, an indirect jump that is
+//! not a jump table, a function with no recorded frame and no reviewed
+//! account, a call into nowhere, a stack pointer moved by a run-time
+//! amount, a function that never returns and is not a known panic path, or
+//! a caller chain that reaches the hashing through a pointer. None of these is given a stand-in
+//! number (relay 1026, F1 to F3).
+//!
+//! What it takes on trust, and says so in its report: the size of the
+//! extended-state area ([`XSAVE_AREA`]), which the kernel reads from CPUID
+//! at boot; the size of a kernel thread's stack ([`THREAD_STACK`]); and
+//! that interrupts do not nest on one stack. An interrupt gate masks the
+//! next interrupt, but a handler's code could unmask: the locks restore
+//! the saved state with a conditional `sti`, which this check cannot tell
+//! from an unconditional one.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -36,25 +51,151 @@ const INFERENCE_STACK_GUARD_LOW: u64 = inference_stack_logic::GUARD_LOW_WIDE;
 /// address. `prologue_is_as_accounted` holds the disassembly to it.
 const ENTRY_PROLOGUE: u64 = 24;
 
-/// The timer's entry on the interrupted stack before its Rust body
-/// (`arch/x86_64/timer.rs`): the copied interrupt frame (40), fifteen
-/// saved registers (120), the frame anchor (8), up to 63 bytes of
-/// alignment for the extended-state area, and the call's return address.
-const TIMER_ENTRY: u64 = 40 + 120 + 8 + 63 + 8;
+/// The extended-state save area an entry stub reserves. **Taken on trust:**
+/// the kernel reserves what CPUID reports at boot for the one mask it
+/// enables, x87, SSE and AVX (`arch/x86_64/fpu.rs`, `REQUIRED_XSTATE_MASK`),
+/// and that is 832 bytes in the standard format (512 legacy, 64 header,
+/// 256 for AVX at offset 576). Nothing in the kernel refuses a larger
+/// report, so the report also says how large the area could be before each
+/// bound stops holding.
+pub const XSAVE_AREA: u64 = 832;
 
-/// A ceiling for the extended-state save area the timer's entry reserves.
-/// Its real size is what CPUID reports for the enabled components at run
-/// time (832 bytes for x87, SSE and AVX; 2,696 with AVX-512; about 11 KiB
-/// with AMX tiles, which this kernel does not enable).
-const XSAVE_CEILING: u64 = 16 * 1024;
+/// The most an entry stub's `andq $-0x40, %rsp` can drop the stack pointer.
+const XSAVE_ALIGN: u64 = 63;
 
-/// The account for the timer's Rust body when its own call graph cannot be
-/// bounded: the size of a kernel thread's stack. The same body already
-/// runs on every 32 KiB thread stack, on top of whatever that thread was
-/// doing, so it cannot need more than this without overflowing those
-/// first. A declared account, not a derived bound; the report says which
-/// of the two it used.
-const THREAD_STACK: u64 = 32 * 1024;
+/// A kernel thread's stack (`sched/thread.rs`, `STACK_SIZE`, outside the
+/// one test configuration that enlarges it). **Taken on trust:** this tool
+/// does not read that constant.
+pub const THREAD_STACK: u64 = 32 * 1024;
+
+/// The symbol an entry stub's extended-state reservation names.
+const FPU_AREA_SYMBOL: &str = "<FPU_SAVE_AREA_SIZE>";
+
+/// A reviewed account for hand-written assembly, which has no recorded
+/// frame. The check holds each account to the code: the function may push
+/// and subtract no more than `pushes` in total, may not grow the stack
+/// inside a loop, may reserve an extended-state area exactly when `xsave`
+/// says so, and may load the stack pointer only by the instructions in
+/// `loads`. Assembly with no account fails the check.
+struct Assembly {
+    /// The symbol, or its ending when `suffix` is set.
+    name: &'static str,
+    suffix: bool,
+    /// Every `push` and every `sub $n, %rsp` in the body, added up.
+    pushes: u64,
+    /// What is on the stack that the body's own instructions do not show:
+    /// the interrupt frame and the alignment the CPU applies before it.
+    extra: u64,
+    /// Reserves one extended-state area, after aligning down to 64 bytes.
+    xsave: bool,
+    /// The run-time loads of the stack pointer it performs, each reviewed.
+    loads: &'static [&'static str],
+}
+
+/// `arch/x86_64/timer.rs`, `idt.rs`, `syscall.rs`, `context.rs`, `fpu.rs`.
+const ASSEMBLY: &[Assembly] = &[
+    // The timer enters on its own stack, copies its five-word frame to just
+    // below the interrupted stack pointer and moves there (`movq %r10,
+    // %rsp`): 40 bytes. Then fifteen registers, the flags word and the
+    // frame anchor.
+    Assembly {
+        name: "timer_isr_entry",
+        suffix: false,
+        pushes: 17 * 8,
+        extra: 40,
+        xsave: true,
+        loads: &["movq %r10, %rsp"],
+    },
+    // A device or IPI vector has no stack of its own: the CPU aligns the
+    // interrupted stack pointer to 16 bytes (up to 8 here) and pushes its
+    // five-word frame. The stub pushes the swapgs flag (two sites, one
+    // taken), fifteen registers, the flags word and the frame anchor.
+    Assembly {
+        name: "_interrupt_entry",
+        suffix: true,
+        pushes: 19 * 8,
+        extra: 48,
+        xsave: true,
+        loads: &[],
+    },
+    Assembly {
+        name: "_ipi_entry",
+        suffix: true,
+        pushes: 19 * 8,
+        extra: 48,
+        xsave: true,
+        loads: &[],
+    },
+    // SYSCALL pushes nothing; the stub loads the thread's stack top from
+    // per-CPU data, pushes seventeen words and the seventh argument's
+    // slot, and returns to the saved frame through `rbx`.
+    Assembly {
+        name: "syscall_entry",
+        suffix: false,
+        pushes: 17 * 8 + 16,
+        extra: 0,
+        xsave: true,
+        loads: &["movq %gs:0x0, %rsp", "movq %rbx, %rsp"],
+    },
+    Assembly {
+        name: "fpu_save_area_asm",
+        suffix: false,
+        pushes: 0,
+        extra: 0,
+        xsave: false,
+        loads: &[],
+    },
+    Assembly {
+        name: "fpu_restore_area_asm",
+        suffix: false,
+        pushes: 0,
+        extra: 0,
+        xsave: false,
+        loads: &[],
+    },
+    // Six callee-saved registers and an alignment word, then the other
+    // thread's stack pointer. What follows the load is on that stack; the
+    // check counts it on this one, which can only overstate.
+    Assembly {
+        name: "context_switch",
+        suffix: false,
+        pushes: 7 * 8,
+        extra: 0,
+        xsave: false,
+        loads: &["movq %r8, %rsp"],
+    },
+    Assembly {
+        name: "context_switch_with_release1",
+        suffix: false,
+        pushes: 7 * 8,
+        extra: 0,
+        xsave: false,
+        loads: &["movq %r10, %rsp"],
+    },
+    Assembly {
+        name: "context_switch_with_release2",
+        suffix: false,
+        pushes: 7 * 8,
+        extra: 0,
+        xsave: false,
+        loads: &["movq %r10, %rsp"],
+    },
+];
+
+/// Where a kernel stack begins: a function with nothing above it. The
+/// chain of callers above the hashing must end in one of these.
+const STACK_BASES: &[&str] = &["syscall_entry"];
+
+/// Functions that end in `iretq` and are not an interrupt's entry: they
+/// leave for ring 3.
+const RETURNS_TO_USER: &[&str] = &["enter_userspace_trampoline", "syscall_exit_iretq"];
+
+/// Exception entries (vectors below 32). An exception inside a signature
+/// check or the hashing is a fault in that code, not an event that arrives
+/// from outside, and in ring 0 it stops the machine; the non-maskable
+/// interrupt and the double fault have stacks of their own. They are
+/// listed in the report and are not part of the asynchronous reserve.
+const EXCEPTION_ENTRIES: &str = "kernel::arch::x86_64::idt::";
 
 /// Functions that never return and end in the panic handler, which halts
 /// the machine (the kernel aborts on panic). A chain is not followed into
@@ -92,26 +233,63 @@ struct Function {
     returns: bool,
     leaves_by_jump: bool,
     /// Bytes pushed and subtracted from `rsp`, added up over the whole
-    /// body: an upper bound for hand-written assembly with no recorded
-    /// frame.
+    /// body.
     pushed: u64,
+    /// Where those instructions are.
+    grows_at: Vec<u64>,
+    /// The largest single `sub $n, %rsp`.
+    largest_sub: u64,
+    /// Jumps that stay inside the function: (from, to).
+    jumps: Vec<(u64, u64)>,
+    /// Ends in `iretq`.
+    iret: bool,
+    /// `sub <FPU_SAVE_AREA_SIZE>, %rsp`: an extended-state area.
+    xsave_reserves: u32,
+}
+
+impl Function {
+    /// A backward jump with a push or a subtraction inside its span: the
+    /// stack can grow once per turn of the loop, which no sum over the
+    /// body bounds.
+    fn grows_in_a_loop(&self) -> bool {
+        self.jumps.iter().any(|(from, to)| {
+            to <= from && self.grows_at.iter().any(|at| (*to..=*from).contains(at))
+        })
+    }
 }
 
 /// The kernel's functions by address.
 #[derive(Debug, Default)]
 pub struct Graph {
     functions: BTreeMap<u64, Function>,
+    /// Address-like values the code loads or names outside a call or a
+    /// jump. One that is a function's address means that function can be
+    /// reached through a pointer.
+    constants: BTreeSet<u64>,
 }
 
 fn hex(text: &str) -> Option<u64> {
     u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()
 }
 
+fn squeeze(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The four instructions before `callq *%rdx` in `call_on_stack`.
+const SWITCH: [&str; 4] = [
+    "movq %rsp, %rax",
+    "movq %rsi, %rsp",
+    "pushq %rax",
+    "subq $0x8, %rsp",
+];
+
 /// `llvm-objdump -d --no-show-raw-insn --demangle` (AT&T syntax) as a call
 /// graph. Functions are told apart by address; names are for the entries,
-/// the panic paths and the report.
+/// the accounts, the panic paths and the report.
 pub fn parse_disassembly(text: &str) -> Graph {
     struct Jump {
+        function: u64,
         from: u64,
         to: u64,
     }
@@ -139,26 +317,58 @@ pub fn parse_disassembly(text: &str) -> Graph {
         }
         let Some(at) = current else { continue };
         // `ffffffff80001004:      \tcallq\t0xffffffff80002000 <name>`
-        let Some((_, body)) = line.trim_start().split_once(':') else {
+        let Some((here, body)) = line.trim_start().split_once(':') else {
             continue;
         };
+        let Some(here) = hex(here) else { continue };
         let body = body.trim();
         if body.is_empty() {
             continue;
         }
-        let (op, args) = body
+        // A trailing `# 0x... <symbol>` names what an operand refers to.
+        // (`{closure#0}` has no space after its `#`.)
+        let (code, comment) = match body.find("# ") {
+            Some(cut) => (body[..cut].trim(), body[cut + 2..].trim()),
+            None => (body, ""),
+        };
+        let (op, args) = code
             .split_once(|c: char| c.is_whitespace())
-            .map_or((body, ""), |(op, args)| (op, args.trim()));
+            .map_or((code, ""), |(op, args)| (op, args.trim()));
         let function = graph.functions.get_mut(&at).expect("current function");
         let target = || args.split_whitespace().next().and_then(hex);
-        if op.starts_with("ret") || op.starts_with("iret") || op.starts_with("sysret") {
+        let transfer = op.starts_with("call") || op.starts_with('j');
+        if !transfer {
+            if let Some(value) = comment.split_whitespace().next().and_then(hex) {
+                graph.constants.insert(value);
+            }
+            for operand in args.split(',') {
+                let operand = operand.trim();
+                if let Some(n) = operand.strip_prefix("$-").and_then(hex) {
+                    graph.constants.insert((n as i64).wrapping_neg() as u64);
+                } else if let Some(n) = operand.strip_prefix('$').and_then(hex) {
+                    graph.constants.insert(n);
+                }
+            }
+        }
+        if op.starts_with("ret") || op.starts_with("sysret") {
             function.returns = true;
+        } else if op.starts_with("iret") {
+            function.returns = true;
+            function.iret = true;
         } else if op.starts_with("call") {
+            let switch =
+                squeeze(code) == "callq *%rdx" && recent.iter().map(String::as_str).eq(SWITCH);
+            if switch {
+                // The stack switch itself: `prologue_is_as_accounted`
+                // holds its shape, and what it calls is an entry. The call
+                // stays indirect, so no bound passes through it.
+                function.dynamic_rsp.retain(|site| site != SWITCH[1]);
+            }
             match (args.starts_with('*'), target()) {
                 (false, Some(to)) => {
                     function.callees.insert(to);
                 }
-                _ => function.indirect.push(body.to_string()),
+                _ => function.indirect.push(squeeze(code)),
             }
         } else if op.starts_with('j') {
             if args.starts_with('*') {
@@ -166,17 +376,24 @@ pub fn parse_disassembly(text: &str) -> Graph {
                 // %base, %r`, `jmpq *%r`. It stays inside the function.
                 let table = recent
                     .iter()
+                    .rev()
+                    .take(3)
                     .any(|i| i.starts_with("movslq") && i.contains(",4)"))
-                    && recent.iter().any(|i| i.starts_with("addq"));
+                    && recent.iter().rev().take(3).any(|i| i.starts_with("addq"));
                 if !table {
-                    function.indirect.push(body.to_string());
+                    function.indirect.push(squeeze(code));
                     function.leaves_by_jump = true;
                 }
             } else if let Some(to) = target() {
-                jumps.push(Jump { from: at, to });
+                jumps.push(Jump {
+                    function: at,
+                    from: here,
+                    to,
+                });
             }
         } else if op.starts_with("push") {
             function.pushed += 8;
+            function.grows_at.push(here);
         } else if args.ends_with("%rsp") && !args.starts_with("%rsp") {
             // An instruction that writes `rsp`.
             let amount = args
@@ -184,27 +401,41 @@ pub fn parse_disassembly(text: &str) -> Graph {
                 .and_then(|a| a.split(',').next())
                 .and_then(hex);
             match (op, amount) {
-                ("subq", Some(n)) => function.pushed += n,
-                ("addq", Some(_)) | ("andq", Some(_)) => {}
+                ("subq", Some(n)) => {
+                    function.pushed += n;
+                    function.largest_sub = function.largest_sub.max(n);
+                    function.grows_at.push(here);
+                }
+                // Added back, or aligned down by a constant (at most the
+                // mask's low bits, which the accounts carry).
+                ("addq" | "andq", _) if args.starts_with('$') => {}
+                ("subq", None) if args.contains("(%rip)") && comment.contains(FPU_AREA_SYMBOL) => {
+                    function.xsave_reserves += 1;
+                }
                 ("leaq", _) if args.contains("(%rsp)") || args.contains("(%rbp)") => {}
                 ("movq", _) if args.starts_with("%rbp") => {}
-                _ => function.dynamic_rsp.push(body.to_string()),
+                _ => function.dynamic_rsp.push(squeeze(code)),
             }
         }
-        recent.push(body.to_string());
-        if recent.len() > 3 {
+        recent.push(squeeze(code));
+        if recent.len() > 4 {
             recent.remove(0);
         }
     }
-    // A direct jump that lands in another function is a tail call.
     for jump in jumps {
         let owner = graph
             .functions
             .range(..=jump.to)
             .next_back()
             .map(|(addr, _)| *addr);
-        if owner != Some(jump.from) {
-            let function = graph.functions.get_mut(&jump.from).expect("jump source");
+        let function = graph
+            .functions
+            .get_mut(&jump.function)
+            .expect("jump source");
+        if owner == Some(jump.function) {
+            function.jumps.push((jump.from, jump.to));
+        } else {
+            // A direct jump that lands in another function is a tail call.
             function.callees.insert(jump.to);
             function.leaves_by_jump = true;
         }
@@ -242,9 +473,21 @@ pub fn parse_stack_sizes(section: &[u8]) -> Result<BTreeMap<u64, u64>, String> {
     Ok(sizes)
 }
 
-/// The named section of a 64-bit little-endian ELF file.
-pub fn elf_section<'a>(elf: &'a [u8], wanted: &str) -> Result<&'a [u8], String> {
-    let short = || format!("the ELF file is too short for its `{wanted}` section");
+/// One section of an ELF file.
+pub struct Section<'a> {
+    pub name: &'a [u8],
+    pub flags: u64,
+    pub addr: u64,
+    pub data: &'a [u8],
+}
+
+const SHT_NOBITS: u32 = 8;
+const SHF_ALLOC: u64 = 2;
+const SHF_EXECINSTR: u64 = 4;
+
+/// The sections of a 64-bit little-endian ELF file.
+pub fn elf_sections(elf: &[u8]) -> Result<Vec<Section<'_>>, String> {
+    let short = || "the ELF file is too short for its section table".to_string();
     let u16_at = |at: usize| {
         elf.get(at..at + 2)
             .map(|b| u16::from_le_bytes(b.try_into().expect("2 bytes")) as usize)
@@ -252,36 +495,81 @@ pub fn elf_section<'a>(elf: &'a [u8], wanted: &str) -> Result<&'a [u8], String> 
     };
     let u32_at = |at: usize| {
         elf.get(at..at + 4)
-            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
+            .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")))
             .ok_or_else(short)
     };
     let u64_at = |at: usize| {
         elf.get(at..at + 8)
-            .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")) as usize)
+            .map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")))
             .ok_or_else(short)
     };
     if elf.get(..6) != Some(b"\x7fELF\x02\x01") {
         return Err("not a 64-bit little-endian ELF file".to_string());
     }
-    let table = u64_at(0x28)?;
+    let table = u64_at(0x28)? as usize;
     let entry = u16_at(0x3a)?;
     let count = u16_at(0x3c)?;
     let names = u16_at(0x3e)?;
     let header = |index: usize| table + index * entry;
-    let names_at = u64_at(header(names) + 0x18)?;
+    let names_at = u64_at(header(names) + 0x18)? as usize;
+    let mut sections = Vec::new();
     for index in 0..count {
-        let name_at = names_at + u32_at(header(index))?;
+        let name_at = names_at + u32_at(header(index))? as usize;
         let name = elf.get(name_at..).ok_or_else(short)?;
         let name = &name[..name.iter().position(|b| *b == 0).ok_or_else(short)?];
-        if name == wanted.as_bytes() {
-            let offset = u64_at(header(index) + 0x18)?;
-            let size = u64_at(header(index) + 0x20)?;
-            return elf.get(offset..offset + size).ok_or_else(short);
+        let kind = u32_at(header(index) + 4)?;
+        let offset = u64_at(header(index) + 0x18)? as usize;
+        let size = u64_at(header(index) + 0x20)? as usize;
+        let data = if kind == SHT_NOBITS {
+            &[][..]
+        } else {
+            elf.get(offset..offset + size).ok_or_else(short)?
+        };
+        sections.push(Section {
+            name,
+            flags: u64_at(header(index) + 8)?,
+            addr: u64_at(header(index) + 0x10)?,
+            data,
+        });
+    }
+    Ok(sections)
+}
+
+/// The named section of a 64-bit little-endian ELF file.
+pub fn elf_section<'a>(elf: &'a [u8], wanted: &str) -> Result<&'a [u8], String> {
+    elf_sections(elf)?
+        .into_iter()
+        .find(|s| s.name == wanted.as_bytes())
+        .map(|s| s.data)
+        .ok_or_else(|| {
+            format!("the ELF file has no `{wanted}` section (build with -Z emit-stack-sizes)")
+        })
+}
+
+/// Every 8-byte value in the loaded data (at any offset) that points into
+/// the code: vtables, statics holding function pointers, tables of
+/// handlers. A function whose address is among them can be reached through
+/// a pointer.
+pub fn code_pointers_in_data(elf: &[u8]) -> Result<BTreeSet<u64>, String> {
+    let sections = elf_sections(elf)?;
+    let code: Vec<(u64, u64)> = sections
+        .iter()
+        .filter(|s| s.flags & SHF_EXECINSTR != 0)
+        .map(|s| (s.addr, s.addr + s.data.len() as u64))
+        .collect();
+    let mut found = BTreeSet::new();
+    for section in &sections {
+        if section.flags & SHF_ALLOC == 0 || section.flags & SHF_EXECINSTR != 0 {
+            continue;
+        }
+        for window in section.data.windows(8) {
+            let value = u64::from_le_bytes(window.try_into().expect("8 bytes"));
+            if code.iter().any(|(from, to)| (*from..*to).contains(&value)) {
+                found.insert(value);
+            }
         }
     }
-    Err(format!(
-        "the ELF file has no `{wanted}` section (build with -Z emit-stack-sizes)"
-    ))
+    Ok(found)
 }
 
 /// The deepest chain from one entry.
@@ -295,6 +583,26 @@ pub struct Bound {
     /// The largest single frame any chain from the entry can reach.
     pub largest_frame: u64,
     pub reachable: usize,
+}
+
+/// Why an entry has no bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unbounded {
+    pub reasons: Vec<String>,
+    /// The largest frame seen on the way, for the gap check.
+    pub largest_frame: u64,
+}
+
+/// The deepest chain of callers above a function, from the base of a
+/// stack down to the call into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Above {
+    /// Frames and return addresses of every caller, the return address
+    /// into the function included.
+    pub depth: u64,
+    /// The callers that give it, base first.
+    pub chain: Vec<(String, u64)>,
+    pub callers: usize,
 }
 
 impl Graph {
@@ -330,13 +638,92 @@ impl Graph {
             .collect()
     }
 
+    fn name(&self, addr: u64) -> String {
+        self.functions
+            .get(&addr)
+            .map_or_else(|| format!("{addr:#x}"), |f| f.name.clone())
+    }
+
+    fn account(function: &Function) -> Option<&'static Assembly> {
+        ASSEMBLY.iter().find(|a| {
+            if a.suffix {
+                function.name.ends_with(a.name)
+            } else {
+                function.name == a.name
+            }
+        })
+    }
+
+    /// What one function puts on the stack: the frame the compiler
+    /// recorded, or a reviewed account the body is held to. Anything else
+    /// has no number.
+    fn frame(&self, addr: u64, sizes: &BTreeMap<u64, u64>) -> Result<u64, String> {
+        let function = &self.functions[&addr];
+        if let Some(size) = sizes.get(&addr) {
+            return Ok(*size);
+        }
+        let Some(account) = Self::account(function) else {
+            return Err(format!(
+                "{} has no recorded frame and no reviewed account",
+                function.name
+            ));
+        };
+        if function.grows_in_a_loop() {
+            return Err(format!(
+                "{} moves the stack pointer inside a loop",
+                function.name
+            ));
+        }
+        if function.pushed > account.pushes {
+            return Err(format!(
+                "{} pushes {} bytes; its account allows {}",
+                function.name, function.pushed, account.pushes
+            ));
+        }
+        let area = if account.xsave {
+            XSAVE_ALIGN + XSAVE_AREA
+        } else {
+            0
+        };
+        Ok(account.pushes + account.extra + area)
+    }
+
+    /// Every way a function moves the stack pointer that its frame or its
+    /// account does not cover.
+    fn stack_pointer_problems(&self, addr: u64, sizes: &BTreeMap<u64, u64>) -> Vec<String> {
+        let function = &self.functions[&addr];
+        let account = if sizes.contains_key(&addr) {
+            None
+        } else {
+            Self::account(function)
+        };
+        let mut problems = Vec::new();
+        for site in &function.dynamic_rsp {
+            if !account.is_some_and(|a| a.loads.contains(&site.as_str())) {
+                problems.push(format!(
+                    "the stack pointer is set at run time in {}: {site}",
+                    function.name
+                ));
+            }
+        }
+        let expected = u32::from(account.is_some_and(|a| a.xsave));
+        if function.xsave_reserves != expected {
+            problems.push(format!(
+                "{} reserves {} extended-state area(s); {expected} accounted",
+                function.name, function.xsave_reserves
+            ));
+        }
+        problems
+    }
+
     /// The bound for `entry`, or every reason there is none.
-    pub fn bound(&self, entry: u64, sizes: &BTreeMap<u64, u64>) -> Result<Bound, Vec<String>> {
+    pub fn bound(&self, entry: u64, sizes: &BTreeMap<u64, u64>) -> Result<Bound, Unbounded> {
         enum State {
             Open,
             Done(u64, Option<u64>),
         }
         let mut state: BTreeMap<u64, State> = BTreeMap::new();
+        let mut frames: BTreeMap<u64, u64> = BTreeMap::new();
         let mut problems: BTreeSet<String> = BTreeSet::new();
         let mut largest = 0;
         // Depth-first, without recursion: (function, callees still to do).
@@ -344,7 +731,9 @@ impl Graph {
         let open = |addr: u64,
                     work: &mut Vec<(u64, Vec<u64>)>,
                     state: &mut BTreeMap<u64, State>,
-                    problems: &mut BTreeSet<String>| {
+                    problems: &mut BTreeSet<String>,
+                    frames: &mut BTreeMap<u64, u64>,
+                    largest: &mut u64| {
             let Some(function) = self.functions.get(&addr) else {
                 problems.insert(format!("a call to {addr:#x}, which is not a function"));
                 state.insert(addr, State::Done(0, None));
@@ -353,11 +742,18 @@ impl Graph {
             for site in &function.indirect {
                 problems.insert(format!("indirect transfer in {}: {site}", function.name));
             }
-            for site in &function.dynamic_rsp {
-                problems.insert(format!(
-                    "the stack pointer is set at run time in {}: {site}",
-                    function.name
-                ));
+            problems.extend(self.stack_pointer_problems(addr, sizes));
+            match self.frame(addr, sizes) {
+                Ok(frame) => {
+                    *largest = (*largest).max(frame);
+                    frames.insert(addr, frame);
+                }
+                Err(why) => {
+                    // A size the compiler recorded still counts for the
+                    // gap, whatever else is wrong with the function.
+                    *largest = (*largest).max(sizes.get(&addr).copied().unwrap_or(0));
+                    problems.insert(why);
+                }
             }
             state.insert(addr, State::Open);
             let follow = if Self::diverges(function) {
@@ -373,19 +769,28 @@ impl Graph {
             };
             work.push((addr, follow));
         };
-        open(entry, &mut work, &mut state, &mut problems);
+        open(
+            entry,
+            &mut work,
+            &mut state,
+            &mut problems,
+            &mut frames,
+            &mut largest,
+        );
         while let Some((addr, todo)) = work.last_mut() {
             let addr = *addr;
             if let Some(next) = todo.pop() {
                 match state.get(&next) {
-                    None => open(next, &mut work, &mut state, &mut problems),
+                    None => open(
+                        next,
+                        &mut work,
+                        &mut state,
+                        &mut problems,
+                        &mut frames,
+                        &mut largest,
+                    ),
                     Some(State::Open) => {
-                        let name = |a: u64| {
-                            self.functions
-                                .get(&a)
-                                .map_or_else(|| format!("{a:#x}"), |f| f.name.clone())
-                        };
-                        problems.insert(format!("recursion through {}", name(next)));
+                        problems.insert(format!("recursion through {}", self.name(next)));
                     }
                     Some(State::Done(..)) => {}
                 }
@@ -393,10 +798,7 @@ impl Graph {
             }
             work.pop();
             let function = &self.functions[&addr];
-            // A recorded frame, or for hand-written assembly everything
-            // its body pushes.
-            let own = sizes.get(&addr).copied().unwrap_or(function.pushed);
-            largest = largest.max(own);
+            let own = frames.get(&addr).copied().unwrap_or(0);
             let mut best = (own, None);
             if !Self::diverges(function) {
                 for callee in &function.callees {
@@ -412,7 +814,10 @@ impl Graph {
             state.insert(addr, State::Done(best.0, best.1));
         }
         if !problems.is_empty() {
-            return Err(problems.into_iter().collect());
+            return Err(Unbounded {
+                reasons: problems.into_iter().collect(),
+                largest_frame: largest,
+            });
         }
         let mut chain = Vec::new();
         let mut at = Some(entry);
@@ -420,18 +825,14 @@ impl Graph {
             let Some(State::Done(_, next)) = state.get(&addr) else {
                 break;
             };
-            let function = &self.functions[&addr];
-            chain.push((
-                function.name.clone(),
-                sizes.get(&addr).copied().unwrap_or(function.pushed),
-            ));
+            chain.push((self.name(addr), frames[&addr]));
             at = *next;
         }
         let Some(State::Done(depth, _)) = state.get(&entry) else {
             unreachable!("the entry was closed");
         };
         Ok(Bound {
-            entry: self.functions[&entry].name.clone(),
+            entry: self.name(entry),
             depth: *depth,
             chain,
             largest_frame: largest,
@@ -439,30 +840,174 @@ impl Graph {
         })
     }
 
+    /// The deepest chain of callers above `target`, from a stack's base.
+    /// `pointed_at`: functions whose address the image stores or loads.
+    ///
+    /// A chain of callers is a path of direct calls, so it has a bound
+    /// only if every way into each caller is a direct call the graph
+    /// shows. It fails on a caller, or the target, whose address is taken
+    /// (some chain reaches it through a pointer, from callers unknown); on
+    /// a caller with no caller that is not a stack's base; on a cycle; and
+    /// on a caller whose frame or stack pointer has no account.
+    pub fn above(
+        &self,
+        target: u64,
+        sizes: &BTreeMap<u64, u64>,
+        pointed_at: &BTreeSet<u64>,
+    ) -> Result<Above, Vec<String>> {
+        let mut callers: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        for (addr, function) in &self.functions {
+            for callee in &function.callees {
+                callers.entry(*callee).or_default().insert(*addr);
+            }
+        }
+        let none = BTreeSet::new();
+        let is_base = |addr: u64| {
+            self.functions
+                .get(&addr)
+                .is_some_and(|f| STACK_BASES.contains(&f.name.as_str()))
+        };
+        let mut problems: BTreeSet<String> = BTreeSet::new();
+        // Every function above the target, the target included.
+        let mut seen: BTreeSet<u64> = BTreeSet::from([target]);
+        let mut queue = vec![target];
+        while let Some(addr) = queue.pop() {
+            let into = callers.get(&addr).unwrap_or(&none);
+            if is_base(addr) {
+                if !into.is_empty() {
+                    problems.insert(format!(
+                        "{} is a stack's base and is also called",
+                        self.name(addr)
+                    ));
+                }
+                continue;
+            }
+            if pointed_at.contains(&addr) {
+                problems.insert(format!(
+                    "{} can be reached through a pointer (its address is stored or loaded), \
+                     so its callers are not all known",
+                    self.name(addr)
+                ));
+            }
+            if into.is_empty() {
+                problems.insert(format!(
+                    "{} has no caller this check can see and is not a known base of a stack",
+                    self.name(addr)
+                ));
+            }
+            for caller in into {
+                if seen.insert(*caller) {
+                    queue.push(*caller);
+                }
+            }
+        }
+        let mut frames: BTreeMap<u64, u64> = BTreeMap::new();
+        for addr in seen.iter().filter(|a| **a != target) {
+            problems.extend(self.stack_pointer_problems(*addr, sizes));
+            match self.frame(*addr, sizes) {
+                Ok(frame) => {
+                    frames.insert(*addr, frame);
+                }
+                Err(why) => {
+                    problems.insert(why);
+                }
+            }
+        }
+        // The depth above each function: the deepest of its callers' own
+        // depth above, plus that caller's frame and the return address.
+        enum State {
+            Open,
+            Done(u64, Option<u64>),
+        }
+        let mut state: BTreeMap<u64, State> = BTreeMap::new();
+        let mut work: Vec<(u64, Vec<u64>)> = Vec::new();
+        let todo = |addr: u64| -> Vec<u64> {
+            if is_base(addr) {
+                Vec::new()
+            } else {
+                callers
+                    .get(&addr)
+                    .unwrap_or(&none)
+                    .iter()
+                    .copied()
+                    .collect()
+            }
+        };
+        state.insert(target, State::Open);
+        work.push((target, todo(target)));
+        while let Some((addr, rest)) = work.last_mut() {
+            let addr = *addr;
+            if let Some(next) = rest.pop() {
+                match state.get(&next) {
+                    None => {
+                        state.insert(next, State::Open);
+                        work.push((next, todo(next)));
+                    }
+                    Some(State::Open) => {
+                        problems.insert(format!(
+                            "recursion among the callers, through {}",
+                            self.name(next)
+                        ));
+                    }
+                    Some(State::Done(..)) => {}
+                }
+                continue;
+            }
+            work.pop();
+            let mut best = (0, None);
+            for caller in todo(addr) {
+                if let Some(State::Done(above, _)) = state.get(&caller) {
+                    let through = above + frames.get(&caller).copied().unwrap_or(0) + 8;
+                    if through > best.0 {
+                        best = (through, Some(caller));
+                    }
+                }
+            }
+            state.insert(addr, State::Done(best.0, best.1));
+        }
+        if !problems.is_empty() {
+            return Err(problems.into_iter().collect());
+        }
+        let Some(State::Done(depth, first)) = state.get(&target) else {
+            unreachable!("the target was closed");
+        };
+        let mut at = *first;
+        let mut chain = Vec::new();
+        while let Some(addr) = at {
+            chain.push((self.name(addr), frames[&addr]));
+            at = match state.get(&addr) {
+                Some(State::Done(_, next)) => *next,
+                _ => None,
+            };
+        }
+        chain.reverse();
+        Ok(Above {
+            depth: *depth,
+            chain,
+            callers: seen.len() - 1,
+        })
+    }
+
     /// `call_on_stack`'s switch is the five instructions this module's
     /// `ENTRY_PROLOGUE` accounts for, in every instance.
     pub fn prologue_is_as_accounted(text: &str) -> Result<usize, String> {
-        let lines: Vec<&str> = text
+        let lines: Vec<String> = text
             .lines()
-            .filter_map(|l| l.trim_start().split_once(':').map(|(_, body)| body.trim()))
+            .filter_map(|l| {
+                l.trim_start()
+                    .split_once(':')
+                    .map(|(_, body)| squeeze(body))
+            })
             .collect();
-        let squeeze = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let mut found = 0;
         for (at, line) in lines.iter().enumerate() {
-            if squeeze(line) != "callq *%rdx" {
+            if line != "callq *%rdx" {
                 continue;
             }
-            let before: Vec<String> = lines[at.saturating_sub(4)..at]
+            if lines[at.saturating_sub(4)..at]
                 .iter()
-                .map(|l| squeeze(l))
-                .collect();
-            if before
-                == [
-                    "movq %rsp, %rax",
-                    "movq %rsi, %rsp",
-                    "pushq %rax",
-                    "subq $0x8, %rsp",
-                ]
+                .map(String::as_str)
+                .eq(SWITCH)
             {
                 found += 1;
             }
@@ -491,14 +1036,45 @@ fn short(name: &str) -> String {
     }
 }
 
+/// The first few reasons, and how many there are.
+fn reasons(why: &[String]) -> String {
+    const SHOWN: usize = 8;
+    let mut text = why
+        .iter()
+        .take(SHOWN)
+        .map(|w| short(w))
+        .collect::<Vec<_>>()
+        .join("; ");
+    if why.len() > SHOWN {
+        text.push_str(&format!("; and {} more", why.len() - SHOWN));
+    }
+    format!("{} reason(s): {text}", why.len())
+}
+
+fn is_interrupt_entry(name: &str) -> bool {
+    name == "timer_isr_entry" || name.ends_with("_interrupt_entry") || name.ends_with("_ipi_entry")
+}
+
+fn is_interrupt_handler(name: &str) -> bool {
+    name == "timer_rust_handler" || name.ends_with("_ipi_body") || name.ends_with("_interrupt_body")
+}
+
 /// The whole check on one kernel's disassembly and frame sizes.
-pub fn check(disassembly: &str, sizes: &BTreeMap<u64, u64>) -> Report {
+/// `pointers_in_data`: [`code_pointers_in_data`] for the same kernel.
+pub fn check(
+    disassembly: &str,
+    sizes: &BTreeMap<u64, u64>,
+    pointers_in_data: &BTreeSet<u64>,
+) -> Report {
     use inference_stack_logic as stack;
     let graph = parse_disassembly(disassembly);
     let mut lines = Vec::new();
     let mut failures = Vec::new();
     let capacity = stack::SIZE - stack::CANARY_LEN as u64;
     let gap_limit = stack::GUARD_LOW;
+    // The largest single frame anywhere in what was looked at, bounded or
+    // not, for the gap check.
+    let mut largest_frame = 0;
 
     match Graph::prologue_is_as_accounted(disassembly) {
         Ok(n) => lines.push(format!(
@@ -507,47 +1083,98 @@ pub fn check(disassembly: &str, sizes: &BTreeMap<u64, u64>) -> Report {
         Err(e) => failures.push(e),
     }
 
-    // The interrupt bodies that can run on the interrupted stack.
-    let mut deepest_body = 0;
-    let mut bodies = 0;
+    // What a maskable interrupt adds below the interrupted stack pointer:
+    // every entry stub, with its handler's whole chain.
+    let mut reserve: Option<u64> = Some(0);
+    let mut entries_seen = 0;
+    let mut exceptions = 0;
+    let mut handled: BTreeSet<u64> = BTreeSet::new();
     for (addr, function) in &graph.functions {
         let name = function.name.as_str();
-        if !(name == "timer_rust_handler"
-            || name.ends_with("_ipi_body")
-            || name.ends_with("_interrupt_body"))
-        {
+        if !function.iret {
             continue;
         }
-        bodies += 1;
+        if RETURNS_TO_USER.contains(&name) {
+            continue;
+        }
+        if !is_interrupt_entry(name) {
+            if name.starts_with(EXCEPTION_ENTRIES) {
+                exceptions += 1;
+            } else {
+                failures.push(format!(
+                    "{name} ends in `iretq` and is not an entry this check knows"
+                ));
+                reserve = None;
+            }
+            continue;
+        }
+        entries_seen += 1;
+        handled.extend(function.callees.iter().copied());
         match graph.bound(*addr, sizes) {
             Ok(bound) => {
-                deepest_body = deepest_body.max(bound.depth);
+                largest_frame = largest_frame.max(bound.largest_frame);
+                reserve = reserve.map(|r| r.max(bound.depth));
                 lines.push(format!(
-                    "interrupt body {name}: {} bytes (derived)",
-                    bound.depth
+                    "interrupt {name}: {} bytes below the interrupted stack pointer, over {} \
+                     frames ({} functions reachable)",
+                    bound.depth,
+                    bound.chain.len(),
+                    bound.reachable
                 ));
             }
             Err(why) => {
-                deepest_body = deepest_body.max(THREAD_STACK);
-                lines.push(format!(
-                    "interrupt body {name}: NOT bounded by this check ({} reason(s); the \
-                     first: {}). Accounted at a thread stack's size, {THREAD_STACK} bytes: \
-                     a declared account, not a derived bound",
-                    why.len(),
-                    short(why.first().map_or("", String::as_str))
+                largest_frame = largest_frame.max(why.largest_frame);
+                reserve = None;
+                failures.push(format!(
+                    "interrupt {name} cannot be bounded: {}",
+                    reasons(&why.reasons)
                 ));
+                lines.push(format!("interrupt {name}: NOT BOUNDED, every reason:"));
+                lines.extend(why.reasons.iter().map(|w| format!("    {}", short(w))));
             }
         }
     }
-    if bodies == 0 {
-        failures.push("the kernel has no interrupt bodies by the names this check knows".into());
+    // A handler by name with no entry stub above it: the stub is how its
+    // saves and its extended-state area are counted.
+    for (addr, function) in &graph.functions {
+        if !is_interrupt_handler(&function.name) || handled.contains(addr) {
+            continue;
+        }
+        reserve = None;
+        let mut why = vec![format!(
+            "interrupt handler {} has no entry stub this check knows",
+            function.name
+        )];
+        match graph.bound(*addr, sizes) {
+            Ok(bound) => largest_frame = largest_frame.max(bound.largest_frame),
+            Err(unbounded) => {
+                largest_frame = largest_frame.max(unbounded.largest_frame);
+                why.push(format!(
+                    "it cannot be bounded: {}",
+                    reasons(&unbounded.reasons)
+                ));
+            }
+        }
+        failures.push(why.join("; "));
     }
-    // The device and IPI entries push no more than the timer's entry does.
-    let reserve = TIMER_ENTRY + XSAVE_CEILING + deepest_body;
+    if entries_seen == 0 {
+        reserve = None;
+        failures.push("the kernel has no interrupt entries by the names this check knows".into());
+    }
     lines.push(format!(
-        "asynchronous reserve: {reserve} bytes (entry {TIMER_ENTRY}, extended state up to \
-         {XSAVE_CEILING}, deepest body {deepest_body})"
+        "exception entries: {exceptions}, not in the reserve (a fault in ring 0 stops the \
+         machine; the non-maskable interrupt and the double fault have their own stacks)"
     ));
+    match reserve {
+        Some(reserve) => lines.push(format!(
+            "asynchronous reserve: {reserve} bytes (the deepest of {entries_seen} interrupt \
+             entries, one at a time)"
+        )),
+        None => lines.push(
+            "asynchronous reserve: NOT BOUNDED (see the failures); no total below includes it"
+                .to_string(),
+        ),
+    }
 
     // The two entries on the borrowed stack.
     let entries = graph.entries(|name| {
@@ -560,25 +1187,29 @@ pub fn check(disassembly: &str, sizes: &BTreeMap<u64, u64>) -> Report {
             entries.len()
         ));
     }
-    let mut largest_frame = 0;
+    let mut deepest_entry = 0;
     for entry in entries {
         match graph.bound(entry, sizes) {
             Ok(bound) => {
-                let total = ENTRY_PROLOGUE + bound.depth + reserve;
                 largest_frame = largest_frame.max(bound.largest_frame);
+                deepest_entry = deepest_entry.max(ENTRY_PROLOGUE + bound.depth);
                 lines.push(format!(
                     "entry {}: call chain {} bytes over {} frames ({} functions reachable); \
-                     with the switch and the reserve {} of {} bytes",
+                     with the switch {} of {capacity} bytes{}",
                     short(&bound.entry),
                     bound.depth,
                     bound.chain.len(),
                     bound.reachable,
-                    total,
-                    capacity
+                    ENTRY_PROLOGUE + bound.depth,
+                    reserve.map_or(String::new(), |r| format!(
+                        ", with the reserve {}",
+                        ENTRY_PROLOGUE + bound.depth + r
+                    )),
                 ));
                 for (name, frame) in &bound.chain {
                     lines.push(format!("    {frame:>6}  {}", short(name)));
                 }
+                let total = ENTRY_PROLOGUE + bound.depth + reserve.unwrap_or(0);
                 if total > capacity {
                     failures.push(format!(
                         "entry {} needs {total} bytes; the stack has {capacity}",
@@ -586,19 +1217,58 @@ pub fn check(disassembly: &str, sizes: &BTreeMap<u64, u64>) -> Report {
                     ));
                 }
             }
-            Err(why) => failures.push(format!(
-                "entry {} cannot be bounded: {}",
-                graph.functions[&entry].name,
-                why.join("; ")
-            )),
+            Err(why) => {
+                largest_frame = largest_frame.max(why.largest_frame);
+                failures.push(format!(
+                    "entry {} cannot be bounded: {}",
+                    graph.name(entry),
+                    reasons(&why.reasons)
+                ));
+            }
         }
     }
+    if let Some(reserve) = reserve
+        && deepest_entry > 0
+        && deepest_entry + reserve <= capacity
+    {
+        lines.push(format!(
+            "    holds while the extended-state area is at most {} bytes (taken as {XSAVE_AREA})",
+            XSAVE_AREA + (capacity - deepest_entry - reserve)
+        ));
+    }
+
     // No probes: one frame larger than the unmapped extent could step over
     // it. (Depth that accumulates over calls is caught at the first page.)
-    let gap = largest_frame.max(XSAVE_CEILING + 63) + 8;
+    // Every frame recorded anywhere in the image counts, reached by a
+    // chain above or not, and so does every reviewed account and every
+    // single subtraction in assembly without one.
+    let recorded = sizes.values().copied().max().unwrap_or(0);
+    let mut assembly = 0;
+    for (addr, function) in &graph.functions {
+        if sizes.contains_key(addr) {
+            continue;
+        }
+        assembly = assembly.max(function.largest_sub);
+        if let Some(account) = Graph::account(function) {
+            if account.xsave {
+                assembly = assembly.max(XSAVE_ALIGN + XSAVE_AREA);
+            }
+            continue;
+        }
+        if !function.dynamic_rsp.is_empty() || function.xsave_reserves != 0 {
+            failures.push(format!(
+                "{} sets the stack pointer at run time and has no reviewed account, so the \
+                 largest gap in the image is not known",
+                function.name
+            ));
+        }
+    }
+    largest_frame = largest_frame.max(recorded).max(assembly);
+    let gap = largest_frame + 8;
     lines.push(format!(
-        "largest untouched gap: {gap} bytes (largest frame {largest_frame}); the unmapped \
-         extent below the stack is {gap_limit}"
+        "largest untouched gap: {gap} bytes (the largest frame recorded in the image is \
+         {recorded}; the largest step in assembly {assembly}); the unmapped extent below the \
+         stack is {gap_limit}"
     ));
     if gap >= gap_limit {
         failures.push(format!(
@@ -606,39 +1276,84 @@ pub fn check(disassembly: &str, sizes: &BTreeMap<u64, u64>) -> Report {
         ));
     }
 
-    // The inventory's hashing, on the caller's own stack.
+    // The inventory's hashing, on the caller's own stack: everything above
+    // it from the stack's base, its own chain, and an interrupt.
+    let mut pointed_at: BTreeSet<u64> = pointers_in_data.clone();
+    pointed_at.extend(graph.constants.iter().copied());
+    pointed_at.retain(|addr| graph.functions.contains_key(addr));
     let hashing = graph.entries(|name| name == "signed_manifest_core::fresh::check_inventory");
     match hashing.as_slice() {
-        [entry] => match graph.bound(*entry, sizes) {
-            Ok(bound) => {
-                lines.push(format!(
-                    "hashing (check_inventory, on the caller's stack): call chain {} bytes \
-                     over {} frames; a {THREAD_STACK}-byte thread stack leaves {} for the \
-                     syscall's chain above it and an interrupt",
-                    bound.depth,
-                    bound.chain.len(),
-                    THREAD_STACK.saturating_sub(bound.depth)
-                ));
-                for (name, frame) in &bound.chain {
-                    lines.push(format!("    {frame:>6}  {}", short(name)));
+        [entry] => {
+            let below = graph.bound(*entry, sizes);
+            let above = graph.above(*entry, sizes, &pointed_at);
+            match &below {
+                Ok(bound) => {
+                    lines.push(format!(
+                        "hashing (check_inventory, on the caller's stack): its own chain {} \
+                         bytes over {} frames",
+                        bound.depth,
+                        bound.chain.len()
+                    ));
+                    for (name, frame) in &bound.chain {
+                        lines.push(format!("    {frame:>6}  {}", short(name)));
+                    }
                 }
-                if bound.depth >= THREAD_STACK / 2 {
+                Err(why) => failures.push(format!(
+                    "the hashing's chain cannot be bounded: {}",
+                    reasons(&why.reasons)
+                )),
+            }
+            match &above {
+                Ok(above) => {
+                    lines.push(format!(
+                        "hashing: the callers above it, from the stack's base: {} bytes over \
+                         {} frames ({} functions can be above it)",
+                        above.depth,
+                        above.chain.len(),
+                        above.callers
+                    ));
+                    for (name, frame) in &above.chain {
+                        lines.push(format!("    {frame:>6}  {}", short(name)));
+                    }
+                }
+                Err(why) => failures.push(format!(
+                    "the callers above the hashing cannot be bounded: {}",
+                    reasons(why)
+                )),
+            }
+            if let (Ok(bound), Ok(above)) = (&below, &above) {
+                let synchronous = above.depth + bound.depth;
+                let total = synchronous + reserve.unwrap_or(0);
+                lines.push(format!(
+                    "hashing: {synchronous} of {THREAD_STACK} bytes of a thread stack{}",
+                    reserve.map_or(String::new(), |_| format!(", with the reserve {total}"))
+                ));
+                if total > THREAD_STACK {
                     failures.push(format!(
-                        "the hashing's own chain is {} bytes, half a thread stack or more",
-                        bound.depth
+                        "the hashing needs {total} bytes of the caller's stack; a thread \
+                         stack has {THREAD_STACK}"
+                    ));
+                } else if reserve.is_some() {
+                    // Two areas: the syscall's entry and the interrupt's.
+                    lines.push(format!(
+                        "    holds while the extended-state area is at most {} bytes (taken \
+                         as {XSAVE_AREA})",
+                        XSAVE_AREA + (THREAD_STACK - total) / 2
                     ));
                 }
             }
-            Err(why) => failures.push(format!(
-                "the hashing's chain cannot be bounded: {}",
-                why.join("; ")
-            )),
-        },
+        }
         other => failures.push(format!(
             "expected one `check_inventory`, found {}",
             other.len()
         )),
     }
+    lines.push(format!(
+        "taken on trust: the extended-state area is {XSAVE_AREA} bytes (what CPUID reports \
+         for x87, SSE and AVX; the kernel refuses no larger report); a thread stack is \
+         {THREAD_STACK} bytes; one interrupt at a time on a stack (an interrupt gate masks \
+         the next, and this check does not prove that no handler turns interrupts back on)"
+    ));
     Report { lines, failures }
 }
 
@@ -665,7 +1380,8 @@ pub fn disassemble(elf: &Path) -> Result<String, String> {
 pub fn check_elf(elf: &Path) -> Result<Report, String> {
     let bytes = std::fs::read(elf).map_err(|e| format!("read {}: {e}", elf.display()))?;
     let sizes = parse_stack_sizes(elf_section(&bytes, ".stack_sizes")?)?;
-    Ok(check(&disassemble(elf)?, &sizes))
+    let pointers = code_pointers_in_data(&bytes)?;
+    Ok(check(&disassemble(elf)?, &sizes, &pointers))
 }
 
 #[cfg(test)]
@@ -756,7 +1472,8 @@ mod tests {
         );
         let why = parse_disassembly(&text)
             .bound(0x1000, &small_sizes())
-            .unwrap_err();
+            .unwrap_err()
+            .reasons;
         assert!(
             why.iter().any(|w| w.starts_with("recursion through ")),
             "{why:?}"
@@ -768,10 +1485,11 @@ mod tests {
         let text = SMALL.replace("callq\t0x4000 <leaf>", "callq\t*0x18(%rax)");
         let why = parse_disassembly(&text)
             .bound(0x1000, &small_sizes())
-            .unwrap_err();
+            .unwrap_err()
+            .reasons;
         assert!(
             why.iter()
-                .any(|w| w == "indirect transfer in a: callq\t*0x18(%rax)"),
+                .any(|w| w == "indirect transfer in a: callq *0x18(%rax)"),
             "{why:?}"
         );
     }
@@ -781,7 +1499,8 @@ mod tests {
         let text = SMALL.replace("    3000:\tmovslq\t(%rcx,%rax,4), %rax\n", "");
         let why = parse_disassembly(&text)
             .bound(0x1000, &small_sizes())
-            .unwrap_err();
+            .unwrap_err()
+            .reasons;
         assert!(
             why.iter().any(|w| w.contains("indirect transfer in b")),
             "{why:?}"
@@ -793,7 +1512,8 @@ mod tests {
         let text = SMALL.replace("subq\t$0x100, %rsp", "subq\t%rax, %rsp");
         let why = parse_disassembly(&text)
             .bound(0x1000, &small_sizes())
-            .unwrap_err();
+            .unwrap_err()
+            .reasons;
         assert!(
             why.iter()
                 .any(|w| w.starts_with("the stack pointer is set at run time in a")),
@@ -806,7 +1526,8 @@ mod tests {
         let text = SMALL.replace("core::panicking::panic_fmt", "spin_forever");
         let why = parse_disassembly(&text)
             .bound(0x1000, &small_sizes())
-            .unwrap_err();
+            .unwrap_err()
+            .reasons;
         assert_eq!(
             why,
             ["spin_forever never returns and is not a known panic path"]
@@ -818,18 +1539,9 @@ mod tests {
         let text = SMALL.replace("callq\t0x3000 <b>", "callq\t0x9000 <gone>");
         let why = parse_disassembly(&text)
             .bound(0x1000, &small_sizes())
-            .unwrap_err();
+            .unwrap_err()
+            .reasons;
         assert_eq!(why, ["a call to 0x9000, which is not a function"]);
-    }
-
-    #[test]
-    fn assembly_without_a_recorded_frame_counts_what_it_pushes() {
-        let mut sizes = small_sizes();
-        sizes.remove(&0x1000);
-        sizes.remove(&0x2000);
-        let bound = parse_disassembly(SMALL).bound(0x1000, &sizes).unwrap();
-        // entry pushes 8; a subtracts 0x100.
-        assert_eq!(bound.depth, 8 + 8 + 256 + 8 + 24);
     }
 
     /// `.stack_sizes` by hand: two entries, the second with a two-byte
@@ -874,5 +1586,523 @@ mod tests {
         sizes.insert(0x7000, 48);
         let bound = parse_disassembly(&text).bound(0x1000, &sizes).unwrap();
         assert_eq!(bound.depth, 16 + 8 + 264 + 8 + 48);
+    }
+
+    // ---- Relay 1026: the reviewer's inputs, and the whole check ----
+
+    const CLOSURE_0: &str = "kernel::mm::inference_stack::call_on_stack::trampoline::<kernel::signed_install::check_under::{closure#0}>";
+    const CLOSURE_1: &str = "kernel::mm::inference_stack::call_on_stack::trampoline::<kernel::signed_install::check_under::{closure#1}>";
+    const INVENTORY: &str = "signed_manifest_core::fresh::check_inventory";
+
+    /// A whole kernel by hand, small enough to add up: a syscall entry
+    /// above the hashing, the two signature-check entries, the stack
+    /// switch, and a timer entry with its handler.
+    fn whole() -> String {
+        format!(
+            "\
+0000000000010000 <syscall_entry>:
+   10000:\tmovq\t%gs:0x0, %rsp
+   10009:\tpushq\t%rcx
+   1000a:\tandq\t$-0x40, %rsp
+   1000e:\tsubq\t0x7fff2(%rip), %rsp # 0x90000 <FPU_SAVE_AREA_SIZE>
+   10015:\tcallq\t0x11000 <syscall_dispatch>
+   1001a:\tmovq\t%rbx, %rsp
+   1001d:\tsysretq
+
+0000000000011000 <syscall_dispatch>:
+   11000:\tcallq\t0x12000 <{INVENTORY}>
+   11005:\tretq
+
+0000000000012000 <{INVENTORY}>:
+   12000:\tretq
+
+0000000000013000 <{CLOSURE_0}>:
+   13000:\tretq
+
+0000000000014000 <{CLOSURE_1}>:
+   14000:\tretq
+
+0000000000015000 <timer_isr_entry>:
+   15000:\tmovq\t%r10, %rsp
+   15003:\tpushq\t%rax
+   15004:\tandq\t$-0x40, %rsp
+   15008:\tsubq\t0x7aff8(%rip), %rsp # 0x90000 <FPU_SAVE_AREA_SIZE>
+   1500f:\tcallq\t0x16000 <timer_rust_handler>
+   15014:\tiretq
+
+0000000000016000 <timer_rust_handler>:
+   16000:\tretq
+
+0000000000017000 <kernel::mm::inference_stack::call_on_stack::<()>>:
+   17000:\tmovq\t%rsp, %rax
+   17003:\tmovq\t%rsi, %rsp
+   17006:\tpushq\t%rax
+   17007:\tsubq\t$0x8, %rsp
+   1700b:\tcallq\t*%rdx
+   1700d:\tretq
+"
+        )
+    }
+
+    fn whole_sizes() -> BTreeMap<u64, u64> {
+        sizes(&[
+            (0x11000, 168),
+            (0x12000, 136),
+            (0x13000, 8),
+            (0x14000, 8),
+            (0x16000, 200),
+            (0x17000, 32),
+        ])
+    }
+
+    fn none() -> BTreeSet<u64> {
+        BTreeSet::new()
+    }
+
+    fn failed_with(report: &Report, needle: &str) -> bool {
+        report.failures.iter().any(|f| f.contains(needle))
+    }
+
+    #[test]
+    fn a_whole_kernel_that_is_bounded_passes_and_adds_up() {
+        let report = check(&whole(), &whole_sizes(), &none());
+        assert_eq!(report.failures, Vec::<String>::new(), "{:#?}", report.lines);
+        let has = |needle: &str| report.lines.iter().any(|l| l.contains(needle));
+        // The timer: its account (136 pushed, the 40-byte frame, 63 of
+        // alignment, the 832-byte area), the call, the handler's 200.
+        let reserve = 136 + 40 + 63 + 832 + 8 + 200;
+        assert!(has(&format!("asynchronous reserve: {reserve} bytes")));
+        // An entry: the switch's 24 and its own 8.
+        assert!(has(&format!(
+            "with the switch 32 of 262080 bytes, with the reserve {}",
+            32 + reserve
+        )));
+        // Above the hashing: the syscall entry's account (152 pushed, 63,
+        // 832), the call, the dispatcher's 168, the call.
+        let above = 152 + 63 + 832 + 8 + 168 + 8;
+        assert!(has(&format!(
+            "the callers above it, from the stack's base: {above} bytes over 2 frames"
+        )));
+        assert!(has(&format!(
+            "hashing: {} of 32768 bytes of a thread stack, with the reserve {}",
+            above + 136,
+            above + 136 + reserve
+        )));
+    }
+
+    /// Relay 1026, F1, the reviewer's first input: the two entries, the
+    /// hashing, the stack switch, and a timer handler that makes an
+    /// indirect call from a recorded frame of 2 MiB. It used to pass.
+    #[test]
+    fn reviewer_f1_an_unresolved_call_from_an_oversized_timer_frame_fails() {
+        let text = format!(
+            "\
+0000000000013000 <{CLOSURE_0}>:
+   13000:\tretq
+
+0000000000014000 <{CLOSURE_1}>:
+   14000:\tretq
+
+0000000000012000 <{INVENTORY}>:
+   12000:\tretq
+
+0000000000016000 <timer_rust_handler>:
+   16000:\tcallq\t*%rax
+   16002:\tretq
+
+0000000000017000 <switch>:
+   17000:\tmovq\t%rsp, %rax
+   17003:\tmovq\t%rsi, %rsp
+   17006:\tpushq\t%rax
+   17007:\tsubq\t$0x8, %rsp
+   1700b:\tcallq\t*%rdx
+"
+        );
+        let sizes = sizes(&[
+            (0x13000, 8),
+            (0x14000, 8),
+            (0x12000, 8),
+            (0x16000, 2_097_152),
+        ]);
+        let report = check(&text, &sizes, &none());
+        assert!(
+            failed_with(
+                &report,
+                "indirect transfer in timer_rust_handler: callq *%rax"
+            ),
+            "{:#?}",
+            report.failures
+        );
+        assert!(
+            failed_with(
+                &report,
+                "a frame of 2097152 bytes could step over the 1048576-byte unmapped extent"
+            ),
+            "{:#?}",
+            report.failures
+        );
+        // No number stands in for the handler.
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with("asynchronous reserve: NOT BOUNDED"))
+        );
+    }
+
+    /// F1, the reviewer's second input: a timer handler that calls itself.
+    #[test]
+    fn reviewer_f1_a_recursive_timer_handler_fails() {
+        let text = whole().replace(
+            "   16000:\tretq",
+            "   16000:\tcallq\t0x16000 <timer_rust_handler>\n   16005:\tretq",
+        );
+        let mut sizes = whole_sizes();
+        sizes.insert(0x16000, 4096);
+        let report = check(&text, &sizes, &none());
+        assert!(
+            failed_with(
+                &report,
+                "interrupt timer_isr_entry cannot be bounded: 1 reason(s): recursion through \
+                 timer_rust_handler"
+            ),
+            "{:#?}",
+            report.failures
+        );
+    }
+
+    #[test]
+    fn an_interrupt_handler_too_deep_for_either_stack_fails() {
+        // Bounded, and too much: on the inference stack, and on the
+        // thread stack under the hashing.
+        let mut sizes = whole_sizes();
+        sizes.insert(0x16000, 300_000);
+        let report = check(&whole(), &sizes, &none());
+        assert!(failed_with(&report, "bytes; the stack has 262080"));
+        assert!(failed_with(&report, "a thread stack has 32768"));
+        // Too much for the thread stack only.
+        sizes.insert(0x16000, 31_000);
+        let report = check(&whole(), &sizes, &none());
+        assert_eq!(report.failures.len(), 1, "{:#?}", report.failures);
+        assert!(failed_with(&report, "a thread stack has 32768"));
+    }
+
+    #[test]
+    fn an_iretq_this_check_does_not_know_fails() {
+        let text = whole() + "\n0000000000018000 <mystery_vector>:\n   18000:\tiretq\n";
+        let report = check(&text, &whole_sizes(), &none());
+        assert!(failed_with(
+            &report,
+            "mystery_vector ends in `iretq` and is not an entry this check knows"
+        ));
+        // An exception entry is listed, and a return to ring 3 is neither.
+        let text = whole()
+            + "\n0000000000018000 <kernel::arch::x86_64::idt::page_fault_shim>:\n   18000:\tiretq\n\
+               \n0000000000019000 <syscall_exit_iretq>:\n   19000:\tiretq\n";
+        let report = check(&text, &whole_sizes(), &none());
+        assert_eq!(report.failures, Vec::<String>::new());
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.starts_with("exception entries: 1,"))
+        );
+    }
+
+    /// F2, the reviewer's input: a 16,000-byte hashing frame under a
+    /// 20,000-byte caller. The hashing's own chain is under half a thread
+    /// stack, which is all the old check asked.
+    #[test]
+    fn reviewer_f2_the_callers_above_the_hashing_count() {
+        let mut sizes = whole_sizes();
+        sizes.insert(0x12000, 16_000);
+        sizes.insert(0x11000, 20_000);
+        let report = check(&whole(), &sizes, &none());
+        let reserve = 136 + 40 + 63 + 832 + 8 + 200;
+        let total = 152 + 63 + 832 + 8 + 20_000 + 8 + 16_000 + reserve;
+        assert_eq!(
+            report.failures,
+            [format!(
+                "the hashing needs {total} bytes of the caller's stack; a thread stack has 32768"
+            )]
+        );
+    }
+
+    #[test]
+    fn a_caller_chain_that_does_not_start_at_a_stack_base_fails() {
+        // The reviewer's graph as given: the caller has no caller at all.
+        let text = whole().replace("<syscall_entry>", "<somewhere>");
+        let report = check(&text, &whole_sizes(), &none());
+        assert!(
+            failed_with(
+                &report,
+                "somewhere has no caller this check can see and is not a known base of a stack"
+            ),
+            "{:#?}",
+            report.failures
+        );
+    }
+
+    #[test]
+    fn a_caller_reached_through_a_pointer_fails() {
+        // Its address is in the data: a vtable, a table of handlers.
+        let report = check(&whole(), &whole_sizes(), &BTreeSet::from([0x11000]));
+        assert!(
+            failed_with(&report, "syscall_dispatch can be reached through a pointer"),
+            "{:#?}",
+            report.failures
+        );
+        // Its address is loaded by the code.
+        let text = whole()
+            + "\n0000000000018000 <registers_it>:\n   18000:\tleaq\t-0x6007(%rip), %rax # 0x12000 <x>\n   18007:\tretq\n";
+        let mut sizes = whole_sizes();
+        sizes.insert(0x18000, 8);
+        let report = check(&text, &sizes, &none());
+        assert!(
+            failed_with(
+                &report,
+                &format!("{INVENTORY} can be reached through a pointer")
+            ),
+            "{:#?}",
+            report.failures
+        );
+        // An immediate, as the kernel's code model writes one.
+        let text = whole()
+            + "\n0000000000018000 <registers_it>:\n   18000:\tmovq\t$0x11000, %rax\n   18007:\tretq\n";
+        let report = check(&text, &sizes, &none());
+        assert!(failed_with(
+            &report,
+            "syscall_dispatch can be reached through a pointer"
+        ));
+    }
+
+    #[test]
+    fn recursion_among_the_callers_fails() {
+        // `syscall_dispatch` and a helper call each other above the hashing.
+        let text = whole().replace(
+            "   11005:\tretq",
+            "   11005:\tcallq\t0x18000 <helper>\n   1100a:\tretq",
+        ) + "\n0000000000018000 <helper>:\n   18000:\tcallq\t0x11000 <syscall_dispatch>\n   18005:\tretq\n";
+        let mut sizes = whole_sizes();
+        sizes.insert(0x18000, 8);
+        let report = check(&text, &sizes, &none());
+        assert!(
+            failed_with(&report, "recursion among the callers, through"),
+            "{:#?}",
+            report.failures
+        );
+    }
+
+    #[test]
+    fn the_deepest_of_several_caller_chains_is_taken() {
+        // A second, deeper way down to the hashing.
+        let text = whole().replace(
+            "   11005:\tretq",
+            "   11005:\tcallq\t0x18000 <deeper>\n   1100a:\tretq",
+        ) + &format!(
+            "\n0000000000018000 <deeper>:\n   18000:\tcallq\t0x12000 <{INVENTORY}>\n   18005:\tretq\n"
+        );
+        let mut sizes = whole_sizes();
+        sizes.insert(0x18000, 1000);
+        let graph = parse_disassembly(&text);
+        let above = graph.above(0x12000, &sizes, &none()).unwrap();
+        assert_eq!(above.depth, 152 + 63 + 832 + 8 + 168 + 8 + 1000 + 8);
+        assert_eq!(
+            above
+                .chain
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            ["syscall_entry", "syscall_dispatch", "deeper"]
+        );
+        assert_eq!(above.callers, 3);
+    }
+
+    /// F3, the reviewer's input: assembly with no recorded frame that
+    /// pushes in a loop and restores `rsp` afterwards. Counting its
+    /// instructions gave 8 bytes for 524,288.
+    #[test]
+    fn reviewer_f3_assembly_without_an_account_fails() {
+        const LOOP: &str = "\
+0000000000001000 <pusher>:
+    1000:\tmovq\t$0x10000, %rcx
+    1007:\tpushq\t%rax
+    1008:\tdecq\t%rcx
+    100b:\tjne\t0x1007 <pusher+0x7>
+    100d:\taddq\t$0x80000, %rsp
+    1014:\tretq
+";
+        let why = parse_disassembly(LOOP)
+            .bound(0x1000, &none_sizes())
+            .unwrap_err();
+        assert_eq!(
+            why.reasons,
+            ["pusher has no recorded frame and no reviewed account"]
+        );
+        // Under a name that has an account, the loop is still refused.
+        let named = LOOP.replace("pusher", "fpu_save_area_asm");
+        let why = parse_disassembly(&named)
+            .bound(0x1000, &none_sizes())
+            .unwrap_err();
+        assert_eq!(
+            why.reasons,
+            ["fpu_save_area_asm moves the stack pointer inside a loop"]
+        );
+    }
+
+    fn none_sizes() -> BTreeMap<u64, u64> {
+        BTreeMap::new()
+    }
+
+    #[test]
+    fn an_account_holds_the_assembly_to_it() {
+        // More pushed than the timer's account allows.
+        let more = whole().replace("   15003:\tpushq\t%rax", "   15003:\tsubq\t$0x1000, %rsp");
+        let report = check(&more, &whole_sizes(), &none());
+        assert!(
+            failed_with(
+                &report,
+                "timer_isr_entry pushes 4096 bytes; its account allows 136"
+            ),
+            "{:#?}",
+            report.failures
+        );
+        // A load of the stack pointer the account does not list.
+        let load = whole().replace("movq\t%r10, %rsp", "movq\t%r11, %rsp");
+        let report = check(&load, &whole_sizes(), &none());
+        assert!(failed_with(
+            &report,
+            "the stack pointer is set at run time in timer_isr_entry: movq %r11, %rsp"
+        ));
+        // A second extended-state area.
+        let twice = whole().replace(
+            "   1500f:\tcallq",
+            "   1500e:\tsubq\t0x7aff8(%rip), %rsp # 0x90000 <FPU_SAVE_AREA_SIZE>\n   1500f:\tcallq",
+        );
+        let report = check(&twice, &whole_sizes(), &none());
+        assert!(failed_with(
+            &report,
+            "timer_isr_entry reserves 2 extended-state area(s); 1 accounted"
+        ));
+        // A subtraction by some other run-time amount.
+        let other = whole().replace("<FPU_SAVE_AREA_SIZE>", "<SOMETHING_ELSE>");
+        let report = check(&other, &whole_sizes(), &none());
+        assert!(failed_with(
+            &report,
+            "the stack pointer is set at run time in timer_isr_entry: subq 0x7aff8(%rip), %rsp"
+        ));
+    }
+
+    #[test]
+    fn a_recorded_function_gets_no_account_by_its_name() {
+        // A compiled function that happens to end in `_interrupt_entry`
+        // and loads `rsp`: the account's allowances are for assembly.
+        let text = "\
+0000000000001000 <odd_interrupt_entry>:
+    1000:\tmovq\t%rdi, %rsp
+    1003:\tretq
+";
+        let why = parse_disassembly(text)
+            .bound(0x1000, &sizes(&[(0x1000, 16)]))
+            .unwrap_err();
+        assert_eq!(
+            why.reasons,
+            ["the stack pointer is set at run time in odd_interrupt_entry: movq %rdi, %rsp"]
+        );
+    }
+
+    #[test]
+    fn the_gap_counts_every_frame_in_the_image() {
+        // A frame over the extent in a function no chain here reaches.
+        let mut sizes = whole_sizes();
+        sizes.insert(0xdead_0000, 2_000_000);
+        let report = check(&whole(), &sizes, &none());
+        assert_eq!(
+            report.failures,
+            ["a frame of 2000000 bytes could step over the 1048576-byte unmapped extent"]
+        );
+        // Assembly with no account that sets `rsp` at run time, anywhere.
+        let text =
+            whole() + "\n0000000000018000 <stray>:\n   18000:\tsubq\t%rax, %rsp\n   18003:\tretq\n";
+        let report = check(&text, &whole_sizes(), &none());
+        assert!(failed_with(
+            &report,
+            "stray sets the stack pointer at run time and has no reviewed account"
+        ));
+    }
+
+    #[test]
+    fn what_the_parser_reads_of_the_stack_pointer() {
+        let graph = parse_disassembly(&whole());
+        let timer = &graph.functions[&0x15000];
+        // The constant alignment is not a run-time move; the reservation
+        // is counted as one; the load onto the interrupted stack is kept.
+        assert_eq!(timer.dynamic_rsp, ["movq %r10, %rsp"]);
+        assert_eq!(timer.xsave_reserves, 1);
+        assert_eq!(timer.pushed, 8);
+        assert!(timer.iret);
+        // The stack switch's own load is the accounted shape; its call
+        // stays indirect.
+        let switch = &graph.functions[&0x17000];
+        assert!(switch.dynamic_rsp.is_empty());
+        assert_eq!(switch.indirect, ["callq *%rdx"]);
+        // The same load anywhere else is a run-time move.
+        let stray = parse_disassembly(
+            "0000000000001000 <f>:\n    1000:\tmovq\t%rsi, %rsp\n    1003:\tcallq\t*%rdx\n",
+        );
+        assert_eq!(stray.functions[&0x1000].dynamic_rsp, ["movq %rsi, %rsp"]);
+    }
+
+    /// An ELF file by hand: a null section, eight bytes of code at
+    /// 0x401000, sixteen bytes of data, a section that is not loaded, and
+    /// the names.
+    #[test]
+    fn code_pointers_are_found_in_loaded_data_only() {
+        let names = b"\0.text\0.data\0.note\0.shstrtab\0";
+        let text = [0x90u8; 8];
+        // In the data: a pointer into the code at an odd offset, and a
+        // value just past the code's end.
+        let mut data = [0u8; 20];
+        data[3..11].copy_from_slice(&0x40_1004u64.to_le_bytes());
+        data[12..20].copy_from_slice(&0x40_1008u64.to_le_bytes());
+        // Not loaded: the same pointer.
+        let note = 0x40_1002u64.to_le_bytes();
+        let mut elf = vec![0u8; 0x40];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        let mut place = |bytes: &[u8]| {
+            let at = elf.len();
+            elf.extend_from_slice(bytes);
+            (at as u64, bytes.len() as u64)
+        };
+        let text_at = place(&text);
+        let data_at = place(&data);
+        let note_at = place(&note);
+        let names_at = place(names);
+        let table = elf.len() as u64;
+        let mut header = |name: u32, kind: u32, flags: u64, addr: u64, at: (u64, u64)| {
+            let mut h = [0u8; 0x40];
+            h[..4].copy_from_slice(&name.to_le_bytes());
+            h[4..8].copy_from_slice(&kind.to_le_bytes());
+            h[8..16].copy_from_slice(&flags.to_le_bytes());
+            h[0x10..0x18].copy_from_slice(&addr.to_le_bytes());
+            h[0x18..0x20].copy_from_slice(&at.0.to_le_bytes());
+            h[0x20..0x28].copy_from_slice(&at.1.to_le_bytes());
+            elf.extend_from_slice(&h);
+        };
+        header(0, 0, 0, 0, (0, 0));
+        header(1, 1, SHF_ALLOC | SHF_EXECINSTR, 0x40_1000, text_at);
+        header(7, 1, SHF_ALLOC | 1, 0x40_2000, data_at);
+        header(13, 7, 0, 0, note_at);
+        header(19, 3, 0, 0, names_at);
+        elf[0x28..0x30].copy_from_slice(&table.to_le_bytes());
+        elf[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&5u16.to_le_bytes());
+        elf[0x3e..0x40].copy_from_slice(&4u16.to_le_bytes());
+        assert_eq!(elf_section(&elf, ".data").unwrap(), data);
+        assert!(elf_section(&elf, ".stack_sizes").is_err());
+        assert_eq!(
+            code_pointers_in_data(&elf).unwrap(),
+            BTreeSet::from([0x40_1004])
+        );
     }
 }
