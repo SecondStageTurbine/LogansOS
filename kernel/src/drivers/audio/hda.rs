@@ -198,200 +198,6 @@ static RECOVERIES: AtomicU64 = AtomicU64::new(0);
 static SERVICE_PASSES: AtomicU64 = AtomicU64::new(0);
 static REARMS: AtomicU64 = AtomicU64::new(0);
 
-/// Test kernels only: the handler reads INTCTL back right after its mask
-/// write. `ISR_MASKED_READS` counts reads of 0, `ISR_UNMASKED_READS` reads
-/// of anything else. No enabling write can land between the mask and the
-/// read-back (the window protocol below), so a nonzero read means the mask
-/// did not take: there is no "raced" class to excuse it (Atlas, relay 903).
-/// Plain atomics, no lock.
-#[cfg(feature = "neo-test")]
-static ISR_MASKED_READS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "neo-test")]
-static ISR_UNMASKED_READS: AtomicU64 = AtomicU64::new(0);
-/// Test kernels only, the window protocol (CP-124). Every enabling INTCTL
-/// write is bracketed by `INTCTL_ENABLES` (odd while one is in flight) and,
-/// before writing, waits for `ISR_WINDOW` to clear. The handler sets
-/// `ISR_WINDOW` before its mask write and clears it after its read-back; if
-/// it then finds an enabling write in flight (odd), it clears the window,
-/// waits for that write to land, and starts again, so it never waits while
-/// holding the window and the writer never waits on a handler that waits on
-/// it. Both sides are SeqCst, so at least one of them sees the other
-/// (store-then-load on each side): either the writer sees the window and
-/// waits, or the handler sees the write in flight and lets it land first.
-#[cfg(feature = "neo-test")]
-static INTCTL_ENABLES: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "neo-test")]
-static ISR_WINDOW: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// Test kernels only: handler entries that found an enabling write in
-/// flight and let it land first (evidence, not a failure).
-#[cfg(feature = "neo-test")]
-static ISR_WINDOW_RETRIES: AtomicU64 = AtomicU64::new(0);
-/// Test kernels only: a wait in the window protocol that ran out its bound
-/// (either side). Any of these fails the check: the read-back next to it
-/// can't be trusted.
-#[cfg(feature = "neo-test")]
-static WINDOW_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
-/// Test kernels only: the spin bound for either side's wait. The other side's
-/// part is a few register accesses with interrupts off.
-#[cfg(feature = "neo-test")]
-const WINDOW_WAIT_SPINS: u32 = 10_000_000;
-
-/// Write an enabling INTCTL value. In a test kernel the write follows the
-/// window protocol (above); otherwise it expands to the bare write, so a
-/// non-test kernel's code is unchanged. A macro, not a function: even an
-/// always-inlined call changes unoptimised code.
-macro_rules! intctl_enable {
-    ($regs:expr, $value:expr) => {{
-        #[cfg(feature = "neo-test")]
-        {
-            INTCTL_ENABLES.fetch_add(1, Ordering::SeqCst);
-            let mut spins = 0u32;
-            while ISR_WINDOW.load(Ordering::SeqCst) {
-                spins += 1;
-                if spins >= WINDOW_WAIT_SPINS {
-                    WINDOW_WAIT_TIMEOUTS.fetch_add(1, Ordering::SeqCst);
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-        }
-        $regs.w32(reg::INTCTL, $value);
-        #[cfg(feature = "neo-test")]
-        INTCTL_ENABLES.fetch_add(1, Ordering::SeqCst);
-    }};
-}
-
-/// Test kernels only: the handler's INTCTL read-backs and the window
-/// protocol's evidence: (masked, unmasked, retries, timeouts).
-#[cfg(feature = "neo-test")]
-pub fn isr_mask_readbacks() -> (u64, u64, u64, u64) {
-    (
-        ISR_MASKED_READS.load(Ordering::SeqCst),
-        ISR_UNMASKED_READS.load(Ordering::SeqCst),
-        ISR_WINDOW_RETRIES.load(Ordering::SeqCst),
-        WINDOW_WAIT_TIMEOUTS.load(Ordering::SeqCst),
-    )
-}
-
-/// Test kernels only: the handler opens its window before its mask write
-/// (CP-124). An enabling write already in flight lands first; the handler
-/// never waits with the window open. Both waits are bounded; running one
-/// out is counted (and fails the check) and the window is opened anyway.
-#[cfg(feature = "neo-test")]
-fn isr_window_open() {
-    // One budget for the whole open, across retries (Atlas, relay 920 item
-    // 2): a stream of enabling writes can't keep the handler retrying
-    // forever. Running it out is counted (the check fails on it, and
-    // re-reads the count after stop) and the window is opened anyway.
-    let mut spins = 0u32;
-    loop {
-        ISR_WINDOW.store(true, Ordering::SeqCst);
-        if INTCTL_ENABLES.load(Ordering::SeqCst).is_multiple_of(2) {
-            return;
-        }
-        ISR_WINDOW.store(false, Ordering::SeqCst);
-        ISR_WINDOW_RETRIES.fetch_add(1, Ordering::SeqCst);
-        while !INTCTL_ENABLES.load(Ordering::SeqCst).is_multiple_of(2) {
-            spins += 1;
-            if spins >= WINDOW_WAIT_SPINS {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        spins += 1;
-        if spins >= WINDOW_WAIT_SPINS {
-            WINDOW_WAIT_TIMEOUTS.fetch_add(1, Ordering::SeqCst);
-            ISR_WINDOW.store(true, Ordering::SeqCst);
-            return;
-        }
-    }
-}
-
-/// Test kernels only: the handler's read-back, taken inside the window, then
-/// the window closed.
-#[cfg(feature = "neo-test")]
-fn isr_window_close(read: u32) -> bool {
-    ISR_WINDOW.store(false, Ordering::SeqCst);
-    let counter = if read == 0 {
-        &ISR_MASKED_READS
-    } else {
-        &ISR_UNMASKED_READS
-    };
-    counter.fetch_add(1, Ordering::SeqCst);
-    read == 0
-}
-
-/// Test kernels only: one record per handler entry that reached the
-/// controller (relay 920 item 4), so the check can tie a verb to the entry
-/// that handled its response. A record: bits 32-63 the entry's sequence
-/// number, bits 16-31 RIRBWP as the handler read it, bit 1 the handler saw
-/// and acknowledged RINTFL (evidence only: a verb's own polling often
-/// acknowledges it first), bit 0 its INTCTL read-back was 0. Kept in a
-/// ring of [`ISR_WITNESS_SLOTS`]; the check only looks at the last few.
-#[cfg(feature = "neo-test")]
-const ISR_WITNESS_SLOTS: usize = 64;
-#[cfg(feature = "neo-test")]
-static ISR_WITNESS: [AtomicU64; ISR_WITNESS_SLOTS] =
-    [const { AtomicU64::new(0) }; ISR_WITNESS_SLOTS];
-#[cfg(feature = "neo-test")]
-static ISR_WITNESS_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(feature = "neo-test")]
-fn isr_witness(rirbwp: u16, rintfl: bool, masked: bool) {
-    let seq = ISR_WITNESS_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    let record = ((seq & 0xffff_ffff) << 32)
-        | (u64::from(rirbwp) << 16)
-        | (u64::from(rintfl) << 1)
-        | u64::from(masked);
-    ISR_WITNESS[(seq as usize) % ISR_WITNESS_SLOTS].store(record, Ordering::SeqCst);
-}
-
-/// Test kernels only: entries recorded so far.
-#[cfg(feature = "neo-test")]
-pub fn isr_witness_seq() -> u64 {
-    ISR_WITNESS_SEQ.load(Ordering::SeqCst)
-}
-
-/// Test kernels only: the records of entries `after + 1 ..= now`, as
-/// `(seq, rirbwp, rintfl, masked)` (at most the ring's size).
-#[cfg(feature = "neo-test")]
-pub fn isr_witnesses_since(after: u64) -> alloc::vec::Vec<(u64, u16, bool, bool)> {
-    let now = isr_witness_seq();
-    let from = after.max(now.saturating_sub(ISR_WITNESS_SLOTS as u64)) + 1;
-    (from..=now)
-        .filter_map(|seq| {
-            let r = ISR_WITNESS[(seq as usize) % ISR_WITNESS_SLOTS].load(Ordering::SeqCst);
-            ((r >> 32) == (seq & 0xffff_ffff)).then_some((
-                seq,
-                (r >> 16) as u16,
-                r & 2 != 0,
-                r & 1 != 0,
-            ))
-        })
-        .collect()
-}
-
-/// Test kernels only: read the codec's vendor id, and the RIRB write
-/// pointer after its response (the slot the response landed in), both under
-/// the driver lock.
-#[cfg(feature = "neo-test")]
-pub fn debug_read_vendor_slot(cad: u8) -> Result<(u32, u16), Stage> {
-    let mut guard = CTRL.lock();
-    let Some(ctrl) = guard.as_mut() else {
-        return Err(Stage::NoCodec);
-    };
-    let word = logic::verb12(cad, 0, logic::VERB_GET_PARAMETER, logic::PARAM_VENDOR_ID)
-        .ok_or(Stage::Verb(logic::VerbError::BadField))?;
-    let value = ctrl.verb(word).map_err(Stage::Verb)?;
-    Ok((value, ctrl.regs.r16(reg::RIRBWP) & 0xff))
-}
-
-/// Test kernels only: read-backs of 0 so far (a verb's snapshot).
-#[cfg(feature = "neo-test")]
-pub fn isr_masked_reads() -> u64 {
-    ISR_MASKED_READS.load(Ordering::SeqCst)
-}
-
 /// Why DMA was last refused.
 static LAST_REFUSAL: SwitchMutex<Option<Refusal>> = SwitchMutex::new(None);
 
@@ -1349,7 +1155,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
     // 7. The handler may now find the controller; then let it interrupt.
     STREAMS.store(gcap.streams(), Ordering::Release);
     MMIO.store(base.as_u64(), Ordering::Release);
-    intctl_enable!(regs, intctl);
+    regs.w32(reg::INTCTL, intctl);
 
     // 8. Every codec that announced itself.
     for cad in 0..logic::MAX_CODECS {
@@ -1445,23 +1251,15 @@ pub fn handle_interrupt() {
         base: VirtAddr::new(base),
     };
     let intsts = regs.r32(reg::INTSTS);
-    // Test kernels: open the window (CP-124).
-    #[cfg(feature = "neo-test")]
-    isr_window_open();
-    // Mask first: nothing more arrives until the service re-enables. (The
-    // control kernel `neo-test-audio-hda-isr-unmasked` leaves this out, so
-    // the read-back below must catch it.)
+    // Mask first: nothing more arrives until the service re-enables. The
+    // codec-identity control (`neo-test-audio-hda-isr-unmasked`) builds a
+    // handler that skips the mask and its count, so the isolated check must
+    // catch it.
     #[cfg(not(feature = "neo-test-audio-hda-isr-unmasked"))]
     {
         regs.w32(reg::INTCTL, 0);
         MASKS.fetch_add(1, Ordering::Relaxed);
     }
-    #[cfg(feature = "neo-test")]
-    let masked = isr_window_close(regs.r32(reg::INTCTL));
-    #[cfg(feature = "neo-test")]
-    let rirbwp = regs.r16(reg::RIRBWP) & 0xff;
-    #[cfg(feature = "neo-test")]
-    let mut rintfl = false;
 
     let plan = logic::isr_plan(intsts, STREAMS.load(Ordering::Acquire));
     let mut streams = plan.streams;
@@ -1477,13 +1275,7 @@ pub fn handle_interrupt() {
         let seen = regs.r8(reg::RIRBSTS) & (bit::RIRBSTS_RINTFL | bit::RIRBSTS_OIS);
         regs.w8(reg::RIRBSTS, seen);
         IRQ_RIRBSTS.fetch_or(seen, Ordering::AcqRel);
-        #[cfg(feature = "neo-test")]
-        {
-            rintfl = seen & bit::RIRBSTS_RINTFL != 0;
-        }
     }
-    #[cfg(feature = "neo-test")]
-    isr_witness(rirbwp, rintfl, masked);
     let _ = PENDING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |p| {
         Some(logic::pending_add(p))
     });
@@ -1533,7 +1325,7 @@ fn service_pass(ctrl: &mut Controller) {
             PENDING.store(0, Ordering::Release);
             IRQ_SDSTS.store(0, Ordering::Release);
             REARMS.fetch_add(1, Ordering::Relaxed);
-            intctl_enable!(ctrl.regs, ctrl.intctl);
+            ctrl.regs.w32(reg::INTCTL, ctrl.intctl);
         }
         logic::ServiceVerdict::Quarantine => ctrl.quarantine("irq-storm"),
     }
@@ -1607,7 +1399,7 @@ extern "C" fn service_thread() -> ! {
         // window for as long as the test chooses; the service stays off the
         // lock meanwhile (it would wait with interrupts off, and on the
         // timer CPU that would stop the ticks the leg's own waits use).
-        #[cfg(feature = "neo-test-audio-hda-revoke")]
+        #[cfg(feature = "neo-test")]
         if DEBUG_PAUSE.load(Ordering::Acquire) {
             DEBUG_PAUSED.store(true, Ordering::Release);
             continue;
@@ -2144,7 +1936,7 @@ impl Controller {
         IRQ_SDSTS.store(0, Ordering::Release);
         self.intctl |= 1 << play.sd_index;
         if self.irq_mode == IrqMode::Msi {
-            intctl_enable!(regs, self.intctl);
+            regs.w32(reg::INTCTL, self.intctl);
         }
         // EAPD before the amps open, so the external amplifier is powered
         // when the signal arrives; then the readbacks. Any failure closes
@@ -2755,23 +2547,95 @@ pub fn debug_read_vendor(cad: u8) -> Result<u32, Stage> {
 ))]
 static DEBUG_STALL_TICKS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "neo-test-audio-hda-revoke")]
+#[cfg(feature = "neo-test")]
 static DEBUG_PAUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-#[cfg(feature = "neo-test-audio-hda-revoke")]
+#[cfg(feature = "neo-test")]
 static DEBUG_PAUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The revoke cell's race leg: keep the service off the driver lock
-/// (`true`), or let it run again. [`debug_service_paused`] says the service
-/// has seen the pause (it is between passes, not waiting on the lock).
-#[cfg(feature = "neo-test-audio-hda-revoke")]
+/// Keep the service off the driver lock (`true`), or let it run again
+/// (the revoke cell's race leg, and the codec-identity check).
+/// [`debug_service_paused`] says the service has seen the pause (it is
+/// between passes, not waiting on the lock).
+#[cfg(feature = "neo-test")]
 pub fn debug_pause_service(on: bool) {
     DEBUG_PAUSED.store(false, Ordering::Release);
     DEBUG_PAUSE.store(on, Ordering::Release);
 }
 
-#[cfg(feature = "neo-test-audio-hda-revoke")]
+#[cfg(feature = "neo-test")]
 pub fn debug_service_paused() -> bool {
     DEBUG_PAUSED.load(Ordering::Acquire)
+}
+
+/// What the isolated mask check saw: the enable value written, what INTCTL
+/// read back before the call (did the enable take), what it read after the
+/// direct handler call, and how far the two counters moved across it.
+#[cfg(feature = "neo-test")]
+pub struct IsolatedMaskCheck {
+    pub enabled: u32,
+    pub took: u32,
+    pub after: u32,
+    pub irqs_delta: u64,
+    pub masks_delta: u64,
+}
+
+/// The codec-identity check (`Plans/NOTE-2026-12-13-ot126-codec-identity-redesign.md`),
+/// steps 2-6, run with the service already paused. The driver lock is taken
+/// with `try_lock`, at most `ATTEMPTS` times, yielding with interrupts on
+/// between attempts (a failed attempt restores IF), so interrupts are off
+/// only while the lock is held. Under it: the CPU and the MSI routing are
+/// checked, INTCTL is enabled and read back, the handler is called directly,
+/// INTCTL is read again and restored. Nothing waits, allocates or prints
+/// while the lock is held; the caller prints.
+#[cfg(feature = "neo-test")]
+pub fn debug_isolated_mask_check() -> Result<IsolatedMaskCheck, &'static str> {
+    const ATTEMPTS: u32 = 1_000;
+    let mut held = None;
+    for _ in 0..ATTEMPTS {
+        if let Some(guard) = CTRL.try_lock() {
+            held = Some(guard);
+            break;
+        }
+        crate::sched::yield_now();
+    }
+    let Some(guard) = held else {
+        return Err("audio_hda_ctrl_busy");
+    };
+    let result = match guard.as_ref() {
+        None => Err("audio_hda_no_controller"),
+        Some(ctrl) => isolated_mask_check_locked(ctrl),
+    };
+    drop(guard);
+    result
+}
+
+#[cfg(feature = "neo-test")]
+fn isolated_mask_check_locked(ctrl: &Controller) -> Result<IsolatedMaskCheck, &'static str> {
+    if crate::arch::x86_64::per_cpu::current_cpu_id() != 0 {
+        return Err("audio_hda_check_not_on_msi_cpu");
+    }
+    let want =
+        crate::arch::x86_64::apic::msi_address_for_bsp().ok_or("audio_hda_check_not_on_msi_cpu")?;
+    match pci::msi_address_readback(ctrl.dev) {
+        Some((address, true)) if address == want => {}
+        _ => return Err("audio_hda_check_not_on_msi_cpu"),
+    }
+    let regs = ctrl.regs;
+    let enabled = ctrl.intctl;
+    regs.w32(reg::INTCTL, enabled);
+    let took = regs.r32(reg::INTCTL);
+    let (irqs0, masks0) = (IRQS.load(Ordering::SeqCst), MASKS.load(Ordering::SeqCst));
+    handle_interrupt();
+    let after = regs.r32(reg::INTCTL);
+    let (irqs1, masks1) = (IRQS.load(Ordering::SeqCst), MASKS.load(Ordering::SeqCst));
+    regs.w32(reg::INTCTL, enabled);
+    Ok(IsolatedMaskCheck {
+        enabled,
+        took,
+        after,
+        irqs_delta: irqs1.wrapping_sub(irqs0),
+        masks_delta: masks1.wrapping_sub(masks0),
+    })
 }
 
 #[cfg(feature = "neo-test-audio-hda-recovery")]
