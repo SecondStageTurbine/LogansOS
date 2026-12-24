@@ -6929,6 +6929,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // The falsification of the cell's crediting: the held handler masks
+    // three passes late; the cell must still credit only after the mask.
+    TestScenario {
+        name: "audio_hda_rearm_race_late_mask",
+        feature: "neo-test-audio-hda-rearm-race-late-mask",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "audio_hda_no_iommu",
         feature: "neo-test-audio-hda-no-iommu",
@@ -21455,6 +21464,7 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
         "audio_hda_codec_identity"
             | "audio_hda_rearm_race"
             | "audio_hda_rearm_race_off"
+            | "audio_hda_rearm_race_late_mask"
             | "audio_hda_playback"
             | "audio_hda_recovery"
             | "audio_hda_revoke"

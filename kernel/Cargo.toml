@@ -1069,6 +1069,11 @@ neo-test-audio-hda-codec-identity = ["neo-test", "audio-hda", "vtd"]
 # (`_off`) builds the off mode and must see the controller left masked.
 neo-test-audio-hda-rearm-race = ["neo-test", "audio-hda", "vtd"]
 neo-test-audio-hda-rearm-race-off = ["neo-test-audio-hda-rearm-race", "audio-hda-rearm-on-entry"]
+# The falsification of the cell's crediting (relay 1024 item 5): the held
+# handler waits three more passes before masking; INTCTL reads enabled in
+# that window, and the cell must still credit the leg only after its mask and
+# a re-arm that consumed it.
+neo-test-audio-hda-rearm-race-late-mask = ["neo-test-audio-hda-rearm-race"]
 # - no IOMMU on the machine (no DMAR, no IVRS): `audio_hda_no_iommu`. The
 #   controller runs under the fenced arena alone, the notice is raised once,
 #   and the same transport works. `vtd` is built in: the outcome follows the

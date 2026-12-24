@@ -1345,6 +1345,10 @@ fn service_pass(ctrl: &mut Controller) {
             PENDING.store(0, Ordering::Release);
             IRQ_SDSTS.store(0, Ordering::Release);
             REARMS.fetch_add(1, Ordering::Relaxed);
+            // The race cell credits a leg only after a re-arm that consumed
+            // its handler's mask count (relay 1024 item 5).
+            #[cfg(feature = "neo-test-audio-hda-rearm-race")]
+            DEBUG_REARM_CONSUMED.store(ctrl.seen_irqs, Ordering::Release);
             ctrl.regs.w32(reg::INTCTL, ctrl.intctl);
         }
         logic::ServiceVerdict::Quarantine => ctrl.quarantine("irq-storm"),
@@ -2571,6 +2575,22 @@ static DEBUG_REARM_RACE_ENTERED: AtomicU64 = AtomicU64::new(0);
 static DEBUG_REARM_RACE_HELD: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "neo-test-audio-hda-rearm-race")]
 static DEBUG_REARM_RACE_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// `MASKS` when the held entry took the seam: its own mask publication is
+/// the first one past this value.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+static DEBUG_REARM_RACE_ENTRY_MASKS: AtomicU64 = AtomicU64::new(0);
+/// The count the service's last re-arm consumed (`seen_irqs` after it).
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+static DEBUG_REARM_CONSUMED: AtomicU64 = AtomicU64::new(0);
+/// The falsification seam for the cell's crediting (relay 1024 item 5):
+/// after the hold is counted, wait for more service passes before masking,
+/// so a cell that credits on INTCTL alone credits a leg that has not masked.
+#[cfg(feature = "neo-test-audio-hda-rearm-race-late-mask")]
+static DEBUG_REARM_RACE_LATE_MASK_SEEN_ENABLED: AtomicU64 = AtomicU64::new(0);
+/// How long the hold may wait, in TSC cycles (CP-80: a spin count's length
+/// depends on the CPU; the TSC's doesn't). About 2 s at 2 GHz.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+const DEBUG_REARM_RACE_HOLD_TSC: u64 = 4_000_000_000;
 
 #[cfg(feature = "neo-test-audio-hda-rearm-race")]
 fn debug_rearm_race_hold() {
@@ -2581,18 +2601,48 @@ fn debug_rearm_race_hold() {
         crate::arch::x86_64::per_cpu::current_cpu_id() as u64,
         Ordering::Release,
     );
+    DEBUG_REARM_RACE_ENTRY_MASKS.store(MASKS.load(Ordering::Acquire), Ordering::Release);
     DEBUG_REARM_RACE_ENTERED.fetch_add(1, Ordering::Release);
     // A pass that starts after this point has read the entry count already
     // bumped above; two starts mean one such pass has completed.
     let start = SERVICE_PASSES.load(Ordering::Acquire);
-    for _ in 0..50_000_000u64 {
-        if SERVICE_PASSES.load(Ordering::Acquire) >= start + 2 {
-            DEBUG_REARM_RACE_HELD.fetch_add(1, Ordering::Release);
-            return;
+    if !debug_wait_passes(start + 2) {
+        DEBUG_REARM_RACE_TIMEOUTS.fetch_add(1, Ordering::Release);
+        return;
+    }
+    DEBUG_REARM_RACE_HELD.fetch_add(1, Ordering::Release);
+    // Falsification: hold on past the counted hold, for three more passes,
+    // and record whether INTCTL read enabled meanwhile (it does, since this
+    // handler hasn't masked): a cell crediting on INTCTL alone would credit
+    // this leg now.
+    #[cfg(feature = "neo-test-audio-hda-rearm-race-late-mask")]
+    {
+        let after = SERVICE_PASSES.load(Ordering::Acquire);
+        if let Some(base) = core::num::NonZeroU64::new(MMIO.load(Ordering::Acquire)) {
+            let regs = Regs {
+                base: VirtAddr::new(base.get()),
+            };
+            if regs.r32(reg::INTCTL) != 0 {
+                DEBUG_REARM_RACE_LATE_MASK_SEEN_ENABLED.fetch_add(1, Ordering::Release);
+            }
+        }
+        let _ = debug_wait_passes(after + 3);
+    }
+}
+
+/// Spin until `SERVICE_PASSES` reaches `target`, bounded by a TSC deadline.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+fn debug_wait_passes(target: u64) -> bool {
+    let deadline = tsc().wrapping_add(DEBUG_REARM_RACE_HOLD_TSC);
+    loop {
+        if SERVICE_PASSES.load(Ordering::Acquire) >= target {
+            return true;
+        }
+        if tsc() > deadline {
+            return false;
         }
         core::hint::spin_loop();
     }
-    DEBUG_REARM_RACE_TIMEOUTS.fetch_add(1, Ordering::Release);
 }
 
 /// Take the controller's interrupt on `cpu` instead of the BSP. The service
@@ -2624,6 +2674,21 @@ pub fn debug_rearm_race_cpu() -> u64 {
 #[cfg(feature = "neo-test-audio-hda-rearm-race")]
 pub fn debug_arm_rearm_race() {
     DEBUG_REARM_RACE_ARM.store(true, Ordering::Release);
+}
+
+/// `MASKS` at the held entry, and the count the last re-arm consumed.
+#[cfg(feature = "neo-test-audio-hda-rearm-race")]
+pub fn debug_rearm_race_marks() -> (u64, u64) {
+    (
+        DEBUG_REARM_RACE_ENTRY_MASKS.load(Ordering::Acquire),
+        DEBUG_REARM_CONSUMED.load(Ordering::Acquire),
+    )
+}
+
+/// Late-mask holds during which INTCTL read enabled before the mask.
+#[cfg(feature = "neo-test-audio-hda-rearm-race-late-mask")]
+pub fn debug_late_mask_seen_enabled() -> u64 {
+    DEBUG_REARM_RACE_LATE_MASK_SEEN_ENABLED.load(Ordering::Acquire)
 }
 
 /// (holds entered, holds that saw a service pass, holds that ran out)

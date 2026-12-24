@@ -959,9 +959,12 @@ const SCENARIO: &str = "rtl8125_vtd";
 const SCENARIO: &str = "audio_hda_codec_identity";
 #[cfg(all(
     feature = "neo-test-audio-hda-rearm-race",
-    not(feature = "neo-test-audio-hda-rearm-race-off")
+    not(feature = "neo-test-audio-hda-rearm-race-off"),
+    not(feature = "neo-test-audio-hda-rearm-race-late-mask")
 ))]
 const SCENARIO: &str = "audio_hda_rearm_race";
+#[cfg(feature = "neo-test-audio-hda-rearm-race-late-mask")]
+const SCENARIO: &str = "audio_hda_rearm_race_late_mask";
 #[cfg(feature = "neo-test-audio-hda-rearm-race-off")]
 const SCENARIO: &str = "audio_hda_rearm_race_off";
 #[cfg(all(
@@ -32612,22 +32615,46 @@ fn run_audio_hda_rearm_race() -> ! {
             // reported, not a race run; the next verb tries again.
             continue;
         }
-        // Give the service ten whole passes after the mask.
-        let passes = hda::service_passes();
-        if !audio_hda_wait(|| hda::service_passes() >= passes + 10 || intctl() == enabled) {
-            fail("reason=audio_hda_service_stalled");
+        // Relay 1024 item 5: credit a leg only on evidence about *this*
+        // handler. First its own mask count is published: the first MASKS
+        // past the value it found at the seam.
+        let (entry_masks, _) = hda::debug_rearm_race_marks();
+        if !audio_hda_wait(|| hda::masks() > entry_masks) {
+            fail(&format!(
+                "reason=audio_hda_held_mask_never_published entry_masks={} masks={}",
+                entry_masks,
+                hda::masks()
+            ));
         }
-        if intctl() == enabled {
-            rearmed += 1;
+        // Then a re-arm that consumed that count (the service's `seen_irqs`
+        // after it is past `entry_masks`), with INTCTL reading enabled. In the
+        // off mode the service counts entries, so its consumed count passes
+        // the mark early; the mask then lands last and INTCTL stays 0.
+        let consumed_it = || hda::debug_rearm_race_marks().1 > entry_masks && intctl() == enabled;
+        if off {
+            let passes = hda::service_passes();
+            audio_hda_wait(|| hda::service_passes() >= passes + 10);
+            if intctl() == 0 {
+                left_masked += 1;
+            } else if consumed_it() {
+                rearmed += 1;
+            } else {
+                fail(&format!(
+                    "reason=audio_hda_intctl_unexpected got={:#x}",
+                    intctl()
+                ));
+            }
             continue;
         }
-        let passes = hda::service_passes();
-        audio_hda_wait(|| hda::service_passes() >= passes + 10);
-        if intctl() == 0 {
+        if audio_hda_wait(consumed_it) {
+            rearmed += 1;
+        } else if intctl() == 0 {
             left_masked += 1;
         } else {
             fail(&format!(
-                "reason=audio_hda_intctl_unexpected got={:#x}",
+                "reason=audio_hda_rearm_never_consumed_the_mask entry_masks={} consumed={} intctl={:#x}",
+                entry_masks,
+                hda::debug_rearm_race_marks().1,
                 intctl()
             ));
         }
@@ -32673,8 +32700,36 @@ fn run_audio_hda_rearm_race() -> ! {
             held, timeouts, attempts
         ));
     }
+    if rearmed != held {
+        fail(&format!(
+            "reason=audio_hda_legs_not_all_credited held={} rearmed={}",
+            held, rearmed
+        ));
+    }
+    // The falsification run: in every held leg INTCTL read enabled after the
+    // hold was counted and before the mask, so a cell crediting on INTCTL
+    // alone would have credited each leg early; this one waited for the mask
+    // and a re-arm that consumed it.
+    #[cfg(feature = "neo-test-audio-hda-rearm-race-late-mask")]
+    {
+        let early = hda::debug_late_mask_seen_enabled();
+        serial_println!(
+            "[ kernel ] audio-hda rearm race: late_mask early_window_enabled={}",
+            early
+        );
+        if early < held {
+            fail(&format!(
+                "reason=audio_hda_late_mask_window_not_seen early={} held={}",
+                early, held
+            ));
+        }
+        pass(
+            "audio_hda=rearm_race_late_mask seam=mask_delayed_past_hold intctl_enabled_before_mask=every_leg credited=after_own_mask_and_consuming_rearm held=4",
+        );
+    }
+    #[cfg(not(feature = "neo-test-audio-hda-rearm-race-late-mask"))]
     pass(
-        "audio_hda=rearm_race seam=held_entry_to_mask service=rearmed_on_mask_count held=4 intctl=rearmed_after_every_held_irq",
+        "audio_hda=rearm_race seam=held_entry_to_mask service=rearmed_on_mask_count held=4 credited=after_own_mask_and_consuming_rearm",
     );
 }
 
