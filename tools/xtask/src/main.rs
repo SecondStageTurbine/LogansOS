@@ -24115,6 +24115,16 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
     // The one-CPU fixture's decisions are fixed, so every number's event
     // kind and principal is known (relay 1022 item 9c).
     let expected = ordered.then(after_lock_expected_events);
+    // Every admission line the fixture prints is a numbered event or an
+    // omission; one that isn't (unnumbered, an unknown kind, a malformed
+    // number) is a line the check can't compare, so it fails.
+    if ordered
+        && let Some(bad) = serial
+            .lines()
+            .find(|l| l.contains("accel-sched: ") && parse_trace_line(l).is_none())
+    {
+        return Err(format!("unreadable admission line `{bad}`"));
+    }
     let mut leg_ranges: Vec<(TraceRange, Option<TraceRange>)> = Vec::new();
     let (lo, hi) = if scenario == "admission_traces_seq" {
         serial
@@ -24174,6 +24184,9 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
                 last_in_run = *seq;
             }
             TraceLine::Omitted { count, first, last } => {
+                if last < first {
+                    return Err(format!("omission {count} ({first}..{last}) has no numbers"));
+                }
                 if *first <= last_in_run || last - first + 1 < *count {
                     return Err(format!("omission {count} ({first}..{last}) out of order"));
                 }
@@ -24203,6 +24216,14 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
                     seen.entry(s).or_insert(line);
                 }
                 last_in_run = *last;
+            }
+            // The one-CPU fixture makes no event outside its legs' numbers:
+            // one there (before the first leg, past the last) is an event it
+            // didn't make (relay 1029).
+            TraceLine::Event { seq, .. } if ordered => {
+                return Err(format!(
+                    "seq {seq} is outside the fixture's numbers {lo}..{hi}"
+                ));
             }
             _ => {}
         }
@@ -33620,6 +33641,55 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
         assert!(ok.contains(deferral));
         let wrong_deferral = ok.replace(deferral, &deferral.replace("PID941", "PID940"));
         assert!(check_admission_traces(scenario, &wrong_deferral).is_err());
+        // Relay 1029: an event the fixture doesn't make fails wherever its
+        // number falls. Past the last leg (the reviewer's input), before the
+        // first, a second copy of an in-range event, and an event inside a
+        // counted omission, printed before or after the omission line.
+        let extra =
+            "accel-sched: seq=124 infer principal=PID999 device=0x80000007 priority=0 ADMITTED\n";
+        let last_leg = "admission_traces: leg=clear seq=124..123\n";
+        assert!(ok.ends_with(last_leg));
+        let past_last = ok.replace(last_leg, &format!("{extra}{last_leg}"));
+        assert_eq!(
+            check_admission_traces(scenario, &past_last),
+            Err("seq 124 is outside the fixture's numbers 1..123".to_string())
+        );
+        let appended = format!("{ok}{extra}");
+        assert!(check_admission_traces(scenario, &appended).is_err());
+        let before_first = format!("{}{ok}", extra.replace("seq=124", "seq=0"));
+        assert_eq!(
+            check_admission_traces(scenario, &before_first),
+            Err("seq 0 is outside the fixture's numbers 1..123".to_string())
+        );
+        let duplicate = ok.replace(&pair, &format!("{pair}{five}"));
+        assert!(check_admission_traces(scenario, &duplicate).is_err());
+        let omission = "accel-sched: 2 more trace events omitted (seq 22..23)\n";
+        assert!(ok.contains(omission));
+        let in_omission =
+            "accel-sched: seq=22 infer principal=PID925 device=0x80000007 priority=0 ADMITTED\n";
+        let before_omission = ok.replace(omission, &format!("{in_omission}{omission}"));
+        assert!(check_admission_traces(scenario, &before_omission).is_err());
+        let after_omission = ok.replace(omission, &format!("{omission}{in_omission}"));
+        assert!(check_admission_traces(scenario, &after_omission).is_err());
+        // A line the check can't read: unnumbered (the off mode's format), an
+        // unknown kind, a malformed principal; and an omission range that runs
+        // backwards.
+        for bad in [
+            "accel-sched: infer principal=PID911 device=0x80000007 priority=0 ADMITTED",
+            "accel-sched: seq=124 infer principal=PID911 device=0x80000007 REORDERED",
+            "accel-sched: seq=124 infer principal=PIDx device=0x80000007 priority=0 ADMITTED",
+        ] {
+            let with_bad = ok.replace(last_leg, &format!("{bad}\n{last_leg}"));
+            assert_eq!(
+                check_admission_traces(scenario, &with_bad),
+                Err(format!("unreadable admission line `{bad}`"))
+            );
+        }
+        let backwards = ok.replace(
+            last_leg,
+            &format!("accel-sched: 0 more trace events omitted (seq 130..129)\n{last_leg}"),
+        );
+        assert!(check_admission_traces(scenario, &backwards).is_err());
         // A leg range one longer than the fixture's decisions.
         let longer = ok.replace("leg=clear seq=124..123", "leg=clear seq=124..124");
         assert!(check_admission_traces(scenario, &longer).is_err());
