@@ -12,22 +12,36 @@ compares:
   layout differs between the two builds;
 - the symbol's relocation list, exactly: each record's offset in the symbol, its
   type, and what it refers to.
-  - A named target is compared by its name, with the crate hash normalized,
-    plus the addend.
-  - A section-relative target is resolved to the named symbol covering it,
-    plus the offset into that symbol.
-  - Anonymous data (an unnamed string or constant) is compared by the 32 bytes
-    at the address it refers to.
+  - A named, sized function or object is compared by its name, with the crate
+    hash normalized, plus the addend. Its contents are its own record.
+  - An absolute symbol (SHN_ABS) is compared by its name, its value and the
+    addend (relay 1021: a changed absolute value was a false equality).
+  - Any other target (section-relative, or a named label with no size) is
+    resolved by address to the sized symbol covering it, plus the offset.
+  - An address no sized symbol covers is anonymous data. It is compared by the
+    WHOLE gap it falls in (from the previous sized symbol, or the section start,
+    to the next, or the section end): the section name, the gap's length, a
+    SHA-256 of its bytes, and the offset into it (relay 1021: a 32-byte sample
+    missed a change at byte 40). A .bss gap has no bytes: section, length and
+    offset.
+  - An address in no section is an error, not an equal token.
 
 Symbol names are normalized only for the crate hash (`Cs<hash>_`) and the
 legacy `17h<hash>E` suffix. Two symbols that normalize to the same key are an
-error, as are a parse failure, an unknown relocation type and an empty symbol
-set.
+error, as are a parse failure (any malformed or truncated input), an unknown
+relocation type, an unmapped target and an empty symbol set.
+
+What IDENTICAL proves: every sized function and object has the same size, the
+same bytes outside relocated fields, and relocations of the same types at the
+same offsets to equal targets as defined above. It does not compare bytes that
+no relocation and no sized symbol reaches, nor section or segment layout.
 
 Exit status: 0 only if the two kernels have the same symbols and every one is
 equal; 1 on a difference; 2 on an error. It prints every difference.
 """
 
+import bisect
+import hashlib
 import re
 import struct
 import sys
@@ -51,6 +65,7 @@ RELOC_SIZE = {
 }
 
 STT_OBJECT, STT_FUNC, STT_SECTION = 1, 2, 3
+SHN_UNDEF, SHN_ABS = 0, 0xFFF1
 SHT_SYMTAB, SHT_RELA, SHT_NOBITS = 2, 4, 8
 
 
@@ -96,6 +111,7 @@ class Elf:
             self.symbols.append(
                 dict(name=self.cstr(names["off"] + n), type=info & 0xF, shndx=shndx, value=value, size=size)
             )
+        self.gap_cache = {}
         self.relocs = []
         for s in self.sections:
             if s["type"] != SHT_RELA or s["link"] != self.sections.index(st):
@@ -124,8 +140,6 @@ class Elf:
         return None
 
     def covering(self, addr):
-        import bisect
-
         i = bisect.bisect_right(self.starts, addr) - 1
         if i >= 0:
             s = self.named[i]
@@ -133,9 +147,67 @@ class Elf:
                 return s
         return None
 
+    def section_of(self, addr):
+        """The allocated section holding `addr`, or ending exactly at it."""
+        best = None
+        for s in self.sections:
+            if not s["addr"]:
+                continue
+            if s["addr"] <= addr < s["addr"] + s["size"]:
+                return s
+            if addr == s["addr"] + s["size"] and best is None:
+                best = s
+        return best
+
+    def gap(self, addr, shndx):
+        """The anonymous gap holding `addr`: (section, start, end).
+
+        The target symbol's own section is used when it has one, so a
+        PC-relative addend (S + A is a few bytes before the data it reaches)
+        still names the right section; the address is clamped into it."""
+        sec = None
+        if 0 < shndx < len(self.sections) and self.sections[shndx]["addr"]:
+            sec = self.sections[shndx]
+        if sec is None:
+            sec = self.section_of(addr)
+        if sec is None:
+            die(f"relocation target {addr:#x} is in no section")
+        lo, hi = sec["addr"], sec["addr"] + sec["size"]
+        if not lo - 16 <= addr <= hi + 16:
+            die(f"relocation target {addr:#x} is outside its section {sec['name']}")
+        addr = min(max(addr, lo), hi)
+        i = bisect.bisect_right(self.starts, addr)
+        start = lo
+        for s in reversed(self.named[:i]):
+            end = s["value"] + s["size"]
+            if end <= addr:
+                start = max(start, end)
+                break
+        nxt = self.starts[i] if i < len(self.starts) else hi
+        return sec, start, min(max(nxt, addr), hi)
+
+    def anon(self, addr, shndx):
+        sec, start, end = self.gap(addr, shndx)
+        key = (start, end)
+        if key not in self.gap_cache:
+            if sec["type"] == SHT_NOBITS:
+                digest = "nobits"
+            else:
+                o = sec["off"] + start - sec["addr"]
+                blob = self.data[o : o + (end - start)]
+                if len(blob) != end - start:
+                    die(f"section {sec['name']} is truncated")
+                digest = hashlib.sha256(blob).hexdigest()
+            self.gap_cache[key] = digest
+        return ("anon", sec["name"], end - start, self.gap_cache[key], addr - start)
+
     def target(self, symidx, addend):
         sym = self.symbols[symidx]
-        if sym["name"] and sym["type"] != STT_SECTION:
+        if sym["shndx"] == SHN_ABS and sym["type"] != STT_SECTION:
+            return ("abs", norm(sym["name"]), sym["value"], addend)
+        if sym["shndx"] == SHN_UNDEF:
+            return ("undef", norm(sym["name"]), addend)
+        if sym["name"] and sym["type"] in (STT_OBJECT, STT_FUNC) and sym["size"] > 0:
             return ("sym", norm(sym["name"]), addend)
         addr = sym["value"] + addend
         cov = self.covering(addr)
@@ -143,13 +215,10 @@ class Elf:
             cov = self.covering(addr + 4)  # a PC-relative addend of -4 at a symbol's start
             if cov is not None:
                 return ("in", norm(cov["name"]), addr - cov["value"])
-            window = self.bytes_at(addr, 32)
-            return ("anon", window.hex() if window is not None else "unmapped")
+            return self.anon(addr, sym["shndx"])
         return ("in", norm(cov["name"]), addr - cov["value"])
 
     def table(self):
-        import bisect
-
         out = {}
         for s in self.named:
             key = (s["type"], norm(s["name"]))
@@ -177,11 +246,20 @@ class Elf:
         return out
 
 
+def load(path):
+    try:
+        return Elf(path).table()
+    except SystemExit:
+        raise
+    except (OSError, struct.error, IndexError, ValueError, KeyError) as e:
+        die(f"{path}: malformed or truncated ELF ({type(e).__name__}: {e})")
+
+
 def main():
     if len(sys.argv) != 3:
         die("usage: reloc-compare.py A.elf B.elf")
-    a = Elf(sys.argv[1]).table()
-    b = Elf(sys.argv[2]).table()
+    a = load(sys.argv[1])
+    b = load(sys.argv[2])
     only_a = sorted(k[1] for k in set(a) - set(b))
     only_b = sorted(k[1] for k in set(b) - set(a))
     diff = sorted(k[1] for k in set(a) & set(b) if a[k] != b[k])
