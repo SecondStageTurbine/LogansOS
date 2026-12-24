@@ -17,7 +17,12 @@
 #                     the green CI run URL(s). "Green" without a CI URL is NOT done.
 #
 # Usage:
-#   scripts/worker-close-gate.sh
+#   scripts/worker-close-gate.sh [--quick]
+#
+#   --quick  skip the kernel's feature-gated clippy configurations
+#            (kernel/clippy-feature-configs.txt, the slowest part). Only for a
+#            branch that changes no code (Plans/, docs/, *.md): CI runs the
+#            full list on every PR whatever this flag says.
 #
 # Run it from the worker tree, on your feature branch, after your last commit.
 # It does NOT push and does NOT rebase for you (rebasing rewrites your tree — do
@@ -32,6 +37,18 @@
 #   2  usage / environment error.
 
 set -uo pipefail
+
+QUICK=0
+for arg in "$@"; do
+  case "$arg" in
+    --quick) QUICK=1 ;;
+    *) echo "usage: scripts/worker-close-gate.sh [--quick]" >&2; exit 2 ;;
+  esac
+done
+STARTED=$SECONDS
+elapsed() { # elapsed SINCE: "3m 07s"
+  local s=$((SECONDS - $1)); printf '%dm %02ds' $((s / 60)) $((s % 60))
+}
 
 MAIN_REF="${CLOSE_GATE_MAIN_REF:-origin/main}"
 DC="${CLOSE_GATE_DOCKER:-docker compose run --rm neo}"
@@ -92,6 +109,31 @@ if [[ "$FAILED" -eq 0 ]]; then
   if $DC bash -c "cd kernel && cargo clippy -Zjson-target-spec -- -D warnings" >/tmp/wcg.$$.log 2>&1; then
     ok "cargo clippy kernel"
   else bad "cargo clippy kernel — tail:"; tail -15 /tmp/wcg.$$.log | sed 's/^/         /'; FAILED=1; fi
+  # Kernel code behind a non-default feature is not built by the step above
+  # (default features only): a commit that broke `atrium-compositor-g1` passed
+  # this script and compiled in no scenario kernel. CI's "Build Checks" job
+  # lints every feature-gated configuration; build the same list, from the
+  # file CI reads (kernel/clippy-feature-configs.txt), so the two cannot drift.
+  FEATURE_CONFIGS=kernel/clippy-feature-configs.txt
+  if [[ "$QUICK" -eq 1 ]]; then
+    note "--quick: SKIPPED the feature-gated kernel clippy list ($FEATURE_CONFIGS)."
+    note "Only for a branch that changes no code; CI still runs the full list."
+  else
+    FC_STARTED=$SECONDS
+    FC_N=0
+    while IFS= read -r entry; do
+      if [[ ! "$entry" =~ ^[a-z0-9-]+\|[a-z0-9,-]+$ ]]; then
+        bad "malformed line in $FEATURE_CONFIGS: $entry"; FAILED=1; continue
+      fi
+      FC_N=$((FC_N + 1))
+      run_check "cargo clippy kernel [${entry%%|*}] --features ${entry#*|}" bash -c \
+        "cd kernel && cargo clippy -Zjson-target-spec --features '${entry#*|}' -- -D warnings -A dead_code" </dev/null
+    done < <(grep -Ev '^[[:space:]]*(#|$)' "$FEATURE_CONFIGS" 2>/dev/null)
+    if [[ "$FC_N" -eq 0 ]]; then
+      bad "found no feature-gated configuration in $FEATURE_CONFIGS"; FAILED=1
+    fi
+    note "feature-gated kernel clippy: $FC_N configurations in $(elapsed "$FC_STARTED")"
+  fi
   # MT7601U kill-switch KAT: the shared xHCI host must remain independently
   # buildable when the WiFi feature (and its operation ledger) is absent.
   run_check "usb-host + !mt7601u compile KAT" bash -c \
@@ -154,6 +196,7 @@ KERNEL_TOUCHING=no
 if git diff --name-only "$MAIN_REF"...HEAD 2>/dev/null | grep -qE '^(kernel/|boot/|tools/xtask/)'; then KERNEL_TOUCHING=yes; fi
 
 echo
+note "Close-gate took $(elapsed "$STARTED")."
 if [[ "$FAILED" -ne 0 ]]; then
   printf '\033[31m✗ CLOSE-GATE NOT SATISFIED — fix the FAILs above and re-run. Do NOT declare done.\033[0m\n'
   exit 1
@@ -172,6 +215,7 @@ echo "   ---- RETURN evidence (paste, filled in) ----"
 echo "   Branch:        $BRANCH @ $(git rev-parse --short HEAD)"
 echo "   Rebased on:    $MAIN_REF @ ${MAIN_TIP:0:7}  (ff-clean)"
 echo "   Kernel-touching: $KERNEL_TOUCHING"
+[[ "$QUICK" -eq 1 ]] && echo "   Close-gate:    --quick (feature-gated kernel clippy NOT run)"
 echo "   Push CI:       <paste green run URL>"
 [[ "$KERNEL_TOUCHING" == "yes" ]] && echo "   QEMU gate:     <paste green workflow_dispatch run URL — all 8 shards>"
 echo "   Self-stat:     $(git diff --stat "$MAIN_REF"...HEAD 2>/dev/null | tail -1 | sed 's/^ *//')"
