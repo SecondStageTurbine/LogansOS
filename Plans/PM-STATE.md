@@ -643,4 +643,6 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - Seat L: `claude/irq-window-primitive` `787c1e6a8`, relay 1037: the off-mode claim now rests on a whole-image comparison (`image-compare.py`); the per-symbol script is a diagnostic.
 - **Open with J.c.:** the unbounded interrupt entries (PM recommends a per-CPU interrupt stack plus a machine-check IST stack as one work item, residual stated meanwhile).
 
-Next relay number: **1039**.
+- Seat O, 23:17 UTC: **PR #263** byte tests (`claude/neom-adr-oracle-test-2` `e59bab9c0`, code tree equal to the cleared `9e29531f6`; relays 1025 and 1027), landing run fired. Codec-identity build `claude/ot126-codec-identity-deterministic` `2171bb971` (range `adb737f14..2171bb971`; 3 of 3 on the check and on its control at four CPUs), relay 1039.
+
+Next relay number: **1040**.
