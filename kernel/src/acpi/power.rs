@@ -23,8 +23,10 @@
 //! a masked section longer than the TLB-shootdown deadline is CP-64.
 //!
 //! **Port I/O.** Every SystemIO register a plan names passed
-//! `power_logic::io_range_ok` (and a PCI-config one `pci_config_ok`), so the
-//! `as u16` port casts below never truncate. PM1 is read and written 16 bits
+//! `power_logic::io_range_ok` (the reset register `reset_io_ok`, and a
+//! PCI-config one `pci_config_ok`), so the `as u16` port casts below never
+//! truncate, and no plan names a PCI configuration port (0xCF8 to 0xCFF)
+//! except a one-byte reset register at 0xCF9. PM1 is read and written 16 bits
 //! wide, the PM timer 32, everything else 8.
 //!
 //! **For the P3/P4 callers:** the long waits and the halt assume the caller has

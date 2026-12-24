@@ -187,11 +187,43 @@ pub fn parse_fadt(fadt: &[u8]) -> Option<FadtPower> {
     })
 }
 
-/// `bytes` bytes of I/O port space at `addr` fit the 16-bit port range. Every
-/// SystemIO register a plan names passes this, so the port I/O that runs a
-/// plan never truncates an address.
+/// PCI configuration mechanism #1's ports: CONFIG_ADDRESS (0xCF8 to 0xCFB)
+/// and CONFIG_DATA (0xCFC to 0xCFF), PCI Local Bus 3.0 §3.2.2.3.2.
+pub const PCI_CONFIG_PORT_FIRST: u64 = 0xCF8;
+pub const PCI_CONFIG_PORT_LAST: u64 = 0xCFF;
+
+/// `bytes` bytes of I/O port space at `addr` fit the 16-bit port range and
+/// stay clear of PCI configuration mechanism #1's ports. Every SystemIO
+/// register a plan names passes this, so the port I/O that runs a plan never
+/// truncates an address and never writes 0xCF8 to 0xCFF:
+/// - a write to CONFIG_DATA (0xCFC to 0xCFF) lands in whatever function and
+///   dword CONFIG_ADDRESS last selected, from our own last probe or another
+///   CPU's;
+/// - a write to 0xCF8 to 0xCFB changes CONFIG_ADDRESS under every other user.
+///
+/// A FADT reset register at 0xCF9 is the one exception, and only there
+/// ([`reset_io_ok`]). ACPICA refuses the same range to AML I/O for the same
+/// reason (`hwvalid.c`, "PCI" 0x0CF8 to 0x0CFF, read for principle).
 pub fn io_range_ok(addr: u64, bytes: u64) -> bool {
-    addr.checked_add(bytes).is_some_and(|end| end <= 0x1_0000)
+    let Some(end) = addr.checked_add(bytes) else {
+        return false;
+    };
+    end <= 0x1_0000 && !(bytes > 0 && addr <= PCI_CONFIG_PORT_LAST && end > PCI_CONFIG_PORT_FIRST)
+}
+
+/// A SystemIO FADT reset register we may write: any one-byte port
+/// [`io_range_ok`] accepts, or 0xCF9 itself. A byte access to 0xCF9 is the
+/// PC reset-control register, not part of CONFIG_ADDRESS (which is only ever
+/// accessed as a dword), and real firmware names it: QEMU q35 (value 0x0F),
+/// and the Zenbook S14, HP 800 G6 and M910q (0x06)
+/// (`docs/THINK-2026-10-27-ot90-shutdown-restart.md`, the FADT table). The
+/// reset value is one byte, so the register must be 8 bits wide (or leave
+/// the width 0). Other registers (PM1, GPE, the sleep pair, SMI_CMD) never
+/// get the exception: a sleep write aimed at 0xCF9 would reset the machine.
+pub fn reset_io_ok(reg: &Gas) -> bool {
+    reg.space == SPACE_SYSTEM_IO
+        && ((reg.address == CF9_PORT && matches!(reg.bit_width, 0 | 8))
+            || io_range_ok(reg.address, 1))
 }
 
 /// A PCI-configuration GAS address names segment 0, bus 0, a device (bits
@@ -603,7 +635,7 @@ pub fn reset_chain(fadt: &FadtPower, hhdm_offset: u64) -> ResetChain {
         .filter(|_| fadt.flags & RESET_REG_SUP != 0)
         .filter(|g| match g.space {
             SPACE_SYSTEM_MEMORY => phys_ok(g.address, hhdm_offset),
-            SPACE_SYSTEM_IO => io_range_ok(g.address, 1),
+            SPACE_SYSTEM_IO => reset_io_ok(g),
             SPACE_PCI_CONFIG => pci_config_ok(g.address),
             _ => false,
         });

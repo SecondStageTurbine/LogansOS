@@ -500,7 +500,7 @@ that commit's committer date in UTC** (`TZ=UTC git log -1 --date=iso-strict-loca
 | **Asterinas** | A **prioritized handler chain** (`kernel/core/src/power.rs`): restart and power-off handlers registered at link time, tried in descending priority, and each must return (not panic) if it can't act. x86 restart is the FADT reset port (SystemIO only, `kernel/core/src/arch/x86/power.rs:12-20`, `ostd/src/arch/x86/kernel/acpi/mod.rs:150-154`), then the i8042 at low priority (`kernel/comps/i8042/src/lib.rs:43`). x86 power-off is **QEMU isa-debug-exit only** (`ostd/src/arch/x86/power.rs`) | **MPL-2.0** (our licence) | `6e7f97a1` 2026-10-27, active | **Design: the ordered, must-return chain** for §4. It is small enough to write in our own style. Its power-off doesn't help on real hardware |
 | **SerenityOS** | A dedicated kernel task (`Kernel/Tasks/PowerStateSwitchTask.cpp:60-134`): kill all user processes, sync and unmount every filesystem, take the scheduler lock, then reboot via the FADT reset register (`Kernel/Firmware/ACPI/Parser.cpp:265-288`) then the i8042. Power-off is QEMU and VirtualBox ports only; **ACPI power-off is "not supported"** (`Parser.cpp:290-293`). Falls back to "safe to turn off" | BSD-2-Clause | `1f27b390` 2026-10-26, active | **Design: the kernel-task shape and the order of §5's K-steps.** C++, so no code |
 | **Linux** (`torvalds/linux`, read for principle only, **GPL-2.0: no code copied**) | Power-off: `acpi_power_off_prepare` runs `_PTS` through `acpi_sleep_prepare` (`drivers/acpi/sleep.c:67-83`, `:1084-1091`), disables GPEs, waits for pending ACPI events, then `acpi_enter_sleep_state(S5)` (`:1098`). Restart (`arch/x86/kernel/reboot.c:580` onward): ACPI reset register → 8042 (twice, with one ACPI retry) → EFI → BIOS → 0xCF9 (only when forced or quirked) → triple fault | GPL-2.0 | `d135ab45` 2026-10-26, active | **Principle only:** the `_PTS` placement, the GPE disable, and the restart order and its caution about 0xCF9 |
-| **ACPICA** (`acpica/acpica`, local checkout `e85aa3be`) | The reference sequence quoted throughout §3-§4: `hwsleep.c`, `hwxfsleep.c`, `hwacpi.c`, `hwxface.c` | dual BSD/GPL (Intel) | `e85aa3be` release 20260930 | **Principle and the exact register rules.** Out of scope in any form in the kernel (OT-86) |
+| **ACPICA** (`acpica/acpica`, local checkout `e85aa3be`) | The reference sequence quoted throughout §3-§4: `hwsleep.c`, `hwxfsleep.c`, `hwacpi.c`, `hwxface.c` | dual BSD/GPL (Intel) | `e85aa3be` release 20260930 | **Principle and the exact register rules.** Out of scope in any form in the kernel (OT-86). Added 2026-12-13: `hwvalid.c`'s `AcpiProtectedPorts` (`"PCI"` 0x0CF8 to 0x0CFF), read raw at `ebd83588a2a3` (2026-11-23), for the port-range rule in §9 |
 
 **Conclusion.** No candidate does what we need on real hardware with the clean sequence: the Rust OSes skip `_PTS`
 and most skip the reset register. We **write our own**, borrowing three designs:
@@ -607,6 +607,28 @@ the run.
   to both (`registers.rs:163-174`); Redox and Hermit ignore PM1b.
 - **The reset register isn't always 0xCF9.** It's an SMI port on three of our seven real sets. Hard-coding CF9 is wrong
   for the OptiPlex.
+- **A firmware SystemIO register may name a PCI configuration port (added 2026-12-13).** 0xCF8 to 0xCFF are PCI
+  configuration mechanism #1 (PCI Local Bus 3.0 §3.2.2.3.2). A byte or word write to 0xCF8 to 0xCFB changes
+  CONFIG_ADDRESS under every other user. A write to 0xCFC to 0xCFF lands in whatever function and dword CONFIG_ADDRESS
+  last selected, from our last probe or from another CPU still running. `power_logic::io_range_ok` refuses any
+  planned SystemIO register that overlaps the range: PM1, the event blocks, the HW-reduced sleep pair, SMI_CMD and the
+  PM timer. The register drops out of the plan, as one past 0xFFFF does.
+  - **The 0xCF9 exception.** A byte access to 0xCF9 is the PC reset-control register, not part of CONFIG_ADDRESS
+    (which is only ever a dword). The table above shows QEMU, the Zenbook, the HP and the M910q naming it as the
+    reset register. So `reset_io_ok` lets the FADT reset register, and only it, name 0xCF9 at 8 bits wide (or width
+    0). A sleep or PM1 write aimed at 0xCF9 would reset the machine instead of powering it off, so no other register
+    gets the exception.
+  - **Prior art, principle only.** ACPICA refuses the same range to AML port I/O: `source/components/hardware/hwvalid.c`,
+    `AcpiProtectedPorts`, entry `"PCI"` 0x0CF8 to 0x0CFF. Licence `BSD-3-Clause OR GPL-2.0-only`. Read raw at commit
+    `ebd83588a2a35e8194aead9539b5afd0008e16f5`, committer date 2026-11-23T11:11:46+01:00, which was the default branch's
+    tip on 2026-12-13. Nothing copied.
+  - **Discriminators:** in `tools/acpi-power-logic-tests`:
+    - `no_planned_port_touches_pci_config_mechanism_1`: every port from 0xCF7 to 0xD00, and wider ranges at each edge.
+    - `only_a_one_byte_reset_register_may_name_0xcf9`: the reset chain keeps 0xCF9 at width 8 or 0 and refuses it at
+      16 or 32; 0xCF8 and 0xCFA to 0xCFF fall back to the keyboard controller.
+    - `other_registers_never_get_the_0xcf9_exception`: PM1a, the event blocks, SMI_CMD and the HW-reduced sleep pair.
+    - The real-FADT corpus test still keeps 0xCF9 first wherever firmware names it, and `ot90_restart_second_boot`
+      resets QEMU through it.
 - **ACPICA writes the SystemIO reset register 8 bits wide whatever the GAS width says** (`hwxface.c:66-73`), because
   some FADTs declare a wrong width. Ours vary: QEMU's, the Zenbook's, the M910q's and the AMD boxes' give access size 0
   (undefined); the HP's and the OptiPlex's give byte access. Bit width is 8 on every set.
