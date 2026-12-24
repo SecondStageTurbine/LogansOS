@@ -206,3 +206,7 @@ CP-124 is updated to match.
 | `audio_hda_codec_identity` | 3/3 pass: `took=0xc0000000 after=0x0 irqs_delta=1 masks_delta=1` |
 | `audio_hda_isr_unmasked` (control) | 3/3 pass, caught: `took=0xc0000000 after=0xc0000000 irqs_delta=1 masks_delta=0` |
 | no_iommu, no_vtd, amd_iommu, admit_fail, storm, recovery, playback, bringup, bringup_capture, capture, revoke, dma_fault | pass |
+
+**Kernel text at `3a626d0df`**, against base `4834bae87`: release, `-Zlocation-detail=none`, compared per function with
+addresses and hashes masked. default+audio-hda has 1138 functions and default+audio-bringup-capture has 1178. **0
+differ** in either. The product handler is the base's.
