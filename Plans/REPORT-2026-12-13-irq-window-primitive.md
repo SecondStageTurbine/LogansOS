@@ -5,11 +5,35 @@ Seat L, branch `claude/irq-window-primitive` (rebased on main `7f40551b9`, which
 `docs/THINK-2026-12-13-long-if0-syscalls.md` r3 (branch `claude/if0-syscall-think`), cleared by relay 952. This
 build adds **the primitive only**. No syscall calls `irq_window` or `with_irqs_on` yet.
 
-## Round 3: relay 999 (Janus), request changes; for the next reviewer
+## Round 4: relay 1021 (Janus), request changes; for the next reviewer
 
-Relay 999 closed F1, F2, F4, F5 and the three F7 fixes. It left F6, F3 and the off-mode evidence open. This table
-covers **every finding from both rounds**, with its state at this tip and where to check it. Line numbers are at this
-branch's tip.
+Relay 1021 closed F6.1, F6.2 and F3, and kept every earlier pass. It left two items open: R3.1 and the comparator's
+false equalities. Round 4 is three commits on `d5dcbe10e`: "relay 1021 R3.1", "relay 1021, reloc-compare false
+equalities closed", and the report and CP-118 commit. Line numbers are at this branch's tip.
+
+| Item | State | Where it is enforced | What shows it |
+|---|---|---|---|
+| **R3.1** a stage-only section loses its protection when readiness is false (live with the primitive off) | **Fixed** | `kernel/src/log/stage_route.rs:21` (`must_stage`): no section open → not staged, GS never read (`:22`); a section open and GS not readable → **staged**, GS never read (`:25`); otherwise staged only on a CPU in the section. Called from `kernel/src/log/block_sink.rs:679` | Host: `tools/irq-window-logic-tests/src/lib.rs:21` (`stage_route_tests`, three tests). `open_section_with_gs_unknown_stages_without_reading_gs` (`:33`) **fails** when `must_stage`'s body is put back to the `d5dcbe10e` expression (run: 19 passed, 1 failed) and passes on the fix. New pitfall **CP-118** |
+| **Comparator:** an absolute symbol's value isn't compared | **Fixed** | `reloc-compare.py:214`: an SHN_ABS target is compared by name, value and addend | Fixture `relay 1021: absolute symbol value 1 -> 2` (`reloc-compare-tests.sh:89`): exit 1 now; exit 0 with the `d5dcbe10e` script |
+| **Comparator:** referenced anonymous data compared by a 32-byte sample | **Fixed** | `reloc-compare.py:197` (`anon`): the whole gap, from the previous sized symbol (or the section start) to the next (or the section end): section, length, SHA-256 and offset. The gap is found through the target symbol's own section (`:170`) | Fixture `relay 1021: anonymous data, byte 40 1 -> 2` (`:105`): exit 1 now; exit 0 with the `d5dcbe10e` script |
+| **Comparator:** an unmapped target compares equal (`unmapped`) | **Fixed** | `reloc-compare.py:182`: an address in no section is an error (exit 2) | — |
+| **Comparator:** malformed input escapes the exit-2 contract | **Fixed** | `reloc-compare.py:263` (`load`): struct, index, value, key and OS errors exit 2 | Fixtures `truncated ELF` (exit 1 with the `d5dcbe10e` script) and `not an ELF` |
+| Report wording: "no checked reader reads GS" after a mark | **Corrected** | "The invariant" below | Now: a reader that observes the degraded state refuses GS; a read already started on a healthy CPU can finish on its own valid GS |
+| Which kernels' text changes | **Stated** | "Feature on vs off" below | Measured on three release `product` kernels |
+
+Two comparator changes beyond the reviewer's list, found by running it on real kernels:
+- A named label past its section's end (`__kernel_image_end`, page-aligned after `.bss`) is compared by name, addend,
+  section and its distance past the section's end (`reloc-compare.py:227`). Without it the new range check refused it.
+- A 4-byte PC-relative target is resolved at the address it reaches, S + A + 4 (`PCREL4`, `:73`), instead of S + A
+  first. S + A is 4 bytes short and can fall inside the *preceding* function, which made a call to
+  `validate_name` read as "in `write_fmt`" whenever `write_fmt`'s length changed. That was a false difference, not a
+  false equality, but it made the parent-to-tip comparison noisy.
+
+## Round 3: relay 999 (Janus), request changes
+
+Kept as the record of round 3; the Round 4 table above supersedes it where they differ. Relay 999 closed F1, F2, F4,
+F5 and the three F7 fixes. It left F6, F3 and the off-mode evidence open. This table covers every finding from the
+first two rounds. Its line numbers are at `d5dcbe10e`.
 
 | Finding | State | Where it is enforced | What shows it |
 |---|---|---|---|
@@ -48,7 +72,7 @@ A ring-3 fault swaps GS first (`contain_user_fault`, and `page_fault`'s CPL-3 `s
 | **New:** `SwitchMutex`'s ordered-lock lockdep (`acquire`, `held_mask`, `release_key`) | `identity_known()` (`switch_mutex.rs:66`). Acquire returns `NO_KEY` (`:84`); `held_mask` returns 0 (`:121`); release ignores `NO_KEY` (`:136`). Lockdep is a diagnostic, so it simply tracks nothing then |
 | `thread_count()` (window eligibility) | `gs_usable()` and a zero boot counter (`held_kernel.rs:137`) |
 | **New:** the `kernel-observability` trace's CPU id (`observability.rs:407`) | `per_cpu_is_ready()` (`:418`); records `u32::MAX` otherwise |
-| **New:** the log sink's stage-only check (`log/block_sink.rs`, `on_stage_only_cpu`) | `per_cpu_is_ready()` (`:677`); the line is written, not staged |
+| **New:** the log sink's stage-only check (`log/block_sink.rs`, `on_stage_only_cpu`) | `per_cpu_is_ready()`, passed to `log/stage_route.rs::must_stage` (`block_sink.rs:679`). **Round 4 (R3.1):** with a stage-only section open anywhere and GS not readable, the line is **staged**, never written; round 3 wrote it, which took the blocking, flushing path inside the section (CP-118) |
 | **New:** the framebuffer overlay tag (`drivers/fb/mod.rs`, `overlay_tag`) | `per_cpu_is_ready()` (`:306`); the tag matches no owner |
 | **New:** the panic path's test witness `frame_alloc_held_here` (`mm/mod.rs`) | `per_cpu_is_ready()` (`:89`); answers false |
 | **New:** the inference-shootdown control's CPU check in `panic_failed` (`test_harness.rs:7177`) | `per_cpu_is_ready()` |
@@ -65,8 +89,10 @@ A ring-3 fault swaps GS first (`contain_user_fault`, and `page_fault`'s CPL-3 `s
 a new entry path. Each needs the same audit when it is added. On a non-fatal path the surviving CPUs' own GS stays
 valid (999's call-path audit); the global "unknown" state only makes them fail closed.
 
-**The invariant, narrowed to what holds:** once a CPU has marked GS unknown, no lock and no checked reader on any CPU
-reads per-CPU state through GS. One exception is deliberate: the timer's balance check reads the interrupted
+**The invariant, narrowed to what holds:** once a CPU has marked GS unknown, every lock and checked reader that
+*observes* the degraded state refuses GS. The gates are checks, not a barrier: a reader on a healthy CPU that read
+READY before a remote mark can still finish its GS read, and that read is valid, because that CPU's own GS base is.
+The CPU that marks does so before its own reads and never returns. One exception is deliberate: the timer's balance check reads the interrupted
 thread's counter through the timer CPU's own published pointer. The timer is entered on the kernel GS, so that read
 is valid (`interrupted_thread_count`).
 
@@ -144,44 +170,65 @@ class and masking match spin 0.9.8's. But:
 
 | Claim | Evidence |
 |---|---|
-| With no caller, the window feature adds no code | See "Feature on vs off" below: a per-symbol byte comparison with relocations accounted for, which fails on a one-instruction change |
+| With no caller, the window feature adds no code | See "Feature on vs off" below: this tip's release `product` kernel with the feature off and on is IDENTICAL by the per-symbol comparison, and its raw `.text` is byte-identical. That is the feature flag only; the rounds' fixes do change the off kernel (same section) |
 | Counting matches main's lock behaviour | `irq_window_primitive`, step 1: each lock kind counts 1, a failed `try_lock` counts nothing, and a failed `IrqSafeMutex::try_lock` leaves IF as it was; the guard restores IF; `Once`/`Lazy` run their initializer once, charged, and are 0 after |
 | Token order and per-thread attribution | KATs `a_release_after_the_switch_is_charged_to_the_acquirer_not_the_next_thread`, `the_token_discharges_exactly_once`, `a_reused_counter_starts_clean`; guest step 5: a thread on the same CPU holds a lock across 100 yields while the main thread's count stays 0, and the holder's count goes 1 → 0 |
 | The window opens only where it may | Guest step 2: at count 0 with IRQ0 pending in the PIC IRR, the window takes the tick and leaves IF off. Step 3: under a lock, the window is a counted skip and the tick stays pending |
 | The count is what makes the skip | `irq_window_count_off_control` (nothing counted): the window under the same lock opens and takes the tick |
 | Nothing else regressed | Local QEMU sweep at `NEO_SMP=4` (CI's setting), debug builds so the balance asserts run: 57 scenarios (the smoke list, the SMP, thread, TLB, kill, futex and timer scenarios, and this build's two), 56 pass. `lapic_timer_tick_x2apic` fails with `mode=xAPIC` and fails the same way on main's base `cb95ee623` in this container (its QEMU gives no x2APIC), so it isn't this change. After the `held` split, 7 of them re-ran green (both of this build's, `kill_at_exit`, `threads_futex`, `smp_per_cpu_scheduler_smoke`, `smp_cross_cpu_migration_reap`, `inference_stack_shootdown`) |
 
-## Feature on vs off (relay 973 §6, replaced in round 3 for relay 999)
+## Feature on vs off, and which kernels' text changes (round 4, for relay 1021)
 
-**What is compared:** this branch's release `product` kernel with `syscall-irq-windows` off, against the same with
-it on. It is **not** a comparison with main: the count, the migration and the lock changes are in both
-configurations, so this branch is not binary-equal to main and doesn't claim to be.
+**The tool** (`tools/irq-window-logic-tests/reloc-compare.py`). Both kernels are linked with `--emit-relocs`
+(`cargo rustc -Zjson-target-spec --release --features product[,syscall-irq-windows] -- -C link-arg=--emit-relocs`).
+For every sized function and data object it compares the size, the bytes outside relocated fields, and each
+relocation's offset, type and target. A target is compared as follows:
+- a sized function or object: by normalized name plus addend; its contents are its own record;
+- an absolute symbol: by name, **value** and addend;
+- an undefined symbol: by name and addend;
+- a named label past its section's end: by name, addend, section and distance past the end;
+- anything else: by the address it reaches (S + A, plus 4 for a 4-byte PC-relative field), as the sized symbol covering
+  it plus the offset, or, if none covers it, as anonymous data: the **whole gap** it falls in (section, length,
+  SHA-256 of the bytes, offset).
 
-**How** (`tools/irq-window-logic-tests/reloc-compare.py`): both kernels are linked with `--emit-relocs`
-(`cargo rustc --release --features product[,syscall-irq-windows] -- -C link-arg=--emit-relocs`), so each keeps its
-relocation records. For every sized function and data object, the script compares two things:
-- **The symbol's bytes, exactly**, except the bytes a relocation record covers. Those are the only bytes the linker
-  fills in, and the relocation records are the authority for which bytes they are.
-- **The symbol's relocation list, exactly:** offset, type and target.
-  - A named target is compared by its name, with only the crate hash normalized, plus the addend.
-  - A section-relative target is resolved to the named symbol covering it, plus the offset into it.
-  - Anonymous data is compared by the 32 bytes at the address referred to.
+An address in no section, a parse failure of any kind, an unknown relocation type, a name collision and an empty
+symbol set are errors (exit 2).
 
-Immediates, displacements, opcodes and local branch offsets are compared as bytes, unchanged. The script exits 2 on
-a parse failure, an unknown relocation type, an empty symbol set, or two symbols with the same normalized name.
+**What IDENTICAL proves, and what it doesn't.** It proves that every sized function and object has the same size,
+the same bytes outside relocated fields, and relocations of the same types at the same offsets to equal targets as
+defined above. It doesn't compare bytes no sized symbol holds and no relocation reaches, or section and segment
+layout. The whole-gap rule is conservative: a change anywhere in a gap shows as a difference in every record that
+refers into it. That can report a difference that isn't one; it doesn't hide one.
 
-**Result at this tip:** 1,206 functions and 463 data objects (5,384,942 bytes, 30,912 relocations), **identical**
-(exit 0).
+**Its fixtures** (`tools/irq-window-logic-tests/reloc-compare-tests.sh`, GNU `as`/`ld`): 10 cases, all pass.
+- Equal pairs exit 0: the same ELF, the same absolute value, the same anonymous bytes.
+- Different pairs exit 1: an immediate, a displacement, a call target, an absolute value, and a byte at offset 40 of
+  referenced anonymous data.
+- A truncated ELF and a non-ELF exit 2.
+- With the `d5dcbe10e` script, the absolute-value and anonymous-byte cases exit 0 (relay 1021's false equalities)
+  and the truncated ELF exits 1.
 
-**It fails when it should.** Each control is a one-line temporary edit, built the same way, then reverted:
-- `UNKNOWN_GS` 2 → 4, one immediate in an inlined `lock add`: exit 1, `differs:` `page_fault`, `double_fault`,
-  `machine_check`, `fatal_kernel_trap` and `nmi`. Those are exactly the five handlers that inline the mark.
-- one character of the `held-spin:` report string: exit 1, `differs:` the one anonymous string object.
+**Three comparisons**, each of release `product` kernels:
 
-**What it doesn't cover:**
-- data with no symbol that no relocation refers to;
-- the order of functions in the image, which follows the feature-dependent crate hash, so the raw images differ;
-- other feature sets.
+| Pair | Feature | `.text` | Result |
+|---|---|---|---|
+| This tip: off vs on | `syscall-irq-windows` | 0x1248f0 = 1,198,320 bytes, both; raw `.text` byte-identical | **IDENTICAL** (1,206 functions, 463 objects, 5,384,931 bytes, 30,912 relocations) |
+| `d5dcbe10e` off vs this tip off (round 4) | off in both | 1,198,320 both | **1 record differs: `log::block_sink::write_fmt`** (1,983 → 1,972 bytes), the R3.1 fix |
+| `da9c786b8` off vs `d5dcbe10e` off (round 3) | off in both | **1,198,256 → 1,198,320** (0x1248b0 → 0x1248f0) | 515 records differ, explained below |
+
+**Round 3's 515 differences, with the primitive off in both kernels:**
+- `idt::page_fault`, 120 → 135 bytes: the CPL-0 unknown-GS mark (F6.2);
+- `log::block_sink::write_fmt`, 1,956 → 1,983 bytes: the readiness gate, which R3.1 then repaired;
+- **258** functions whose only byte change is one 32-bit constant (`0xa82fa34e` → `0x29dd5e87`). It is
+  `lock_site!()`, a hash of `file!()` and `line!()` at `SwitchMutex::record_owner_acquire`, inlined into every
+  `SwitchMutex` user. Round 3's edits to `switch_mutex.rs` moved that line;
+- **255** records whose bytes are equal and differ only through references into anonymous `.data`/`.rodata` gaps
+  whose bytes changed (panic locations and similar data). That is the conservative whole-gap rule at work.
+
+So the primitive's feature flag changes no text. The rounds themselves change the off kernel, by the fixes above,
+and the branch as a whole is not binary-equal to main: the count, the migration and the lock changes are in both
+configurations. I didn't build other feature sets (debug, `kernel-observability`, `fb-progress-console`), where
+the lockdep, trace and overlay gates add further changes, or main's base.
 
 At the source level, both window functions are cfg'd to `false` / `f()` when the feature is off.
 
@@ -206,6 +253,7 @@ Every `mem::forget` of a guard, and every explicit unlock, in `kernel/src` outsi
 | CP-2, CP-37, CP-56 (a spin wait needing this CPU's interrupt; a lock taken at IF=1 and IF=0; IF discipline on one lock only) | **Introduced** by any window; **guarded** by the count on every counted primitive and the skip. Completeness rests on the lint (a source check with a use-tree walk, an export rule, a dependency list and foreign-lock names) and on review. The lint is not type resolution: a lock in a dependency's internals, or a new dependency's lock under a name the list doesn't have, isn't seen | KAT handler attribution; guest step 3 (a window under a held lock skips; the tick stays pending, checked in the IRR); `irq_window_count_off_control` opens it |
 | CP-73, CP-22 (STI shadow) | **Relied on:** the `nop` after `sti` is where a pending interrupt lands | Guest step 2: a window at count 0 takes the pending IRQ0 |
 | CP-44 (per-CPU access on an unknown GS) | **Was introduced by the migration (F6), now guarded:** NMI, #MC, #DF, fatal traps and a ring-0 #PF mark GS unknown before any lock or checked reader; every GS reader on those paths is gated (the audit in Round 3) | `irq_window_nmi_unknown_gs`, `irq_window_pf_unknown_gs`, and their controls |
+| CP-118, CP-71 (a section guard that fails open when it can't read its identity; logging at IF=0) | **Was exposed in round 3 (R3.1), now guarded:** `log/stage_route.rs::must_stage` stages a line whenever a stage-only section is open and GS isn't readable, so the fault-kill's no-wait, no-I/O contract holds with GS unknown or readiness never published | Host test `open_section_with_gs_unknown_stages_without_reading_gs` (fails on the round-3 expression). No guest leg: the scenarios that mark GS unknown have no block sink |
 | CP-1, CP-71 (lock-order recursion; logging under a lock) | **Guarded (F4):** the skip, poison and quarantine paths take no lock and print nothing; totals print at syscall return | Guest skips taken while holding `SW`; source (no print on those paths) |
 | CP-10, CP-11 (compiler barriers; atomic ordering) | **Relied on:** the window's asm has no `nomem`, so it is a compiler barrier; the counter is Relaxed and synchronizes nothing; the lock's own Acquire/Release orders the protected data and the `Charge` handover | Source; the KATs for handover |
 | CP-17, CP-27 (publication, readiness) | **Relied on:** the per-CPU pointer is published under the scheduler lock with IF off at each identity change; readiness is one Acquire/Release state word | Guest step 5 (per-thread attribution); degraded readiness refuses windows (`thread_count` is `None`) |
@@ -227,6 +275,7 @@ Every `mem::forget` of a guard, and every explicit unlock, in `kernel/src` outsi
 
 ```
 cargo test -p irq-window-logic-tests
+tools/irq-window-logic-tests/reloc-compare-tests.sh
 cargo neo-test irq_window_primitive irq_window_count_off_control
 cd kernel && cargo clippy -Zjson-target-spec --features syscall-irq-windows -- -D warnings
 ```

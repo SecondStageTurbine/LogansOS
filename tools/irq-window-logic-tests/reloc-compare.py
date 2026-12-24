@@ -17,7 +17,11 @@ compares:
   - An absolute symbol (SHN_ABS) is compared by its name, its value and the
     addend (relay 1021: a changed absolute value was a false equality).
   - Any other target (section-relative, or a named label with no size) is
-    resolved by address to the sized symbol covering it, plus the offset.
+    resolved by the address it reaches (S + A, plus 4 for a 4-byte PC-relative
+    field) to the sized symbol covering it, plus the offset. A
+    named label placed past its section's end (a linker-script marker such as
+    `__kernel_image_end`) is compared by name, addend, section, and its distance
+    past that section's end.
   - An address no sized symbol covers is anonymous data. It is compared by the
     WHOLE gap it falls in (from the previous sized symbol, or the section start,
     to the next, or the section end): the section name, the gap's length, a
@@ -63,6 +67,10 @@ RELOC_SIZE = {
     41: 4,  # GOTPCRELX
     42: 4,  # REX_GOTPCRELX
 }
+
+# 4-byte PC-relative types: the field sits at the end of the instruction (or
+# before a short immediate), so S + A is 4 bytes short of the address reached.
+PCREL4 = {2, 4, 9, 41, 42}
 
 STT_OBJECT, STT_FUNC, STT_SECTION = 1, 2, 3
 SHN_UNDEF, SHN_ABS = 0, 0xFFF1
@@ -201,7 +209,7 @@ class Elf:
             self.gap_cache[key] = digest
         return ("anon", sec["name"], end - start, self.gap_cache[key], addr - start)
 
-    def target(self, symidx, addend):
+    def target(self, symidx, addend, typ):
         sym = self.symbols[symidx]
         if sym["shndx"] == SHN_ABS and sym["type"] != STT_SECTION:
             return ("abs", norm(sym["name"]), sym["value"], addend)
@@ -209,12 +217,18 @@ class Elf:
             return ("undef", norm(sym["name"]), addend)
         if sym["name"] and sym["type"] in (STT_OBJECT, STT_FUNC) and sym["size"] > 0:
             return ("sym", norm(sym["name"]), addend)
-        addr = sym["value"] + addend
+        if sym["name"] and sym["type"] != STT_SECTION and 0 < sym["shndx"] < len(self.sections):
+            sec = self.sections[sym["shndx"]]
+            hi = sec["addr"] + sec["size"]
+            if sym["value"] > hi:
+                # A linker-script marker past its section (`__kernel_image_end`,
+                # page-aligned after .bss): by name, addend, section and its
+                # distance past the section's end.
+                return ("label-past", norm(sym["name"]), addend, sec["name"], sym["value"] - hi)
+        # The address reached: S + A, plus 4 for a 4-byte PC-relative field.
+        addr = sym["value"] + addend + (4 if typ in PCREL4 else 0)
         cov = self.covering(addr)
         if cov is None:
-            cov = self.covering(addr + 4)  # a PC-relative addend of -4 at a symbol's start
-            if cov is not None:
-                return ("in", norm(cov["name"]), addr - cov["value"])
             return self.anon(addr, sym["shndx"])
         return ("in", norm(cov["name"]), addr - cov["value"])
 
@@ -239,7 +253,7 @@ class Elf:
                 for k in range(RELOC_SIZE[typ]):
                     if rel + k < len(body):
                         body[rel + k] = 0
-                recs.append((rel, typ, self.target(symidx, addend)))
+                recs.append((rel, typ, self.target(symidx, addend, typ)))
             out[key] = (s["size"], bytes(body), recs)
         if not out:
             die("no sized symbols")
