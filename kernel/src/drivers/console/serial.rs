@@ -597,6 +597,11 @@ fn print_panicking(args: fmt::Arguments) {
 /// it is an ordinary print.
 #[cfg(not(feature = "fatal-report-flushes"))]
 pub fn print_fatal(args: fmt::Arguments) {
+    // If a panic is already claimed by another CPU, this CPU halts here,
+    // as it would at any print (B0's gate: one owner writes unlocked,
+    // CP-125). With no panic, or as its owner, the line goes out.
+    #[cfg(serial_b0)]
+    let _ = gate(Entry::Print);
     #[cfg(any(feature = "fb-progress-console", serial_b0))]
     print_panicking(args);
     #[cfg(not(any(feature = "fb-progress-console", serial_b0)))]
@@ -696,7 +701,7 @@ pub fn _print(args: fmt::Arguments) {
         any(feature = "fb-progress-console", serial_b0)
     ))]
     if crate::log::fatal_report_begun() {
-        print_panicking(args);
+        print_fatal(args);
         return;
     }
     #[cfg(feature = "power-stop-cpus")]
