@@ -822,4 +822,17 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **#275** (checker) landing run dispatched after this push; main frozen. Then **#223** (green on `01016d689`). Then **#273** after Seat Q merges main (conflicts with #271).
 - **F0b design**: note section 22, `10dce2249..8b9055ca2`: relay 1068. No F0b code until it returns READY.
 
-Next relay number: **1069**. Next backlog row: **B-43**. Next backlog row: **B-40**.
+Next relay number: **1070**. Next backlog row: **B-43**. Next backlog row: **B-40**.
+
+## 2026-12-25 21:45 UTC
+
+- **PR #275 (stack-depth checker) LANDED** as `7eb028bb3` (run 51842518624, check exit 0, deletions 0, scan clean).
+- **PR #276 (CP-130 wording, docs only) merged** by the PM. Seat J is done until the next OT-134 rung.
+- **PR #273 (F0a)**: Seat Q merged main (#271) at `b4d081180`. Not a plain merge: two of #271's scenarios failed on the
+  merged tree, and the fix changes behaviour. The terminal NMI no longer sets the machine-wide fatal flag (that CPU rests
+  on #271's per-CPU stage-only mark; its line takes the ordinary log route); the canary stop gives #271's drain-skipped
+  witness on the early return (test builds only). This departs from what relay 1065 cleared, so **relay 1069** is a full
+  review of `3b81f3f8e..b4d081180`, not a narrow check. #273 does not land before it returns clear and CI is green.
+  If it clears, the note's F0a list gets "machine-fatal entries" for the flag.
+- **PR #223 (audio)**: landing run dispatched after this push; then Seat O merges main into #224.
+- Scope unchanged: interrupt stack (Seats J, Q) and Seat O finishing audio, nothing else.
