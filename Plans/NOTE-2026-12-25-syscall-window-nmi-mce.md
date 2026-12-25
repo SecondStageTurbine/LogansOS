@@ -177,3 +177,106 @@ fault together; (3) the scenario of section 6.
 |---|---|---|---|---|
 | B-34 | **The timer keeps working correctly when more than one CPU takes timer interrupts.** Today the timer's entry code parks two registers in one slot shared by every CPU (`TIMER_SCRATCH`, `kernel/src/arch/x86_64/timer.rs:53`; its header says it is only safe with one ticking CPU). Only the boot CPU ticks today. The moment a second CPU does, two timer interrupts at once corrupt each other's registers. The fix is to push them on the timer's own entry stack, which is per CPU. | Nothing; it is rewritten anyway by OT-134's timer rung (R2). Must land before any change that starts a timer on a second CPU. | Seat Q's OT-134 note, 2026-12-25 | Not started |
 | B-35 | **A stack overrun in a fatal-error handler stops the machine by name and damages nothing else.** The per-CPU stacks for the double fault, the NMI and the timer entry (and the machine check's, once OT-134 adds it) are fixed arrays placed side by side (`IST_STACKS`, `kernel/src/arch/x86_64/gdt.rs:93`), with nothing unmapped between them, so an overrun of one writes into its neighbour. Not seen to happen. They need an unmapped page under each. | OT-135 (guard pages under kernel stacks), which builds the allocator for guarded stacks; the stacks must exist before memory management is up, so the boot CPU's need a hand-over from the static ones. | Seat Q's OT-134 note, 2026-12-25 | Not started |
+
+## 9. Measured, 2026-12-25 (local runs, scratch tree, nothing pushed as code)
+
+**First line: ring 3 can get a non-canonical address into a syscall's return frame on `main`, and nothing
+refuses it. Under QEMU the machine survives (the process is killed). On real Intel hardware the processor's
+documented behaviour is a fault in ring 0 at the `iretq`, on the user GS, which this kernel treats as fatal:
+a halt of the machine by a ring-3 program. That last step is not demonstrated: this environment has no
+hardware virtualisation, and QEMU's emulation does not make the check.** Who can do it: whoever supplies a
+program image the system runs (the route is the program loader, not a syscall argument).
+
+Scratch: `main` at `12f34fa78` plus a print of CR4 in `per_cpu::init_cpu` and a hand-built program in the
+`ring3_fault_gp` scenario's harness. 4 CPUs, OVMF and Limine as the gate uses them.
+
+### 9.1 The two CR4 bits, as the kernel finds and leaves them
+
+The kernel changes neither, so one read is both.
+
+| QEMU CPU model | CR4 on every CPU (boot CPU and 3 APs) | MCE | FSGSBASE | CPU supports FSGSBASE |
+|---|---|---|---|---|
+| the gate's (`qemu64,+rdrand,+smep,+smap`) | `0x300620` | **0** | **0** | no |
+| `-cpu max` | `0x340620` | **0** | **0** | yes |
+
+So under OVMF and Limine in QEMU: **the machine-check handler never runs** (a machine check would shut the
+CPU down), and **ring 3 has no `wrgsbase`**, so the user GS base is 0. Section 3's table is not live there.
+This says nothing certain about real firmware (the Zenbook's, the Lenovo's): the kernel still takes what it
+is handed.
+
+**Userland use of `rdfsbase` / `wrfsbase` / `rdgsbase` / `wrgsbase`: none found.** No occurrence of those
+names or their intrinsics in any source, assembly or target file in the tree, vendored code included; and
+none in the disassembly of the 14 userland programs that were built in my trees. That is not every userland
+program (the browser was not built here); the source scan covers them.
+
+### 9.2 The return frame, route by route
+
+| Route | Result | Where |
+|---|---|---|
+| Thread entry point (`SYS_THREAD_CREATE`, both forms) | Refused, `EFAULT`, when the entry is 0 or at or above 2^47 | `syscall.rs:8857`, `:8926` |
+| A spawned program's entry (`e_entry`) | Refused unless inside a loaded segment, and every segment must end at or below 2^47 | `loader/elf.rs:172` to `:176`, `:255` to `:262` |
+| A spawn with a chosen entry | No such route: `SYS_SPAWN` takes a program's name, not an address | `syscall.rs:2111` |
+| A signal-style or upcall return | None in the tree. The `iretq` sites are the timer's and the device stubs' (frames the CPU pushed), the syscall exit, and the two first-entry trampolines (frames built from the validated entries above) | `timer.rs:198`, `:329`; `idt.rs:206`, `:610`; `syscall.rs:1009`, `:1112`; `context.rs:315`, `:470` |
+| SYSRET | Not used: every return to ring 3 is `iretq`, so the classic SYSRET fault on the user stack does not exist here | |
+| The FS base (`SYS_THREAD_SET_TLS`) | Refused at or above 2^47, so the MSR write cannot fault | `syscall.rs:9111` |
+| **A `syscall` instruction in the last two bytes of the user half** | **Not refused.** SYSCALL saves the address of the next instruction, which is 2^47 itself: non-canonical. The entry pushes it as the return address and the exit `iretq`s to it | `syscall.rs:932` (the push), `:1009` |
+
+**The last row, run:** a program with one segment, the page `0x7fff_ffff_f000` to 2^47, executable, its last
+two bytes `syscall`. The loader accepted it (its check allows a segment that ends exactly at 2^47); the
+process ran; the syscall returned; the log shows
+
+`proc: ring-3 #PF pid=1 rip=0x0000800000000000 ... fault-killing process, exit 139`
+
+on both CPU models. That is QEMU completing the `iretq` and then faulting in ring 3. The Intel SDM's
+description of IRET in 64-bit mode is a general-protection fault when the return address is not canonical,
+raised before the change of privilege: in ring 0, after the exit `swapgs`. Here that is `general_protection`
+with a ring-0 frame: no swap, `fatal_kernel_trap`, a halt (section 4). AMD's behaviour for IRET I have not
+confirmed from its manual. **To prove this wrong or right:** the same program under hardware virtualisation
+(a KVM-backed runner) or on a real machine. I have neither here.
+
+(A ring-3 thread that simply runs off the end of that page faults in ring 3 and is killed; no return frame is
+involved.)
+
+## 10. Two small PRs, proposed, not built
+
+### 10.1 "The kernel owns CR4.MCE and CR4.FSGSBASE"
+
+- **FSGSBASE: cleared, on every CPU**, where OSXSAVE is cleared today (`arch/x86_64/mod.rs:170` on). Why:
+  nothing in userland uses it; with it clear the user GS base is always 0, which is what the unswapped fatal
+  paths quietly rely on; setting it would first need every handler that can run on the user GS (the NMI, the
+  machine check, the double fault) to load its own GS base.
+- **MCE: cleared for now, on every CPU, and set by OT-134's rung R4.** With it clear a machine check shuts
+  the CPU down without a word, which is poor; with it set and no stack of its own the handler is section
+  3's table. So this PR pins the safe value on every firmware, and the PR that gives the handler its IST
+  stack and its GS rule sets the bit in the same change, which is then the first time a machine check is
+  reported by name.
+- **Boot-log line**, once per CPU with the rest of the CPU line: what the firmware handed over and what the
+  kernel set (`cpu: CR4 as found MCE=1 FSGSBASE=0; set MCE=0 FSGSBASE=0`).
+- **Kill-switch:** a feature that leaves both bits as found; product kernel text equal to `main`'s with it
+  on, shown as #262 and #268 show theirs.
+- **Scenario,** under `-cpu max` (the model that has FSGSBASE): a test hook sets both bits before the
+  kernel's CPU init on the boot CPU and on each AP, standing in for a firmware that left them set; then a
+  census of every CPU requires both clear (as `xsave_area_over_cap` does for OSXSAVE); and a ring-3 program
+  that executes `wrgsbase` is killed with an invalid-opcode fault. With the kill-switch the census fails.
+- **Tier:** it touches the CPU's bring-up, so full-alone.
+
+### 10.2 "No executable byte at the top of the user half"
+
+- **The root:** the user half ends one page short for anything ring 3 can execute. The loader refuses a
+  segment that ends above `0x7fff_ffff_f000` (`loader/elf.rs:172`; a new error name, not
+  `SegmentInKernelHalf`). Then no instruction can end at 2^47, and SYSCALL can never save 2^47. Linux draws
+  the same line for the same reason (its user address limit stops a page below the canonical boundary).
+  The thread-entry checks (`syscall.rs:8857`, `:8926`) take the same limit for consistency; they are not a
+  route by themselves. `SYS_VM_MAP` places its mappings below `0x7000_0000_0000` (`mm/pmap.rs:101`), and the
+  stack tops out at `0x7fff_ffff_f000` (`process.rs:4622`), so nothing else reaches that page today.
+- **The belt:** in the syscall path, a return address at or above 2^47 never reaches `iretq`: the process
+  is killed as for a ring-3 fault. One compare on the saved frame in `syscall_dispatch`'s caller. It costs
+  two instructions a syscall and it is what holds if a later mapping route forgets the limit.
+- **Scenario:** this note's program: the spawn is refused by name; a second leg, with a test hook that maps
+  the page past the loader, makes the syscall and requires the process killed by the belt (the kernel's own
+  line, not QEMU's ring-3 fault), with the machine alive and a second process then running. Kill-switch for
+  each half; with both off the log shows today's line.
+- **What the gate cannot show:** the real fault at `iretq`. Under emulation both the old and the new kernel
+  survive; the scenario proves the refusal and the belt, not the hardware behaviour they prevent.
+- **Tier:** the loader and the syscall path: full tier; the belt touches `syscall.rs`, which the plan may
+  class as core.
