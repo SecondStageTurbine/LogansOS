@@ -44,6 +44,23 @@ pub fn xsave_area_size(ebx: u32, components: impl IntoIterator<Item = Component>
     size.saturating_add(XSAVE_ALIGN - 1) & !(XSAVE_ALIGN - 1)
 }
 
+/// The largest XSAVE area the kernel publishes: the standard-format area
+/// for x87, SSE and AVX, the one mask it enables (512 legacy, 64 header,
+/// AVX's 256 at offset 576). Every interrupt and syscall entry reserves an
+/// area of the published size on the interrupted stack, and the stacks'
+/// depth bounds (`cargo xtask stack-depth`) are stated for this size, so a
+/// larger report from CPUID is not published.
+#[allow(dead_code)] // unused in a kernel built with the kill-switch, `xsave-area-uncapped`
+pub const XSAVE_AREA_CAP: usize = 832;
+
+/// Whether an XSAVE area of `area` bytes may be published. One that may
+/// not is never shrunk to fit (XSAVE would write past it): the boot CPU
+/// saves with FXSAVE instead, without AVX.
+#[allow(dead_code)] // unused in a kernel built with the kill-switch, `xsave-area-uncapped`
+pub fn area_within_cap(area: usize) -> bool {
+    area <= XSAVE_AREA_CAP
+}
+
 /// Whether `ebx` understates the size the components need.
 pub fn ebx_understated(ebx: u32, area: usize) -> bool {
     (ebx as usize) < area
