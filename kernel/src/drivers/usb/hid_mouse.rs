@@ -118,6 +118,11 @@ fn bind_inner(
     let Ok(report_buf) = DmaBuffer::alloc_in_arena(4096) else {
         return Err((claimed, "report buffer alloc (arena)"));
     };
+    // The report slot table (B-33), before the endpoint or configuration is
+    // activated. Its allocation has no failure branch: a heap that cannot
+    // give it at bind is fatal, as every other kernel heap allocation is.
+    // Made here, a failure can't leave an activated device behind.
+    let report_table = Box::new([const { None }; super::host::SLOT_TABLE]);
     let mut pipes = match claimed.configure_endpoints(&[topo.int_in]) {
         Ok(pipes) => pipes,
         Err(reason) => return Err((claimed, reason)),
@@ -144,7 +149,7 @@ fn bind_inner(
         int_in,
         report_buf: report_buf.clone(),
         report_len,
-        report_table: Box::new([const { None }; super::host::SLOT_TABLE]),
+        report_table,
         decoder: BootMouseDecoder::new(),
         pending: Vec::with_capacity(PENDING_MAX),
         #[cfg(feature = "atrium-input-routing")]

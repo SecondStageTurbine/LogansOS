@@ -488,6 +488,14 @@ fn bind_inner(
     let Ok(int_buf) = DmaBuffer::alloc_in_arena(4096) else {
         return Err((claimed, "interrupt buffer alloc (arena)"));
     };
+    // The slot tables (B-33), also before any endpoint or configuration is
+    // activated. Their allocation has no failure branch: a heap that cannot
+    // give three kilobyte-sized tables at bind is fatal, as every other
+    // kernel heap allocation is. Made here, a failure can't leave an
+    // activated device behind.
+    let rx_table = Box::new([const { None }; super::host::SLOT_TABLE]);
+    let tx_table = Box::new([const { None }; super::host::SLOT_TABLE]);
+    let int_table = Box::new([const { None }; super::host::SLOT_TABLE]);
 
     // Async pipes: interrupt-IN, bulk-IN, bulk-OUT — one Configure Endpoint.
     let mut pipes = match claimed.configure_endpoints(&[topo.int_ep, topo.bulk_in, topo.bulk_out]) {
@@ -530,9 +538,9 @@ fn bind_inner(
         int_in,
         bulk_in,
         bulk_out,
-        rx_table: Box::new([const { None }; super::host::SLOT_TABLE]),
-        tx_table: Box::new([const { None }; super::host::SLOT_TABLE]),
-        int_table: Box::new([const { None }; super::host::SLOT_TABLE]),
+        rx_table,
+        tx_table,
+        int_table,
         rx_ready: Vec::new(),
         tx_free: tx_pool,
         int_buf: None,
