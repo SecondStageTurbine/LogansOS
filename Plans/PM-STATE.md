@@ -713,4 +713,20 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **Largest frames on main** (Seat Q, `Plans/NOTE-2026-12-25-largest-frames-main.md` on the design branch; report code `claude/stack-depth-largest-frames`): target cap 4,096 B product, 8,192 B dev, report only until fixed. Product's largest frame is the write guard's arming initialiser, 10,552 B: size noted, nothing touched (guard changes are J.c.'s).
 - Backlog rows to add to `docs/BACKLOG.md` on main: B-34, B-35, B-36 (text in Seat Q's notes), B-37 (Seat J).
 
-Next relay number: **1052**.
+- 06:15 UTC: **PR #265** pushed at `32f31a199` (merges of main incl. #267; hot-plug chain 24,984 of 32,768 B on the merged tree, 7,784 B left; the primitive adds about 3.3 KB to that chain in test kernels). Relay 1052. Seat J confirmed B-37 by scenario (`irq_sink_flush`: flush and a switch in interrupt context; no product image installs a block sink) and found B-38 (a sink flush re-entering its own device gate: self-deadlock, 5 of 5); building both, CP-129 and CP-130; next free CP-131, B-39.
+
+### Reviews returned, 2026-12-25 06:26 UTC
+
+| Relay | Subject | Result |
+|---|---|---|
+| 1046 | PR #268 canary re-check | **Clear to land.** Green on its head (run 51729024169). Landing run dispatched after this push. |
+| 1051 | PR #270 user top page | **Clear to land.** Intel and AMD manuals both give a ring-0 #GP(0) for a non-canonical IRET target: the hardware halt is as believed (still no hardware run). Waits on its own run. |
+| 1052 | PR #265 round 6 | PR body's ceiling figure is stale: body edit only, then clear. |
+| 1050 | OT-126 re-arm re-check | Product closed; comments and note wording only. |
+| 1047 | PR #269 CDC-ECM and mouse | Not clear: allocation failure at bind to be handled or documented; B-33's product figures to be labelled computed. |
+| 1048 | 2b.3 checker re-check | Not clear: the halt rule accepts a conditional backward branch. |
+| 1049 | OT-134 note re-review | Changes needed: P0 cannot assert at the switches before R1/R2 convert the timer and IPI bodies; fatal chain ordering; guard-fault reporting space. |
+
+**Main must not move until #268 lands.**
+
+Next relay number: **1053**.
