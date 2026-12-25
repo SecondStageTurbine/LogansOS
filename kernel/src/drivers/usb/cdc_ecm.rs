@@ -23,6 +23,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -529,9 +530,9 @@ fn bind_inner(
         int_in,
         bulk_in,
         bulk_out,
-        rx_table: [const { None }; super::host::SLOT_TABLE],
-        tx_table: [const { None }; super::host::SLOT_TABLE],
-        int_table: [const { None }; super::host::SLOT_TABLE],
+        rx_table: Box::new([const { None }; super::host::SLOT_TABLE]),
+        tx_table: Box::new([const { None }; super::host::SLOT_TABLE]),
+        int_table: Box::new([const { None }; super::host::SLOT_TABLE]),
         rx_ready: Vec::new(),
         tx_free: tx_pool,
         int_buf: None,
@@ -613,11 +614,15 @@ struct Inner {
     int_in: Pipe,
     bulk_in: Pipe,
     bulk_out: Pipe,
-    rx_table: [Option<Arc<DmaBuffer>>; super::host::SLOT_TABLE],
-    tx_table: [Option<Arc<DmaBuffer>>; super::host::SLOT_TABLE],
+    /// The three tables are on the heap (B-33): inline they made `Inner`
+    /// about 2.5 KB, and its by-value moves into the lock, the device and
+    /// the `Arc` gave `bind_inner` a 23 KB frame, which overflowed the
+    /// usb-ports kthread's 32 KiB stack when an adapter was hot-plugged.
+    rx_table: Box<[Option<Arc<DmaBuffer>>; super::host::SLOT_TABLE]>,
+    tx_table: Box<[Option<Arc<DmaBuffer>>; super::host::SLOT_TABLE]>,
     /// Interrupt slots: the sub-span index (0..INT_SLOTS) posted at each
     /// ring index.
-    int_table: [Option<usize>; super::host::SLOT_TABLE],
+    int_table: Box<[Option<usize>; super::host::SLOT_TABLE]>,
     rx_ready: Vec<(Arc<DmaBuffer>, usize)>,
     tx_free: Vec<Arc<DmaBuffer>>,
     int_buf: Option<Arc<DmaBuffer>>,
