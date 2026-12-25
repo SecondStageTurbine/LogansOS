@@ -1234,7 +1234,10 @@ pub fn phase2_perf_proxy_counters() -> Phase2PerfProxyCounters {
 
 /// `kthread_stack_overflow`: the lowest address of the running thread's own
 /// kernel stack (0: it owns none).
-#[cfg(feature = "neo-test-kthread-stack-overflow")]
+#[cfg(any(
+    feature = "neo-test-kthread-stack-overflow",
+    feature = "neo-test-fatal-report-holding-serial"
+))]
 pub fn current_stack_floor_for_test() -> u64 {
     without_interrupts(|| {
         let sched = current_scheduler();

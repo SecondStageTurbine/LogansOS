@@ -254,8 +254,6 @@ impl BlockDeviceLogSink {
     }
 
     fn flush_locked(&self, inner: &mut SinkInner) -> Option<DegradationMarker> {
-        #[cfg(feature = "neo-test-fatal-report-no-flush")]
-        FLUSHES.fetch_add(1, Ordering::AcqRel);
         if inner.staged == 0 {
             return None;
         }
@@ -263,6 +261,17 @@ impl BlockDeviceLogSink {
             inner.staged = 0;
             return None;
         }
+        // OT-134 F0: after a fatal report begins nothing here reaches the
+        // device, by any route (a full staging buffer on another CPU, a
+        // test's exit flush). The staged lines are given up, so a caller
+        // that flushes to make room still gets its room.
+        #[cfg(not(feature = "fatal-report-flushes"))]
+        if fatal_report_begun() {
+            inner.staged = 0;
+            return None;
+        }
+        #[cfg(feature = "neo-test-fatal-report-no-flush")]
+        FLUSHES.fetch_add(1, Ordering::AcqRel);
 
         let cursor = self.write_cursor.load(Ordering::Acquire);
         let payload_limit = self.region_size.saturating_sub(HEADER_SIZE as u64);
@@ -674,6 +683,12 @@ pub fn fatal_report_begins() {
     FATAL_REPORT.store(true, Ordering::Release);
 }
 
+/// Whether a fatal report has begun.
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn fatal_report_begun() -> bool {
+    FATAL_REPORT.load(Ordering::Acquire)
+}
+
 /// `fatal_report_no_flush`: (panic flushes skipped, flushes that reached the
 /// device).
 #[cfg(feature = "neo-test-fatal-report-no-flush")]
@@ -695,7 +710,7 @@ pub fn panic_flush() {
         return;
     }
     #[cfg(not(feature = "fatal-report-flushes"))]
-    if FATAL_REPORT.load(Ordering::Acquire) {
+    if fatal_report_begun() {
         PANIC_FLUSHES_SKIPPED.fetch_add(1, Ordering::AcqRel);
         return;
     }
@@ -800,6 +815,12 @@ pub fn hold_sink_for_test() -> spin::MutexGuard<'static, Option<BlockDeviceLogSi
 
 pub fn flush() {
     if closed() {
+        return;
+    }
+    // OT-134 F0: no wait for the sink's locks, and no write, once a fatal
+    // report has begun (a test kernel's exit flushes; so may another CPU).
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if fatal_report_begun() {
         return;
     }
     if IN_FLUSH.load(Ordering::Acquire) {

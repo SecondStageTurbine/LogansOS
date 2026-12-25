@@ -687,6 +687,18 @@ pub fn _print(args: fmt::Arguments) {
         print_panicking(args);
         return;
     }
+    // OT-134 F0: a test kernel's fatal trap does not panic; what it and the
+    // harness print afterwards must not wait for `SERIAL` either. (In the
+    // product the trap panics at once, and the panic's claim routes.)
+    #[cfg(all(
+        feature = "neo-test",
+        not(feature = "fatal-report-flushes"),
+        any(feature = "fb-progress-console", serial_b0)
+    ))]
+    if crate::log::fatal_report_begun() {
+        print_panicking(args);
+        return;
+    }
     #[cfg(feature = "power-stop-cpus")]
     if STOPPED_WORLD.load(Ordering::Acquire) {
         print_stopped(args);

@@ -15664,12 +15664,82 @@ fn run_fatal_report() -> ! {
         let (_, flushes) = crate::log::block_sink::fatal_report_counts_for_test();
         FATAL_REPORT_FLUSHES_BEFORE.store(flushes, Ordering::Release);
     }
+    // The fault is taken on a kernel thread's own stack, whose range is
+    // known (the boot thread's is the loader's).
+    crate::sched::spawn("fatal-report", fatal_report_thread);
+    crate::arch::x86_64::enable_interrupts();
+    let start = crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    while crate::arch::x86_64::timer::TICKS
+        .load(Ordering::Acquire)
+        .wrapping_sub(start)
+        < 300
+    {
+        crate::sched::yield_now();
+        crate::arch::x86_64::enable_interrupts_and_halt();
+    }
+    fail("reason=the_fault_never_reported");
+}
+
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+extern "C" fn fatal_report_thread() -> ! {
     serial_println!("fatal_report: taking the serial lock, then an invalid opcode in ring 0");
+    let floor = crate::sched::current_stack_floor_for_test();
+    if floor == 0 {
+        fail("reason=the_faulting_thread_owns_no_stack");
+    }
     crate::arch::x86_64::disable_interrupts();
     crate::drivers::console::serial::hold_lock_for_test();
     FATAL_REPORT_ARMED.store(true, Ordering::Release);
+    // What the report writes on this stack, by a fill and a scan: the
+    // fault's frame lands at this stack pointer and everything the report
+    // calls is below it. The fill starts above the stack's canary.
+    let rsp: u64;
+    // SAFETY: reads the stack pointer.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
+    let low = floor + crate::sched::stack_canary_logic::BYTES as u64;
+    if floor != 0 && rsp > low + 4096 {
+        let high = rsp - 512;
+        // SAFETY: `[low, high)` is this thread's own stack, below every live
+        // frame (interrupts are off) and above its canary.
+        unsafe { core::ptr::write_bytes(low as *mut u8, FATAL_REPORT_FILL, (high - low) as usize) };
+        FATAL_REPORT_FILLED.store(low, Ordering::Release);
+        FATAL_REPORT_FAULT_RSP.store(rsp, Ordering::Release);
+    }
     // SAFETY: the fault is the scenario; nothing after it runs.
     unsafe { core::arch::asm!("ud2", options(noreturn)) }
+}
+
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+const FATAL_REPORT_FILL: u8 = 0xA5;
+/// The lowest filled address of the faulting thread's stack (0: no fill).
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+static FATAL_REPORT_FILLED: AtomicU64 = AtomicU64::new(0);
+/// The stack pointer the fault was taken at.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+static FATAL_REPORT_FAULT_RSP: AtomicU64 = AtomicU64::new(0);
+/// The double-fault stack (`gdt.rs`): a fatal report is specified to fit a
+/// fresh one.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+const FATAL_REPORT_STACK: u64 = 4096 * 5;
+
+/// Bytes of the faulting thread's stack the report has written so far,
+/// from the fault's stack pointer down (0: not measured). A measurement of
+/// one run, not a bound.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+fn fatal_report_stack_written() -> u64 {
+    let low = FATAL_REPORT_FILLED.load(Ordering::Acquire);
+    let rsp = FATAL_REPORT_FAULT_RSP.load(Ordering::Acquire);
+    if low == 0 {
+        return 0;
+    }
+    let mut at = low;
+    // SAFETY: the range `run_fatal_report` filled, on this same stack.
+    while at < rsp - 512
+        && unsafe { core::ptr::read_volatile(at as *const u8) } == FATAL_REPORT_FILL
+    {
+        at += 1;
+    }
+    rsp - at
 }
 
 /// `fatal_report_holding_serial`: the trap's two lines are out (called
@@ -15683,10 +15753,22 @@ pub fn fatal_report_printed() {
     if !FATAL_REPORT_ARMED.load(Ordering::Acquire) {
         return;
     }
+    let written = fatal_report_stack_written();
+    if written == 0 || written >= FATAL_REPORT_STACK {
+        crate::fatal_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=report_stack_written written={} limit={}",
+            SCENARIO,
+            written,
+            FATAL_REPORT_STACK
+        );
+        debug_exit(EXIT_FAILURE);
+    }
     crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     crate::fatal_println!(
-        "NEO_TEST/1 event=PASS name={} trap_lines=printed serial_lock=held",
-        SCENARIO
+        "NEO_TEST/1 event=PASS name={} trap_lines=printed serial_lock=held stack_written={} of={}",
+        SCENARIO,
+        written,
+        FATAL_REPORT_STACK
     );
     debug_exit(EXIT_SUCCESS);
 }
@@ -15706,19 +15788,23 @@ fn fatal_report_no_flush_verdict() {
         before,
         flushes
     );
-    if skipped == 1 && flushes == before {
+    let written = fatal_report_stack_written();
+    if skipped == 1 && flushes == before && written != 0 && written < FATAL_REPORT_STACK {
         crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
         serial_println!(
-            "NEO_TEST/1 event=PASS name={} panic_flushes_skipped=1 device_flushes_during_report=0",
-            SCENARIO
+            "NEO_TEST/1 event=PASS name={} panic_flushes_skipped=1 device_flushes_during_report=0 stack_written={} of={}",
+            SCENARIO,
+            written,
+            FATAL_REPORT_STACK
         );
         debug_exit(EXIT_SUCCESS);
     }
     serial_println!(
-        "NEO_TEST/1 event=FAIL name={} reason=the_fatal_report_wrote_the_log_sink skipped={} flushes={}",
+        "NEO_TEST/1 event=FAIL name={} reason=the_fatal_report_wrote_the_log_sink_or_its_stack skipped={} flushes={} stack_written={}",
         SCENARIO,
         skipped,
-        flushes - before
+        flushes - before,
+        written
     );
     debug_exit(EXIT_FAILURE);
 }

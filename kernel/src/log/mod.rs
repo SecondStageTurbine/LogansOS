@@ -59,6 +59,12 @@ pub fn fatal_report_begins() {
     block_sink::fatal_report_begins();
 }
 
+/// Whether a fatal report has begun.
+#[cfg(all(feature = "neo-test", not(feature = "fatal-report-flushes")))]
+pub fn fatal_report_begun() -> bool {
+    block_sink::fatal_report_begun()
+}
+
 /// Panic path: one bounded attempt to write the staged lines out.
 #[cfg(any(feature = "fb-progress-console", serial_b0))]
 pub fn panic_flush() {
