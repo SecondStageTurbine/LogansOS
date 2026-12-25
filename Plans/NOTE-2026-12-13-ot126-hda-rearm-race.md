@@ -679,5 +679,19 @@ both witnesses, stop and quarantine, static ownership, the product text and the 
 4. **Stale wording:** the consultation rows (CP-72, CP-75, CP-116, CP-122, CP-124), the teardown paragraph, and the
    handler's and `deferred_enable`'s comments now describe the single gate.
 
+**Results at `a6bd00e9f`** (local QEMU, NEO_SMP=4, logs kept):
+- `audio_hda_rearm_race` 3/3 (`held=4 rearmed=4 left_masked=0 timeouts=0`);
+- `_off` 3/3 (`held=1 left_masked=1`);
+- `_late_mask` 3/3;
+- codec_identity, storm, recovery, playback and bringup_capture pass.
+
+Host: 147 pass; the 2 B-28 known failures still fail with `--ignored`.
+
+Kernel text against `4834bae87`, with `fncmp2.py`:
+- off mode: 0 of 1138 and 0 of 1178 functions differ;
+- the fix differs in the same 3 functions in both builds;
+- in `_kernel_start`, the one added instruction is now `movb $0x0` (the armed flag cleared) in place of the earlier
+  `movq $-1`, just before the Running store.
+
 Also from the review: the `stage_period` assertion (B-31) is reachable with no re-arm change, through the lose
 control's `debug_lose` and `period_done`'s admission of a fifth period. That is recorded in B-31, not here.
