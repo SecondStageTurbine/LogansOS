@@ -32,7 +32,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use spin::Lazy;
+use crate::sync::spin::Lazy;
 
 use super::hub_logic;
 #[cfg(feature = "mt7601u")]

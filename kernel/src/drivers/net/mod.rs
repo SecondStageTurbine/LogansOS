@@ -12,9 +12,9 @@ pub mod iwl;
 pub mod rtl8125;
 pub mod virtio_net;
 
+use crate::sync::spin::Lazy;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use spin::Lazy;
 
 use crate::net::NetDevice;
 use crate::serial_println;
