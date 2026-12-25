@@ -1,46 +1,23 @@
 // SPDX-License-Identifier: MPL-2.0
-//! The HD Audio re-arm race (OT-126), modelled after relay 1024: every
-//! interleaving of two interrupt-handler entries with the service thread's
-//! passes, with posted MMIO writes, the handler's whole tail, the stream
-//! status handoff and the real storm gate.
+//! The HD Audio re-arm race (OT-126), modelled: the fix of
+//! `Plans/PLAN-2026-12-25-ot126-hda-rearm-single-gate.md`, one gate fed the
+//! base's inputs with only the INTCTL enable deferred.
 //!
-//! **The handler**, one step per operation in `hda::handle_interrupt`:
-//! - count the entry (`IRQS`);
-//! - read the summary (INTSTS: whether the stream's status bit is set);
-//! - post the INTCTL mask;
-//! - read INTCTL back (the fix only): it can't complete until this CPU's
-//!   earlier writes have landed;
-//! - publish the mask count (`MASKS`);
-//! - if the summary showed the stream: read its status leaf, W1C-clear what it
-//!   read, OR that into the shadow `IRQ_SDSTS`;
-//! - `PENDING` (no effect on these properties).
+//! **Two models, two jobs.**
+//! - The *mask model* checks liveness: every interleaving of up to three
+//!   handler entries (concurrent), one stray entry that returns without a
+//!   controller (`MMIO == 0`), and four service passes, with each producer's
+//!   INTCTL writes posted. A running controller is never left masked for
+//!   good. The status tail is left out here; that is the matched model's job.
+//! - The *matched model* checks that the fix decides what the base decides:
+//!   the same supplied handler and service steps drive the base and a fix
+//!   side by side, with the status tail (summary, leaf, W1C, shadow), a BCIS
+//!   summary cause and one FIFO error at any point or none. Gate verdicts,
+//!   quarantine, delivered overruns and enable counts are compared on every
+//!   terminal path.
 //!
-//! The W1C is modelled as landing at once; INTCTL writes are posted.
-//!
-//! **The service**, one step per part of `service_pass`:
-//! - load the count it re-arms on (`MASKS` with the fix, `IRQS` in the off
-//!   mode), taking the delta;
-//! - consume status the way `playback_pass` does: swap the shadow to 0, OR in
-//!   the hardware leaf (read, not cleared), and note an overrun if FIFOE is set;
-//! - ask the real `StormGate` (`hda_logic.rs`) with that delta and whether the
-//!   pass made progress; on `Rearm`, store 0 into the shadow and post the
-//!   enable; on `Quarantine`, stop.
-//!
-//! **Interrupts.** The first handler enters with INTCTL enabled. The second
-//! enters only while INTCTL (as landed) is enabled: an interrupt the
-//! controller can raise. *Serialized* runs it after the first has finished,
-//! as on one CPU; *concurrent* lets the two overlap, as on two.
-//!
-//! **One FIFO error** is raised at any point, or not at all.
-//!
-//! **Properties.**
-//! - *Mask liveness* (what this change claims): no run ends with the
-//!   controller running and masked once the passes that always come later
-//!   have run. The fix has no such run; the off mode and a mask count published
-//!   without the read-back each have some.
-//! - *Exactly-once status delivery* (backlog B-28, not this change): a FIFO
-//!   error gives exactly one overrun. Lost and duplicate runs are reachable on
-//!   the base and with the fix alike; that is what B-28 fixes.
+//! In both, a FIFO error is not progress (no playback, drain or answer is
+//! modelled), the gate is the real `StormGate`, and W1C lands at once.
 
 use std::collections::HashMap;
 
@@ -48,124 +25,12 @@ use crate::hda_logic::{ServiceVerdict, StormGate};
 
 const ENABLED: u8 = 1;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Handler {
-    /// Today's code (`audio-hda-rearm-on-entry`): re-arm on the entry count.
-    OnEntry,
-    /// The mask count published without the read-back.
-    MaskNoReadBack,
-    /// The fix.
-    Fixed,
-}
-
 /// The gate the service asks. `Broken` re-arms on every delta, to show the
 /// gate property can fail.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum GateKind {
     Real,
     Broken,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum HStep {
-    Entry,
-    Summary,
-    PostMask,
-    ReadBack,
-    CountMask,
-    Leaf,
-    W1c,
-    OrShadow,
-    Done,
-}
-
-fn steps(h: Handler) -> &'static [HStep] {
-    use HStep::*;
-    match h {
-        Handler::Fixed => &[
-            Entry, Summary, PostMask, ReadBack, CountMask, Leaf, W1c, OrShadow, Done,
-        ],
-        _ => &[
-            Entry, Summary, PostMask, CountMask, Leaf, W1c, OrShadow, Done,
-        ],
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-struct Entry {
-    pc: u8,
-    started: bool,
-    saw_stream: bool,
-    seen: u8,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum SStep {
-    Load,
-    Consume,
-    Decide,
-}
-
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
-struct State {
-    intctl: u8,
-    /// Posted INTCTL writes per producer: the two handlers and the service.
-    queue: [Vec<u8>; 3],
-    irqs: u8,
-    masks: u8,
-    entries: [Entry; 2],
-    /// The stream's hardware status leaf (FIFOE) and the ISR's shadow.
-    leaf: bool,
-    shadow: bool,
-    event_raised: bool,
-    overruns: u8,
-    /// The service: count seen, the step it is on, this pass's delta and
-    /// progress, passes left, and the gate as its observable state.
-    seen: u8,
-    sstep: SStep,
-    delta: u8,
-    progress: bool,
-    passes_left: u8,
-    gate: (u8, bool),
-    quarantined: bool,
-    /// Set if the gate let a re-arm through after three fruitless passes.
-    gate_violated: bool,
-    /// The stream's BCIS was already set at the start, so the summary
-    /// selects the stream before any FIFO error (relay 1031 item 4).
-    bcis: bool,
-    /// The base's clearing point: the entry count's delta and a gate fed it.
-    entry_seen: u8,
-    entry_delta: u8,
-    entry_gate: (u8, bool),
-}
-
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct Tally {
-    paths: u64,
-    /// Runs with no FIFO error.
-    quiet: u64,
-    stuck: u64,
-    lost: u64,
-    duplicated: u64,
-    gate_violations: u64,
-}
-
-impl std::ops::AddAssign for Tally {
-    fn add_assign(&mut self, o: Tally) {
-        self.paths += o.paths;
-        self.quiet += o.quiet;
-        self.stuck += o.stuck;
-        self.lost += o.lost;
-        self.duplicated += o.duplicated;
-        self.gate_violations += o.gate_violations;
-    }
-}
-
-struct Model {
-    handler: Handler,
-    gate: GateKind,
-    concurrent: bool,
-    memo: HashMap<State, Tally>,
 }
 
 /// The real gate's verdict, run on a gate rebuilt to the recorded state.
@@ -178,8 +43,6 @@ fn gate_observe(
     match kind {
         GateKind::Real => {
             let mut g = StormGate::new();
-            // Replay the recorded state through the real gate: `fruitless`
-            // fruitless passes, then quarantine if recorded.
             for _ in 0..gate.0 {
                 let _ = g.observe(1, false);
             }
@@ -210,265 +73,290 @@ fn gate_observe(
     }
 }
 
-impl Model {
-    fn count(&self, s: &State) -> u8 {
-        match self.handler {
-            Handler::OnEntry => s.irqs,
-            _ => s.masks,
+// ── The mask model ───────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Fix {
+    /// Today's code (`audio-hda-rearm-on-entry`): enable at the decision.
+    Off,
+    /// The fix.
+    Deferred,
+    /// The fix without the handler's read-back.
+    DeferredNoReadBack,
+    /// The fix without counting entries that return early (`UNMASKED`).
+    DeferredNoUnmasked,
+}
+
+const ENTRIES: usize = 3;
+const PASSES: u8 = 4;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum HStep {
+    Entry,
+    PostMask,
+    ReadBack,
+    CountMask,
+    Done,
+}
+
+fn hsteps(f: Fix) -> &'static [HStep] {
+    use HStep::*;
+    match f {
+        Fix::Deferred | Fix::DeferredNoUnmasked => &[Entry, PostMask, ReadBack, CountMask, Done],
+        _ => &[Entry, PostMask, CountMask, Done],
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct M {
+    intctl: u8,
+    /// Posted INTCTL writes: one queue per handler entry, then the service's.
+    queue: [Vec<u8>; ENTRIES + 1],
+    irqs: u8,
+    masks: u8,
+    unmasked: u8,
+    pcs: [u8; ENTRIES],
+    stray: bool,
+    seen: u8,
+    sstep: u8,
+    delta: u8,
+    passes_left: u8,
+    gate: (u8, bool),
+    quarantined: bool,
+    want: Option<u8>,
+    enabled_after_quarantine: bool,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct MTally {
+    paths: u64,
+    stuck: u64,
+    quarantined: u64,
+    stray: u64,
+    enabled_after_quarantine: u64,
+}
+
+impl std::ops::AddAssign for MTally {
+    fn add_assign(&mut self, o: MTally) {
+        self.paths += o.paths;
+        self.stuck += o.stuck;
+        self.quarantined += o.quarantined;
+        self.stray += o.stray;
+        self.enabled_after_quarantine += o.enabled_after_quarantine;
+    }
+}
+
+struct MaskModel {
+    fix: Fix,
+    memo: HashMap<M, MTally>,
+}
+
+impl MaskModel {
+    fn post_enable(&self, s: &mut M) {
+        if s.quarantined {
+            s.enabled_after_quarantine = true;
         }
+        s.queue[ENTRIES].push(ENABLED);
     }
 
-    /// One service step, or `None` when the service has no passes left.
-    fn service_step(&self, s: &State) -> Option<State> {
-        if s.quarantined || s.passes_left == 0 {
-            return None;
-        }
-        let mut n = s.clone();
+    fn service(&self, s: &mut M) {
         match s.sstep {
-            SStep::Load => {
-                let c = self.count(&n);
-                n.delta = c - n.seen;
-                n.seen = c;
-                n.entry_delta = n.irqs - n.entry_seen;
-                n.entry_seen = n.irqs;
-                n.sstep = SStep::Consume;
+            0 => {
+                s.delta = s.irqs - s.seen;
+                s.seen = s.irqs;
+                s.sstep = 1;
             }
-            SStep::Consume => {
-                let bits = std::mem::replace(&mut n.shadow, false) | n.leaf;
-                // A FIFO error is counted, but it is not progress: progress
-                // is playback, drain or answer work (relay 1031 item 4), and
-                // none is modelled here.
-                n.progress = false;
-                if bits {
-                    n.overruns += 1;
-                }
-                n.sstep = SStep::Decide;
-            }
-            SStep::Decide => {
-                let fruitless_before = n.gate.0;
-                let (gate, verdict) = gate_observe(self.gate, n.gate, n.delta, n.progress);
-                n.gate = gate;
-                // The shadow is cleared at the base's point (as the product
-                // does since relay 1031): a pass the entry-count gate would
-                // re-arm on. For the off mode that is its own re-arm.
-                if verdict != ServiceVerdict::Quarantine {
-                    let (eg, ev) =
-                        gate_observe(GateKind::Real, n.entry_gate, n.entry_delta, n.progress);
-                    n.entry_gate = eg;
-                    if ev == ServiceVerdict::Rearm {
-                        n.shadow = false;
-                    }
-                }
+            1 => {
+                let (gate, verdict) = gate_observe(GateKind::Real, s.gate, s.delta, false);
+                s.gate = gate;
                 match verdict {
                     ServiceVerdict::Idle => {}
-                    ServiceVerdict::Rearm => {
-                        if fruitless_before >= 2 && !n.progress && n.delta > 0 {
-                            n.gate_violated = true;
-                        }
-                        n.queue[2].push(ENABLED);
+                    ServiceVerdict::Rearm => match self.fix {
+                        Fix::Off => self.post_enable(s),
+                        _ => s.want = Some(s.seen),
+                    },
+                    ServiceVerdict::Quarantine => {
+                        // Quarantine masks the controller and stops the
+                        // service (the state is no longer Running).
+                        s.quarantined = true;
+                        s.queue[ENTRIES].push(0);
                     }
-                    ServiceVerdict::Quarantine => n.quarantined = true,
                 }
-                n.passes_left -= 1;
-                n.sstep = SStep::Load;
+                s.sstep = 2;
             }
-        }
-        Some(n)
-    }
-
-    fn handler_step(&self, s: &State, i: usize) -> Option<State> {
-        let e = s.entries[i];
-        let list = steps(self.handler);
-        if list[e.pc as usize] == HStep::Done {
-            return None;
-        }
-        if !e.started {
-            // Entry 0 is the interrupt that starts the run; entry 1 needs the
-            // controller enabled, and in the serialized form entry 0 finished.
-            if i == 1 {
-                let first_done = list[s.entries[0].pc as usize] == HStep::Done;
-                if s.intctl != ENABLED || (!self.concurrent && !first_done) || !s.entries[0].started
+            _ => {
+                // The deferred enable, only while Running.
+                if self.fix != Fix::Off
+                    && !s.quarantined
+                    && let Some(want) = s.want
                 {
-                    return None;
+                    let unmasked = if self.fix == Fix::DeferredNoUnmasked {
+                        0
+                    } else {
+                        s.unmasked
+                    };
+                    if s.masks + unmasked >= want {
+                        s.want = None;
+                        self.post_enable(s);
+                    }
                 }
+                s.passes_left -= 1;
+                s.sstep = 0;
             }
         }
-        let mut n = s.clone();
-        let en = &mut n.entries[i];
-        en.started = true;
-        match list[e.pc as usize] {
-            HStep::Entry => n.irqs += 1,
-            HStep::Summary => n.entries[i].saw_stream = n.leaf || n.bcis,
-            HStep::PostMask => n.queue[i].push(0),
-            HStep::ReadBack => {
-                if !n.queue[i].is_empty() {
-                    return None;
-                }
-            }
-            HStep::CountMask => n.masks += 1,
-            HStep::Leaf => {
-                if n.entries[i].saw_stream {
-                    n.entries[i].seen = n.leaf as u8;
-                }
-            }
-            HStep::W1c => {
-                if n.entries[i].seen != 0 {
-                    n.leaf = false;
-                }
-            }
-            HStep::OrShadow => {
-                if n.entries[i].seen != 0 {
-                    n.shadow = true;
-                }
-            }
-            HStep::Done => unreachable!(),
-        }
-        n.entries[i].pc += 1;
-        Some(n)
     }
 
-    fn explore(&mut self, s: State) -> Tally {
+    fn handler(&self, s: &mut M, i: usize) -> bool {
+        let list = hsteps(self.fix);
+        match list[s.pcs[i] as usize] {
+            HStep::Entry => s.irqs += 1,
+            HStep::PostMask => s.queue[i].push(0),
+            HStep::ReadBack => {
+                if !s.queue[i].is_empty() {
+                    return false;
+                }
+            }
+            HStep::CountMask => s.masks += 1,
+            HStep::Done => return false,
+        }
+        s.pcs[i] += 1;
+        true
+    }
+
+    fn explore(&mut self, s: M) -> MTally {
         if let Some(t) = self.memo.get(&s) {
             return *t;
         }
+        let list = hsteps(self.fix);
         let mut next = Vec::new();
-        for i in 0..2 {
-            if let Some(n) = self.handler_step(&s, i) {
+        for i in 0..ENTRIES {
+            let pc = s.pcs[i] as usize;
+            if list[pc] == HStep::Done {
+                continue;
+            }
+            // An entry starts when the controller can interrupt: enabled as
+            // landed, and after the entry before it has started.
+            if pc == 0 && (s.intctl != ENABLED || (i > 0 && s.pcs[i - 1] == 0)) {
+                continue;
+            }
+            let mut n = s.clone();
+            if self.handler(&mut n, i) {
                 next.push(n);
             }
         }
-        for q in 0..3 {
+        if !s.stray {
+            let mut n = s.clone();
+            n.stray = true;
+            n.irqs += 1;
+            n.unmasked += 1;
+            next.push(n);
+        }
+        for q in 0..=ENTRIES {
             if !s.queue[q].is_empty() {
                 let mut n = s.clone();
                 n.intctl = n.queue[q].remove(0);
                 next.push(n);
             }
         }
-        if let Some(n) = self.service_step(&s) {
-            next.push(n);
-        }
-        let mut t = Tally::default();
-        // With nothing else left to run the state is terminal: judged as a
-        // run with no FIFO error (relay 1031 item 4), and the error may still
-        // be raised as one more branch.
-        if next.is_empty() {
-            t += self.judge(s.clone());
-        }
-        if !s.event_raised {
+        if s.passes_left > 0 && !s.quarantined {
             let mut n = s.clone();
-            n.event_raised = true;
-            n.leaf = true;
+            self.service(&mut n);
             next.push(n);
         }
-        for n in next {
-            t += self.explore(n);
+        let mut t = MTally::default();
+        if next.is_empty() {
+            t = self.judge(s.clone());
+        } else {
+            for n in next {
+                t += self.explore(n);
+            }
         }
         self.memo.insert(s, t);
         t
     }
 
-    /// A finished run: run the passes that always come later (writes land
-    /// first; each pass loads, consumes, asks the gate), then judge it.
-    fn judge(&self, mut s: State) -> Tally {
-        for _ in 0..4 {
-            for q in 0..3 {
+    /// A finished run: the passes that always come later run until quiet.
+    fn judge(&self, mut s: M) -> MTally {
+        let land = |s: &mut M| {
+            for q in 0..=ENTRIES {
                 while !s.queue[q].is_empty() {
                     s.intctl = s.queue[q].remove(0);
                 }
             }
+        };
+        for _ in 0..6 {
+            land(&mut s);
             if s.quarantined {
                 break;
             }
             s.passes_left = 1;
-            s.sstep = SStep::Load;
+            s.sstep = 0;
             for _ in 0..3 {
-                s = self.service_step(&s).expect("a pass is left");
+                self.service(&mut s);
             }
         }
-        for q in 0..3 {
-            while !s.queue[q].is_empty() {
-                s.intctl = s.queue[q].remove(0);
-            }
-        }
-        Tally {
+        land(&mut s);
+        MTally {
             paths: 1,
-            quiet: (!s.event_raised) as u64,
             stuck: (!s.quarantined && s.intctl == 0) as u64,
-            lost: (s.event_raised && s.overruns == 0) as u64,
-            duplicated: (s.overruns >= 2) as u64,
-            gate_violations: s.gate_violated as u64,
+            quarantined: s.quarantined as u64,
+            stray: s.stray as u64,
+            enabled_after_quarantine: s.enabled_after_quarantine as u64,
         }
     }
 }
 
-fn run(handler: Handler, gate: GateKind, concurrent: bool) -> Tally {
-    let mut total = Tally::default();
-    for bcis in [false, true] {
-        total += run_one(handler, gate, concurrent, bcis);
-    }
-    total
-}
-
-fn run_one(handler: Handler, gate: GateKind, concurrent: bool, bcis: bool) -> Tally {
-    let start = State {
-        intctl: ENABLED,
-        queue: [Vec::new(), Vec::new(), Vec::new()],
-        irqs: 0,
-        masks: 0,
-        entries: [Entry::default(); 2],
-        leaf: false,
-        shadow: false,
-        event_raised: false,
-        overruns: 0,
-        seen: 0,
-        sstep: SStep::Load,
-        delta: 0,
-        progress: false,
-        passes_left: 3,
-        gate: (0, false),
-        quarantined: false,
-        gate_violated: false,
-        bcis,
-        entry_seen: 0,
-        entry_delta: 0,
-        entry_gate: (0, false),
-    };
-    let mut m = Model {
-        handler,
-        gate,
-        concurrent,
+fn mask_run(fix: Fix) -> MTally {
+    let mut m = MaskModel {
+        fix,
         memo: HashMap::new(),
     };
-    m.explore(start)
+    m.explore(M {
+        intctl: ENABLED,
+        queue: Default::default(),
+        irqs: 0,
+        masks: 0,
+        unmasked: 0,
+        pcs: [0; ENTRIES],
+        stray: false,
+        seen: 0,
+        sstep: 0,
+        delta: 0,
+        passes_left: PASSES,
+        gate: (0, false),
+        quarantined: false,
+        want: None,
+        enabled_after_quarantine: false,
+    })
 }
-
-// ── Mask liveness (this change) ───────────────────────────────────────────────
 
 #[test]
 fn the_fix_never_leaves_a_running_controller_masked() {
-    for concurrent in [false, true] {
-        let t = run(Handler::Fixed, GateKind::Real, concurrent);
-        assert!(
-            t.paths > 1000 && t.quiet > 0,
-            "concurrent={concurrent}: {t:?}"
-        );
-        assert_eq!(t.stuck, 0, "concurrent={concurrent}: {t:?}");
-    }
+    let t = mask_run(Fix::Deferred);
+    assert!(t.paths > 1000 && t.quarantined > 0 && t.stray > 0, "{t:?}");
+    assert_eq!(t.stuck, 0, "{t:?}");
+    assert_eq!(t.enabled_after_quarantine, 0, "{t:?}");
 }
 
+/// Falsification: today's code (enable at the decision) ends masked.
 #[test]
-fn rearm_on_entry_count_can_leave_the_controller_masked() {
-    // Concurrent only: with one CPU the entry count can't run ahead of the mask.
-    let t = run(Handler::OnEntry, GateKind::Real, true);
-    assert!(t.stuck > 0, "{t:?}");
+fn todays_code_can_leave_the_controller_masked() {
+    assert!(mask_run(Fix::Off).stuck > 0);
 }
 
-/// Falsification of the read-back: take it out of the fixed handler, and runs
-/// that end masked appear.
+/// Falsification: without the handler's read-back, a posted mask lands
+/// after the deferred enable.
 #[test]
 fn without_the_read_back_the_mask_can_land_after_the_enable() {
-    let t = run(Handler::MaskNoReadBack, GateKind::Real, true);
-    assert!(t.stuck > 0, "{t:?}");
+    assert!(mask_run(Fix::DeferredNoReadBack).stuck > 0);
+}
+
+/// Falsification (PM condition 1): an entry that returns without a
+/// controller never counts a mask; if it isn't counted (`UNMASKED`), the
+/// deferral it was counted into never completes.
+#[test]
+fn without_counting_early_returns_the_deferral_can_hang() {
+    assert!(mask_run(Fix::DeferredNoUnmasked).stuck > 0);
 }
 
 // ── The gate ─────────────────────────────────────────────────────────────────
@@ -482,68 +370,510 @@ fn the_real_gate_gives_rearm_rearm_quarantine_on_fruitless_passes() {
     assert_eq!(g.observe(0, true), ServiceVerdict::Quarantine);
 }
 
-/// The model's gate wrapper over three fruitless passes with a delta: the
-/// real gate quarantines on the third and never re-arms after it.
 fn rearms_after_three_fruitless(kind: GateKind) -> bool {
     let mut gate = (0, false);
-    let mut rearmed_late = false;
+    let mut late = false;
     for pass in 0..5 {
         let (g, verdict) = gate_observe(kind, gate, 1, false);
         gate = g;
-        if pass >= 2 && verdict == ServiceVerdict::Rearm {
-            rearmed_late = true;
-        }
+        late |= pass >= 2 && verdict == ServiceVerdict::Rearm;
     }
-    rearmed_late
+    late
 }
 
 #[test]
 fn with_the_real_gate_nothing_re_arms_after_three_fruitless_passes() {
     assert!(!rearms_after_three_fruitless(GateKind::Real));
-    // And in the model's runs (two interrupts, so at most two fruitless
-    // deltas: the limit is never reached there, which is why the property is
-    // checked on the sequence above).
-    for concurrent in [false, true] {
-        assert_eq!(
-            run(Handler::Fixed, GateKind::Real, concurrent).gate_violations,
-            0
-        );
-    }
 }
 
-/// Falsification of the gate property: a gate that re-arms on every delta
-/// re-arms after three fruitless passes.
 #[test]
 fn a_gate_that_always_re_arms_fails_the_gate_property() {
     assert!(rearms_after_three_fruitless(GateKind::Broken));
 }
 
-// ── Exactly-once status delivery: backlog B-28, not this change ──────────────
+// ── The matched model ────────────────────────────────────────────────────────
 
-/// B-28: on the base and with the fix alike, a FIFO error can be lost or
-/// counted twice when handler and service overlap. This records that the
-/// violations are reachable; it flips when B-28 lands.
-#[test]
-fn b28_lost_and_duplicate_status_are_reachable() {
-    for h in [Handler::OnEntry, Handler::Fixed] {
-        let t = run(h, GateKind::Real, true);
-        assert!(t.lost > 0, "{h:?}: {t:?}");
-        assert!(t.duplicated > 0, "{h:?}: {t:?}");
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Policy {
+    /// Today's code: one gate on entry deltas; the shadow cleared and the
+    /// enable written at its Rearm.
+    Base,
+    /// The built two-gate fix of `2c24f3185`: a gate on mask deltas decides
+    /// the enable, a second on entry deltas the shadow clear (relay 1036).
+    TwoGate,
+    /// The fix: the base's gate and clear; only the enable deferred.
+    Deferred,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+struct Side {
+    shadow: bool,
+    overruns: u8,
+    seen: u8,
+    seen_masks: u8,
+    delta: u8,
+    mask_delta: u8,
+    gate: (u8, bool),
+    entry_gate: (u8, bool),
+    quarantined: bool,
+    want: Option<u8>,
+}
+
+const MH: usize = 3; // handler entries in the matched model
+const MH_STEPS: u8 = 7; // entry, summary, mask, count, leaf, w1c, or
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Joint {
+    pcs: [u8; MH],
+    saw: [bool; MH],
+    seen_bit: [bool; MH],
+    irqs: u8,
+    masks: u8,
+    leaf: bool,
+    bcis: bool,
+    event: bool,
+    sstep: u8,
+    passes_left: u8,
+    sides: [Side; 2],
+    /// The two sides' gate verdicts differed on some pass.
+    verdicts_diverged: bool,
+    /// The base enabled after the fix's last enable (the fix owes one).
+    base_since_fix: bool,
+    /// The fix enabled with no base enable since its previous one.
+    unjustified: bool,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Cmp {
+    paths: u64,
+    with_event: u64,
+    quarantined: u64,
+    unequal_overruns: u64,
+    unequal_verdicts: u64,
+    unequal_quarantine: u64,
+    /// A fix enable that no base enable at or before it justifies.
+    unjustified_enable: u64,
+    /// A base enable never followed by a fix enable, the controller still
+    /// running.
+    uncovered_enable: u64,
+    base_lost: u64,
+    base_duplicated: u64,
+}
+
+impl std::ops::AddAssign for Cmp {
+    fn add_assign(&mut self, o: Cmp) {
+        self.paths += o.paths;
+        self.with_event += o.with_event;
+        self.quarantined += o.quarantined;
+        self.unequal_overruns += o.unequal_overruns;
+        self.unequal_verdicts += o.unequal_verdicts;
+        self.unequal_quarantine += o.unequal_quarantine;
+        self.unjustified_enable += o.unjustified_enable;
+        self.uncovered_enable += o.uncovered_enable;
+        self.base_lost += o.base_lost;
+        self.base_duplicated += o.base_duplicated;
     }
 }
 
-/// The property B-28 must establish. Known failing until then.
+struct Matched {
+    policies: [Policy; 2],
+    handlers: usize,
+    memo: HashMap<Joint, Cmp>,
+}
+
+impl Matched {
+    fn service(&self, j: &mut Joint) {
+        let mut verdicts = [None, None];
+        let mut enabled = [false, false];
+        for k in 0..2 {
+            let p = self.policies[k];
+            let (irqs, masks, leaf) = (j.irqs, j.masks, j.leaf);
+            let s = &mut j.sides[k];
+            if s.quarantined {
+                continue;
+            }
+            match j.sstep {
+                0 => {
+                    s.delta = irqs - s.seen;
+                    s.seen = irqs;
+                    s.mask_delta = masks - s.seen_masks;
+                    s.seen_masks = masks;
+                }
+                1 => {
+                    if std::mem::replace(&mut s.shadow, false) | leaf {
+                        s.overruns += 1;
+                    }
+                }
+                _ => {
+                    let gate_delta = if p == Policy::TwoGate {
+                        s.mask_delta
+                    } else {
+                        s.delta
+                    };
+                    let (gate, verdict) = gate_observe(GateKind::Real, s.gate, gate_delta, false);
+                    s.gate = gate;
+                    verdicts[k] = Some(verdict);
+                    if p == Policy::TwoGate && verdict != ServiceVerdict::Quarantine {
+                        let (eg, ev) = gate_observe(GateKind::Real, s.entry_gate, s.delta, false);
+                        s.entry_gate = eg;
+                        if ev == ServiceVerdict::Rearm {
+                            s.shadow = false;
+                        }
+                    }
+                    match verdict {
+                        ServiceVerdict::Idle => {}
+                        ServiceVerdict::Rearm => match p {
+                            Policy::Base => {
+                                s.shadow = false;
+                                enabled[k] = true;
+                            }
+                            Policy::TwoGate => enabled[k] = true,
+                            Policy::Deferred => {
+                                s.shadow = false;
+                                s.want = Some(s.seen);
+                            }
+                        },
+                        ServiceVerdict::Quarantine => s.quarantined = true,
+                    }
+                    if p == Policy::Deferred
+                        && !s.quarantined
+                        && let Some(want) = s.want
+                        && masks >= want
+                    {
+                        s.want = None;
+                        enabled[k] = true;
+                    }
+                }
+            }
+        }
+        if verdicts[0] != verdicts[1] {
+            j.verdicts_diverged = true;
+        }
+        // The base's enable comes first within a pass: a fix enable on the
+        // same pass answers it.
+        if enabled[0] {
+            j.base_since_fix = true;
+        }
+        if enabled[1] {
+            if !j.base_since_fix {
+                j.unjustified = true;
+            }
+            j.base_since_fix = false;
+        }
+        if j.sstep == 2 {
+            j.passes_left -= 1;
+            j.sstep = 0;
+        } else {
+            j.sstep += 1;
+        }
+    }
+
+    fn handler(&self, j: &mut Joint, i: usize) {
+        match j.pcs[i] {
+            0 => j.irqs += 1,
+            1 => j.saw[i] = j.leaf || j.bcis,
+            2 => {}
+            3 => j.masks += 1,
+            4 => j.seen_bit[i] = j.saw[i] && j.leaf,
+            5 => {
+                if j.seen_bit[i] {
+                    j.leaf = false;
+                }
+            }
+            _ => {
+                if j.seen_bit[i] {
+                    for s in &mut j.sides {
+                        s.shadow = true;
+                    }
+                }
+            }
+        }
+        j.pcs[i] += 1;
+    }
+
+    fn explore(&mut self, j: Joint) -> Cmp {
+        if let Some(c) = self.memo.get(&j) {
+            return *c;
+        }
+        let mut c = Cmp::default();
+        let mut moved = false;
+        for i in 0..self.handlers {
+            if j.pcs[i] < MH_STEPS && (i == 0 || j.pcs[i - 1] > 0) {
+                let mut n = j;
+                self.handler(&mut n, i);
+                c += self.explore(n);
+                moved = true;
+            }
+        }
+        if j.passes_left > 0 {
+            let mut n = j;
+            self.service(&mut n);
+            c += self.explore(n);
+            moved = true;
+        }
+        if !j.event {
+            let mut n = j;
+            n.event = true;
+            n.leaf = true;
+            c += self.explore(n);
+        }
+        if !moved {
+            let mut n = j;
+            for _ in 0..4 {
+                n.passes_left = 1;
+                n.sstep = 0;
+                for _ in 0..3 {
+                    self.service(&mut n);
+                }
+            }
+            let (b, f) = (n.sides[0], n.sides[1]);
+            c += Cmp {
+                paths: 1,
+                with_event: n.event as u64,
+                quarantined: b.quarantined as u64,
+                unequal_overruns: (b.overruns != f.overruns) as u64,
+                unequal_verdicts: n.verdicts_diverged as u64,
+                unequal_quarantine: (b.quarantined != f.quarantined) as u64,
+                unjustified_enable: n.unjustified as u64,
+                uncovered_enable: (!b.quarantined && n.base_since_fix) as u64,
+                base_lost: (n.event && b.overruns == 0) as u64,
+                base_duplicated: (b.overruns >= 2) as u64,
+            };
+        }
+        self.memo.insert(j, c);
+        c
+    }
+}
+
+/// The three-interrupt runs are large (minutes, several GiB), so each is
+/// computed once and one at a time.
+fn matched(fix: Policy) -> Cmp {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<Policy, Cmp>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = guard.get(&fix) {
+        return *c;
+    }
+    let c = matched_with(fix, MH);
+    guard.insert(fix, c);
+    c
+}
+
+fn matched_with(fix: Policy, handlers: usize) -> Cmp {
+    let mut total = Cmp::default();
+    for bcis in [false, true] {
+        let mut m = Matched {
+            policies: [Policy::Base, fix],
+            handlers,
+            memo: HashMap::new(),
+        };
+        total += m.explore(Joint {
+            pcs: [0; MH],
+            saw: [false; MH],
+            seen_bit: [false; MH],
+            irqs: 0,
+            masks: 0,
+            leaf: false,
+            bcis,
+            event: false,
+            sstep: 0,
+            passes_left: PASSES,
+            sides: [Side::default(); 2],
+            verdicts_diverged: false,
+            base_since_fix: false,
+            unjustified: false,
+        });
+    }
+    total
+}
+
+/// The fix decides what the base decides, on every matched path with three
+/// interrupts and four passes: the same gate verdicts, quarantine on the
+/// same pass, the same delivered overruns; every fix enable answers a base
+/// enable at or before it, and every base enable is followed by a fix
+/// enable unless the controller quarantined (two decisions while one is
+/// deferred share one later enable, which covers both).
+#[test]
+fn the_fix_decides_what_the_base_decides() {
+    let c = matched(Policy::Deferred);
+    assert!(
+        c.paths > 1000 && c.quarantined > 0 && c.with_event > 0,
+        "{c:?}"
+    );
+    assert_eq!(c.unequal_overruns, 0, "{c:?}");
+    assert_eq!(c.unequal_verdicts, 0, "{c:?}");
+    assert_eq!(c.unequal_quarantine, 0, "{c:?}");
+    assert_eq!(c.unjustified_enable, 0, "{c:?}");
+    assert_eq!(c.uncovered_enable, 0, "{c:?}");
+}
+
+/// Falsification (relay 1036): the built two-gate fix differs from the base
+/// in its verdicts, its quarantine and its delivered overruns.
+#[test]
+fn the_two_gate_fix_differs_from_the_base() {
+    let c = matched(Policy::TwoGate);
+    assert!(c.unequal_verdicts > 0, "{c:?}");
+    assert!(c.unequal_quarantine > 0, "{c:?}");
+    assert!(c.unequal_overruns > 0, "{c:?}");
+}
+
+// ── Exactly-once status delivery: backlog B-28, not this change ──────────────
+
+/// B-28: on the base (and so on the fix, which delivers what the base does),
+/// a FIFO error can be lost or counted twice when handler and service
+/// overlap. This records that the violations are reachable; it flips when
+/// B-28 lands.
+#[test]
+fn b28_lost_and_duplicate_status_are_reachable() {
+    let c = matched(Policy::Deferred);
+    assert!(c.base_lost > 0 && c.base_duplicated > 0, "{c:?}");
+}
+
 #[test]
 #[ignore = "known failing: backlog B-28 (exactly-once HDA status across CPUs)"]
 fn b28_known_failing_one_fifo_error_gives_exactly_one_overrun() {
-    for concurrent in [false, true] {
-        let t = run(Handler::Fixed, GateKind::Real, concurrent);
-        assert_eq!(
-            (t.lost, t.duplicated),
-            (0, 0),
-            "concurrent={concurrent}: {t:?}"
-        );
+    let c = matched(Policy::Deferred);
+    assert_eq!((c.base_lost, c.base_duplicated), (0, 0), "{c:?}");
+}
+
+// ── Relay 1036's witnesses, as permanent tests ───────────────────────────────
+
+/// Gate verdicts for (entry_delta, mask_delta) pass sequences: the base and
+/// the fix feed one gate entry deltas; the two-gate fix fed its enable gate
+/// mask deltas.
+fn verdicts(deltas: &[(u64, u64)], two_gate: bool) -> Vec<ServiceVerdict> {
+    let mut g = StormGate::new();
+    deltas
+        .iter()
+        .map(|&(e, m)| g.observe(if two_gate { m } else { e }, false))
+        .collect()
+}
+
+const WITNESS_A: &[(u64, u64)] = &[(1, 0), (1, 1), (1, 1), (0, 1)];
+const WITNESS_B: &[(u64, u64)] = &[(2, 1), (1, 1), (0, 1)];
+
+#[test]
+fn witness_a_base_quarantines_where_the_two_gate_fix_re_enables() {
+    let base = verdicts(WITNESS_A, false);
+    assert_eq!(base[2], ServiceVerdict::Quarantine);
+    assert_eq!(verdicts(WITNESS_A, true)[2], ServiceVerdict::Rearm);
+}
+
+#[test]
+fn witness_b_base_stays_running_where_the_two_gate_fix_quarantines() {
+    assert_eq!(verdicts(WITNESS_B, false)[2], ServiceVerdict::Idle);
+    assert_eq!(verdicts(WITNESS_B, true)[2], ServiceVerdict::Quarantine);
+}
+
+/// Witness A's delivery (relay 1036): one FIFO error; the base counts 1 and
+/// quarantines; the two-gate fix re-enables and counts it again (2); the fix
+/// decides as the base does (1). Replayed on the real atomics, `StormGate`
+/// and `abi_logic::Queue`.
+mod witness_a_delivery {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    use super::super::abi_logic::{Config, QUERY_OVERRUNS, Queue};
+    use super::super::hda_logic::{ServiceVerdict, StormGate, bit};
+    use super::Policy;
+
+    struct Svc {
+        policy: Policy,
+        gate: StormGate,
+        entry_gate: StormGate,
+        shadow: AtomicU8,
+        q: Queue,
+        stopped: bool,
     }
+
+    impl Svc {
+        fn new(policy: Policy) -> Self {
+            Svc {
+                policy,
+                gate: StormGate::new(),
+                entry_gate: StormGate::new(),
+                shadow: AtomicU8::new(0),
+                q: Queue::new(Config {
+                    rate_hz: 48_000,
+                    channels: 2,
+                    period_frames: 480,
+                    period_count: 4,
+                }),
+                stopped: false,
+            }
+        }
+
+        /// One pass: consume (shadow and leaf), `between`, then decide.
+        fn pass(
+            &mut self,
+            entry_delta: u64,
+            mask_delta: u64,
+            leaf: u8,
+            between: &mut dyn FnMut(&AtomicU8),
+        ) {
+            if self.stopped {
+                between(&self.shadow);
+                return;
+            }
+            if (self.shadow.swap(0, Ordering::AcqRel) | leaf) & bit::SD_STS_FIFOE != 0 {
+                self.q.note_overrun();
+            }
+            between(&self.shadow);
+            let d = if self.policy == Policy::TwoGate {
+                mask_delta
+            } else {
+                entry_delta
+            };
+            let v = self.gate.observe(d, false);
+            if self.policy == Policy::TwoGate
+                && v != ServiceVerdict::Quarantine
+                && self.entry_gate.observe(entry_delta, false) == ServiceVerdict::Rearm
+            {
+                self.shadow.store(0, Ordering::Release);
+            }
+            match v {
+                ServiceVerdict::Rearm if self.policy != Policy::TwoGate => {
+                    self.shadow.store(0, Ordering::Release)
+                }
+                ServiceVerdict::Quarantine => {
+                    self.q.fail();
+                    self.stopped = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn run(policy: Policy) -> u64 {
+        let mut s = Svc::new(policy);
+        let fifoe = bit::SD_STS_FIFOE;
+        s.pass(1, 0, 0, &mut |_| {}); // S1: H1 has counted its entry
+        s.pass(1, 1, 0, &mut |_| {}); // S2: H2 entered, H1 masked
+        // S3: reads FIFOE from the leaf; before it decides, H3 masks, reads
+        // FIFOE, W1C-clears it and ORs it into the shadow.
+        s.pass(1, 1, fifoe, &mut |sh| {
+            sh.fetch_or(fifoe, Ordering::AcqRel);
+        });
+        s.pass(0, 1, 0, &mut |_| {}); // S4
+        s.q.query(QUERY_OVERRUNS).unwrap()
+    }
+
+    #[test]
+    fn base_one_two_gate_two_fix_one() {
+        assert_eq!(run(Policy::Base), 1);
+        assert_eq!(run(Policy::TwoGate), 2);
+        assert_eq!(run(Policy::Deferred), 1);
+    }
+}
+
+/// The reviewer's earlier schedule (relay 1031 (d)) on the same replay: the
+/// fix delivers what the base delivers.
+#[test]
+fn relay_1031_schedule_is_delivered_by_the_fix() {
+    // Covered by the matched model above (one FIFO error after a handler's
+    // late OR, three passes): the fix's delivered overruns equal the base's
+    // on every path, so on this one too.
+    assert_eq!(matched(Policy::Deferred).unequal_overruns, 0);
 }
 
 /// The reviewer's two operation replays (relay 1024 item 2), on the real
@@ -621,422 +951,15 @@ mod b28_replays {
 /// Path counts for the note, printed with `--nocapture`.
 #[test]
 fn path_counts() {
-    for (h, c) in [
-        (Handler::Fixed, false),
-        (Handler::Fixed, true),
-        (Handler::OnEntry, true),
-        (Handler::MaskNoReadBack, true),
+    for f in [
+        Fix::Deferred,
+        Fix::Off,
+        Fix::DeferredNoReadBack,
+        Fix::DeferredNoUnmasked,
     ] {
-        let t = run(h, GateKind::Real, c);
-        println!("{h:?} concurrent={c}: {t:?}");
+        println!("mask {f:?}: {:?}", mask_run(f));
     }
-}
-
-// ── Matched schedules: can the fix deliver less than the base? (relay 1031 (d)) ──
-//
-// The same schedule of abstract steps drives two variants side by side, and
-// the delivered overrun counts are compared run by run. INTCTL writes land at
-// once here (posted-write ordering is the mask model's business above), so
-// the fix's read-back is a no-op and every step exists in both variants.
-//
-// - **Handlers:** one or two, each: entry, summary, mask, mask count, leaf
-//   read, W1C, shadow OR. The summary selects the stream if FIFOE is set or
-//   if the stream's BCIS was already set (chosen at the start), so a FIFO
-//   error can arrive after the summary already selected the stream.
-// - **Service:** three passes of load, consume (swap the shadow, OR in the
-//   leaf, count an overrun on FIFOE), decide. FIFOE is not progress (a stable
-//   playback position, no drain or answer), as in `service_pass`.
-// - **The re-arm's shadow policy:** the base and the reviewed fix store 0;
-//   the corrected fix clears only the bits its pass consumed.
-// - **One FIFO error at any point, or none** (both are terminal).
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Clear {
-    StoreZero,
-    ConsumedOnly,
-    /// Clear the shadow at the base's re-arm point: a pass whose entry count
-    /// moved and that a gate fed entry deltas would re-arm on.
-    BaseTiming,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct Variant {
-    on_entry: bool,
-    clear: Clear,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
-struct Side {
-    shadow: bool,
-    overruns: u8,
-    seen: u8,
-    delta: u8,
-    consumed: bool,
-    gate: (u8, bool),
-    quarantined: bool,
-    entry_seen: u8,
-    entry_delta: u8,
-    entry_gate: (u8, bool),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-struct Joint {
-    pcs: [u8; 2],
-    saw: [bool; 2],
-    seen_bit: [bool; 2],
-    irqs: u8,
-    masks: u8,
-    leaf: bool,
-    bcis: bool,
-    event: bool,
-    sstep: u8,
-    passes_left: u8,
-    sides: [Side; 2],
-}
-
-const H_STEPS: u8 = 7; // entry, summary, mask, count, leaf, w1c, or
-
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-struct Cmp {
-    paths: u64,
-    with_event: u64,
-    base_once: u64,
-    worse: u64,
-    better: u64,
-}
-
-impl std::ops::AddAssign for Cmp {
-    fn add_assign(&mut self, o: Cmp) {
-        self.paths += o.paths;
-        self.with_event += o.with_event;
-        self.base_once += o.base_once;
-        self.worse += o.worse;
-        self.better += o.better;
-    }
-}
-
-struct Matched {
-    variants: [Variant; 2],
-    handlers: usize,
-    memo: HashMap<Joint, Cmp>,
-}
-
-impl Matched {
-    fn service(&self, j: &mut Joint) {
-        for k in 0..2 {
-            let v = self.variants[k];
-            let count = if v.on_entry { j.irqs } else { j.masks };
-            let s = &mut j.sides[k];
-            if s.quarantined {
-                continue;
-            }
-            match j.sstep {
-                0 => {
-                    s.delta = count - s.seen;
-                    s.seen = count;
-                    s.entry_delta = j.irqs - s.entry_seen;
-                    s.entry_seen = j.irqs;
-                }
-                1 => {
-                    let bits = std::mem::replace(&mut s.shadow, false) | j.leaf;
-                    s.consumed = bits;
-                    if bits {
-                        s.overruns += 1;
-                    }
-                }
-                _ => {
-                    let (gate, verdict) = gate_observe(GateKind::Real, s.gate, s.delta, false);
-                    s.gate = gate;
-                    if v.clear == Clear::BaseTiming && verdict != ServiceVerdict::Quarantine {
-                        let (eg, ev) =
-                            gate_observe(GateKind::Real, s.entry_gate, s.entry_delta, false);
-                        s.entry_gate = eg;
-                        if ev == ServiceVerdict::Rearm {
-                            s.shadow = false;
-                        }
-                    }
-                    match verdict {
-                        ServiceVerdict::Idle => {}
-                        ServiceVerdict::Rearm => match v.clear {
-                            Clear::StoreZero => s.shadow = false,
-                            Clear::ConsumedOnly => {
-                                if s.consumed {
-                                    s.shadow = false;
-                                }
-                            }
-                            Clear::BaseTiming => {}
-                        },
-                        ServiceVerdict::Quarantine => s.quarantined = true,
-                    }
-                }
-            }
-        }
-        if j.sstep == 2 {
-            j.passes_left -= 1;
-            j.sstep = 0;
-        } else {
-            j.sstep += 1;
-        }
-    }
-
-    fn handler(&self, j: &mut Joint, i: usize) {
-        match j.pcs[i] {
-            0 => j.irqs += 1,
-            1 => j.saw[i] = j.leaf || j.bcis,
-            2 => {}
-            3 => j.masks += 1,
-            4 => j.seen_bit[i] = j.saw[i] && j.leaf,
-            5 => {
-                if j.seen_bit[i] {
-                    j.leaf = false;
-                }
-            }
-            _ => {
-                if j.seen_bit[i] {
-                    for s in &mut j.sides {
-                        s.shadow = true;
-                    }
-                }
-            }
-        }
-        j.pcs[i] += 1;
-    }
-
-    fn explore(&mut self, j: Joint) -> Cmp {
-        if let Some(c) = self.memo.get(&j) {
-            return *c;
-        }
-        let mut c = Cmp::default();
-        let mut moved = false;
-        for i in 0..self.handlers {
-            // Entry 1 starts only after entry 0 has.
-            if j.pcs[i] < H_STEPS && (i == 0 || j.pcs[0] > 0) {
-                let mut n = j;
-                self.handler(&mut n, i);
-                c += self.explore(n);
-                moved = true;
-            }
-        }
-        if j.passes_left > 0 {
-            let mut n = j;
-            self.service(&mut n);
-            c += self.explore(n);
-            moved = true;
-        }
-        if !j.event {
-            let mut n = j;
-            n.event = true;
-            n.leaf = true;
-            c += self.explore(n);
-        }
-        if !moved {
-            // Terminal (with or without the error): the later passes run.
-            let mut n = j;
-            for _ in 0..4 {
-                n.passes_left = 1;
-                n.sstep = 0;
-                for _ in 0..3 {
-                    self.service(&mut n);
-                }
-            }
-            let (b, f) = (n.sides[0].overruns, n.sides[1].overruns);
-            c += Cmp {
-                paths: 1,
-                with_event: n.event as u64,
-                base_once: (n.event && b == 1) as u64,
-                worse: (n.event && b == 1 && f != 1) as u64,
-                better: (n.event && b != 1 && f == 1) as u64,
-            };
-        }
-        self.memo.insert(j, c);
-        c
-    }
-}
-
-fn matched(fix: Variant, handlers: usize) -> Cmp {
-    let base = Variant {
-        on_entry: true,
-        clear: Clear::StoreZero,
-    };
-    let mut total = Cmp::default();
-    for bcis in [false, true] {
-        let mut m = Matched {
-            variants: [base, fix],
-            handlers,
-            memo: HashMap::new(),
-        };
-        total += m.explore(Joint {
-            pcs: [0, if handlers == 1 { H_STEPS } else { 0 }],
-            saw: [false; 2],
-            seen_bit: [false; 2],
-            irqs: 0,
-            masks: 0,
-            leaf: false,
-            bcis,
-            event: false,
-            sstep: 0,
-            passes_left: 3,
-            sides: [Side::default(); 2],
-        });
-    }
-    total
-}
-
-const REVIEWED_FIX: Variant = Variant {
-    on_entry: false,
-    clear: Clear::StoreZero,
-};
-const CONSUMED_ONLY_FIX: Variant = Variant {
-    on_entry: false,
-    clear: Clear::ConsumedOnly,
-};
-const CORRECTED_FIX: Variant = Variant {
-    on_entry: false,
-    clear: Clear::BaseTiming,
-};
-
-/// Falsification (the reviewer's relay 1031 (d) schedule): with the re-arm
-/// storing 0, the fix delivers nothing in some schedule where the base
-/// delivers the FIFO error once.
-#[test]
-fn the_reviewed_fix_loses_a_status_the_base_delivered() {
-    let c = matched(REVIEWED_FIX, 1);
-    assert!(c.worse > 0, "{c:?}");
-}
-
-/// A first correction that does not hold: clearing only the bits the pass
-/// consumed is still worse in some schedules (the fix's later pass also
-/// misses the base's de-duplication of a late OR of a bit already counted).
-#[test]
-fn clearing_only_consumed_bits_is_still_worse_somewhere() {
-    let c = matched(CONSUMED_ONLY_FIX, 1);
-    assert!(c.worse > 0, "{c:?}");
-}
-
-/// The correction: the shadow is cleared exactly where the base clears it,
-/// and only the INTCTL enable moves. Schedule for schedule, the fix delivers
-/// what the base delivers, with one handler or two.
-#[test]
-fn clearing_at_the_base_s_point_delivers_what_the_base_delivers() {
-    for handlers in [1, 2] {
-        let c = matched(CORRECTED_FIX, handlers);
-        assert!(c.base_once > 0 && c.paths > c.with_event, "{c:?}");
-        assert_eq!((c.worse, c.better), (0, 0), "handlers={handlers}: {c:?}");
-    }
-}
-
-/// The reviewer's schedule, step by step, on the real atomics and
-/// `abi_logic::Queue`: base 1, reviewed fix 0, corrected fix 1.
-mod matched_replay {
-    use core::sync::atomic::{AtomicU8, Ordering};
-
-    use super::super::abi_logic::{Config, QUERY_OVERRUNS, Queue};
-    use super::super::hda_logic::{ServiceVerdict, StormGate, bit};
-    use super::Clear;
-
-    struct Service {
-        on_entry: bool,
-        clear: Clear,
-        gate: StormGate,
-        entry_gate: StormGate,
-        seen: u64,
-        entry_seen: u64,
-    }
-
-    impl Service {
-        /// One pass: load, consume (with `between` run after the consume,
-        /// before the decision), decide.
-        fn pass(
-            &mut self,
-            irqs: u64,
-            masks: u64,
-            shadow: &AtomicU8,
-            leaf: u8,
-            q: &mut Queue,
-            between: &mut dyn FnMut(),
-        ) {
-            let count = if self.on_entry { irqs } else { masks };
-            let delta = count - self.seen;
-            self.seen = count;
-            let entry_delta = irqs - self.entry_seen;
-            self.entry_seen = irqs;
-            let consumed = shadow.swap(0, Ordering::AcqRel) | leaf;
-            if consumed & bit::SD_STS_FIFOE != 0 {
-                q.note_overrun();
-            }
-            between();
-            let verdict = self.gate.observe(delta, false);
-            if self.clear == Clear::BaseTiming
-                && verdict != ServiceVerdict::Quarantine
-                && self.entry_gate.observe(entry_delta, false) == ServiceVerdict::Rearm
-            {
-                shadow.store(0, Ordering::Release);
-            }
-            if verdict == ServiceVerdict::Rearm {
-                match self.clear {
-                    Clear::StoreZero => shadow.store(0, Ordering::Release),
-                    Clear::ConsumedOnly => {
-                        shadow.fetch_and(!consumed, Ordering::AcqRel);
-                    }
-                    Clear::BaseTiming => {}
-                }
-            }
-        }
-    }
-
-    /// The reviewer's schedule (relay 1031 (d)).
-    fn run(on_entry: bool, clear: Clear) -> u64 {
-        let shadow = AtomicU8::new(0);
-        let mut q = Queue::new(Config {
-            rate_hz: 48_000,
-            channels: 2,
-            period_frames: 480,
-            period_count: 4,
-        });
-        let mut s = Service {
-            on_entry,
-            clear,
-            gate: StormGate::new(),
-            entry_gate: StormGate::new(),
-            seen: 0,
-            entry_seen: 0,
-        };
-        // 1. H counts its entry; the summary already selects the stream (BCIS).
-        let (irqs, mut masks) = (1u64, 0u64);
-        // 2. S1, no FIFOE yet.
-        s.pass(irqs, masks, &shadow, 0, &mut q, &mut || {});
-        // 3. H masks and publishes its mask count.
-        masks += 1;
-        // 4-6. S2 consumes (nothing yet); the FIFO error arrives; H reads it,
-        // W1C-clears the leaf and ORs it into the shadow; then S2 decides.
-        let mut handler_tail = || {
-            let seen_bits = bit::SD_STS_FIFOE & bit::SD_STS_RW1C;
-            shadow.fetch_or(seen_bits, Ordering::AcqRel);
-        };
-        s.pass(irqs, masks, &shadow, 0, &mut q, &mut handler_tail);
-        // 7. S3 (the leaf was cleared by the handler).
-        s.pass(irqs, masks, &shadow, 0, &mut q, &mut || {});
-        q.query(QUERY_OVERRUNS).unwrap()
-    }
-
-    #[test]
-    fn reviewer_schedule_base_one_reviewed_fix_zero_corrected_fix_one() {
-        assert_eq!(run(true, Clear::StoreZero), 1, "base");
-        assert_eq!(run(false, Clear::StoreZero), 0, "reviewed fix");
-        assert_eq!(run(false, Clear::BaseTiming), 1, "corrected fix");
-    }
-}
-
-#[test]
-fn matched_counts() {
-    for (name, v, h) in [
-        ("reviewed fix, 1 handler", REVIEWED_FIX, 1),
-        ("reviewed fix, 2 handlers", REVIEWED_FIX, 2),
-        ("consumed-only fix, 1 handler", CONSUMED_ONLY_FIX, 1),
-        ("consumed-only fix, 2 handlers", CONSUMED_ONLY_FIX, 2),
-        ("corrected fix, 1 handler", CORRECTED_FIX, 1),
-        ("corrected fix, 2 handlers", CORRECTED_FIX, 2),
-    ] {
-        println!("{name}: {:?}", matched(v, h));
+    for p in [Policy::Deferred, Policy::TwoGate] {
+        println!("matched {p:?}: {:?}", matched(p));
     }
 }
