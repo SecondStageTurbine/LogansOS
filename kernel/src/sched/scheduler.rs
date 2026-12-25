@@ -48,6 +48,7 @@ use crate::sync::irqsafe_mutex::IrqSafeGuard;
 use crate::sync::switch_mutex::SwitchMutexGuard;
 
 use super::process::{self, KERNEL_PID, ProcessId};
+use super::stalled_kill_logic;
 use super::thread::{Thread, ThreadState};
 #[cfg(feature = "neo-test")]
 use super::wake_trace;
@@ -886,6 +887,29 @@ fn rotate_compute(
     dest: WhichQueue,
 ) -> Option<SwitchParams> {
     let sched = current_scheduler();
+    // `tick_preempt_ring3`'s starved-spinner controls: the second spinner
+    // (pid 3: neo-init is 1, the spinners 2 and 3, the compute process 4)
+    // stays ready but is passed over whenever anything else is ready: from
+    // the start (`-starve-spinner`), or from the window's 300th tick on, as if
+    // it were parked late (`-starve-late`, relay 960's schedule: its whole
+    // share stays at 1/5, its last two segments get none).
+    #[cfg(any(
+        feature = "neo-test-tick-preempt-ring3-starve-spinner",
+        feature = "neo-test-tick-preempt-ring3-starve-late"
+    ))]
+    if s.ready.len() > 1
+        && (cfg!(feature = "neo-test-tick-preempt-ring3-starve-spinner")
+            || tick_preempt_phase::window_ticks() >= 300)
+        && let Some(first) = s.ready.pop_front()
+    {
+        // The pop just freed a slot, so the push back can't fail.
+        let pushed = if first.pid.0 == 3 {
+            s.ready.push_back(first)
+        } else {
+            s.ready.push_front(first)
+        };
+        assert!(pushed.is_ok(), "starve-spinner control: ready ring push");
+    }
     let next = match s.ready.pop_front() {
         Some(next) => next,
         None => match dest {
@@ -910,6 +934,8 @@ fn rotate_compute(
     prev.state = prev_state;
     s.current.state = ThreadState::Running;
     per_cpu::set_current_thread_id(s.current.id.0);
+    #[cfg(not(feature = "kthread-stack-unchecked"))]
+    super::stack_canary::at_switch(&prev, &s.current);
     #[cfg(feature = "browser-runtime")]
     per_cpu::set_current_pid(u64::from(s.current.pid.0));
     crate::observability::record_dispatch(s.ready.len());
@@ -1206,6 +1232,17 @@ pub fn phase2_perf_proxy_counters() -> Phase2PerfProxyCounters {
     }
 }
 
+/// `kthread_stack_overflow`: the lowest address of the running thread's own
+/// kernel stack (0: it owns none).
+#[cfg(feature = "neo-test-kthread-stack-overflow")]
+pub fn current_stack_floor_for_test() -> u64 {
+    without_interrupts(|| {
+        let sched = current_scheduler();
+        let s = sched.inner.lock();
+        s.current.stack_floor().unwrap_or(0)
+    })
+}
+
 #[cfg(feature = "neo-test-instrumentation")]
 pub fn context_switch_count_for_test() -> u64 {
     CONTEXT_SWITCH_COUNT.load(Ordering::Acquire)
@@ -1441,6 +1478,12 @@ fn yield_now_recording(kind: YieldKind) {
 /// `yield_now` wraps in `without_interrupts` defensively.
 pub fn on_tick() {
     crate::observability::record_scheduler_tick();
+    // `tick_preempt_ring3`: every BSP tick delivered inside the declared
+    // window, before the early returns below (relay 960 item 2).
+    #[cfg(feature = "neo-test-tick-preempt-ring3")]
+    if per_cpu::current_cpu_id() == 0 {
+        tick_preempt_phase::on_bsp_tick();
+    }
     #[cfg(feature = "neo-test")]
     if current_is_idle() {
         IDLE_TICKS[per_cpu::current_cpu_id() as usize].fetch_add(1, Ordering::Relaxed);
@@ -1455,6 +1498,15 @@ pub fn on_tick() {
     }
     if consume_preempt_defer() {
         return;
+    }
+    // `tick_preempt_ring3`'s slow-preemption control: a ring-3 thread is
+    // preempted on every second tick only, so each slice doubles.
+    #[cfg(feature = "neo-test-tick-preempt-ring3-slow-preempt")]
+    {
+        static SKIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+        if current_pid().0 != 0 && SKIP.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
+            return;
+        }
     }
     yield_now_recording(YieldKind::TimerPreemption);
 }
@@ -1515,6 +1567,206 @@ pub(crate) fn tick_diag_dump(now: u64) {
         }
         if snap.omitted != 0 {
             crate::serial_println_isr!("TICKDIAG t={} cpu={} omitted={}", now, idx, snap.omitted);
+        }
+    }
+}
+
+/// `tick_preempt_ring3` (test only, its own feature): what the BSP ran during
+/// the scenario's measurement window (relay 939). The scenario **declares**
+/// the window: neo-init marks the start (`SYS_TEST_TICK_PHASE` op 0) once the
+/// spinners A and B and the compute process C exist, and the kernel takes the
+/// set as every live user process but the caller (by pid, exactly three); C
+/// marks the end (op 1) when its own measurement ends. One interval by
+/// construction, membership by pid, nothing taken from sample timing.
+///
+/// On every BSP tick inside the window, [`on_bsp_tick`] reads, without a lock,
+/// the pid the BSP last switched in (`per_cpu::current_pid_of`, published at
+/// the switch) and the ready-ring length the scheduler mirrors at each rotate
+/// (`wake_trace::ready_len_mirror`), and counts which of the three ran,
+/// whether the marker (neo-init, on its way to blocking) or anything else
+/// held the CPU, and whether more than three threads were runnable.
+#[cfg(feature = "neo-test-tick-preempt-ring3")]
+pub mod tick_preempt_phase {
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+    use crate::arch::x86_64::timer::TICKS as DELIVERED;
+
+    /// The window's members: two spinners and the compute process.
+    pub const USERS: usize = 3;
+    /// Ticks the marker may still hold the BSP, or add a fourth runnable
+    /// thread, between its start mark and its blocking receive: once in the
+    /// ready ring it runs again within one rotation of the three (USERS
+    /// ticks), plus the ready-length mirror's one tick of lag (it is stamped
+    /// at the rotate before the tick), plus one tick of slack, as the gap
+    /// limit has. A thread runnable beside the three for longer than that
+    /// fails `runnable_set`; the old yield loop shows at every tick.
+    pub const MARKER_ALLOWANCE: u64 = USERS as u64 + 2;
+    /// The shortest window that counts. C measures 5 s of its own tick clock
+    /// (500 ticks); this only catches a window that never ran.
+    pub const MIN_TICKS: u64 = 100;
+    /// The window is judged in this many equal segments (relay 960 item 3).
+    pub const SEGMENTS: usize = 5;
+    /// Each member's share of each segment must be at least 1/SHARE_DEN.
+    pub const SHARE_DEN: u64 = 5;
+    /// The longest window recorded tick by tick (C's is 500).
+    pub const LOG_TICKS: usize = 2048;
+    /// Ticks delivered and ticks counted may differ by one at each edge: a
+    /// tick can land between the open's (or close's) flag and its read of the
+    /// tick counter when the mark runs on another CPU.
+    pub const EDGE_SLACK: u64 = 2;
+
+    /// What held the BSP at one tick: members 1..=3, the marker 4, else 5.
+    const MARKER_CODE: u8 = 4;
+    const FOREIGN_CODE: u8 = 5;
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static STARTS: AtomicU64 = AtomicU64::new(0);
+    static ENDS: AtomicU64 = AtomicU64::new(0);
+    static MARKER: AtomicU64 = AtomicU64::new(0);
+    static CLOSER: AtomicU64 = AtomicU64::new(0);
+    static CLOSE_REFUSED: AtomicU64 = AtomicU64::new(0);
+    static PIDS: [AtomicU64; USERS] = [const { AtomicU64::new(0) }; USERS];
+    static RAN: [AtomicU64; USERS] = [const { AtomicU64::new(0) }; USERS];
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    static START_TICK: AtomicU64 = AtomicU64::new(0);
+    static END_TICK: AtomicU64 = AtomicU64::new(0);
+    static MARKER_TICKS: AtomicU64 = AtomicU64::new(0);
+    static FOREIGN_TICKS: AtomicU64 = AtomicU64::new(0);
+    static FOREIGN_PID: AtomicU64 = AtomicU64::new(u64::MAX);
+    static OVER_TICKS: AtomicU64 = AtomicU64::new(0);
+    static LOG: [AtomicU8; LOG_TICKS] = [const { AtomicU8::new(0) }; LOG_TICKS];
+
+    fn member(pid: u64) -> bool {
+        PIDS.iter().any(|p| p.load(Ordering::Relaxed) == pid)
+    }
+
+    /// Op 0: open the window with `pids` (every live user process but the
+    /// marker). Once per boot, with exactly [`USERS`] members, and the closer
+    /// (if it has claimed already) among them.
+    pub fn start(marker: u64, pids: &[u64]) -> i64 {
+        if pids.len() != USERS || STARTS.fetch_add(1, Ordering::AcqRel) != 0 {
+            return crate::errno::EINVAL;
+        }
+        let closer = CLOSER.load(Ordering::Acquire);
+        if closer != 0 && !pids.contains(&closer) {
+            return crate::errno::EINVAL;
+        }
+        MARKER.store(marker, Ordering::Relaxed);
+        for (slot, pid) in PIDS.iter().zip(pids) {
+            slot.store(*pid, Ordering::Relaxed);
+        }
+        ACTIVE.store(true, Ordering::Release);
+        START_TICK.store(DELIVERED.load(Ordering::Relaxed), Ordering::Relaxed);
+        0
+    }
+
+    /// Op 2: the measuring process names itself the only closer (relay 960
+    /// item 1), once, before or after the open (a member, if after).
+    pub fn claim(pid: u64) -> i64 {
+        if STARTS.load(Ordering::Acquire) != 0 && !member(pid) {
+            return crate::errno::EINVAL;
+        }
+        match CLOSER.compare_exchange(0, pid, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => 0,
+            Err(_) => crate::errno::EINVAL,
+        }
+    }
+
+    /// Op 1: close the window: the claimed closer only, once.
+    pub fn end(caller: u64) -> i64 {
+        if caller != CLOSER.load(Ordering::Acquire) {
+            CLOSE_REFUSED.fetch_add(1, Ordering::Relaxed);
+            return crate::errno::EPERM;
+        }
+        if !ACTIVE.swap(false, Ordering::AcqRel) {
+            return crate::errno::EINVAL;
+        }
+        END_TICK.store(DELIVERED.load(Ordering::Relaxed), Ordering::Relaxed);
+        ENDS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+
+    /// The window's tick count so far (the starve-late control's clock).
+    pub fn window_ticks() -> u64 {
+        TICKS.load(Ordering::Relaxed)
+    }
+
+    /// One BSP timer tick, every one delivered (it is called before any of
+    /// `on_tick`'s early returns, relay 960 item 2). No lock: two atomic loads
+    /// and counters.
+    pub fn on_bsp_tick() {
+        if !ACTIVE.load(Ordering::Acquire) {
+            return;
+        }
+        let n = TICKS.fetch_add(1, Ordering::Relaxed) as usize;
+        let pid = crate::arch::x86_64::per_cpu::current_pid_of(0);
+        let code = if let Some(i) = PIDS.iter().position(|p| p.load(Ordering::Relaxed) == pid) {
+            RAN[i].fetch_add(1, Ordering::Relaxed);
+            i as u8 + 1
+        } else if pid == MARKER.load(Ordering::Relaxed) {
+            MARKER_TICKS.fetch_add(1, Ordering::Relaxed);
+            MARKER_CODE
+        } else {
+            // A kernel thread (pid 0), the idle thread (nothing of the three
+            // runnable), or another process.
+            FOREIGN_TICKS.fetch_add(1, Ordering::Relaxed);
+            FOREIGN_PID.store(pid, Ordering::Relaxed);
+            FOREIGN_CODE
+        };
+        if let Some(slot) = LOG.get(n) {
+            slot.store(code, Ordering::Relaxed);
+        }
+        // The current thread plus the ready ring: more than the three.
+        if crate::sched::wake_trace::ready_len_mirror(0) + 1 > USERS as u64 {
+            OVER_TICKS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Each member's ticks in segment `seg` of [`SEGMENTS`] equal segments of
+    /// the first `n` window ticks, and the segment's length.
+    pub fn segment(n: usize, seg: usize) -> ([u64; USERS], u64) {
+        let (lo, hi) = (seg * n / SEGMENTS, (seg + 1) * n / SEGMENTS);
+        let mut ran = [0u64; USERS];
+        for slot in &LOG[lo..hi] {
+            let code = slot.load(Ordering::Relaxed);
+            if (1..=USERS as u8).contains(&code) {
+                ran[usize::from(code - 1)] += 1;
+            }
+        }
+        (ran, (hi - lo) as u64)
+    }
+
+    /// What the window measured.
+    pub struct Summary {
+        pub starts: u64,
+        pub ends: u64,
+        pub ticks: u64,
+        pub delivered: u64,
+        pub pids: [u64; USERS],
+        pub closer: u64,
+        pub close_refused: u64,
+        pub ran: [u64; USERS],
+        pub marker_ticks: u64,
+        pub foreign_ticks: u64,
+        pub foreign_pid: u64,
+        pub over_ticks: u64,
+    }
+
+    pub fn summary() -> Summary {
+        let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        Summary {
+            starts: r(&STARTS),
+            ends: r(&ENDS),
+            ticks: r(&TICKS),
+            delivered: r(&END_TICK).saturating_sub(r(&START_TICK)),
+            pids: core::array::from_fn(|i| r(&PIDS[i])),
+            closer: r(&CLOSER),
+            close_refused: r(&CLOSE_REFUSED),
+            ran: core::array::from_fn(|i| r(&RAN[i])),
+            marker_ticks: r(&MARKER_TICKS),
+            foreign_ticks: r(&FOREIGN_TICKS),
+            foreign_pid: r(&FOREIGN_PID),
+            over_ticks: r(&OVER_TICKS),
         }
     }
 }
@@ -1649,8 +1901,32 @@ pub fn set_current_inference_lifecycle(on: bool) {
 /// CP-65, an inference-lifecycle participant (generate / inventory, the
 /// shared inference stack). Each control build restores its own pre-fix rule.
 fn kill_protected(thread: &Thread) -> bool {
-    (crate::ai::admission::CANCEL_ON && thread.admission_section) || lifecycle_protected(thread)
+    (crate::ai::admission::CANCEL_ON && thread.admission_section)
+        || lifecycle_protected(thread)
+        || park_protected(thread)
 }
+
+/// OT-101: a thread parked where its frames own kernel state
+/// (`Thread::park_owns_state`) is left to wake and exit at its boundary.
+fn park_protected(thread: &Thread) -> bool {
+    thread.park_owns_state || holder_protected(thread)
+}
+
+/// OT-101 F3 (CP-114): a thread that holds a parking lock or a device's I/O
+/// gate (`Thread::park_holds`) is left by the scans until it has released.
+fn holder_protected(thread: &Thread) -> bool {
+    #[cfg(feature = "neo-test")]
+    if PARK_HOLDER_KILL_CONTROL.load(Ordering::Acquire) {
+        return false;
+    }
+    thread.park_holds > 0
+}
+
+/// The control for F3's scenario, switched at run time: holders are not
+/// protected, as before F3 (test builds only: it strands the lock).
+#[cfg(feature = "neo-test")]
+pub static PARK_HOLDER_KILL_CONTROL: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// OT-93 (CP-95): whether a force-kill may zombify this Ready thread, freeing
 /// its kernel stack raw. Only when it resumes in ring 3: a thread Ready inside
@@ -1881,6 +2157,356 @@ pub fn with_channel_anchor<R>(
     op: impl FnOnce(&alloc::sync::Arc<crate::ipc::Channel>) -> R,
 ) -> R {
     op(&channel)
+}
+
+/// OT-101: mark (or unmark) the current thread as parked where its frames
+/// own kernel state (see `Thread::park_owns_state`).
+pub fn set_current_park_owns_state(on: bool) {
+    without_interrupts(|| {
+        current_scheduler().inner.lock().current.park_owns_state = on;
+    });
+}
+
+/// OT-101 F3 (CP-114): a kill-deferring hold, open from `enter` to the drop.
+/// A `ParkMutex` opens one before it tries to acquire and closes it after the
+/// unlock; a block driver opens one around its single-submitter gate. Before
+/// the scheduler exists there is no thread to kill and the hold does nothing.
+pub struct ParkHold {
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl ParkHold {
+    /// `what` names the lock or gate, for the stalled-kill report.
+    pub fn enter(what: &'static str) -> Self {
+        adjust_current_park_holds(Some(what));
+        Self {
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ParkHold {
+    fn drop(&mut self) {
+        adjust_current_park_holds(None);
+    }
+}
+
+fn adjust_current_park_holds(open: Option<&'static str>) {
+    without_interrupts(|| {
+        let Some(sched) = scheduler_for_cpu(per_cpu::current_cpu_id()) else {
+            return;
+        };
+        let mut s = sched.inner.lock();
+        let current = &mut s.current;
+        match open {
+            Some(what) => {
+                current.park_holds = current
+                    .park_holds
+                    .checked_add(1)
+                    .expect("park_holds overflow");
+                current.park_hold_what = what;
+            }
+            None => {
+                // A hold opened before the scheduler existed closes at zero.
+                current.park_holds = current.park_holds.saturating_sub(1);
+                if current.park_holds == 0 {
+                    current.park_hold_what = "";
+                }
+            }
+        }
+    });
+}
+
+/// How long a kill-deferred holder may stay in **one park**, never woken,
+/// before the kill is reported as stalled, in timer ticks.
+pub const STALLED_KILL_TICKS: u64 = 1000;
+
+/// A scenario's shorter bound (0: use [`STALLED_KILL_TICKS`]).
+#[cfg(feature = "neo-test")]
+pub static STALLED_KILL_TICKS_FOR_TEST: AtomicU64 = AtomicU64::new(0);
+
+static STALLED_KILL_NEXT_CHECK: AtomicU64 = AtomicU64::new(0);
+/// The limiter's state (`stalled_kill_logic::Limiter`). Only the checker,
+/// which only the BSP's `reap` runs, changes these two.
+static STALLED_KILL_NEXT_REPORT: AtomicU64 = AtomicU64::new(0);
+static STALLED_KILL_CURSOR: AtomicUsize = AtomicUsize::new(0);
+/// Stalled parks that ended while the limit held their report back, since
+/// the last report. Counted on any CPU's wake path; printed and cleared by
+/// the checker with its next report.
+static STALLED_KILLS_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+static STALLED_KILLS_REPORTED: AtomicU64 = AtomicU64::new(0);
+/// Live threads whose kill has been deferred (`Thread::kill_deferred`).
+static KILLS_DEFERRED: AtomicUsize = AtomicUsize::new(0);
+
+/// How many stalled kills have been reported since boot.
+pub fn stalled_kills_reported() -> u64 {
+    STALLED_KILLS_REPORTED.load(Ordering::Acquire)
+}
+
+/// The clock every stalled-kill decision reads. The callers below read it
+/// only with the scheduler lock that holds the thread's park already taken.
+fn kill_clock() -> u64 {
+    crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed)
+}
+
+fn stalled_kill_bound() -> u64 {
+    #[cfg(feature = "neo-test")]
+    {
+        let test = STALLED_KILL_TICKS_FOR_TEST.load(Ordering::Acquire);
+        if test != 0 {
+            return test;
+        }
+    }
+    STALLED_KILL_TICKS
+}
+
+fn park_clock(thread: &Thread) -> stalled_kill_logic::ParkClock {
+    stalled_kill_logic::ParkClock {
+        since: thread.kill_deferred_since,
+        reported: thread.kill_stall_reported,
+    }
+}
+
+fn set_park_clock(thread: &mut Thread, park: stalled_kill_logic::ParkClock) {
+    thread.kill_deferred_since = park.since;
+    thread.kill_stall_reported = park.reported;
+}
+
+/// Remember that this thread's kill is deferred (sticky; see the field).
+fn note_kill_deferred(thread: &mut Thread) {
+    if !thread.kill_deferred {
+        thread.kill_deferred = true;
+        KILLS_DEFERRED.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The thread was woken: its park is over. If that park had outlasted the
+/// bound and the limit was still holding its report back, it is counted.
+///
+/// **Which callers hold the lock, and why the others are safe today
+/// (relay 756, section A).** A running clock is only ever found on a thread
+/// in a token slot, and such a thread is woken only by `wake_thread_token`,
+/// which calls this through `prepare_woken_thread` with that slot's
+/// scheduler lock held. The same helper is also called *before* any lock by
+/// the direct wakes, which are handed the parked `Box<Thread>` by its owner
+/// (a channel, a wait queue). Those are safe only because the clock is zero there:
+/// every constructor starts it at zero, only the token-table marking and
+/// observation paths start it, and this function returns at once for a zero
+/// clock, so it reads no time and makes no decision without the lock.
+/// **A new caller that could wake a thread whose clock is running must hold
+/// the scheduler lock of the queue the thread was parked in**, or the wake
+/// decision below races the checker.
+fn stop_kill_deferred_clock(thread: &mut Thread) {
+    if thread.kill_deferred_since == 0 {
+        return;
+    }
+    let mut park = park_clock(thread);
+    if stalled_kill_logic::woken(&mut park, stalled_kill_bound(), &kill_clock) {
+        STALLED_KILLS_SUPPRESSED.fetch_add(1, Ordering::AcqRel);
+    }
+    set_park_clock(thread, park);
+}
+
+/// `Thread::free`: the thread is gone.
+pub(super) fn forget_kill_deferred(thread: &mut Thread) {
+    if thread.kill_deferred {
+        thread.kill_deferred = false;
+        KILLS_DEFERRED.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StalledKill {
+    tid: u64,
+    pid: u32,
+    holds: u32,
+    what: &'static str,
+    ticks: u64,
+}
+
+/// OT-101 F3 (CP-114): a kill deferred by a thread's holds has no deadline of
+/// its own: the thread ends when it releases. If the thing it waits for
+/// never arrives (a device that stops completing requests), the killed
+/// process never finishes and the lock stays held. Nothing can safely be
+/// done about that from here (reaping the thread would strand the lock for
+/// good), but it must not be silent. Called from `reap` (thread context, the
+/// BSP's housekeeping).
+///
+/// The decisions are `stalled_kill_logic`'s; its module note says what is
+/// timed (one park), where the time is read (under the lock that holds the
+/// park) and exactly what the report limit promises (a thread that stays
+/// stalled is reported; a stalled park that ends unreported is counted, and
+/// the count is printed with the next report).
+///
+/// Cost when no thread's kill is deferred and no force-killed process
+/// exists: two loads. Otherwise one pass over the token tables per tick at
+/// most, and at most one report per pass. Under each scheduler lock it only
+/// stamps and copies one fixed-size row; it prints after the lock is
+/// released.
+pub fn check_stalled_kills() {
+    // A thread's kill is deferred, or a force-killed process still has
+    // threads (one of them may have parked under a hold after the scans).
+    if KILLS_DEFERRED.load(Ordering::Acquire) == 0 && !process::forced_kill_in_flight() {
+        return;
+    }
+    // At most one pass per tick. This is the pass throttle's own reading of
+    // the time; no park is stamped or aged with it.
+    let pass_tick = kill_clock();
+    if pass_tick < STALLED_KILL_NEXT_CHECK.load(Ordering::Acquire) {
+        return;
+    }
+    STALLED_KILL_NEXT_CHECK.store(pass_tick + 1, Ordering::Release);
+
+    let bound = stalled_kill_bound();
+    let cpus = per_cpu::MAX_CPUS;
+    let positions = cpus * TOKEN_PARKED_SLOTS;
+    let mut limiter = stalled_kill_logic::Limiter {
+        next_report: STALLED_KILL_NEXT_REPORT.load(Ordering::Acquire),
+        cursor: STALLED_KILL_CURSOR.load(Ordering::Acquire),
+    };
+    let start = limiter.cursor;
+    let mut found: Option<StalledKill> = None;
+    for k in 0..=cpus {
+        let (cpu, slots) = stalled_kill_logic::segment(start, k, cpus, TOKEN_PARKED_SLOTS);
+        let Some(sched) = scheduler_for_cpu(cpu as u32) else {
+            continue;
+        };
+        without_interrupts(|| {
+            let mut s = sched.inner.lock();
+            for slot in slots {
+                let Some(thread) = s.token_parked[slot].thread.as_mut() else {
+                    continue;
+                };
+                if thread.park_holds == 0 {
+                    continue;
+                }
+                let killed = thread.kill_deferred
+                    || thread
+                        .process
+                        .as_ref()
+                        .is_some_and(|proc| proc.is_force_killed());
+                if !killed {
+                    continue;
+                }
+                note_kill_deferred(thread);
+                let mut park = park_clock(thread);
+                // The time is read inside `observe`, here, under this lock:
+                // the thread is in this park now.
+                let seen = stalled_kill_logic::observe(
+                    &mut park,
+                    &mut limiter,
+                    cpu * TOKEN_PARKED_SLOTS + slot,
+                    positions,
+                    bound,
+                    &kill_clock,
+                );
+                set_park_clock(thread, park);
+                if let stalled_kill_logic::Seen::Report { ticks } = seen {
+                    found = Some(StalledKill {
+                        tid: thread.id.0,
+                        pid: thread.pid.0,
+                        holds: thread.park_holds,
+                        what: thread.park_hold_what,
+                        ticks,
+                    });
+                    // One report per pass: the limit allows no second one.
+                    break;
+                }
+            }
+        });
+        if found.is_some() {
+            break;
+        }
+    }
+    STALLED_KILL_NEXT_REPORT.store(limiter.next_report, Ordering::Release);
+    STALLED_KILL_CURSOR.store(limiter.cursor, Ordering::Release);
+    if let Some(stalled) = found {
+        STALLED_KILLS_REPORTED.fetch_add(1, Ordering::AcqRel);
+        let suppressed = STALLED_KILLS_SUPPRESSED.swap(0, Ordering::AcqRel);
+        serial_println!(
+            "[ kernel ] proc: kill of pid={} is stalled: thread {} has not been woken for {} ticks with {} hold(s) open, held or being waited for (last opened: {}). It cannot be reaped until it releases; the process stays unfinished and the lock stays held. Since the last such report, {} stalled park(s) ended without one (the report limit)",
+            stalled.pid,
+            stalled.tid,
+            stalled.ticks,
+            stalled.holds,
+            stalled.what,
+            suppressed
+        );
+    }
+}
+
+/// OT-101 F3: `terminate` found threads of `pid` it must leave parked
+/// because of their holds. Starts the stalled-kill clock on each and returns
+/// how many there are. (A thread that parks for its device after the scans
+/// is picked up by [`check_stalled_kills`] through its process.)
+pub fn mark_park_deferred(pid: ProcessId) -> usize {
+    without_interrupts(|| {
+        (0..per_cpu::MAX_CPUS as u32)
+            .filter_map(scheduler_for_cpu)
+            .map(|sched| {
+                let mut s = sched.inner.lock();
+                let mut count = 0;
+                for thread in s
+                    .token_parked
+                    .iter_mut()
+                    .filter_map(|slot| slot.thread.as_mut())
+                    .filter(|thread| thread.pid == pid && park_protected(thread))
+                {
+                    if thread.park_holds > 0 {
+                        note_kill_deferred(thread);
+                        let mut park = park_clock(thread);
+                        // Read under this lock, as in the checker.
+                        stalled_kill_logic::mark(&mut park, &kill_clock);
+                        set_park_clock(thread, park);
+                    }
+                    count += 1;
+                }
+                count
+            })
+            .sum()
+    })
+}
+
+/// OT-101 F3: the threads of `pid` a force-kill left parked because they hold
+/// a parking lock or an I/O gate. `terminate` counts them as located: each
+/// exits at its syscall boundary once it has released.
+pub fn park_deferred_count(pid: ProcessId) -> usize {
+    without_interrupts(|| {
+        (0..per_cpu::MAX_CPUS as u32)
+            .filter_map(scheduler_for_cpu)
+            .map(|sched| {
+                let s = sched.inner.lock();
+                s.token_parked
+                    .iter()
+                    .filter_map(|slot| slot.thread.as_ref())
+                    .filter(|thread| thread.pid == pid && park_protected(thread))
+                    .count()
+            })
+            .sum()
+    })
+}
+
+/// OT-101's scenario: whether the thread `tid`, parked in a token slot, is
+/// one a force-kill scan would leave (`None`: not token-parked).
+#[cfg(feature = "neo-test-phase3-neofs-entries-park")]
+pub fn debug_token_parked_kill_protected(tid: u64) -> Option<bool> {
+    without_interrupts(|| {
+        for cpu_id in 0..per_cpu::MAX_CPUS as u32 {
+            let Some(sched) = scheduler_for_cpu(cpu_id) else {
+                continue;
+            };
+            let s = sched.inner.lock();
+            if let Some(thread) = s
+                .token_parked
+                .iter()
+                .filter_map(|slot| slot.thread.as_ref())
+                .find(|thread| thread.id.0 == tid)
+            {
+                return Some(kill_protected(thread));
+            }
+        }
+        None
+    })
 }
 
 /// CP-66: mark (or unmark) the current thread as inside the accelerator
@@ -2163,6 +2789,8 @@ where
             prev.preempt_defer_ticks = 0;
             s.current.state = ThreadState::Running;
             per_cpu::set_current_thread_id(s.current.id.0);
+            #[cfg(not(feature = "kthread-stack-unchecked"))]
+            super::stack_canary::at_switch(&prev, &s.current);
             #[cfg(feature = "browser-runtime")]
             per_cpu::set_current_pid(u64::from(s.current.pid.0));
             crate::observability::record_dispatch(s.ready.len());
@@ -2228,6 +2856,8 @@ where
         prev.preempt_defer_ticks = 0;
         s.current.state = ThreadState::Running;
         per_cpu::set_current_thread_id(s.current.id.0);
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        super::stack_canary::at_switch(&prev, &s.current);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
         crate::observability::record_dispatch(s.ready.len());
@@ -2290,6 +2920,8 @@ where
         prev.preempt_defer_ticks = 0;
         s.current.state = ThreadState::Running;
         per_cpu::set_current_thread_id(s.current.id.0);
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        super::stack_canary::at_switch(&prev, &s.current);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
         crate::observability::record_dispatch(s.ready.len());
@@ -2339,7 +2971,7 @@ where
 /// back, never a kernel panic (the kernel is panic=abort; a user-reachable
 /// panic is a full-system DoS — the C1.0 AAG lesson). On `Err` the caller's
 /// guard is returned untouched (nothing was installed, nothing switched).
-#[cfg(any(feature = "browser-runtime", feature = "wait-multiplex"))]
+/// Every build has it: OT-101's `ParkMutex` parks through it.
 pub fn try_block_current_with_token_and_guard<T, G, F>(
     mut caller_guard: G,
     install: F,
@@ -2369,6 +3001,8 @@ where
         prev.preempt_defer_ticks = 0;
         s.current.state = ThreadState::Running;
         per_cpu::set_current_thread_id(s.current.id.0);
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        super::stack_canary::at_switch(&prev, &s.current);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
         crate::observability::record_dispatch(s.ready.len());
@@ -2694,6 +3328,9 @@ fn prepare_woken_thread(thread: &mut Thread, return_value: i64) {
     thread.state = ThreadState::Ready;
     thread.blocked_return = return_value;
     thread.preempt_defer_ticks = 0;
+    // OT-101 F3: being woken is progress; the stalled-kill clock times one
+    // park.
+    stop_kill_deferred_clock(thread);
 }
 
 fn stamp_thread_cpu(thread: &Thread, cpu_id: u32) {
@@ -3061,6 +3698,7 @@ pub fn reap() {
     if per_cpu::current_cpu_id() != 0 {
         return;
     }
+    check_stalled_kills();
 
     for pc in PER_CPU.iter() {
         let ptr = pc

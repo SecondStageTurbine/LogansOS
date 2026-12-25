@@ -64,6 +64,11 @@ pub mod audio_fixture;
 /// OT-126 rung 3: the bring-up step's capture measures (RMS and tone
 /// amplitudes; no samples printed).
 pub mod audio_measure;
+/// The kernel's boot-model pins, one source of truth (OT-133: Arthur's sized
+/// `G` for a pinned boot module). Pure and allocation-free.
+#[doc(hidden)]
+#[path = "../../../kernel/src/boot_model_logic.rs"]
+pub mod boot_model_logic;
 /// L7.1: the `SYS_BOOT_TIMES` record and the boot-time lines, one source
 /// with the kernel's encoder.
 #[path = "../../../kernel/src/boot_time_logic.rs"]
@@ -1780,6 +1785,8 @@ pub fn sys_kill(handle: ProcessHandle) -> i64 {
     unsafe { raw3(SYS_KILL, handle.0 as u64, 0, 0) }
 }
 
+/// Returns when the child's exit code is available, which can be before its
+/// memory is uncharged from the caller's account (`sys_mem_info`; B-26).
 #[inline]
 pub fn sys_wait(handle: ProcessHandle, flags: u64) -> Result<i32, i64> {
     // SAFETY: SYS_WAIT takes a process handle plus scalar flags.
