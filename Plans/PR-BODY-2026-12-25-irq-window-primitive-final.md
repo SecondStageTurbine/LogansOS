@@ -46,7 +46,12 @@ The interrupt-window primitive: a held-spin-lock count per thread, every kernel 
 
 ## Weakened anything?
 
-No test, budget, timeout or guard. `TicketMutex` counts only on the kernel target (`cfg(target_os = "none")`), because a host crate mounts it; the kernel is always built for that target. The two unknown-GS controls are ignored by default, as every control is, and were run by hand.
+Two changes, each with its reason, both made after the PR's first CI run (51693961883):
+
+- **A budget raised:** image A's kernel `.text` ceiling, 1,633,221 → 1,709,957 B (`tools/size-budget.toml`, reason in the file). CI measured this PR at 1,710,597 B against main's 1,629,509 B. Moving the count's two leak paths out of line as `#[cold]` takes about 33 KB back (fee1d7396). The rest is the count itself, inlined at every lock site; making acquire/release out of line measured larger. The ceiling is expected + 32 KiB and gets replaced by the CI measurement.
+- **A test check changed (`obj_quota`, worker role 1):** it failed 4/4 with code 116. The kernel does as designed: a refused channel create closes its first endpoint, and the table slot that endpoint made stays charged, for the next install to reuse (#165 F2). The old check assumed a refusal leaves nothing, which held on main only because the leftover after the last pair was under one slot; bigger channel objects moved that boundary. Check 6 now compares the account after the last created pair, and new check 7 bounds the refusal's residue to under one pair (15ccaacf8). It passes here and on main with the same change.
+
+Otherwise no test, budget, timeout or guard. `TicketMutex` counts only on the kernel target (`cfg(target_os = "none")`), because a host crate mounts it; the kernel is always built for that target. The two unknown-GS controls are ignored by default, as every control is, and were run by hand.
 
 ## Prior art and pitfalls
 
