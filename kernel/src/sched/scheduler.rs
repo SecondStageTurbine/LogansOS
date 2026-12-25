@@ -940,6 +940,8 @@ fn rotate_compute(
     prev.state = prev_state;
     s.current.state = ThreadState::Running;
     per_cpu::set_current_thread_id(s.current.id.0);
+    #[cfg(not(feature = "kthread-stack-unchecked"))]
+    super::stack_canary::at_switch(&prev, &s.current);
     crate::sync::held::publish(&s.current.held_spin);
     #[cfg(feature = "browser-runtime")]
     per_cpu::set_current_pid(u64::from(s.current.pid.0));
@@ -1235,6 +1237,17 @@ pub fn phase2_perf_proxy_counters() -> Phase2PerfProxyCounters {
         cr3_writes_performed: cr3.performed,
         cr3_writes_skipped: cr3.skipped,
     }
+}
+
+/// `kthread_stack_overflow`: the lowest address of the running thread's own
+/// kernel stack (0: it owns none).
+#[cfg(feature = "neo-test-kthread-stack-overflow")]
+pub fn current_stack_floor_for_test() -> u64 {
+    without_interrupts(|| {
+        let sched = current_scheduler();
+        let s = sched.inner.lock();
+        s.current.stack_floor().unwrap_or(0)
+    })
 }
 
 #[cfg(feature = "neo-test-instrumentation")]
@@ -2795,6 +2808,8 @@ where
             prev.preempt_defer_ticks = 0;
             s.current.state = ThreadState::Running;
             per_cpu::set_current_thread_id(s.current.id.0);
+            #[cfg(not(feature = "kthread-stack-unchecked"))]
+            super::stack_canary::at_switch(&prev, &s.current);
             crate::sync::held::publish(&s.current.held_spin);
             #[cfg(feature = "browser-runtime")]
             per_cpu::set_current_pid(u64::from(s.current.pid.0));
@@ -2861,6 +2876,8 @@ where
         prev.preempt_defer_ticks = 0;
         s.current.state = ThreadState::Running;
         per_cpu::set_current_thread_id(s.current.id.0);
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        super::stack_canary::at_switch(&prev, &s.current);
         crate::sync::held::publish(&s.current.held_spin);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
@@ -2924,6 +2941,8 @@ where
         prev.preempt_defer_ticks = 0;
         s.current.state = ThreadState::Running;
         per_cpu::set_current_thread_id(s.current.id.0);
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        super::stack_canary::at_switch(&prev, &s.current);
         crate::sync::held::publish(&s.current.held_spin);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
@@ -3004,6 +3023,8 @@ where
         prev.preempt_defer_ticks = 0;
         s.current.state = ThreadState::Running;
         per_cpu::set_current_thread_id(s.current.id.0);
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        super::stack_canary::at_switch(&prev, &s.current);
         crate::sync::held::publish(&s.current.held_spin);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
