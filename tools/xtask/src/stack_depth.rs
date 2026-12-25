@@ -68,10 +68,26 @@ mod fpu_logic;
 /// kill-switch, `xsave-area-uncapped`, which is never in an image.
 pub const XSAVE_AREA: u64 = fpu_logic::XSAVE_AREA_CAP as u64;
 
-/// A kernel thread's stack (`sched/thread.rs`, `STACK_SIZE`, outside the
-/// one test configuration that enlarges it). **Taken on trust:** this tool
-/// does not read that constant.
-pub const THREAD_STACK: u64 = 32 * 1024;
+#[path = "../../../kernel/src/sched/stack_canary_logic.rs"]
+#[allow(dead_code)]
+mod stack_canary_logic;
+
+/// The usable part of a kernel thread's stack: `sched/thread.rs`'s
+/// `STACK_SIZE` (outside the one test configuration that enlarges it) less
+/// the canary in its lowest bytes, which is the kernel's own constant
+/// (`sched::stack_canary_logic::BYTES`). **Taken on trust:** this tool does
+/// not read `STACK_SIZE`; and with the canary's kill-switch
+/// (`kthread-stack-unchecked`, never in an image) the stack has those bytes
+/// back.
+pub const THREAD_STACK: u64 = 32 * 1024 - stack_canary_logic::BYTES as u64;
+
+/// Functions that leave the stack they are on, for good, by a reviewed
+/// shape: interrupts off, the stack pointer loaded from a register, one
+/// direct call, and nothing after it. By whole name. The stack canary's
+/// failure path (`sched/stack_canary.rs`) moves to the CPU's timer stack
+/// this way before it panics: what follows the move is not on the stack
+/// this check is measuring, and the function never returns to it.
+const LEAVES_ITS_STACK: &[&str] = &["kernel::sched::stack_canary::overflowed"];
 
 /// Why assembly nobody has accounted for has no number.
 const NO_ACCOUNT: &str = "has no recorded frame and no reviewed account";
@@ -389,6 +405,9 @@ struct Function {
     iret: bool,
     /// `sub <FPU_SAVE_AREA_SIZE>, %rsp`: an extended-state area.
     xsave_reserves: u32,
+    /// `mov %reg, %rsp` straight after a `cli`: the stack is left with
+    /// interrupts off.
+    leaves_after_cli: Vec<String>,
     /// Jumps inside the function that are always taken (`jmp`), by where
     /// they are. A conditional branch can fall through.
     unconditional_jumps: BTreeSet<u64>,
@@ -544,6 +563,14 @@ pub fn parse_disassembly(text: &str) -> Graph {
         if !(op.starts_with("int3") || op.starts_with("nop") || op == "ud2") {
             function.last_instruction = here;
             function.last_is_call_to = None;
+        }
+        if op.starts_with("mov")
+            && args.ends_with(", %rsp")
+            && args.starts_with('%')
+            && !args.starts_with("%rbp")
+            && recent.last().is_some_and(|before| before == "cli")
+        {
+            function.leaves_after_cli.push(squeeze(code));
         }
         if op == "cli" {
             function.cli_at.push(here);
@@ -955,6 +982,21 @@ impl Graph {
         stops.into_iter().collect()
     }
 
+    /// The one reviewed way to leave a stack for good ([`LEAVES_ITS_STACK`]):
+    /// the function is on the list by its whole name, never returns, makes
+    /// direct calls only, moves the stack pointer exactly once, that move
+    /// comes straight after a `cli`, and the function's last instruction
+    /// is a direct call. Anything else that sets the stack pointer at run
+    /// time is still a failure.
+    fn leaves_its_stack_for_good(&self, function: &Function) -> bool {
+        LEAVES_ITS_STACK.contains(&function.name.as_str())
+            && Self::diverges(function)
+            && function.indirect.is_empty()
+            && function.dynamic_rsp.len() == 1
+            && function.leaves_after_cli == function.dynamic_rsp
+            && function.last_is_call_to.is_some()
+    }
+
     /// Never returns: no return instruction and no jump out.
     fn diverges(function: &Function) -> bool {
         !function.returns && !function.leaves_by_jump
@@ -1067,8 +1109,9 @@ impl Graph {
             Self::account(function)
         };
         let mut problems = Vec::new();
+        let leaves = self.leaves_its_stack_for_good(function);
         for site in &function.dynamic_rsp {
-            if !account.is_some_and(|a| a.loads.contains(&site.as_str())) {
+            if !leaves && !account.is_some_and(|a| a.loads.contains(&site.as_str())) {
                 problems.push(format!(
                     "the stack pointer is set at run time in {}: {site}",
                     function.name
@@ -2153,6 +2196,82 @@ mod tests {
         );
     }
 
+    /// The stack canary's failure path: interrupts off, the timer stack
+    /// loaded, the report called, nothing after.
+    fn leaves(name: &str) -> String {
+        format!(
+            "\
+0000000000001000 <caller>:
+    1000:\tcallq\t0x2000 <{name}>
+    1005:\tretq
+
+0000000000002000 <{name}>:
+    2000:\tpushq\t%rax
+    2001:\tcli
+    2002:\tmovq\t%rax, %rsp
+    2005:\tcallq\t0x3000 <core::panicking::panic_fmt>
+    200a:\tud2
+
+0000000000003000 <core::panicking::panic_fmt>:
+    3000:\tud2
+"
+        )
+    }
+
+    #[test]
+    fn the_one_reviewed_way_to_leave_a_stack_is_held_to_its_shape() {
+        const OVERFLOWED: &str = "kernel::sched::stack_canary::overflowed";
+        let sizes = sizes(&[(0x1000, 8), (0x2000, 8), (0x3000, 8)]);
+        let problems = |text: &str| {
+            let graph = parse_disassembly(text);
+            graph.stack_pointer_problems(0x2000, &sizes)
+        };
+        // The shape, under its own name: no problem, and the caller has a
+        // bound.
+        assert_eq!(problems(&leaves(OVERFLOWED)), Vec::<String>::new());
+        assert!(
+            parse_disassembly(&leaves(OVERFLOWED))
+                .bound(0x1000, &sizes)
+                .is_ok()
+        );
+        let refused = |text: &str| {
+            let found = problems(text);
+            assert!(
+                found
+                    .iter()
+                    .any(|p| p.starts_with("the stack pointer is set at run time in")),
+                "{found:?}"
+            );
+        };
+        // The same shape under any other name.
+        refused(&leaves("kernel::sched::stack_canary::overflowed_v2"));
+        refused(&leaves("some::other::function"));
+        // Interrupts not turned off first.
+        refused(&leaves(OVERFLOWED).replace("    2001:\tcli\n", "    2001:\tnop\n"));
+        // Something between the `cli` and the move.
+        refused(&leaves(OVERFLOWED).replace(
+            "    2002:\tmovq\t%rax, %rsp\n",
+            "    2002:\tnop\n    2002:\tmovq\t%rax, %rsp\n",
+        ));
+        // It returns.
+        refused(&leaves(OVERFLOWED).replace("    200a:\tud2\n", "    200a:\tretq\n"));
+        // A second move of the stack pointer.
+        refused(&leaves(OVERFLOWED).replace(
+            "    2005:\tcallq",
+            "    2004:\tmovq\t%rcx, %rsp\n    2005:\tcallq",
+        ));
+        // The call after the move is indirect.
+        refused(&leaves(OVERFLOWED).replace(
+            "    2005:\tcallq\t0x3000 <core::panicking::panic_fmt>\n",
+            "    2005:\tcallq\t*%rdx\n",
+        ));
+        // Code after the call.
+        refused(&leaves(OVERFLOWED).replace(
+            "    200a:\tud2\n",
+            "    200a:\tpushq\t%rax\n    200b:\tud2\n",
+        ));
+    }
+
     /// The stop IPI's shape: a handler that sends its EOI and calls a
     /// function that stores a byte and loops on `cli; hlt`.
     const HALT: &str = "\
@@ -2520,7 +2639,7 @@ mod tests {
             "the callers above it, from the stack's base: {above} bytes over 2 frames"
         )));
         assert!(has(&format!(
-            "hashing: {} of 32768 bytes of a thread stack, with the reserve {}",
+            "hashing: {} of 32704 bytes of a thread stack, with the reserve {}",
             above + 136,
             above + 136 + reserve
         )));
@@ -2615,12 +2734,12 @@ mod tests {
         sizes.insert(0x16000, 300_000);
         let report = check(&whole(), &sizes, &none());
         assert!(failed_with(&report, "bytes; the stack has 262080"));
-        assert!(failed_with(&report, "a thread stack has 32768"));
+        assert!(failed_with(&report, "a thread stack has 32704"));
         // Too much for the thread stack only.
         sizes.insert(0x16000, 31_000);
         let report = check(&whole(), &sizes, &none());
         assert_eq!(report.failures.len(), 1, "{:#?}", report.failures);
-        assert!(failed_with(&report, "a thread stack has 32768"));
+        assert!(failed_with(&report, "a thread stack has 32704"));
     }
 
     /// The fixture's interrupt table also installing `more`, each given as
@@ -3038,7 +3157,7 @@ mod tests {
         sizes.insert(0x12000, 40_000);
         let report = check(&text, &sizes, &none());
         assert_eq!(report.unbounded.len(), 1);
-        assert!(failed_with(&report, "a thread stack has 32768"));
+        assert!(failed_with(&report, "a thread stack has 32704"));
         // The same on an entry nobody recorded: a new gap.
         let other = text
             .replace("timer_isr_entry", "mystery_interrupt_entry")
@@ -3112,10 +3231,10 @@ mod tests {
         assert!(failed_with(
             &report,
             "interrupt other_interrupt_entry needs 300008 bytes below the interrupted stack \
-             pointer; a thread stack has 32768"
+             pointer; a thread stack has 32704"
         ));
         assert!(failed_with(&report, "bytes; the stack has 262080"));
-        assert!(failed_with(&report, "a thread stack has 32768"));
+        assert!(failed_with(&report, "a thread stack has 32704"));
         // Within every capacity, the same shape passes.
         sizes.insert(0x19000, 200);
         let report = check(&text, &sizes, &none());
@@ -3228,7 +3347,7 @@ mod tests {
         assert_eq!(
             report.failures,
             [format!(
-                "the hashing needs {total} bytes of the caller's stack; a thread stack has 32768"
+                "the hashing needs {total} bytes of the caller's stack; a thread stack has 32704"
             )]
         );
     }

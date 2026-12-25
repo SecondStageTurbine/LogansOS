@@ -791,3 +791,30 @@ a panic path it does not matter to a bound, since a panic path is not followed a
 Real kernels, existing builds: unchanged from 12.1. Product: the stop IPI 495 B over 5 frames, 6 unbounded
 arrivals, all recorded, exit 0; dev exit 0. Run: `cargo test -p xtask` 370 passed, 0 failed, 1 ignored (the
 depth check's own: 46); clippy on xtask and fmt clean. Nothing loosened: this narrows 12.1's rule.
+
+### 12.3 Main merged (with the stack canary, #268), and what that changed in the check
+
+Merged `origin/main` at `883f8424d` (it now has #267 and #268). No conflicts. Two things in the check had to
+follow the canary, and both are checker-only:
+
+1. **A thread stack is 64 bytes smaller.** The canary occupies the stack's lowest 64 bytes, so the capacity
+   the check holds the hashing and each bounded arrival to is `32 KiB − 64 = 32,704 B`, taken from the
+   kernel's own constant (`sched::stack_canary_logic::BYTES`, included as the cap and the inference-stack
+   layout are). The totals do not move: hashing 22,807 B (dev) and 8,743 B (product), now "of 32,704".
+2. **The check caught the canary's own failure path, correctly.** `stack_canary::overflowed` loads the
+   timer stack into `rsp` at run time, and the timer's handler reaches it, so both kernels failed with "the
+   stack pointer is set at run time in `kernel::sched::stack_canary::overflowed`". That is the rule working:
+   nobody had accounted for that move. It now has a reviewed account, **by whole name and held to its
+   shape** (`LEAVES_ITS_STACK`): the function never returns, makes direct calls only, moves the stack
+   pointer exactly once, the move comes straight after a `cli`, and its last instruction is a direct call.
+   What follows the move is on another stack and is a halt. Any other run-time move of the stack pointer,
+   and that shape under any other name or with any part missing, is still a failure
+   (`the_one_reviewed_way_to_leave_a_stack_is_held_to_its_shape`: the shape accepted, eight ways refused).
+
+   What this does **not** count: on that path, before the move, the function's own frame (16 B in the
+   product build, about 120 B unoptimised, section 10 of PR #268) and, unoptimised, one small helper call
+   are on the interrupted stack and are not added to the timer's depth, because a function that never
+   returns is not followed. The timer's arrival is unbounded and recorded in any case.
+
+On the rebuilt kernels: dev exit 0, 4 unbounded arrivals, none unrecorded; product exit 0, 6 unbounded, none
+unrecorded, the stop IPI 495 B; `--strict` 2 on both; entries and gap as in section 10.8.
