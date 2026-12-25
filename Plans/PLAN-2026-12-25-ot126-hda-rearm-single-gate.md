@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # OT-126 HDA re-arm: one gate, the base's decisions, only the enable deferred (plan for relay 1036)
 
-**Status:** a plan, nothing built. It answers the PM's five questions after relay 1036 (Jarvis), the fourth round on this
+**Status:** approved and built (`11796bb1c`); the results are in `Plans/NOTE-2026-12-13-ot126-hda-rearm-race.md`, "Built for relay 1036". It answers the PM's five questions after relay 1036 (Jarvis), the fourth round on this
 lane.
 
 **Why the current shape keeps opening seams.** Each round moved a *decision* to a new input:

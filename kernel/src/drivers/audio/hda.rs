@@ -1281,12 +1281,13 @@ pub fn handle_interrupt() {
     debug_rearm_race_hold();
     // Mask first: nothing more arrives until the service re-enables.
     regs.w32(reg::INTCTL, 0);
-    // The service re-arms on `MASKS`, a count published only after the mask
-    // has reached the controller: the read-back is non-posted, so it can't
-    // complete before the mask write has, and the Release orders both before
-    // the count (OT-126 re-arm race; CP-124's product finding). Built with
-    // `audio-hda-rearm-on-entry` (the off mode), this is today's code: no
-    // read-back, a Relaxed count, and the service re-arms on `IRQS`.
+    // The service's deferred enable waits for `MASKS`, a count published
+    // only after the mask has reached the controller: the read-back is
+    // non-posted, so it can't complete before the mask write has, and the
+    // Release orders both before the count (OT-126 re-arm race; CP-124's
+    // product finding). Built with `audio-hda-rearm-on-entry` (the off mode),
+    // this is today's code: no read-back, a Relaxed count, and the service
+    // enables at its Rearm decision.
     #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
     {
         let _ = regs.r32(reg::INTCTL);

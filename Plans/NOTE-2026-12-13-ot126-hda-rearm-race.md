@@ -367,6 +367,10 @@ same as at `a96f0e50b`:
 
 ## Relay 1031 (Jarvis): (d) fixed in this change, item 4 narrowed, item 6 corrected (2026-12-24)
 
+> **Superseded by the relay-1036 build below.** The two-gate design described here diverged from the base (witnesses A
+> and B), and its kernel-text list ("three functions", then "0") was measured with a script that hid field-offset
+> shifts. Kept as the record of what was reviewed.
+
 **(d): the fix lost a status the base delivered. Fixed here.** The reviewer's schedule:
 - one handler on CPU A, with the stream already selected by BCIS;
 - three service passes on CPU B;
@@ -455,3 +459,180 @@ It is not a one-to-one model of the driver:
     `entry_gate`), with the register allocation that follows from that;
 - the audio-hda build also differs in `<rflags::InternalBitFlags as Debug>::fmt`, but only in trailing `int3`
   alignment padding, not in code.
+
+## Built for relay 1036: one gate, the base's decisions, only the enable deferred (2026-12-25)
+
+This replaces the two-gate design built for relay 1031 (`2c24f3185`). The plan is
+`Plans/PLAN-2026-12-25-ot126-hda-rearm-single-gate.md`. The PM approved it with conditions 1 to 5, which are answered
+below.
+
+**What changed in the product** (`kernel/src/drivers/audio/hda.rs`):
+- `service_pass` (`:1327`) is the base's code again: the gate observes the `IRQS` delta and the same progress. On
+  Rearm it clears `PENDING` and `IRQ_SDSTS` and counts `REARMS` (`:1360-1362`). On Quarantine it quarantines. The
+  Controller fields `entry_seen` and `entry_gate` are gone.
+- The one change is to the base's `w32(INTCTL, ctrl.intctl)` on Rearm, which is still written in the off mode
+  (`:1372`). The fix instead records the entry count the decision consumed, `REARM_WANT = ctrl.seen_irqs` (`:1374`).
+  `deferred_enable` (`:1392`) runs at the end of every pass. It writes the enable once
+  `MASKS + UNMASKED >= REARM_WANT` and the controller is Running, then clears `REARM_WANT`.
+- `UNMASKED` (`:143`) counts handler entries that returned at `MMIO == 0` without touching a register (`:1270`).
+- The handler keeps the read-back and the Release publication of `MASKS` (`:1291-1295`).
+- `bring_up` clears `REARM_WANT` before it sets Running (`:1242`).
+- Off mode (`audio-hda-rearm-on-entry`): the base, with no read-back, no `UNMASKED` and no deferral.
+
+### Condition 1: liveness, every way `IRQS` is counted without `MASKS`
+`IRQS` has one increment, the handler's first statement (`:1264`). After it, an entry takes one of these paths:
+- **`MMIO == 0`** (before bring-up, or after `stop` clears `MMIO`): counted in `UNMASKED` (`:1270`) and returns.
+  A deferred enable therefore never waits on it.
+- **`MMIO != 0`:** the mask write (`:1283`), the read-back and `MASKS` (`:1293-1294`) are unconditional. The summary
+  (`INTSTS`) is read first, but nothing depends on its value before the mask. A spurious entry, or a summary that
+  selects nothing, still masks and counts.
+- **The race cell's seam** (`debug_rearm_race_hold`, `neo-test-audio-hda-rearm-race` only) sits between the entry count
+  and the mask. It is bounded by TSC and always falls through to the mask.
+- **No other path skips the mask on this branch.** The codec-identity branch
+  (`claude/ot126-codec-identity-deterministic`) adds a control, `neo-test-audio-hda-isr-unmasked`, that leaves out the
+  mask and `MASKS` on purpose. When the two stacks are combined, that control's branch must count `UNMASKED`, or a
+  deferred enable would wait for ever in that control kernel. I'll make that change when the stacks meet. It is a
+  test kernel only; the product build has no such branch.
+- **Wrap:** all three counters are `u64` and count one per interrupt, so they can't wrap.
+- **Another pass is always coming.** The service thread naps one tick and runs a pass (`service_thread`, the
+  `nap(SERVICE_TICKS)` loop). A deferred enable is retried every tick, with or without interrupts.
+- **Counts can be reordered.** An entry counted *after* the decision can publish `MASKS` before one counted in it.
+  The sum then reaches `REARM_WANT` while the earlier entry's mask is still on its way. But that later entry moved
+  `IRQS`, so the next pass sees a nonzero delta. A nonzero delta is never Idle (`StormGate::observe`), so the next
+  decision is a new Rearm, which waits for both, or Quarantine. The three-entry mask model below includes this
+  ordering.
+
+### Condition 2: stop and quarantine
+- `stop` (`:1514`) and `quarantine` (`:764`) set the state under `CTRL`, and `deferred_enable` runs under `CTRL`
+  (from `service_thread`). It returns unless the state is Running (`:1394`). So no deferred enable follows a stop or
+  a quarantine.
+- `service_pass` itself returns early when the state isn't Running, before the gate (`:1353`), just as the base does.
+- A deferred enable that was pending at a stop is not written later. `bring_up` clears `REARM_WANT` before Running
+  (`:1242`), so a stale want can't be carried into a new bring-up.
+- The write uses the current `ctrl.intctl`, so a stream bit removed by `hw_stop` while the enable waits isn't
+  re-enabled.
+
+### Condition 3: a static, not a Controller field
+`CTRL` (`:617`) holds at most one controller (`Option<Controller>`): `init` (`:933`) binds the first supported HDA
+function and never looks at another. So one `REARM_WANT` and one `UNMASKED` are enough. A static keeps the Controller's layout as the base has it,
+so no field offset moves (condition 5). The doc comment at `:134-142` says so.
+
+### Condition 4: item (d), all of it, before any equality claim
+All in `tools/audio-hda-logic-tests/src/rearm_model.rs`.
+
+**The matched model.** The base, the two-gate design and the single-gate fix each run from the same supplied
+handler and service steps:
+- three handler entries, each with the status tail and a BCIS summary cause;
+- an optional FIFO error;
+- four service passes, so three fruitless passes and quarantine are reachable;
+- the real `StormGate`.
+
+It compares, on every terminal path:
+- the delivered count;
+- the gate's verdict sequence;
+- the pass on which quarantine is reached;
+- every enable the fix writes: it must be justified (a base Rearm decided it, at or before that pass) and covered
+  (each base enable has a fix enable at or after it, unless the fix stopped or quarantined first).
+
+| Policy | Terminal paths | Unequal deliveries | Unequal verdicts | Unequal quarantine | Unjustified enable | Uncovered enable |
+|---|---|---|---|---|---|---|
+| **single gate, deferred enable (built)** | 1,651,976,645,102,784,000 | **0** | **0** | **0** | **0** | **0** |
+| two gates (`2c24f3185`) | 1,651,976,645,102,784,000 | 234,178,452,859,619,940 | 1,635,370,153,838,307,600 | 304,140,020,967,006,000 | 1,215,870,747,563,008,320 | 1,313,486,015,304,960 |
+
+Across those paths, the base itself loses the FIFO error on 55,357,784,807,870,947 paths and delivers it twice on 1,393,551,703,206,737,200. Those
+counts are B-28, the same for every policy. They aren't zero, and the change doesn't claim they are.
+
+**Tests:**
+- `the_fix_decides_what_the_base_decides`: every comparison above is 0 for the built fix.
+- `the_two_gate_fix_differs_from_the_base` (falsification): verdicts and enables differ for the two-gate design.
+- **Witnesses A and B, permanent tests:**
+  - `witness_a_base_quarantines_where_the_two_gate_fix_re_enables`;
+  - `witness_b_base_stays_running_where_the_two_gate_fix_quarantines`;
+  - `witness_a_delivery::base_one_two_gate_two_fix_one`. It runs on the real atomics, the real `StormGate` and the
+    real `abi_logic::Queue`, and gives base 1, two-gate 2, single gate 1.
+- `relay_1031_schedule_is_delivered_by_the_fix`: the earlier reviewer schedule (base 1) gives 1.
+- `b28_lost_and_duplicate_status_are_reachable`, plus the known-failing B-28 tests, which are kept ignored. Run with
+  `--ignored`, they fail as before.
+
+**The mask model, extended to three entries with the single gate.** It has posted INTCTL writes, one stray early-return
+entry, four passes, the real gate and quarantine.
+
+| Form | Terminal paths | Ending with a Running controller masked |
+|---|---|---|
+| **fix (built)** | 102,585,655,833,641 | **0** |
+| off mode (the enable at the base's decision) | 402,532,696,807,630 | 136,718,836,395,908 |
+| deferral without the read-back | 16,925,361,252,207 | 2,967,774,297,357 |
+| deferral without counting early returns | 37,953,928,927,996 | 28,695,235,969,535 |
+
+In no form is an enable written after quarantine (`enabled_after_quarantine = 0`). Tests:
+- `the_fix_never_leaves_a_running_controller_masked`;
+- `todays_code_can_leave_the_controller_masked`;
+- `without_the_read_back_the_mask_can_land_after_the_enable`;
+- `without_counting_early_returns_the_deferral_can_hang`.
+
+**What the claim is now, and its limits.**
+- On a given sequence of handler steps and service passes, every gate decision and every status consume and clear
+  is the base's. The model checks this schedule for schedule; it doesn't search for agreement.
+- The only difference is when the INTCTL enable is written: at or after the base's, never earlier.
+- The mask race is closed.
+- Interrupt *arrival* differs: an interrupt the base would have taken during the deferral arrives later. "Equal to the
+  base" is about decisions, not the interrupt sequence.
+- The matched model writes INTCTL at once (posted ordering is the mask model's job), counts deliveries, not timing,
+  and has no ring drain or playback progress.
+- Exactly-once status delivery across CPUs is still B-28's.
+
+### Condition 5: product kernel text, measured correctly
+**The earlier lists were wrong.** Up to `2c24f3185` this note reported 3 differing functions, then 0. That figure came
+from `fncmp.py`, which masked every hex immediate, field displacements included. A field-offset shift then looked
+like no change. That is how the two-gate design's new `Controller` fields went unreported. The reviewer counted 8 and 9
+functions at `2c24f3185`, and `fncmp2.py` reproduces those lists exactly (plan, section (e)). `fncmp2.py` keeps
+displacements and immediates, and masks only RIP-relative and absolute addresses, symbol hashes and trailing `int3`
+padding. Every figure below comes from it.
+
+Release builds, `-Zlocation-detail=none`, `NEO_BUILD_ID=equality`, base `4834bae87` against head `11796bb1c`:
+
+| Build | Functions | Off mode differs | Fix differs |
+|---|---|---|---|
+| default + `audio-hda` | 1138 | 0 | 3 |
+| default + `audio-bringup-capture` | 1178 | 0 | 3 |
+
+**The fix's three functions, the same three in both builds:**
+- `audio_hda_interrupt_body`: the read-back, the Release `MASKS`, and `UNMASKED` on the early return;
+- `hda::service_thread`, with `service_pass` and `deferred_enable` inlined: the deferred enable;
+- `_kernel_start`, with `bring_up` inlined: one instruction, the `REARM_WANT = u64::MAX` store just before the state
+  becomes Running (`movq $-1` before `movb $0x4`).
+
+No other function differs: no `Controller` method, no `capture::discover`. The design adds no field, so no offset
+moves.
+
+**What "0 differ" means for the off mode.** Every function has the same instructions, the same name and the same size
+(1152 and 1192 text symbols, all equal). The raw `.text` bytes are not identical, though. The linker orders the
+functions differently (the order follows symbol hashes, which change with the source), so addresses shift. That is
+why `.rodata` jump tables and `.rela.dyn` differ by address only. I checked this directly rather than leaving it to
+the masking.
+
+### Results at `11796bb1c` (local QEMU, NEO_SMP=4)
+The commit after `11796bb1c` changes only two code comments (the handler's and the race cell's) and these notes,
+so the kernel text and the runs above stand for it.
+
+- `audio_hda_rearm_race`: 3/3 pass. The last run's line: `held=4 rearmed=4 left_masked=0 timeouts=0`, interrupt on CPU 1.
+- `audio_hda_rearm_race_off`: 3/3 pass, `held=1 left_masked=1`: the race reproduced on the base's code.
+- `audio_hda_rearm_race_late_mask`: 3/3 pass, `held=4 rearmed=4 early_window_enabled=4`.
+- The race cell's crediting is unchanged in meaning. `DEBUG_REARM_CONSUMED` is now stored at the deferred write itself,
+  with the `MASKS` value then (`:1407`), so a leg is credited only by an enable written after its handler's mask.
+- Regression set, every other `audio_hda_*` scenario (28), one run each: 26 pass. Two failed, both explained below.
+- Host: `audio-hda-logic-tests` 143 pass. The 2 ignored known-failing B-28 tests fail when run with `--ignored`, as
+  before.
+
+**The two failures, neither from this change:**
+- **`audio_hda_capture_scrub_kill` is flaky, and it fails on the base too.** It failed 3/3 on the base `4834bae87`,
+  and 3/6 on the head. It fails always the same way: after the process is killed, the capture slot is still open
+  (`slot_not_torn_down`, 6 s in). This cell is from my own R3 rung. It passed 5/5 on 2026-12-07, before R3 was
+  rebased onto `main`. A bisect was void: the commit it called good (`c0da01057`) later failed too. The revoke form
+  of the same leg (`audio_hda_capture_scrub_revoke`) passed 4/4. The kill leg waits for process teardown, which this
+  branch doesn't touch. The cell isn't on `main`. I've reported it to the PM as its own finding.
+- **`audio_hda_bringup_capture_lose`: one `kernel_panic` in 19 runs at the head.** The failure was in the regression batch, with nothing else running. The other 18 runs
+  passed: the batch's re-run, then 5, then 12. My batch script kept only the failure reason, so the panic message and
+  serial log were lost. I can't attribute it, either to this change or away from it. The scenario's path through
+  this change is the deferred enable, which panics nowhere (no `unwrap`, no index, no assertion). That is an argument,
+  not evidence. Every later run keeps the serial log of any failure. If it recurs, the log goes into a separate report.

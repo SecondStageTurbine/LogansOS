@@ -32553,11 +32553,12 @@ fn audio_hda_wait_short(mut check: impl FnMut() -> bool) -> bool {
 
 /// The re-arm race (OT-126), made certain by the handler seam: the next
 /// interrupt holds between its entry count and its mask until a whole
-/// service pass has run. With the fix the service re-arms on the mask
-/// count, which that pass can't yet see, so the pass after the mask
-/// re-enables the controller. In the off mode (`_off`, the control) the pass
-/// re-arms on the entry count before the mask lands, the mask then wins,
-/// and the controller stays masked with nothing left to re-enable it.
+/// service pass has run. With the fix that pass decides Rearm on the entry
+/// count as before, but defers the enable until the held entry's mask is
+/// counted, so a later pass re-enables the controller after the mask. In
+/// the off mode (`_off`, the control) the pass enables at its decision,
+/// before the mask lands; the mask then wins, and the controller stays
+/// masked with nothing left to re-enable it.
 #[cfg(feature = "neo-test-audio-hda-rearm-race")]
 fn run_audio_hda_rearm_race() -> ! {
     use crate::drivers::audio::hda;
