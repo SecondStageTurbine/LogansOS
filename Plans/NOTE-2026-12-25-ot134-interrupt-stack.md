@@ -1175,12 +1175,20 @@ The PM ruled the rung split.
 
 **"The fatal report does no block I/O and its own calls wait for no lock."**
 
-- Every fatal entry (the ring-0 exceptions and the machine check through the shared helper, the
-  inference-guard leg of the double fault, the terminal NMI, the stack canary) sets one global flag before
-  anything else.
-- After it the **reporting CPU** reaches the log sink's device by no route, waits for neither sink lock,
-  does not wait for the serial lock, and waits for neither the console lock (the panic takeover's last
-  acquisition is a bounded try) nor, in a test kernel, the framebuffer lock (no phase indicator is drawn).
+- Every **machine-fatal entry** (the ring-0 exceptions and the machine check through the shared helper,
+  the inference-guard leg of the double fault, the stack canary) sets one global flag before it prints.
+- **The terminal NMI does not set the flag** (changed after #271 landed; relays 1065 and 1069). It halts
+  one CPU and the machine goes on, so the sink stays open for the others. What keeps the NMI's own CPU from
+  block I/O is #271's per-CPU terminal mark: its prints only stage, and **no flush starts on a CPU in a
+  terminal trap** (`block_sink::terminal_cpu_never_flushes`: `flush`, `flush_pending`, the panic's flush,
+  `flush_locked` and the degradation marker all return there, before any lock; the test kernels' phase
+  indicator is not drawn there either). The NMI marks before any print, **after** the unknown-GS mark and
+  the shutdown park: marking each CPU a shutdown parks could fill the terminal table, past which every CPU,
+  the one shutting down included, only stages.
+- After the flag the **reporting CPU** reaches the log sink's device by no route, waits for neither sink
+  lock, does not wait for the serial lock, and waits for neither the console lock (the panic takeover's
+  last acquisition is a bounded try) nor, in a test kernel, the framebuffer lock (no phase indicator is
+  drawn).
 - It gives up that report's durable copy.
 
 **What F0a does not promise** (this replaces the last sentence of 18.2):
@@ -1194,6 +1202,10 @@ The PM ruled the rung split.
   first-panic-only policy).
 - **The product panic's screen bar.** After the takeover has taken the locks, the bar's draw can still wait
   on the framebuffer lock if another CPU takes it afterwards and then stops for good.
+- **That a trap's line and a panic owner's output never overlap** (relay 1069 item 3; both limits are older
+  than F0a and are CP-125's). A framebuffer build has no panic gate, so a non-owner CPU's NMI line still
+  writes the UART while the owner prints. In a serial-B0 build a claim that lands after a CPU's gate load is
+  not seen by that CPU's one section. F0b's shared claim owns both (22.8).
 - An ordinary panic (not from a fatal entry) still makes its one bounded attempt to flush. A halt that a
   later rung adds for interrupt context calls the setter itself, before it panics.
 - Output when the port, the screen or the stack it runs on is itself unusable; and a failed delivery of a
@@ -1283,32 +1295,63 @@ at the wrapper's assertion, by name). R1 and R2 each re-prove 3 for the stubs th
   and `i8042_interrupt_entry` come off the recorded list (`RECORDED_SINCE_270` in
   `tools/xtask/src/stack_depth.rs`). That removal is P0b's to make, with the account for an exit's depth.
 
-## 22. F0b: the closed fatal reporter (design; nothing built)
+## 22. F0b: the closed fatal reporter (design; nothing built; second version, after relay 1068)
 
-F0a (PR #273, cleared by relay 1065) made the fatal report stop starting block I/O and stop waiting on locks.
-It has no stack bound and cannot get one: it reports through `panic!`, so through `core::fmt` (three calls
-through pointers), the ordinary panic handler (a cycle: code under it can panic), and two sink routes a
-run-time flag cuts. F0b replaces that path for fatal entries with one whose whole call graph is closed, and
-has the checker hold it to the stack it runs on. Relay 1065's list for F0b is this section's checklist;
-each item is marked where it is met.
+F0a (PR #273) made the fatal report stop starting block I/O and stop waiting on locks. It has no stack bound
+and cannot get one: it reports through `panic!`, so through `core::fmt` (three calls through pointers), the
+ordinary panic handler (a cycle: code under it can panic), and two sink routes a run-time flag cuts. F0b
+replaces that path for fatal entries with one whose whole call graph is closed, and has the checker hold it
+to the stack it runs on.
+
+Relay 1068 (`Plans/RETURN-2026-12-25-ot134-f0b-design-janus.md` on `main`) read the first version of this
+section and held it **not ready**. This version answers its "must change first" list; 22.11 maps each item
+to where it is answered. The four open questions are ruled yes (22.10). **No F0b code is written until this
+section is re-reviewed.**
+
+Source references below: "F0a" is PR #273's branch at `78ff94666`; "main" is `origin/main` at `6aced8180`
+(it holds #271, #265 and the checker, #275).
 
 ### 22.1 What a fatal entry hands over: a record, not a format string
 
-A fatal entry fills a fixed record and calls one function that never returns.
+A fatal entry fills a fixed record and calls one function that never returns. The record is plain words:
 
 | Field | Content |
 |---|---|
-| `what` | one of a closed set of kinds, each with a fixed string: the exception names, `NMI`, `MACHINE_CHECK`, `kernel thread stack overflow`, `inference stack overflow`, and one per halt later rungs add (`switch at non-zero interrupt depth`, `interrupt stack overflow`, `interrupt stack underflow`, `fault inside the interrupt stack`, `interrupt nesting cap`) |
-| `vector`, `error_code` | the vector, and the error code with a "present" bit |
-| `rip`, `cs`, `rflags`, `rsp`, `ss` | the CPU's frame, copied as five words |
-| `cr2`, `link_rip` | the fault address; `rip` with the load slide removed |
-| `cpu` | the APIC id, derived without GS (`serial::cpu_apic_id`'s derivation) |
-| `extra[4]` | up to four named words, each a fixed label and a `u64` (the canary's thread id, floor, word index and value; the guard hit; the depth at a refused switch) |
-| `name` | at most one `&'static str` the entry already holds (the thread's name for the canary) |
+| `kind` | one of a closed set, each with a fixed string: the exception names, `NMI`, `MACHINE_CHECK`, `kernel thread stack overflow`, `inference stack overflow`, and one per halt later rungs add (`switch at non-zero interrupt depth`, `interrupt stack overflow`, `interrupt stack underflow`, `fault inside the interrupt stack`, `interrupt nesting cap`) |
+| `flags` | which of the fields below hold a value: `FRAME`, `ERROR_CODE`, `CR2`, `NAME`, and how many `extra` words |
+| `vector`, `error_code` | the vector; the error code when `ERROR_CODE` is set |
+| `rip`, `cs`, `rflags`, `rsp`, `ss` | the CPU's frame, copied as five words, when `FRAME` is set |
+| `cr2`, `link_rip` | the fault address when `CR2` is set; `rip` with the load slide removed |
+| `cpu` | the APIC id, derived without GS (`block_sink::apic_id_by_cpuid`'s derivation) |
+| `detail` | one word of small scalars whose packing is fixed per kind (below) |
+| `extra[4]` | up to four `u64`, each with a fixed label chosen by the kind |
+| `name` | at most one `&'static str` the entry already holds, as a pointer and a length |
 
-No field is a `fmt::Arguments`, a `&dyn`, a closure or a pointer to be followed. A fatal entry that today
-builds its message with `{:?}` of the frame (`idt.rs`, `FatalTrap`'s `Display`) passes the frame's five
-words instead.
+**No field is a call target.** There is no `fmt::Arguments`, no `&dyn`, no closure, no function pointer.
+`name` is a pointer to bytes the kernel was built with: the emitter reads at most 32 of them and calls
+nothing through it.
+
+**The canary's record (relay 1068, 22.1).** The canary's word is 128 bits and its report says where the
+damage was seen; the first version lost the high half and the site. Its packing is fixed:
+
+| Canary field | Where |
+|---|---|
+| value, low and high halves | `extra[0]`, `extra[1]` |
+| stack floor | `extra[2]` |
+| thread id | `extra[3]` |
+| site (switch or timer) | `detail` bits 0 to 7, the same values `stack_canary::pack` uses today |
+| index of the damaged word | `detail` bits 8 to 15 |
+| thread name | `name` |
+
+The stack's top (`floor + STACK_SIZE`) and the damaged word's address (`floor + index * 16`) are derived by
+the emitter with wrapping arithmetic from those captured scalars; nothing is read from the overflowed stack.
+That is every value F0a's message prints (`stack_canary::report`).
+
+**A software stop has no CPU frame.** The canary's stop moves to the timer stack by registers and has no
+new five-word frame; neither has P0b's switch assertion. Such a record leaves `FRAME` clear, its frame words
+are zero and are not printed, and nothing is fetched from the stack that was left. `link_rip` may still be
+set from a return address the stop's own code holds in a register. No general register dump is added: F0a's
+reports have none.
 
 ### 22.2 The emitter: fixed strings and sixteen hexadecimal digits
 
@@ -1320,41 +1363,136 @@ Two primitives, and nothing else reaches the output:
 Every line of the report is a fixed sequence of those (label, value, label, value). There is no decimal, no
 padding rule, no `Display`.
 
-**Two outputs, both without a lock:**
+**The UART, without a lock.** A second handle on COM1 (the address is a constant), as the panic owner
+already uses (`serial.rs`, the unlocked branch of the panic's UART write), with one change: the wait for the
+transmitter is a **bounded** poll, and a byte whose poll runs out is dropped and counted (the count is
+printed at the end by the same bounded route, and kept in a static).
 
-- **The UART.** A second handle on COM1 (the address is a constant), as the panic owner already uses
-  (`serial.rs`, `uart_panicking`'s unlocked branch), with one change: the wait for the transmitter is a
-  **bounded** poll, and a byte whose poll runs out is dropped and counted. The UART's own polling is today
-  unbounded, which is the one wait F0a left in the serial route.
-- **The screen.** The framebuffer's base, pitch, width and height are published once at `fb::init` in
-  atomics (new: four words), so the reporter reads them with no lock at all and draws its lines with the
-  built-in font into a fixed band at the top of the screen. It does not take `FB` or `CONSOLE`, does not
-  call the progress console or `take_screen`, and draws no bar. A CPU that is mid-draw elsewhere can
-  scribble over the band; the serial copy is the complete one. Nothing here can wait.
+**The screen, without a lock: one published descriptor (relay 1068, 22.2).** Four separately stored words
+are not one descriptor: a fatal between two of the stores would see a base with a zero pitch. The protocol:
 
-The log sink gets nothing: no staging, no flush. (F0a's staged-only copy is dropped; it was never written
-out anyway.)
+1. `fb::init` validates the mode first: 32 bits per pixel, a non-zero base, `pitch >= width * 4`, and room
+   for at least one glyph row and one glyph column. A mode that fails any of these is **not published**.
+2. It stores width, height and pitch, then stores the base **last, with release ordering**. The base is the
+   ready flag: zero means "no screen".
+3. The reporter loads the base **with acquire ordering first**. Zero: it skips the screen at once, no wait.
+   Non-zero: it then reads the three geometry words, which were stored before the base.
+4. Every glyph store is clipped twice: to the band, and to the published allocation (`y < height`,
+   `x + 4 <= pitch`, `x < width * 4`). The band is `min(height, lines * glyph height)` rows at the top and
+   `width / glyph width` columns; a longer line is cut at the last whole glyph.
 
-### 22.3 Its own claim, its own halt, and the second fatal
+**Precondition, stated as F0b's:** the published mapping and geometry never change. `fb::init`'s contract
+already requires a framebuffer that lives for the kernel's lifetime (`kernel/src/drivers/fb/mod.rs`, the
+safety comment on `init`), it installs the state once, and the driver has no run-time mode change. A change
+of console ownership (the progress console, Atrium) is only a competing drawer. A future real mode change
+that unmaps the old base cannot be made safe by this descriptor: it needs its own publication protocol
+before it is enabled, and F0b's PR says so in the driver.
 
-- **Claim.** The reporter claims the same word the panic claims (`PANIC_CPU`), by the same compare and
-  exchange, so there is still exactly one unlocked writer and every other CPU halts at its next print
-  (B0's gate, CP-125). A fatal entry that wins reports. It never enters `#[panic_handler]`.
-- **The second fatal (relay 1059 item 3, relay 1065's list).** A fatal entry that loses the claim does not
-  print. It stores its record into **its own slot of a per-CPU table** (indexed by the APIC id, one slot per
-  possible CPU, each a fixed record and a "written" flag stored last), and halts. No lock, no wait, no
-  shared cursor: a CPU writes only its own slot, once.
-- **The winner prints the others.** After its own report the winner walks the table once and prints each
-  written slot under `second fatal, cpu N:`, then walks it once more after a bounded delay (a fixed spin
-  count), then halts. A record written after the second walk is in memory and not on the wire; that limit
-  is stated. An ordinary `panic!` that owns the claim does the same two walks from the panic handler, after
-  its own lines (its only new code), so a fatal on another CPU during a panic is not lost either.
-- **A fatal inside the report** (the reporter itself faults): the entry loses the claim to its own CPU,
-  finds its slot's flag already set or sets it, and halts. It never re-enters the emitter. This is what
-  makes the graph free of cycles (22.5).
-- **Halt.** `cli; hlt` in a loop, in the reporter's own last function: the shape the checker already
-  accepts as a halt with a depth (`ends_in_a_halt_loop`). In a test kernel the last act before the halt is
-  the exit port write (22.4).
+**What the two outputs do not promise** (this replaces "the serial copy is the complete one"):
+
+- **The UART copy can lose bytes** to the bounded poll (counted), and **can interleave** with one section of
+  a writer that was admitted before the claim: CP-125's accepted limit, which the shared claim does not
+  revoke.
+- **The band can be overdrawn** by a CPU that is mid-draw, or by one that draws before it halts at its gate.
+- Neither output needs an interrupted lock holder to resume, and neither waits.
+
+The log sink gets nothing: no staging, no flush.
+
+### 22.3 The claim, the slot, the halt, and who may end a test run
+
+**Entry actions kept (#271, #265).** Every fatal entry keeps, in today's order, the unknown-GS mark
+(`held::enter_unknown_gs`) and the terminal mark (`log::enter_terminal_trap`), and the NMI keeps its
+shutdown park ahead of the terminal mark (relay 1069 item 4). The reporter does not undo them, reads no GS,
+and does not reuse the terminal table: that table decides log staging and has its own overflow rule; it is
+not a diagnostic record.
+
+**Interrupts.** The reporter's first instruction is `cli` (a trap gate already has IF clear; the canary's
+software stop does not). That excludes maskable interrupts only. An NMI, a machine check or a fault in the
+reporter can still re-enter; the state machine below is for those.
+
+**Which CPU this is.** The slot index is `apic::cpu_from_own_lapic_id()`'s answer: this CPU's own local APIC
+id looked up in the registered-CPU table, no GS. (It is behind `power-stop-cpus` today; F0b makes it
+unconditional.) An APIC id is not a dense index, and a CPU that is not registered has **no slot**: it adds
+one to a global `UNRECORDED` count and halts. The owner prints that count after its walks.
+
+**Per-CPU reporter words** (statics in `.bss`, mapped from boot and never unmapped; indexed as above):
+
+| Word | Values |
+|---|---|
+| `depth` | how many times a fatal entry has run on this CPU (`fetch_add`) |
+| `state` | `EMPTY`, `WRITING`, `READY` |
+| `record` | the fixed record of 22.1; written only between `WRITING` and `READY`, immutable after |
+| `nested` | one word: the first nested entry's kind, vector and the low 40 bits of its `link_rip`, written by one compare-exchange from zero |
+| `nested_more` | a count of nested entries after the first |
+
+**The claim.** One word shared with the panic (`PANIC_CPU` in serial-B0 builds, the progress console's
+claim in framebuffer builds; each feature family keeps its own gates). The reporter claims it by the same
+compare-exchange and does not call the screen takeover to get it. Four outcomes, decided in this order:
+
+| On entry | The CPU does |
+|---|---|
+| `depth` was already 2 or more | **halts at once**: no store, no output (the minimal tail) |
+| `depth` was 1 (this CPU is already in the reporter) | **nested path**: publishes what it can (below), never calls the emitter, and applies the exit rule below |
+| `depth` was 0 and it wins the claim, or the claim is already held by **this** CPU (an ordinary panic owned it and was interrupted) | **owner path**: reports, walks the table twice, halts. The panic it interrupted never resumes |
+| `depth` was 0 and another CPU holds the claim | **loser path**: publishes its record into its slot, halts. No output, no exit write |
+
+**Publishing a slot (loser path and nested path).** No lock, no wait, no spin on `WRITING`:
+
+1. `state.compare_exchange(EMPTY, WRITING)`.
+2. On success: copy the record into the slot with plain stores, then `state.store(READY)` with release
+   ordering, then halt.
+3. On failure (the slot is `WRITING` or `READY`: only this CPU ever writes it, so this is a nested entry):
+   **do not touch the record.** Write `nested` by compare-exchange from zero; if that fails too, add one to
+   `nested_more`. Halt.
+
+A reader (the owner's walk) loads `state` with acquire ordering and reads the record **only** when it sees
+`READY`. It never reads a slot that is `WRITING`.
+
+**Interrupted at each stage** (an NMI, a machine check or a fault on CPU B while B publishes; in every case
+the nested entry halts B, so B's outer code never resumes):
+
+| B is interrupted | What the slot holds, and what the owner prints |
+|---|---|
+| before step 1 | the nested entry wins step 1 and publishes **its own** record: `READY`, the nested trap's record. The first trap's record is lost; `depth` is 2 and the line says so (`depth=2`) |
+| between step 1 and the `READY` store | the slot stays `WRITING` for good; `nested` names the nested trap. The owner prints `second fatal, cpu N: record incomplete` and the `nested` word. The half-copied record is never read |
+| after the `READY` store | the first record, intact, and `nested` |
+| in step 3 itself | `depth` is 2 on that entry: the minimal tail. Nothing more is recorded |
+
+**The owner's two walks.** After its own report the owner walks the slots once and prints each `READY` one
+under `second fatal, cpu N:`, each line with that CPU's `depth` word; waits a fixed spin count; walks once more and prints each `READY` slot it has
+not printed, and each slot still `WRITING` as `record incomplete`. A slot is printed **at most once** (a
+bit per slot on the owner's stack), so a transcript count has one meaning. A record published after the
+second walk's look at its slot is in memory and **not on the wire**.
+
+**An ordinary panic that owns the claim walks the same way** (22.10, question 1): after its primary lines
+(banner, message, location) and before its flush, its bar and any test exit. That is its only new code and
+it is behind the kill-switch. Its limits, stated with it:
+
+- a fatal on **another** CPU during a panic is published, and printed only if the panic reaches its walks;
+- a fatal on the **panic owner's own** CPU takes the owner path above: the reporter reports and walks, and
+  the panic's remaining tail (its flush, its bar) never runs;
+- an ordinary panic can still stop in its existing unbounded tail after the walks.
+
+**Halt.** `cli; hlt; jmp` back to the `hlt`, in the reporter's own last function, with no call and no stack
+movement inside: the shape the checker accepts as a halt with a depth (`ends_in_a_halt_loop`). The checker
+is run on the **emitted** body in each code generation; a Rust `loop` is not taken as proof of the shape.
+
+**Who may end a test run (relay 1068, F3b).** In a test kernel:
+
+- **Only the owner writes the exit port for a verdict**, and only after its second walk. A loser publishes
+  and halts with no exit write, so a remote CPU's expected trap cannot end the run before the owner's
+  report and the second-fatal evidence are out.
+- **A nested entry on the owner's CPU** (the reporter itself faulted) writes a **third exit code**,
+  `EXIT_REPORTER_FAULT`, never the success code, whatever expectation was armed. Its low bits carry the
+  slot's final `state` and whether `nested` was written, so the runner can check the slot without the
+  emitter being called again. The runner fails every scenario that exits with it except the one written to
+  provoke it (22.7, group 4), and that one checks the bits.
+- A nested entry on a loser's CPU, and the minimal tail, write nothing: the owner ends the run.
+
+**Assumptions, named.** The per-CPU words are resident (`.bss`, mapped at boot, never paged or unmapped). A
+fault in the minimal tail itself (one atomic add, a compare, the halt) means the hardware or the kernel's
+own text is unusable, and is not survived. Repeated hardware entry beyond what 22.5 composes ends in a
+double fault and, if that cannot be delivered, a shutdown; that limit is F0a's and stays.
 
 ### 22.4 Every fatal entry, in the product and in the test kernels
 
@@ -1362,145 +1500,288 @@ out anyway.)
 
 - the shared helper for the ring-0 exceptions and the machine check (`idt::fatal_kernel_trap`);
 - both legs of the double fault (the inference-guard leg included);
-- the terminal NMI;
+- the terminal NMI (its line today takes `serial::print_terminal`);
 - the stack canary's stop (`stack_canary::report`), which keeps its move to the timer stack;
 - and, as they are built, P0b's switch assertion, R0's guard classifier, R1's nesting cap and canary. Those
   rungs call the reporter from the start; none of them adds a `panic!`.
 
-**Not moved:** an ordinary `panic!` anywhere else. It keeps `core::fmt`, its handler and its one bounded
-flush, and it is not bounded. What the stack-depth report says about a chain that ends in a panic is
-unchanged ("ends where the panic begins").
+**Not moved, and kept distinct:** an ordinary `panic!` anywhere else keeps `core::fmt`, its handler and its
+one flush **attempt** (the attempt's lock tries are bounded; the device write it starts is not, and nothing
+here says it is). User-copy fixups that return, ring-3 containment (the process is killed, the kernel goes
+on) and the quiet shutdown park of an NMI are not fatal reports and do not reach the reporter.
 
-**Test kernels.** Today a fatal trap in a test kernel prints and then calls a harness hook, of which
-`idt.rs` has thirteen call sites; several format and exit through `debug_exit` (phase indicator, flush).
-For the test kernels' graph to be closed too:
+**Test kernels: arm before, observe after (relay 1068, 22.4).** The first version let a scenario read a
+needed counter into the record *before* the fault. That cannot detect an event during the report (a device
+flush, the stack the report wrote, the route an NMI took). The rule now:
 
-- Before a scenario provokes a fault it stores **what it expects** in one static: the kind, the vector, and
-  the verdict to give (pass, or fail with a fixed reason string).
-- The reporter's last step in a test kernel compares its record with that expectation, emits one
-  `NEO_TEST/1 event=...` line with the same two primitives, writes the exit port, and halts. No
-  `debug_exit`, no phase indicator, no flush, no `fmt`.
-- The thirteen hooks become stores of an expectation before the fault. A hook that needs a number the
-  record does not hold (a counter read after the trap) reads it into the record's `extra` words before the
-  fault, or is given one of them. Each conversion is listed in F0b's PR; a hook that cannot be converted is
-  named there as an exception, with its scenario excluded from the "closed" claim by name, not silently.
+- **Before** the fault a scenario stores one **expectation** in a static: the kind and vector it expects,
+  and which **observer** runs after the report.
+- **After** the report the reporter's test tail runs that observer: one arm of a closed `match`, each a
+  fixed, direct, bounded read (table below), with its frames in the closed account. Then it emits one
+  `NEO_TEST/1 event=...` line with the two primitives and, if it is the owner, writes the exit port.
+- **Unarmed, or a different kind or vector: FAIL**, by name (`unexpected_trap`). A matching kind and vector
+  alone passes only the observer `None`; a scenario that asserts more names its observer.
 
-### 22.5 The bound: the checker's, against 20,480 bytes, and what fails it
+| Observer | What it reads after the report | Bound |
+|---|---|---|
+| `None` | nothing | |
+| `DeviceFlushesUnchanged` | the count of flushes that reached the device, against the count stored at arming | one load |
+| `StackWritten` | the fill-and-scan of the stack the report ran on, against the checker's bound for that entry (22.7, group 8) | a scan of at most the stack's size |
+| `OwnerRoute` | serial B0's "the write was forced" word (the NMI took the owner's route after the claim) | one load |
+| `InferenceGuard` | the guard that was hit, and the inference stack's high-water mark (printed) | two loads |
+| `BandPixels` | a fixed set of framebuffer pixels in the band, against the glyphs the line must have drawn | a fixed count of reads |
 
-**Relay 1065's fourth item.** For each fatal entry `E` and each code generation (the gate's, the product
-image's, and the test kernels' for the entries with a test tail), the total
+**The hooks in `idt.rs`, one by one** (F0a, `kernel/src/arch/x86_64/idt.rs` at `78ff94666`; relay 1068 counted
+thirteen at `3b81f3f8e`, and the list is the same, with the `FATAL_GP_SEEN` store counted as the
+thirteenth):
+
+| # | Call site (function) | Returns or diverges today | What it asserts | Under F0b | Control kept |
+|---|---|---|---|---|---|
+| 1 | `fatal_kernel_trap` → `ring0_fault_reached_halt` | diverges, before any print | armed, and the vector is `#UD` | expectation `#UD`, observer `None` | OT-83's own (the kill path instead of the halt) |
+| 2 | `fatal_kernel_trap` → `FATAL_GP_SEEN` store | returns | marks the `#GP` for the panic's verdict (`fb_gp_holding_serial`: the panic screen appeared with the serial lock held) | **re-specified**: a fatal `#GP` no longer reaches the panic screen. The scenario becomes "the report's band is drawn and its lines are out with the serial lock held", observer `BandPixels`. The panic screen's own assertions stay in `fb_panic_holding_serial` (an ordinary panic), unchanged | the kill-switch runs the old scenario text unchanged |
+| 3 | `fatal_kernel_trap` → `fatal_report_printed` | diverges, after the trap lines | the lines came out with the lock held; stack written is non-zero and under the limit | expectation `#UD`, observer `StackWritten`; the runner's transcript check stays | each F0a scenario's own |
+| 4 | `fatal_kernel_trap` → `unexpected_trap` | diverges: FAIL | any other ring-0 trap fails the scenario by name | the test tail's default | none needed (it is the failure) |
+| 5 | `general_protection` → `syscall_msr_trap` | returns or diverges | reads the **actual** GS base at trap time; decides the scenario before any print | **named exception: not converted.** It runs before the reporter, in two probe scenarios whose trap must not be read as an expected fatal | its own (CP-47, CP-48) |
+| 6 | `page_fault` → `syscall_msr_trap` | as 5 | as 5 | named exception, as 5 | as 5 |
+| 7 | `page_fault` → `handle_page_fault` | **returns** when nothing is armed; diverges for an expected SMEP, SMAP or shootdown fault; also does returning trace work | expected page faults, by `cr2` and error code | **named exception: not converted.** These are expected, non-fatal page faults decided before the fatal classification; they keep `pass`/`fail` | their own |
+| 8 | `double_fault` → `syscall_msr_trap` | as 5 | as 5 | named exception, as 5 | as 5 |
+| 9 | `double_fault` (inference guard) → `inference_stack_overflow_trap` | diverges | armed, and the low guard was hit; prints the high-water mark | expectation `inference stack overflow`, observer `InferenceGuard` | its own |
+| 10, 11 | `virtio_blk_msi_interrupt_body` → `irq_sink_flush::enter`, `leave` | return | #271's depth witness | **not a fatal hook**; untouched | #271's |
+| 12 | `nmi` → `fatal_report_printed` | diverges | the NMI's line came out; with a sink, no flush reached the device (`fatal_report_nmi_sink`) | expectation `NMI`, observer `DeviceFlushesUnchanged` or `None` | F0a's two (`fatal-report-flushes`, `fatal-report-terminal-flushes`) |
+| 13 | `nmi` → `serial_b0_nmi_verdict` | diverges | the NMI on the panic owner's CPU printed by the owner's forced route | expectation `NMI`, observer `OwnerRoute` (the claim is held by this CPU: the owner path, 22.3) | **the B0 NMI-window control is kept under its own feature**, with the old waiting print, as relay 1065 required |
+
+Also converted, outside `idt.rs`: the panic handler's `fatal_report_no_flush_verdict` (its scenarios no
+longer panic; expectation `#UD`, observer `DeviceFlushesUnchanged` and `StackWritten`), and
+`unexpected_trap`'s callers.
+
+**Scenarios outside the "closed" claim, by name:** the two CP-47/CP-48 probe scenarios
+(`syscall_nt_masked`, `compat_mode_unreachable`) and every scenario whose verdict is an expected page fault
+through `handle_page_fault`. Their trap paths end in the harness's `pass`/`fail`, which format and flush.
+The bound of 22.5 is claimed for the reporter and the entries that reach it, in the product and in every
+other test kernel; it is **not** claimed for those paths, and their assertions and controls are unchanged.
+
+**The runner's transcript check** (`check_fatal_report_transcript`) is rewritten for the fixed record lines
+and keeps its rule: the evidence must be on the transcript **before** the verdict line. Values that were
+decimal (`stack_written`) become sixteen hex digits.
+
+### 22.5 The bound: the checker's, against the stack it runs on, with re-entry composed in
+
+**What is bounded.** For a fatal entry `E` the bounded chain is:
 
 > hardware frame (48 bytes with an error code, 40 without) + alignment the CPU applies (up to 8) + the
-> entry's assembly (its pushes and its alignment, from the checker's reviewed account for that stub) +
-> the chain from `E`'s Rust body to the halt
+> entry's assembly (its pushes and alignment, from the checker's reviewed account for that stub, counted
+> once: the existing shim accounts already hold some of these) + the frames from `E`'s Rust body down to
+> its call of the reporter, **record capture and classification included** + everything the reporter calls,
+> to the halt.
 
-must be at most the capacity of the stack it runs on: 20,480 bytes for the double-fault stack (the
-double fault, and R0's software transfer onto it), the NMI's stack for the NMI, the machine check's own
-stack from R4. For an entry that arrives on the interrupted stack (a ring-0 exception with no IST slot),
-the same total is reported as what the report needs **below the fault's stack pointer**; that it fits is
-not F0b's claim (R0's transfer is what makes it so for the interrupt stack's faults), and the report says
-so by name.
+`E`'s body also has paths that are not fatal (a ring-3 kill, a fixup, an expected test fault). Those have
+returned, or diverged elsewhere, by the time the reporter is called; they are the body's bound (R0 and
+later), not this one.
 
-**How the checker holds it** (new checker text, small, reviewed with F0b): `cargo xtask stack-depth
---bound-chain <entry> --within <bytes>` runs `--chain`'s walk and **exits non-zero unless all of**: no
-transfer through a pointer; no cycle; no function without a frame; no function the check could not read;
-the chain reaches **no panic entry** (`PANIC_PATHS`); the depth plus the entry's account is within the
-limit. The list of fatal entries and their limits is a table in the tool, so the gate is one command.
-Nothing is pruned with `--without`.
+**Three figures per code generation**, each a closed chain:
 
-**What has to be true of the code for that to pass, and the main risk:**
+- `P(E)`: the owner path from entry `E`, the deepest of the four outcomes;
+- `T1`: the worst nested or loser path, from the worst entry that arrives **on the current stack** (a
+  ring-0 exception with no IST slot), with its own hardware frame, alignment and stub;
+- `T2`: the minimal tail, from the same worst entry.
 
-- **No call through a pointer.** No `fmt`, no trait object, no closure passed as `dyn`. The font and the
-  hex table are `static` arrays read by index.
-- **No path to a panic.** In the gate's code generation the compiler adds overflow checks, bounds checks
-  and the standard library's precondition checks (`ptr::write_volatile`, `slice::from_raw_parts`,
-  `ptr::add`), each of which reaches `panic_nounwind` or `panic_fmt`. The reporter is therefore written
-  with wrapping arithmetic, masked indices into power-of-two tables, and **port and memory stores through
-  `core::arch::asm!`** (the port write already is). **This is the part most likely to need iteration:**
-  whether Rust at opt-level 0 can be kept free of every such edge is not known until the checker prints
-  the chain. The fallback, decided in advance: the two primitives and the glyph store are about sixty
-  lines of assembly with a reviewed account in the checker, and the Rust above them only sequences calls.
-- **No recursion.** A fault in the reporter goes to the second-fatal store (22.3), which is a leaf.
-- **The frame of each function is recorded** (`.stack_sizes`), or it is assembly with an account.
+**The composed requirement (relay 1068, 22.5).** A fault in the reporter is in scope, and a ring-0
+exception without an IST slot arrives on the stack the reporter is using. Two independent bounds that each
+fit can overflow together. So, for every stack `S` and every entry `E` that reports on `S`:
+
+> `P(E) + T1 + T2 <= capacity(S)`
+
+with `capacity` 20,480 bytes for the double-fault stack (the double fault, and R0's transfer onto it), the
+NMI's stack for the NMI, the machine check's own stack from R4. `depth` (22.3) is what makes two tails the
+most that can stack: the second re-entry takes the minimal tail, and a third takes it again from at most
+the same depth only if the minimal tail itself faulted, which is the unsurvived case named in 22.3.
+
+- A re-entry through an **IST vector onto the stack already in use** (a double fault while reporting a
+  double fault) restarts at that stack's top: it overwrites the outer frames, which never resume, and adds
+  no depth. It needs `T1 <= capacity(S)`, which the requirement implies.
+- A re-entry onto a **different** stack is that stack's own row.
+- For an entry that arrives on the **interrupted stack** (a ring-0 exception with no IST slot), the tool
+  reports `P(E) + T1 + T2` as the bytes needed **below the fault's stack pointer**. That they are there is
+  not F0b's claim (R0's transfer is what makes it so for the interrupt stack's faults); the report says so
+  by name.
+- A fatal that interrupts an **ordinary panic** adds its `P(E)` to whatever the panic was using, which is
+  not bounded. Not promised.
+
+**How the checker holds it** (new checker text, reviewed with F0b): `cargo xtask stack-depth --bound-fatal`
+reads a table in the tool (entry, stack, capacity, generation) and **exits non-zero unless, for every
+chain**: no transfer through a pointer; no cycle; no function without a frame; **no function with unread
+code** (collected for every function in the chain: today's `whole_chain` does not collect
+`function.unread`, the ordinary bound does, so this is written and tested, not assumed); no path to a panic
+entry (`PANIC_PATHS`); the halt has the accepted shape; and the composed sum is within the capacity. The
+instruction and stack-movement validation the checker already applies stays on. Nothing is pruned with
+`--without`. If the tool cannot compute `T1` and `T2` as separate chains, it uses `P` for each (`3 P`),
+which is only stricter.
+
+**What has to be true of the code, and the main risk:**
+
+- **No call through a pointer.** The font and the hex table are `static` arrays read by index.
+- **No path to a panic**, in the record-building, slot-indexing and test-tail code as much as in the
+  emitters. In the gate's code generation the compiler adds overflow, bounds and precondition checks, each
+  of which reaches a panic. The reporter is written with wrapping arithmetic, masked indices into
+  power-of-two tables, and port and memory stores through `core::arch::asm!`. Those are candidates, not a
+  proof at opt-level 0: **the checker's rejection is the proof**, and this is the part most likely to need
+  iteration.
+- **The fallback, accepted in advance (22.10, question 3):** the primitives, the glyph store and whatever
+  else will not come out clean are assembly with a reviewed account in the checker, held by the same gate.
+  The size of that assembly is not estimated here and earns no exemption.
+- **No recursion.** A fault in the reporter takes the nested path, which never calls the emitter.
 
 ### 22.6 Kill-switch
 
-Feature `fatal-report-via-panic`: every fatal entry takes F0a's path (the flag, then `panic!` or the
-test prints), and the reporter, the second-fatal table and the published framebuffer words are compiled
-out. Product code generation with the switch on is text-identical to `main` with F0a (the equality check
-of every rung, 17.9).
+Feature `fatal-report-via-panic`: every fatal entry takes F0a's path, and the reporter, the per-CPU words,
+the published framebuffer words and the ordinary panic's walks are compiled out. #271's and #265's entry
+marks stay either way. Equality is checked, per code generation, against **the exact baseline that holds
+F0a** (`main` once #273 has landed), not against a `main` without it.
 
 ### 22.7 Discriminators and controls
 
-Kept from F0a, on the new path, each with its control under the kill-switch where F0a's behaviour is the
-failure, or under a test feature that restores the removed property:
+Each row names the control that fails when the property is removed.
 
-1. **Serial lock held** (`fatal_report_holding_serial`), **sink installed and staged**
-   (`fatal_report_no_flush`: now also no staging), **sink lock held**, **framebuffer lock held**, **terminal
-   NMI with the serial lock held**: the report completes; the runner's transcript check holds the lines.
-
-New:
-
-2. **Console lock held and framebuffer lock held together, product order** (the case F0a's bar could wait
-   on): the report completes on the UART and draws its band. Control: the kill-switch, with a second CPU
-   holding the framebuffer lock for good: F0a's bar waits (timeout).
-3. **Second fatal on another CPU**: CPU 1 takes a fatal trap while CPU 0 reports. The transcript holds CPU
-   0's report and then `second fatal, cpu 1:` with CPU 1's vector and `rip`. Control: the table walk
-   compiled out: the second line is absent and the runner's transcript check fails.
-4. **A fatal inside the report**: a test hook faults in the emitter after the first line. The machine
-   halts; the transcript holds the first line and no second report; the exit is the failure exit the
-   scenario expects. Control: the re-entry guard removed: the report restarts (two first lines) and the
-   transcript check fails.
-5. **UART that never becomes ready** (a test feature makes the readiness poll always fail): the report
-   ends, by the bounded poll, with bytes dropped and counted, and the screen band is drawn. Control: the
-   unbounded poll: timeout.
-6. **A peer in a sink write when the fatal begins** (relay 1059's counterexample A, as a witness and not a
-   promise): the reporter completes without waiting for the peer. What the peer does is not asserted.
-7. **The bound itself**: `--bound-chain` over the entry table passes for the three code generations. Its
-   own negatives are host tests on fixtures: a pointer call under an entry, a cycle, a panic entry reached,
-   a function with no frame, a total one byte over. And one against the real kernel: with the kill-switch
-   on, `--bound-chain` on `fatal_kernel_trap` fails (F0a's chain is not closed), which shows the gate can
-   see the difference.
-8. **Measured**: the fill-and-scan figure from F0a's scenarios, on the new path, reported beside the
-   checker's bound. The measurement must be at most the bound; a measurement above it fails the scenario
-   and means the bound is wrong.
+1. **F0a's seven scenarios, on the new path** (serial lock held; sink installed and staged; sink lock held;
+   framebuffer lock held; terminal NMI with the serial lock held; terminal NMI with a sink; terminal NMI
+   with the framebuffer lock held). Their **post-report** observers are kept (22.4). Controls: under the
+   kill-switch each fails as F0a's own control does, and a test feature that puts the wait or the flush
+   back into the reporter fails each by its observer.
+2. **Console lock and framebuffer lock held together, product order.** The report completes on the UART and
+   draws its band (`BandPixels`). Control: the kill-switch with a second CPU holding the framebuffer lock
+   for good: F0a's bar waits (timeout).
+3. **Second fatal on another CPU, published before the owner's walk.** The transcript holds the owner's
+   report and `second fatal, cpu 1:` with CPU 1's vector and `rip`. Control: the walk compiled out: the
+   line is absent and the runner fails. (Partial publication and nesting are group 4; the late store is a
+   stated limit.)
+4. **The reporter faults, and a slot is interrupted at each stage** (relay 1068, group 4 and F3a):
+   - **4a, the owner faults in the emitter after its first line.** The run ends with
+     `EXIT_REPORTER_FAULT` whose bits say `READY`; the transcript holds one first line and no second
+     report. Controls: the slot store compiled out (the bits say `EMPTY`: the runner fails); the `depth`
+     check removed (the report restarts: two first lines: the runner fails).
+   - **4b, 4c, 4d: a loser is interrupted before step 1, between step 1 and `READY`, and after `READY`**
+     (a test hook raises `#UD` at that point on CPU 1 while CPU 0 owns). The owner's transcript must hold,
+     in turn: the nested trap's record with `depth=2`; `record incomplete` and the `nested` word; the first
+     record and the `nested` word. Control: the first version's protocol (a flag stored last, no `WRITING`
+     state) under a test feature: 4c prints a torn or replaced record and the runner fails.
+   - **4e, a loser must not end the run.** CPU 1 takes an **expected** trap after CPU 0 has printed its
+     first line and before its walks. The run must end with the owner's full report and CPU 1's line.
+     Control: a test feature that lets a loser write the exit port: the transcript is cut short and the
+     runner fails.
+5. **UART that never becomes ready** (a test feature makes the readiness poll always fail). The report
+   ends by the bounded poll, the drop count is non-zero, and the band is drawn: checked by `BandPixels`,
+   not by text that was supposedly sent through the disabled UART. Control: the unbounded poll: timeout.
+6. **A peer in a sink write when the fatal begins** (relay 1059's counterexample A). The peer is held at a
+   barrier inside its write, holding the sink's lock; the reporter completes. What the peer does afterwards
+   is not asserted. **Control (new):** a test feature makes the reporter wait for the sink's lock: timeout.
+7. **The bound itself.** `--bound-fatal` passes for the gate's, the product's and the test kernels'
+   generations. Host tests on fixtures, each of which must **fail** the gate: a pointer call under an entry;
+   a cycle; a panic entry reached; a function with no frame; **a known-frame leaf that contains an
+   unclassified instruction, with no indirect call, cycle or missing frame in the chain** (the unread-code
+   case); **a malformed halt** (a `hlt` loop with a call inside, and one with no `cli`); **a chain whose
+   `P` fits and whose `P + T1 + T2` does not** (the composed budget); a total one byte over. And one against
+   the real kernel: with the kill-switch on, the gate fails on `fatal_kernel_trap` (F0a's chain is not
+   closed).
+8. **Measured against the bound** (relay 1068, group 8). The fill-and-scan figure, for the **same entry on
+   the same stack** as the bound it is compared with: the NMI scenario fills and scans the NMI's own stack
+   (F0a's scan covers only the thread's). A measurement above the bound fails the scenario
+   (`measured_above_bound`). **Control (new):** a test feature gives the scenario a bound below its own
+   measurement; it must fail with that reason. Without that control a missing comparison would pass every
+   ordinary run.
+9. **Framebuffer publication (new, for 22.2).** (a) A fatal before `fb::init` has published: the report
+   completes on the UART and makes no screen store (a count of glyph stores is zero). (b) A fatal between
+   the geometry stores and the base store (a test hook stops `init` there): the same. Control: the first
+   version's order (base first, pitch last) with the fatal in between: the reporter reads a zero pitch;
+   `BandPixels` fails. (c) A mode too small for one glyph is not published: as (a).
+10. **A fatal on another CPU while an ordinary panic owns the claim (new, for 22.10 question 1).** CPU 0
+    panics; CPU 1 takes a fatal trap and publishes. The transcript holds the panic's banner and message and
+    then `second fatal, cpu 1:`. Control: the panic's walks compiled out: the line is absent.
 
 ### 22.8 What F0b removes from F0a's limits, and what stays
 
 | F0a limit (20.1) | After F0b |
 |---|---|
-| No stack bound | Bounded, per entry and code generation, enforced by the tool |
-| A second CPU's fatal report is lost | Recorded per CPU without waiting, and printed by the owner, up to the second walk |
-| The product panic's bar can wait on the framebuffer lock | No bar on a fatal report; the band is drawn without a lock. (An ordinary panic keeps its bar and that wait) |
-| The UART's readiness poll is unbounded | Bounded, with drops counted |
-| The screen copy can be lost to a held console lock | The band takes no lock; it can be overdrawn by a live CPU |
+| No stack bound | Bounded per entry, stack and code generation, with one nested re-entry and the minimal tail composed in, enforced by the tool. **Except:** an entry that arrives on the interrupted stack is reported as bytes needed below the fault's stack pointer, and that they are there is not claimed; a fatal that interrupts an ordinary panic is not bounded |
+| A second CPU's fatal report is lost | Published per CPU without waiting, by the state machine of 22.3. **Printed only** if it is `READY` when the owner's walk looks at it; published later, it is in memory and off the wire. If the owner itself faults, nothing more is printed. If the fatal is on the panic owner's own CPU, the reporter takes over and the panic's tail does not run. A CPU that is not registered has no slot (counted) |
+| The product panic's bar can wait on the framebuffer lock | No bar on a fatal report; the band is drawn without a lock. An ordinary panic keeps its bar and that wait |
+| The UART's readiness poll is unbounded | Bounded, with drops counted. A writer admitted before the claim can still interleave one section (CP-125) |
+| The screen copy can be lost to a held console lock | The band takes no lock; a live CPU can overdraw it |
 | Nothing about another CPU's in-flight I/O or its waits | Unchanged: not promised |
-| An ordinary panic flushes and is not bounded | Unchanged |
+| An ordinary panic flushes and is not bounded | Unchanged, plus its two walks |
+| No durable copy | Unchanged: the sink gets nothing |
 | No output if the port, the screen or the stack is unusable; a failed double-fault delivery is a shutdown | Unchanged |
+| The two panic-gate limits of CP-125 (relay 1069 item 3: no gate in a framebuffer build; a claim after the gate's load) | The reporter claims in **both** feature families, and a fatal entry that does not own the claim never writes: both cases are closed **for fatal entries**. An ordinary print already inside its one admitted section is still CP-125's accepted interleave |
 
 ### 22.9 Size of the work, in the units of this project
 
-- **Depends on:** F0a on `main`; the checker on `main` (PR #275), plus `--bound-chain` (new, reviewed with
-  this rung). No kernel rung.
+- **Depends on:** F0a on `main` (PR #273, not landed); the checker on `main` (#275, landed), plus
+  `--bound-fatal` (new, reviewed with this rung). No kernel rung. Dependent rungs do not start until both
+  are landed and this rung's gate is met.
 - **Cycles expected:** several on the gate's code generation, until the chain is free of compiler-inserted
-  panic edges (22.5's risk); the product generation should follow at once. One more for the test-kernel
-  hooks.
-- **Gate:** full-alone (it touches `arch/x86_64/idt.rs`, the test harness, `sched/stack_canary.rs`). SMP
-  core is touched only at the canary's stop, so its AAG takes a cross-family lens.
-- **Pitfalls:** CP-125 (one unlocked writer: kept by sharing the panic's claim), CP-44 (no GS on any
-  reporter path: the CPU id is derived, the table is indexed by it), CP-37 and CP-71 (no lock at all on the
-  path, so both are guarded by construction). No new lock. One new invariant to name and guard: **a fatal
-  entry reaches no panic and no pointer call**, guarded by `--bound-chain`.
-- **Prior art to read before building, for the principle only:** Linux's NMI-safe console path and its
-  `panic` handling of a second CPU's oops; FreeBSD's `kdb`/`panic` stopped-scheduler rule. Licences and
-  dates go in the PR's table; no GPL code is copied.
+  panic edges (22.5's risk); one for the slot state machine's four interruption stages; one for the
+  test-tail observers and the runner's transcript grammar.
+- **Gate:** full-alone (it touches `arch/x86_64/idt.rs`, the test harness, `sched/stack_canary.rs`). The SMP
+  core is touched at the canary's stop, so its AAG takes a cross-family lens.
+- **Pitfalls:** CP-125 (one unlocked owner, by sharing the panic's claim; **the already admitted writer's
+  one section still interleaves**, the claim does not serialize every UART byte); CP-44 (no GS on any
+  reporter path: the CPU is found from its own APIC id); CP-37 and CP-71 (no lock on the path). No new lock.
+- **Invariant named and guarded:** *a fatal entry reaches no panic and no pointer call*, guarded by
+  `--bound-fatal`. That guard does **not** prove the absence of GS reads, the publication protocol or the
+  absence of lock waits: those are source review (22.2, 22.3) and the scenarios of 22.7.
+- **Governance (I-14a):** the reporter takes no lock at all, so no governance lock.
 
-### 22.10 Open, for the review of this section
+**Prior art, read for the principle only. No code is copied; nothing is vendored.**
 
-1. **Whether an ordinary panic should also walk the second-fatal table** (22.3). It is three lines in the
-   handler and closes "a fatal during a panic is lost"; it is also a change to every panic. Proposed: yes.
-2. **Whether the test-kernel hooks' conversion belongs in F0b or in a rung after it.** Proposed: in F0b,
-   since relay 1059 held a product-only fix insufficient; with the per-hook exception list as the valve.
-3. **The assembly fallback** (22.5): acceptable in advance, or to be asked again if needed.
-4. **The band's place on the screen.** Proposed: the top rows, over whatever is there; the photo protocol
-   for the Zenbook reads it from there.
+Read 2026-12-25 (UTC). Each revision is the project's `HEAD` from `git ls-remote`; every file was fetched
+with `curl` from `raw.githubusercontent.com` at that full SHA and read locally; commit dates are the
+committer date of that commit from a shallow clone. No summarizing fetch was used.
+
+| Project | Revision, commit date | Licence, as read | Alive | Files read | What it does | What is taken |
+|---|---|---|---|---|---|---|
+| Linux, `github.com/torvalds/linux` | `a79543c10b2022bbe6bc557a4c2f945f3b959e9e`, 2026-12-24 | `GPL-2.0 WITH Linux-syscall-note` (`COPYING`); the files read are `GPL-2.0-only`, `GPL-2.0-or-later` or `GPL-2.0+` | yes (a day old) | `kernel/panic.c`; `kernel/printk/{printk.c, printk_safe.c, nbcon.c, internal.h, printk_ringbuffer.c}`; `drivers/tty/serial/8250/8250_port.c`; `arch/x86/kernel/{dumpstack.c, nmi.c}` | One atomic word names the panic CPU, claimed by one compare-exchange (`panic_try_start`). **A CPU that loses stops, before its message is formatted; its reason is never printed.** A second panic on the owner's own CPU runs the panic body again; there is no nesting count there. Each console has an atomic ownership word with a priority and an "unsafe" bit; only the panic CPU, on its last flush, may take a console whose owner was interrupted inside a write, and the console is never "safe" again. The 8250's transmitter wait is bounded (a countdown, 10,000 polls when the frame time is unknown), and on timeout the byte is written anyway. An oops nested on the same CPU goes on without the lock (`oops_begin`) | **Design only; GPL, nothing copied.** Adopted: one owner word by compare-exchange; the bounded transmitter poll; "a takeover of a device interrupted mid-write is the last resort and the output may garble" (our CP-125 limit). **Not** adopted: the loser's reason being lost (our slot is the difference); running the body again on a same-CPU re-entry (ours never re-enters the emitter); writing the byte anyway after the poll times out (ours drops and counts) |
+| FreeBSD, `github.com/freebsd/freebsd-src` | `cf678cafceedbc4029c506edec5c6f793ea26655`, 2026-12-25 | per file `BSD-3-Clause` or `BSD-2-Clause` | yes (the read date) | `sys/kern/{kern_shutdown.c, kern_mutex.c, subr_prf.c, kern_cons.c, subr_smp.c}`; `sys/sys/{systm.h, kassert.h}`; `sys/dev/uart/uart_dev_ns8250.c` | `vpanic` hard-stops every other CPU first; the stopper word is claimed by compare-and-set and a second stopper spins on it; the wait for the others to stop is bounded. A global `scheduler_stopped` then makes **every mutex operation succeed without waiting**, so the ordinary console path keeps working, on data that may be mid-update. A later panic is told from the first by the saved panic string and skips the first panic's bookkeeping. The UART wait is bounded (250,000 polls), then it writes anyway | **Design only** (the licence would allow code; nothing is worth vendoring: C, welded to its mutex and console layers). Adopted: the bounded UART wait; "a later fatal does less than the first". **Not** adopted: turning locks into no-ops and keeping the ordinary path, which is the opposite of a closed reporter |
+| seL4, `github.com/seL4/seL4` | `8ba0f98b6fd20a74b8eae9cf8ce9eee3d91c291d`, 2026-12-24 | `GPL-2.0-only` (kernel files) | yes | `src/assert.c`; `src/arch/x86/idle.c`; `src/machine/io.c`; `src/plat/pc99/machine/io.c` | `fail` prints with the ordinary `printf` and halts with interrupts off. The UART wait is **unbounded**. No owner word in the files read | **Nothing; GPL, nothing copied.** It shows the minimal shape and the wait to avoid |
+| Hermit, `github.com/hermit-os/kernel` | `700392168741ba982fa159f88c31c9916b71acb8`, 2026-12-25 | `MIT OR Apache-2.0` (`Cargo.toml`) | yes | `src/rt.rs`; `src/macros.rs`; `src/console/mod.rs`; `src/arch/x86_64/kernel/serial.rs`; `src/logging.rs` | The panic handler prints through a separate macro that makes a guard for the console lock **without acquiring it** and then forgets it. It still formats with `core::fmt`, and the serial device underneath takes a second lock | **Design only** (permissive, but the useful part is one idea and depends on its own crates). It is the nearest Rust shape, and it is not closed: `fmt`, an inner lock, no owner word, no per-CPU record |
+| Redox kernel, `github.com/redox-os/kernel` (the GitLab origin was not reachable from here; that this is its mirror is an inference) | `6b7804d78110303cb58d7c983f32744abd1be1a6`, 2026-12-23 | `MIT` (`LICENSE`) | yes | `src/panic.rs`; `src/macros.rs`; `src/log.rs`; `src/arch/x86_shared/debug.rs`; `src/devices/uart_16550.rs` | Panic and exception handlers use the ordinary `println!`, which takes several spin locks and formats with `core::fmt`; the source notes the deadlock risk. The UART wait is unbounded | **Nothing.** A counter-example: the failure the reporter exists to prevent |
+| Theseus, `github.com/theseus-os/Theseus` | `1fbfe567075a65ed749b6680db1aeb538819c70c`, 2024-09-22 | `MIT` (`LICENSE-MIT`) | **no: about 27 months without a commit** | `kernel/panic_entry`, `panic_wrapper`, `exceptions_early`, `exceptions_full`, `early_printer`, `logger`, `serial_port_basic` | Panic and exception paths print through a logger and an early framebuffer printer, both behind locks, with `core::fmt` | **Nothing**; treated as abandoned |
+
+**The survey's result.** No project read has the whole design: a closed record with no formatter, one owner
+word, and a non-waiting per-CPU record for the loser that the owner prints later. Linux has the owner word
+and the takeover rule; Linux and FreeBSD have the bounded UART wait; Hermit has the Rust-side lock bypass.
+Nothing permissively licensed is worth vendoring, so F0b is written here, borrowing design only.
+
+**Not obtained, stated:** the "archived" flag of each repository (the GitHub API was refused from the
+session that read them; liveness is judged from the commit date); Linux's x86 overrides of the loser's
+self-stop and its NMI assembly entry; FreeBSD's NMI stop handler; seL4's SMP printing lock; Hermit's
+`hermit_sync` and `uart_16550` crates. **One correction this reading makes to an older note:** CP-125's
+"Source" line says Linux's 8250 console "only tries the port lock and writes either way" under
+`oops_in_progress`. At the revision above that path is gone from `8250_port.c`: the console write is under
+the console's ownership word, not the port lock. The principle CP-125 took from it stands; the citation
+describes an older Linux.
+
+**Upstream policy:** nothing is offered upstream by this rung, so no AI-contribution policy is engaged.
+Linux's `Documentation/process/coding-assistants.rst` and Hermit's `CONTRIBUTING.md` have such sections;
+they were read only far enough to see that.
+
+### 22.10 The four questions, as ruled (PM, 2026-12-25, after relay 1068)
+
+1. **An ordinary panic also walks the table: yes.** The walks go after its primary lines and before its
+   flush, bar and any test exit; the same-owner and late-store limits of 22.3 apply; kill-switched.
+2. **The test-kernel hooks' conversion is in F0b: yes.** Post-event predicates are kept as observers; the
+   exceptions are named in 22.4.
+3. **The assembly fallback is accepted in advance: yes.** Its code, accounts and callers pass the same
+   review and the same gate.
+4. **The band is the top rows: yes.** Its clipped geometry for a small screen is in 22.2; with no
+   framebuffer published it is skipped without a wait.
+
+### 22.11 Relay 1068's "must change first" list, and where each is answered
+
+| Item | Where |
+|---|---|
+| The full 128-bit canary diagnostic and detection site in the record | 22.1 (the canary's packing; the frame-validity rule for software stops) |
+| A coherent framebuffer ready/absent publication protocol | 22.2 (validate, geometry first, base last with release; acquire load of the base; zero skips; clipping; the immutability precondition); witness 22.7 group 9 |
+| The nested slot state machine and test exit authority | 22.3 (the four outcomes, the publish steps, the table of interruption stages, the walks' print-once rule, who writes the exit port); witnesses 22.7 group 4 |
+| Post-event test predicates kept, with a per-hook inventory of the thirteen call sites and named exceptions | 22.4 (arm before, observe after; the observer table; the hook table; the scenarios outside the closed claim) |
+| Same-stack reporter re-entry composed into the bound | 22.5 (`P + T1 + T2`, the IST cases, the nesting limit from `depth`); fixture in 22.7 group 7 |
+| The missing discriminators for groups 4, 6, 7, 8 and the two added witnesses | 22.7 groups 4, 6, 7, 8, 9 and 10 |
+| The reporter prior-art table with sources, revisions, licences and read dates | 22.9 |
