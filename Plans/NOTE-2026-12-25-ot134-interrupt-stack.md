@@ -1012,3 +1012,154 @@ floor, a far access into the guard): named from the double-fault stack; with the
   NMI and machine-check entries, 15 of them synchronous faults; six maskable entries in every build (timer,
   TLB IPI, reschedule IPI, AHCI, NVMe, spurious): 24 in the default dev build; the product image adds the
   stop IPI, xHCI, PS/2 and I2C-HID: 28. That matches what the checker read from the two kernels.
+
+## 19. Third amendment, after relay 1054 (supersedes the parts of 18.1, 18.3 and 18.4 named below)
+
+Relay 1054 (third read, at `99f07708d`; its RETURN is
+`Plans/RETURN-2026-12-25-ot134-interrupt-stack-design-r3-janus.md` on `main`): P0a and F0 are ready to
+build. Three things are corrected here before their rungs: the layout of P0b's result slot and what P0b's
+report can pass (its sections 1 and 4), R0's page-fault entry contract (section 3), and the "any `sti`"
+rule (section 4). Code references are to `main` at `a2097bb60`.
+
+### 19.1 P0b: the result slot has two layouts, and an action tag (corrects 18.1's "four pointers")
+
+`SwitchParams` (`scheduler.rs:1273`) is two machine words without `xsave-fpu` (`prev_rsp_ptr`, `next_rsp`)
+and four with it (`prev_fpu`, `next_fpu` added). The slot the stub reserves in its own frame is therefore
+one fixed layout that holds either, with the action beside it:
+
+| Offset | Word | Meaning |
+|---|---|---|
+| 0 | `action` | 0 none; 1 switch; 2 switch, then release one lock; 3 switch, then release two; 4 exit |
+| 8 | `prev_rsp_ptr` | as `SwitchParams` |
+| 16 | `next_rsp` | as `SwitchParams` |
+| 24 | `prev_fpu` | with `xsave-fpu`; otherwise written 0 and never read |
+| 32 | `next_fpu` | with `xsave-fpu`; otherwise written 0 and never read |
+| 40, 48 | `release` | the one or two lock addresses for actions 2 and 3; otherwise 0 |
+
+- 56 bytes, `#[repr(C)]`, 8-byte alignment. The stub reserves 64 so its frame stays 16-byte aligned at the
+  call. One layout in both builds: the assembly has one set of offsets, and a host test asserts each offset
+  and the size with `offset_of!` in both feature sets.
+- The stub writes `action = 0` before the body. Only the decision function writes the rest, once. An exit
+  (4) reads no other word.
+- The tail reads `action` after the count is lowered and, in R1 and R2, after hopping back. A value outside
+  0 to 4 halts through F0, by name.
+- This replaces 17.1's register-only result and 18.1's sentence that called `SwitchParams` four pointers.
+
+### 19.2 R0: the page-fault entry, before and after the match (corrects 18.3 item 2)
+
+18.3 said the test "uses registers only (nothing is preserved: the path never returns)". That is true only
+after a match. Before it, the same entry has a path that returns: the user-copy fixup (`idt.rs:185` to
+`:206`), which resumes at `neo_user_copy_fixup` with **RCX still holding the bytes left**
+(`user_copy.rs:39`); the futex's load shares it. A range test that borrowed RCX would return a wrong count.
+
+**Before the match (no push, no call, no write to memory):**
+
+1. `test qword ptr [rsp + 16], 3`: the saved CS, read from the frame the CPU delivered. Ring 3 leaves at
+   once to today's path, with every register as it arrived. A ring-3 fault is never routed here.
+2. `mov r11, cr2`, then two compares of `r11` against the range's two bounds (constants of the layout, read
+   `rip`-relative). **`r11` is the only register written.** No match: fall through to today's entry,
+   unchanged from its first instruction (`pushfq`, `idt.rs:182`).
+3. Why `r11`: both registered instructions (`neo_user_copy_insn`, `neo_user_load_u32_insn`) are inside leaf
+   assembly functions called as `extern "C"`, which use only `rdi`, `rsi`, `rcx`, `rdx` and `rax`
+   (`user_copy.rs:30` to `:50`); `r11` is caller-saved and neither function names it, so its value is dead
+   on every path the fixup returns to. RCX, RAX, the saved frame and every callee-saved register are
+   untouched. A host test reads those two functions' text and fails if either names `r11`; a third
+   registered instruction must pass the same test.
+4. The flags are not touched before the match (the compares change the arithmetic flags only; `DF` and `AC`
+   are left for step 6 or for today's sequence).
+
+**The transfer: the processor selects the stack.** On a match the entry executes `int V`, where `V` is a
+vector of its own whose gate is DPL 0 and names the double fault's IST slot
+(`gdt.rs:16`, `DOUBLE_FAULT_IST_INDEX`). The CPU takes the stack top from **this CPU's TSS**, aligns it,
+and pushes SS, RSP, RFLAGS, CS and RIP there. So:
+
+- **No GS is read.** "This CPU" is the task register's TSS, which is loaded per CPU before interrupts are
+  enabled (`gdt.rs:93` to `:105`) and is right in every window, including the CPL-0 windows that still have
+  the user's GS (section 9). Nothing is inferred from which CPU's range `cr2` is in: an access can hit
+  another CPU's guard, and the report says which range was hit and which CPU took the fault, separately.
+- **The old stack is not written.** An interrupt through an IST gate switches before it pushes.
+- **The original frame is kept by reference.** The RSP the CPU pushes is the entry's RSP, which still
+  points at the page fault's error code: the classifier reads the 48-byte frame through it and copies
+  nothing first. `cr2` is not changed by `int`. `r11` still holds it.
+- A software `int` pushes no error code: 40 bytes on the emergency stack. `V`'s handler is not the double
+  fault's; both end in the same classifier.
+- If the kernel's own double fault is being reported on that stack when this happens, the second report
+  restarts at the stack's top and overwrites the first (18.3's stated limit; both are fatal).
+
+**After the match (`V`'s entry, on the emergency stack):**
+
+5. Nothing is preserved from here: the path never returns.
+6. `cld` and the `AC` clear (today's `pushfq`, `and`, `popfq`, `idt.rs:145` to `:147`) come **here**, after
+   the transfer, on the emergency stack. Before the transfer they would push on the damaged stack.
+7. The classifier is called with the pushed frame's address, the original frame's address and `cr2`.
+
+**What the classifier says** (corrects "inside that range a mapped page never faults"): a mapped page can
+still fault (a write to a read-only mapping, an instruction fetch). Every ring-0 fault whose `cr2` is in the
+range is routed, and it is labelled from the layout, not assumed:
+
+| `cr2` is in | Label |
+|---|---|
+| a low guard page of CPU n | interrupt stack overflow, CPU n |
+| a high guard page of CPU n | interrupt stack underflow, CPU n |
+| a mapped body page of CPU n | fault inside the interrupt stack of CPU n (with the error code's bits), never a guard name |
+| the range, but no CPU's slot (not brought up) | fault in an unassigned interrupt stack slot |
+
+**Gate additions for R0:**
+
+- The user-copy and futex fixup regressions (`user_copy_fault` and its control, the futex battery) run with
+  the new entry, and one case checks the returned count for a copy that faults part-way, so a clobbered RCX
+  fails it.
+- The frame-fits, report-does-not witness (18.3) is paired with a control that observes the route, not only
+  the missing name: the report prints the RSP it runs on and the vector it arrived by; the scenario requires
+  that RSP inside this CPU's double-fault stack and the vector `V`. With the transfer disabled the scenario
+  fails on those two fields.
+- A ring-3 fault with a `cr2` in the range (a user program dereferencing a kernel address there) is killed
+  as today and never reaches `V`.
+- A fault in a mapped body page (a write-protect injected by the test) gets the third label.
+
+### 19.3 The body window's interrupt-flag rule (replaces 18.4's "any `sti` and any `popf`")
+
+As written, the rule rejects code that cannot enable interrupts where it runs. The timer expires a futex
+waiter (`timer.rs:387` → `futex.rs:369`) under an `IrqSafeMutex`: `lock` records the flag it found
+(`irqsafe_mutex.rs:46`) and the guard's drop re-enables only if that was set (`:134`, `:135`). The I2C-HID
+wake does the same through `without_interrupts` (`arch/x86_64/mod.rs:560`). A walk that ignores the
+condition sees `sti` in the body.
+
+**The rule.** A body is entered with IF = 0 (every entry is an interrupt gate). In the body window:
+
+1. **No unconditional enable.** `enable_interrupts`, `enable_interrupts_and_halt`,
+   `with_interrupts_enabled`, a bare `sti`, and an `iretq` are forbidden, as in 18.4. Nothing exempts them.
+2. **A conditional restore is allowed only as a recorded pair**: a save of the flag and a restore
+   conditional on that saved value, where the save executes **inside the same body window** as the restore
+   (same function activation, or a guard created and dropped inside the window). Each pair is an entry in a
+   list in the checker, by function: `IrqSafeMutex::lock` with its guard's drop; `without_interrupts`; a
+   `pushfq` with its `popfq` in one function. The list is reviewed like the frame accounts. It is a list of
+   pairs, not of functions that may contain `sti`.
+3. **Why the pairs cannot enable.** Take the first instruction in the window that would set IF. It is not
+   unconditional (1). So it is a recorded restore, and its saved value is 1, so IF was 1 when its save ran.
+   The save ran inside the window and before this instruction, so something earlier in the window set IF:
+   a contradiction with "first". The argument needs exactly what 2 requires: the save is in the window. A
+   guard taken **outside** the window and dropped inside it (passed in, or stored in a static) is not a
+   recorded pair and is reported.
+4. **What the checker does with it.** For each `sti` or `popf` reachable in a body's graph, the report
+   names the function and says one of: forbidden (1); a recorded pair (2), with the pair's name; or
+   unrecorded. A body is clear only with no forbidden and no unrecorded site. Where the checker can see the
+   shape mechanically (the `sti` is reached only through a branch on a value loaded from a flags save in
+   the same function), it says so; where the pair spans a guard's two functions, the list's entry carries
+   the written reason. Nothing is cleared by a blanket exemption of a helper.
+5. **The runtime half.** In test kernels `enable_interrupts` (the one function every recorded restore
+   calls) asserts that this CPU's `irq_depth` is 0, and the stub asserts IF = 0 when the body returns. A
+   restore that does execute in a body stops the run by name.
+6. **Discriminators.** Positive: the futex-timeout and I2C-HID wake scenarios run with 5 armed and never
+   trip it. Negative, static: a test body that calls `enable_interrupts` is reported forbidden, and one that
+   drops a guard taken outside the window is reported unrecorded. Negative, at run time: a test body whose
+   guard is built with the saved flag forced to 1 executes an actual enable and stops at 5's assertion; with
+   the assertion disabled (control) the stub's IF check on return catches it.
+
+The log's staging branch stays the only **log** exemption (18.4). This rule is separate from it and exempts
+no edge: it classifies instructions.
+
+With 19.1 and this rule, P0b's report gate can pass on today's bodies: the timer's and the reschedule IPI's
+graphs contain recorded pairs (the futex expiry, the scheduler's own locks) and must contain no forbidden or
+unrecorded site. I have not built the two code generations with the rule, so which sites survive
+optimisation is not known yet; P0b's first act is to print them.
