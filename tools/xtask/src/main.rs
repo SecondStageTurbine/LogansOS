@@ -10269,6 +10269,7 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
     let mut elf = None;
     let mut strict = false;
     let mut why = None;
+    let mut frames = 0usize;
     let mut codes: Vec<&str> = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -10276,6 +10277,12 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
             "--elf" => elf = Some(iter.next().ok_or("--elf needs a path")?.clone()),
             "--strict" => strict = true,
             "--why" => why = Some(iter.next().ok_or("--why needs part of a name")?.clone()),
+            "--frames" => {
+                frames = iter
+                    .next()
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .ok_or("--frames needs a count")?;
+            }
             "--code" => match iter.next().map(String::as_str) {
                 Some(code @ ("dev" | "product")) => codes.push(code),
                 _ => return Err("--code needs `dev` or `product`".to_string()),
@@ -10312,6 +10319,36 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
         println!("stack-depth [{label}] {}", elf.display());
         for line in &report.lines {
             println!("  {line}");
+        }
+        if frames > 0 {
+            // A report only: it changes no exit code.
+            println!("stack-depth [{label}] the {frames} largest frames:");
+            for row in stack_depth::largest_frames_elf(&elf, frames)? {
+                let runs_on = match row.runs_on {
+                    stack_depth::RunsOn::InferenceStackOnly => "inference stack only",
+                    stack_depth::RunsOn::AnyStack => "ANY STACK",
+                    stack_depth::RunsOn::ThroughAPointer => "through a pointer",
+                    stack_depth::RunsOn::NoCallerFound => "no caller found",
+                };
+                let more = row.callers_total.saturating_sub(row.callers.len());
+                println!(
+                    "  {:>7} B  {runs_on}{}  {}\n             callers ({}): {}{}",
+                    row.bytes,
+                    if row.address_taken && row.runs_on != stack_depth::RunsOn::ThroughAPointer {
+                        " (address also taken)"
+                    } else {
+                        ""
+                    },
+                    row.name,
+                    row.callers_total,
+                    row.callers.join("; "),
+                    if more > 0 {
+                        format!("; and {more} more")
+                    } else {
+                        String::new()
+                    },
+                );
+            }
         }
         let unrecorded = report.unrecorded();
         for (which, why) in &report.unbounded {

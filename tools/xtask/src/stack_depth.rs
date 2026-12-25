@@ -3060,6 +3060,145 @@ pub fn check(
 }
 
 /// `llvm-objdump` from the pinned toolchain's `llvm-tools-preview`.
+/// Which stack a frame can be on, as far as direct calls show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunsOn {
+    /// Every direct caller chain starts at an entry on the inference
+    /// stack, and nothing takes the function's address.
+    InferenceStackOnly,
+    /// It has a direct caller that is not confined to the inference stack:
+    /// it can be on a thread's stack (or an interrupt's).
+    AnyStack,
+    /// No direct caller; its address is taken, so it is reached through a
+    /// pointer and the stack is not known.
+    ThroughAPointer,
+    /// No direct caller and no address taken: an entry point, or called
+    /// from assembly this reading does not see.
+    NoCallerFound,
+}
+
+/// One row of the largest-frames list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameRow {
+    pub name: String,
+    /// The compiler's frame, plus what an alignment can add.
+    pub bytes: u64,
+    pub runs_on: RunsOn,
+    /// The function's address is also taken (a pointer can reach it).
+    pub address_taken: bool,
+    /// Direct callers, by name; at most [`CALLERS_SHOWN`].
+    pub callers: Vec<String>,
+    pub callers_total: usize,
+}
+
+/// How many direct callers a row names.
+pub const CALLERS_SHOWN: usize = 3;
+
+/// The `count` largest frames in the image, largest first, each with its
+/// direct callers and which stack it can be on. A report, not a bound: it
+/// follows direct calls only.
+pub fn largest_frames(
+    disassembly: &str,
+    sizes: &BTreeMap<u64, u64>,
+    pointers_in_data: &BTreeMap<u64, u64>,
+    count: usize,
+) -> Vec<FrameRow> {
+    let graph = parse_disassembly(disassembly);
+    let mut callers: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut taken: BTreeSet<u64> = graph.constants.clone();
+    taken.extend(pointers_in_data.values().copied());
+    for (addr, function) in &graph.functions {
+        for callee in &function.callees {
+            if callee != addr {
+                callers.entry(*callee).or_default().insert(*addr);
+            }
+        }
+        taken.extend(function.loads_code.iter().copied());
+    }
+    // Entered on the inference stack by construction.
+    let roots: BTreeSet<u64> = graph
+        .entries(|name| {
+            name.starts_with("kernel::mm::inference_stack::call_on_stack::trampoline::<")
+        })
+        .into_iter()
+        .collect();
+    // Everything direct calls reach from them...
+    let mut confined: BTreeSet<u64> = BTreeSet::new();
+    let mut queue: Vec<u64> = roots.iter().copied().collect();
+    while let Some(addr) = queue.pop() {
+        if !confined.insert(addr) {
+            continue;
+        }
+        if let Some(function) = graph.functions.get(&addr) {
+            queue.extend(function.callees.iter().copied());
+        }
+    }
+    // ...less what something else can also reach: an address taken, or a
+    // direct caller outside the set. To a fixed point.
+    confined.retain(|addr| roots.contains(addr) || !taken.contains(addr));
+    loop {
+        let drop: Vec<u64> = confined
+            .iter()
+            .copied()
+            .filter(|addr| {
+                !roots.contains(addr)
+                    && callers
+                        .get(addr)
+                        .is_some_and(|c| c.iter().any(|caller| !confined.contains(caller)))
+            })
+            .collect();
+        if drop.is_empty() {
+            break;
+        }
+        for addr in drop {
+            confined.remove(&addr);
+        }
+    }
+    let mut rows: Vec<(u64, u64)> = graph
+        .functions
+        .iter()
+        .filter_map(|(addr, function)| sizes.get(addr).map(|s| (*s + function.aligned, *addr)))
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    rows.into_iter()
+        .take(count)
+        .map(|(bytes, addr)| {
+            let direct = callers.get(&addr);
+            let address_taken = taken.contains(&addr);
+            let runs_on = if confined.contains(&addr) {
+                RunsOn::InferenceStackOnly
+            } else if direct.is_some_and(|c| !c.is_empty()) {
+                RunsOn::AnyStack
+            } else if address_taken {
+                RunsOn::ThroughAPointer
+            } else {
+                RunsOn::NoCallerFound
+            };
+            FrameRow {
+                name: graph.name(addr),
+                bytes,
+                runs_on,
+                address_taken,
+                callers: direct
+                    .into_iter()
+                    .flatten()
+                    .take(CALLERS_SHOWN)
+                    .map(|caller| graph.name(*caller))
+                    .collect(),
+                callers_total: direct.map_or(0, BTreeSet::len),
+            }
+        })
+        .collect()
+}
+
+/// [`largest_frames`] on a built kernel.
+pub fn largest_frames_elf(elf: &Path, count: usize) -> Result<Vec<FrameRow>, String> {
+    let bytes = std::fs::read(elf).map_err(|e| format!("read {}: {e}", elf.display()))?;
+    let sizes = parse_stack_sizes(elf_section(&bytes, ".stack_sizes")?)?;
+    let pointers = code_pointers_in_data(&bytes)?;
+    Ok(largest_frames(&disassemble(elf)?, &sizes, &pointers, count))
+}
+
 pub fn disassemble(elf: &Path) -> Result<String, String> {
     let sysroot = Command::new("rustc")
         .args(["--print", "sysroot"])
@@ -3142,6 +3281,74 @@ mod tests {
             (0x5000, 24),
             (0x6000, 1_000_000),
         ])
+    }
+
+    /// A trampoline on the inference stack calls `deep`, which calls
+    /// `shared`; a thread's `worker` calls `shared` and `wide`; `handler`
+    /// is only named in a table.
+    const FRAMES: &str = "\
+0000000000001000 <kernel::mm::inference_stack::call_on_stack::trampoline::<f>>:
+    1000:\tcallq\t0x2000 <deep>
+    1005:\tretq
+
+0000000000002000 <deep>:
+    2000:\tcallq\t0x3000 <shared>
+    2005:\tcallq\t0x7000 <only_here>
+    200a:\tretq
+
+0000000000003000 <shared>:
+    3000:\tretq
+
+0000000000004000 <worker>:
+    4000:\tcallq\t0x3000 <shared>
+    4005:\tcallq\t0x5000 <wide>
+    400a:\tretq
+
+0000000000005000 <wide>:
+    5000:\tretq
+
+0000000000006000 <handler>:
+    6000:\tretq
+
+0000000000007000 <only_here>:
+    7000:\tretq
+";
+
+    #[test]
+    fn the_largest_frames_are_listed_with_where_they_can_run() {
+        let sizes = sizes(&[
+            (0x2000, 50_000),
+            (0x3000, 9_000),
+            (0x4000, 100),
+            (0x5000, 20_000),
+            (0x6000, 7_000),
+            (0x7000, 6_000),
+        ]);
+        let pointers: BTreeMap<u64, u64> = [(0x9000, 0x6000)].into_iter().collect();
+        let rows = largest_frames(FRAMES, &sizes, &pointers, 5);
+        let got: Vec<(&str, u64, RunsOn)> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.bytes, r.runs_on))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("deep", 50_000, RunsOn::InferenceStackOnly),
+                ("wide", 20_000, RunsOn::AnyStack),
+                // Called from the inference stack and from a thread.
+                ("shared", 9_000, RunsOn::AnyStack),
+                ("handler", 7_000, RunsOn::ThroughAPointer),
+                ("only_here", 6_000, RunsOn::InferenceStackOnly),
+            ]
+        );
+        assert_eq!(rows[1].callers, vec!["worker".to_string()]);
+        assert_eq!(rows[2].callers_total, 2);
+        // A function on the inference stack whose address is also taken is
+        // not confined to it.
+        let pointers: BTreeMap<u64, u64> = [(0x9000, 0x2000)].into_iter().collect();
+        let rows = largest_frames(FRAMES, &sizes, &pointers, 1);
+        assert_eq!(rows[0].runs_on, RunsOn::AnyStack);
+        assert!(rows[0].address_taken);
     }
 
     #[test]
