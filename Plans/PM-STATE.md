@@ -742,4 +742,22 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 
 - **08:25 UTC:** #269 green on `ecd1fb060` (run 51741670679, no retries); conflicts with main in `docs/BACKLOG.md` only; Seat L pushes the docs merge and its landing run starts at once. #265 pushed once, head `572cc0b86` (shell single write, merge with #268: canary then publish at five switch sites, ceiling 1,727,029); relay 1055 checks the merge. #265's last run had two guest-fail retries (`tick_preempt_ring3`, `frame_audit_dirty_exit`); Seat L is measuring 20 runs each on #265 and on main; #265 does not land if it fails more than main. #270 merged main (`3d82abcfe`, keep-both, PM-verified), run in flight. Audio stack: seven merges pushed; `audio_hda_codec_identity` on #266 raced after the merge (reads evidence before the service's first pass): test-only wait approved. 2b.3 branch merged main (`a9dd7c263`).
 
-Next relay number: **1056**. Next backlog row: **B-40**.
+### 2026-12-25 08:55 UTC
+
+- **PM error: #269's landing run 51754939621 was refused at the plan step**: "PR #269 (full-alone) is not green on its head 80d332517". I had started it without waiting for the PR's own run on the docs-merge head, reasoning that the trees were the same; the landing chain requires eight passing shards on the exact head, and it is right to. No harm (the run stopped in the plan job; nothing landed). #269's own run on `80d332517` is in flight; land when green. **Rule kept: own head green first, always.**
+- Relay 1055 PASS: #265's merge with the canary clear at `572cc0b86`; head `9c6a09179` adds comment lines only (PM-verified). #265 waits on its own run and on the flake-rate comparison (`tick_preempt_ring3`: 2/20 on #265, 1/20 on main, same reason line, a 60 ms gap against a 40 ms limit; 50 more each running; `frame_audit_dirty_exit` 0/40).
+- Relay 1054: OT-134 note READY TO BUILD P0a and F0; P0b's report gate, R0's page-fault entry contract and the STI gate wording to be corrected before their rungs.
+- PR #271 (Seat J, B-37 and B-38, wide rule, head `b1c5a0698`, full-alone): relay 1057. Checker root fix (Seat Q, `cf53af7ac`): relay 1056.
+- #270 on `3d82abcfe`: run in flight.
+- Landing order as runs go green: #270, #269, #265, #271 (each trial-merged; #265 and #271 meet at the switch sites: the second merges main).
+
+### 2026-12-25 09:35 UTC
+
+- Relay 1057 (#271) NOT CLEAR: F1 unchecked GS read in the gate query on NMI and panic paths from ring 3; F2 the incoming thread's id is published before the canary check, so a gate holder's canary panic drains into its own gate. Count and carry pass. To Seat J.
+- Relay 1056 (checker) NOT CLEAR, fifth round: the property is sound for modelled control flow; LOOP-family transfers are unmodelled (must be refused); the canary account checks CLI adjacency by text, not by path. To Seat Q.
+- Audio stack merged up (Seat O): heads #221 `fe5a37b1e`, #222 `76a5f1ec1`, #223 `c064238ab`, #224 `def675746`, #231 `b26649991`, #266 `b5e631453`, re-arm now **PR #272** `e0eeae2ca` (on #266). All full-alone; land in that order, one at a time, each green on its own head first. Regression set 52/52 on the top. Relay 1058 reviews the resolutions. #232 (one xtask conflict) and #246 (clean) measured, not moved.
+- Runs in flight on own heads: #270 `3d82abcfe`, #269 `80d332517`, #265 `9c6a09179`, #271 `b1c5a0698`.
+
+- **09:55 UTC:** OT-134 rung F0 is **PR #273** (Seat Q, `claude/ot134-f0-fatal-report` `b80539a9f`, full-alone): relay 1059. The seat states there is no static stack bound for the fatal report (measured about 3 KB; `core::fmt` not closed); the relay asks whether that is enough. OT-134 note third amendment `236304c76` (section 19); re-read when P0b is next. Largest-frames branch rebased, head `5b9ad73ad`.
+
+Next relay number: **1060**. Next backlog row: **B-40**.
