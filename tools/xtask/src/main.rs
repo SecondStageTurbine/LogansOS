@@ -8030,6 +8030,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // B-38 (CP-130): a print from inside the sink device's own submit
+        // path stages instead of flushing. Needs NEO_SMP>=2.
+        name: "sink_gate_flush",
+        feature: "neo-test-sink-gate-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (CP-130): the same print under a second virtio-blk disk's
+        // gate stages too, with no lock-order panic. Needs NEO_SMP>=2.
+        name: "sink_gate_flush_two",
+        feature: "neo-test-sink-gate-flush-two",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // Print sites follow-up A.3: two threads chaining admissions; the
         // trace numbers are the decision order. Needs NEO_SMP>=2.
         name: "admission_traces_seq",
@@ -20791,6 +20809,8 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "serial_probe_sink_failed"
         || scenario.name == "panic_serial_absent"
         || scenario.name == "irq_sink_flush"
+        || scenario.name == "sink_gate_flush"
+        || scenario.name == "sink_gate_flush_two"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -21047,11 +21067,21 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "serial_probe_sink_failed"
         || scenario_name == "panic_serial_absent"
         || scenario_name == "irq_sink_flush"
+        || scenario_name == "sink_gate_flush"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =
             prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
         return Ok(vec![sink]);
+    }
+    // B-38: the log-sink disk as disk 0 and a second virtio-blk disk.
+    if scenario_name == "sink_gate_flush_two" {
+        let output_dir = workspace_root().join(TEST_OUTPUT_REL);
+        let sink =
+            prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
+        let other =
+            prepare_raw_storage_disk(&output_dir.join(format!("{scenario_name}.device1.raw")))?;
+        return Ok(vec![sink, other]);
     }
     if scenario_name == "block_write_guard" || scenario_name == "block_write_guard_4k" {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);

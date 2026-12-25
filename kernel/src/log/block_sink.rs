@@ -566,6 +566,26 @@ pub fn write_fmt(args: fmt::Arguments<'_>) {
     let Some(sink) = guard.as_ref() else {
         return;
     };
+    // B-38 (CP-130): never start block I/O for the log while this thread
+    // holds a block gate (a virtio-blk `io_gate`): the line only stages. On
+    // the sink's own device the flush would wait for the gate this thread
+    // holds, for good; on another device, taking a second gate at the same
+    // level trips the lock-order check. The line stays in the staging buffer
+    // with every other line and goes out at the next flush (a print that
+    // fills the buffer, `flush_pending`, `flush`, or the panic path's drain).
+    #[cfg(not(feature = "sink-gate-stage-off"))]
+    if crate::drivers::block::virtio_blk::current_thread_holds_io_gate() {
+        let Some(mut inner) = sink.inner.try_lock() else {
+            DROPPED_CONTENDED_LOGS.fetch_add(1, Ordering::AcqRel);
+            return;
+        };
+        let mut stage = StageOnly(&mut inner);
+        let _ = stage.write_fmt(args);
+        FLUSH_PENDING.store(true, Ordering::Release);
+        #[cfg(feature = "neo-test-sink-gate-flush")]
+        crate::test_harness::sink_gate_flush::note_gate_staged();
+        return;
+    }
 
     let mut writer = SinkWriter { sink };
     let _ = writer.write_fmt(args);
@@ -681,12 +701,22 @@ pub fn panic_flush() {
     let Some(mut inner) = try_lock_bounded(&sink.inner) else {
         return;
     };
+    // B-38 (CP-130): a panic inside a block submit can't drain through a
+    // block device (its own gate, or a second gate at the same level). The
+    // lines stay staged; the panic's serial copy is the record.
+    #[cfg(not(feature = "sink-gate-stage-off"))]
+    if crate::drivers::block::virtio_blk::current_thread_holds_io_gate() {
+        return;
+    }
     let _ = sink.flush_locked(&mut inner);
 }
 
 /// B-37 confirmation: free bytes in the staging buffer, if the sink is
 /// installed and both locks are free.
-#[cfg(feature = "neo-test-irq-sink-flush")]
+#[cfg(any(
+    feature = "neo-test-irq-sink-flush",
+    feature = "neo-test-sink-gate-flush"
+))]
 pub fn debug_staging_free() -> Option<usize> {
     let guard = SINK.try_lock()?;
     let sink = guard.as_ref()?;
@@ -769,6 +799,12 @@ pub fn flush_pending() {
         return;
     };
     if let Some(sink) = guard.as_ref() {
+        // B-38 (CP-130): no flush while this thread holds a block gate; the
+        // flag stays set for the next call.
+        #[cfg(not(feature = "sink-gate-stage-off"))]
+        if crate::drivers::block::virtio_blk::current_thread_holds_io_gate() {
+            return;
+        }
         // Try-lock too: a held `inner` leaves the flag set for the next call.
         let Some(mut inner) = sink.inner.try_lock() else {
             return;

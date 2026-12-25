@@ -993,6 +993,13 @@ const SCENARIO: &str = "serial_probe_sink_failed";
 const SCENARIO: &str = "admission_traces_after_lock";
 #[cfg(feature = "neo-test-irq-sink-flush")]
 const SCENARIO: &str = "irq_sink_flush";
+#[cfg(all(
+    feature = "neo-test-sink-gate-flush",
+    not(feature = "neo-test-sink-gate-flush-two")
+))]
+const SCENARIO: &str = "sink_gate_flush";
+#[cfg(feature = "neo-test-sink-gate-flush-two")]
+const SCENARIO: &str = "sink_gate_flush_two";
 #[cfg(feature = "neo-test-admission-traces-seq")]
 const SCENARIO: &str = "admission_traces_seq";
 #[cfg(feature = "neo-test-completion-errors-kbd")]
@@ -1885,6 +1892,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-admission-traces",
     feature = "neo-test-admission-traces-seq",
     feature = "neo-test-irq-sink-flush",
+    feature = "neo-test-sink-gate-flush",
     feature = "neo-test-completion-errors-kbd",
     feature = "neo-test-completion-errors-mouse",
     feature = "neo-test-completion-errors-rx",
@@ -2325,6 +2333,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-admission-traces",
         feature = "neo-test-admission-traces-seq",
         feature = "neo-test-irq-sink-flush",
+        feature = "neo-test-sink-gate-flush",
         feature = "neo-test-completion-errors-kbd",
         feature = "neo-test-completion-errors-mouse",
         feature = "neo-test-completion-errors-rx",
@@ -6116,6 +6125,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_admission_traces();
     #[cfg(feature = "neo-test-irq-sink-flush")]
     run_irq_sink_flush();
+    #[cfg(feature = "neo-test-sink-gate-flush")]
+    run_sink_gate_flush();
     #[cfg(feature = "neo-test-admission-traces-seq")]
     run_admission_traces_seq();
     #[cfg(any(
@@ -24243,6 +24254,140 @@ fn run_irq_sink_flush() -> ! {
         );
     }
     irq_sink_flush_report("cpu0-scenario");
+}
+
+/// B-38 (CP-130): a print from inside the sink device's own submit path.
+#[cfg(feature = "neo-test-sink-gate-flush")]
+pub mod sink_gate_flush {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    /// Lines the sink staged because this thread held its device's gate.
+    pub static GATE_STAGED: AtomicU64 = AtomicU64::new(0);
+    /// The tick a read started at, plus one; 0 when no read is in progress.
+    pub static READ_SINCE: AtomicU64 = AtomicU64::new(0);
+    pub static REPORTED: AtomicBool = AtomicBool::new(false);
+    pub static WATCHER_READY: AtomicBool = AtomicBool::new(false);
+
+    pub fn note_gate_staged() {
+        GATE_STAGED.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// COM1 only and a direct exit: on a kernel without the fix CPU 0 is stuck
+/// yielding at the gate it holds, with the sink's lock held.
+#[cfg(feature = "neo-test-sink-gate-flush")]
+fn sink_gate_flush_report(by: &str, reason: Option<&str>) -> ! {
+    use sink_gate_flush::*;
+    if REPORTED.swap(true, Ordering::AcqRel) {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    crate::serial_println_isr!(
+        "sink_gate_flush: by={} gate_staged={}",
+        by,
+        GATE_STAGED.load(Ordering::Acquire)
+    );
+    match reason {
+        None => {
+            crate::serial_println_isr!(
+                "NEO_TEST/1 event=PASS name={} gate_staged={}",
+                SCENARIO,
+                GATE_STAGED.load(Ordering::Acquire)
+            );
+            write_debug_exit_port(EXIT_SUCCESS);
+        }
+        Some(reason) => {
+            crate::serial_println_isr!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
+            write_debug_exit_port(EXIT_FAILURE);
+        }
+    }
+    crate::arch::halt_forever();
+}
+
+/// CPU 1: a read on the sink's disk that is still running 3 s (300 ticks)
+/// after it started has wedged.
+#[cfg(feature = "neo-test-sink-gate-flush")]
+extern "C" fn sink_gate_flush_watcher() -> ! {
+    use crate::arch::x86_64::timer::TICKS;
+    use sink_gate_flush::*;
+    WATCHER_READY.store(true, Ordering::Release);
+    loop {
+        let since = READ_SINCE.load(Ordering::Acquire);
+        if since != 0 && TICKS.load(Ordering::Acquire) > since - 1 + 300 {
+            sink_gate_flush_report("cpu1-watcher", Some("read_wedged_at_own_gate"));
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// A virtio-blk sink on disk 0 one completion line short of full, then a read
+/// on disk 0 (`sink_gate_flush_two`: on disk 1, a second virtio-blk disk, whose
+/// gate the flush would hold while taking disk 0's: the control panics with
+/// the lock-order inversion). The submitter finishes its own completion (QEMU completes before
+/// it parks), so the completion's trace line is printed while it holds disk
+/// 0's I/O gate. Pass: that line was staged, the read returned, and a print
+/// from outside the gate wrote it out. Control `sink-gate-stage-off`: the line
+/// flushes, the flush waits for the gate its own thread holds, and CPU 1
+/// reports the wedge.
+#[cfg(feature = "neo-test-sink-gate-flush")]
+fn run_sink_gate_flush() -> ! {
+    use crate::arch::x86_64::timer::TICKS;
+    use crate::drivers::block::DmaBuffer;
+    use crate::log::block_sink::{BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE};
+    use sink_gate_flush::*;
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device.clone(), DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+    if !crate::sched::scheduler::cpu_scheduler_ready(1) {
+        fail("reason=cpu1_scheduler_not_ready (needs NEO_SMP>=2)");
+    }
+    let watcher = crate::sched::thread::Thread::new("sink-gate-watch", sink_gate_flush_watcher);
+    if crate::sched::scheduler::place_thread_on_cpu(watcher, 1).is_err() {
+        fail("reason=watcher_not_placed");
+    }
+    while !WATCHER_READY.load(Ordering::Acquire) {
+        crate::sched::yield_now();
+    }
+    let Ok(buffer) = DmaBuffer::alloc_zeroed(512) else {
+        fail("reason=dma_alloc");
+    };
+    // `sink_gate_flush_two`: the read, and so the gate, is disk 1's.
+    #[cfg(feature = "neo-test-sink-gate-flush-two")]
+    let device =
+        crate::drivers::block::get_device(1).unwrap_or_else(|| fail("reason=no_second_disk"));
+    for attempt in 0..32u32 {
+        let Some(free) = crate::log::block_sink::debug_staging_free() else {
+            crate::sched::yield_now();
+            continue;
+        };
+        // Less room than one completion line: that line fills the buffer.
+        if free > 80 {
+            serial_println!("sink_gate_flush fill {:x<1$}", "", free - 80);
+        }
+        crate::drivers::block::virtio_blk::debug_reset_completion_trace();
+        READ_SINCE.store(TICKS.load(Ordering::Acquire) + 1, Ordering::Release);
+        let read = device.read_block(0, core::slice::from_ref(&buffer));
+        READ_SINCE.store(0, Ordering::Release);
+        if read.is_err() {
+            fail("reason=read_failed");
+        }
+        if GATE_STAGED.load(Ordering::Acquire) > 0 {
+            // Outside the gate now: the staged line goes out.
+            crate::log::flush_pending();
+            if crate::log::block_sink::debug_staging_free().is_some_and(|f| f < 80) {
+                sink_gate_flush_report("cpu0-scenario", Some("staged_line_not_flushed_after"));
+            }
+            sink_gate_flush_report("cpu0-scenario", None);
+        }
+        serial_println!("sink_gate_flush: attempt={} free_before={}", attempt, free);
+    }
+    sink_gate_flush_report("cpu0-scenario", Some("completion_line_never_under_gate"));
 }
 
 /// B0: put `serial_b0_ap` on CPU 1 and wait until it is in place.
