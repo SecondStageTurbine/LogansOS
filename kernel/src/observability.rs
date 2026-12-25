@@ -412,10 +412,15 @@ fn record_trace(kind: u32, arg0: u64, arg1: u64) {
         Ordering::Relaxed,
     );
     slot.kind.store(kind, Ordering::Relaxed);
-    slot.cpu_id.store(
-        crate::arch::x86_64::per_cpu::current_cpu_id(),
-        Ordering::Relaxed,
-    );
+    // Relay 999 F6: the CPU id is a GS-relative read, so it's taken only
+    // while GS can be trusted; a trace recorded on a fatal path after the
+    // unknown-GS mark says "unknown" (u32::MAX) instead.
+    let cpu_id = if crate::sync::held::per_cpu_is_ready() {
+        crate::arch::x86_64::per_cpu::current_cpu_id()
+    } else {
+        u32::MAX
+    };
+    slot.cpu_id.store(cpu_id, Ordering::Relaxed);
     slot.arg0.store(arg0, Ordering::Relaxed);
     slot.arg1.store(arg1, Ordering::Relaxed);
     slot.seq.store(seq, Ordering::Release);

@@ -21,7 +21,7 @@ use core::arch::global_asm;
 #[cfg(feature = "neo-test")]
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::Lazy;
+use crate::sync::spin::Lazy;
 use x86_64::VirtAddr;
 use x86_64::registers::control::Cr2;
 use x86_64::structures::idt::{
@@ -512,7 +512,7 @@ pub const SYSCALL_EXIT_IRQ_TEST_VECTOR: u8 = 0xe1;
 #[cfg(feature = "neo-test-syscall-exit-irq-window")]
 macro_rules! syscall_exit_irq_test_instance {
     () => {
-        "swapgs_irq_entry syscall_exit_irq_test_entry, syscall_exit_irq_test_shim\n"
+        "swapgs_irq_entry syscall_exit_irq_test_entry, syscall_exit_irq_test_shim, 0\n"
     };
 }
 
@@ -523,9 +523,39 @@ macro_rules! syscall_exit_irq_test_instance {
     };
 }
 
+/// B-37 / OT-134 P0: raise and lower this CPU's `irq_depth` (`gs:[28]`,
+/// `per_cpu::IRQ_DEPTH_OFFSET`) around a handler body, on kernel GS. The
+/// entry macro's `count` argument (default 1) leaves one entry out: the
+/// syscall-exit window test, whose vector lands on the user's GS exactly when
+/// the defect it looks for is back. Empty with the kill switch.
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! irq_depth_raise {
+    () => {
+        "    .if \\count\n    inc dword ptr gs:[28]\n    .endif\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! irq_depth_raise {
+    () => {
+        ""
+    };
+}
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! irq_depth_lower {
+    () => {
+        "    .if \\count\n    dec dword ptr gs:[28]\n    .endif\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! irq_depth_lower {
+    () => {
+        ""
+    };
+}
+
 global_asm!(concat!(
     r#"
-.macro swapgs_irq_entry entry, body
+.macro swapgs_irq_entry entry, body, count=1
 .global \entry
 .type \entry, @function
 \entry:
@@ -577,8 +607,12 @@ global_asm!(concat!(
     # ALIGNMENT INVARIANT (do not insert any push between here and `call`):
     # the save area leaves RSP 16-aligned, so the body enters at RSP = 8 mod 16.
     mov rdi, [rbp + 128]
+"#,
+    irq_depth_raise!(),
+    r#"
     call \body
 "#,
+    irq_depth_lower!(),
     irq_fpu_restore!(),
     r#"
     mov rsp, rbp
@@ -604,6 +638,9 @@ global_asm!(concat!(
     # saved-CS.RPL=3 branch above, so it needs the symmetric swapgs exit.
     cmp qword ptr [rsp], 0
     je 3f
+"#,
+    user_return_rip_check!("rsp + 12", "user_return_rip_refused_skip8"),
+    r#"
     swapgs
 3:
     add rsp, 8
@@ -806,6 +843,15 @@ fn fatal_kernel_trap(
     trap: FatalTrap<'_>,
     test_trap: Option<&'static str>,
 ) -> ! {
+    // B-38: first thing, before any print (the test hook below prints too):
+    // from here this CPU's log lines only stage (it never returns). Lock-free
+    // and GS-free, like the mark below.
+    #[cfg(not(feature = "sink-gate-stage-off"))]
+    crate::log::enter_terminal_trap();
+    // Relay 973 F6: a kernel-mode trap may have hit a swapgs transition (a
+    // fault on SYSRET runs at CPL 0 on the user's GS), so before the print
+    // takes the serial lock: no lock reads GS from here on. This halts.
+    crate::sync::held::enter_unknown_gs();
     #[cfg(feature = "neo-test-ring0-fault-halts")]
     if let Some(vector) = vector {
         crate::test_harness::ring0_fault_reached_halt(vector);
@@ -1015,6 +1061,14 @@ extern "C" fn page_fault(f: &ErrorCodeFrame) -> ! {
         // path that never returns to ring 3.
         unsafe { core::arch::asm!("swapgs", options(nostack, preserves_flags)) };
     }
+    // Relay 999 F6: a ring-0 #PF here never returns (it ends in
+    // `fatal_kernel_trap`, or a test hook that diverges), and it may have hit a
+    // swapgs transition with the user's GS live. So it marks GS unknown before
+    // anything that could read it: the trace below, the test hook, the print.
+    #[cfg(not(feature = "neo-test-irq-window-pf-unknown-gs-control"))]
+    if sf.code_segment.0 & 3 == 0 {
+        crate::sync::held::enter_unknown_gs();
+    }
     let err = PageFaultErrorCode::from_bits_retain(f.error_code);
 
     // CP-48: ring 0 fetching at RIP 0 is a compatibility-mode SYSCALL through
@@ -1110,6 +1164,8 @@ extern "x86-interrupt" fn simd_floating_point(sf: InterruptStackFrame) {
 }
 
 extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
+    // Relay 973 F6: GS may be the user's; no lock reads it from here on.
+    crate::sync::held::enter_unknown_gs();
     #[cfg(any(
         feature = "neo-test-syscall-nt-masked",
         feature = "neo-test-compat-mode-unreachable"
@@ -1130,6 +1186,9 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
         let hit = crate::mm::inference_stack::guard_hit(cr2)
             .or_else(|| crate::mm::inference_stack::guard_hit(rsp));
         if let Some(hit) = hit {
+            // B-38: before the print below (this branch never returns).
+            #[cfg(not(feature = "sink-gate-stage-off"))]
+            crate::log::enter_terminal_trap();
             if FATAL_TRAP_PANICS_FIRST {
                 panic!(
                     "fatal CPU exception in kernel mode: DOUBLE_FAULT (#DF) inference stack overflow guard={:?} cr2={:#x} rsp={:#x} rip={:#x}",
@@ -1165,6 +1224,8 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
 }
 
 extern "x86-interrupt" fn machine_check(sf: InterruptStackFrame) -> ! {
+    // Relay 973 F6: GS may be the user's; no lock reads it from here on.
+    crate::sync::held::enter_unknown_gs();
     // Hardware reported an uncorrected error.
     fatal_kernel_trap(
         None,
@@ -1232,7 +1293,11 @@ extern "C" fn virtio_blk_msi_interrupt_body(from_ring3: u64) {
     #[cfg(feature = "virtio-blk-irq")]
     {
         record_irq_entry(IRQ_RING3_VIRTIO_BLK, from_ring3);
+        #[cfg(feature = "neo-test-irq-sink-flush")]
+        crate::test_harness::irq_sink_flush::enter();
         crate::drivers::block::virtio_blk::handle_interrupt();
+        #[cfg(feature = "neo-test-irq-sink-flush")]
+        crate::test_harness::irq_sink_flush::leave();
     }
     #[cfg(not(feature = "virtio-blk-irq"))]
     let _ = from_ring3;
@@ -1419,10 +1484,20 @@ extern "C" fn spurious_interrupt_body(from_ring3: u64) {
 /// NMI runs on IST 1 so a corrupted thread stack can't wedge it. Phase 1.3
 /// has no real NMI source we expect — this handler exists as defense-in-depth.
 extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
+    // Relay 973 F6: an NMI may arrive with the user's GS base live (from ring
+    // 3, or in a swapgs transition), so before any lock: no lock reads GS from
+    // here on. This handler halts. (Its control skips this, to show the fault.)
+    #[cfg(not(feature = "neo-test-irq-window-nmi-control"))]
+    crate::sync::held::enter_unknown_gs();
     // OT-90 P3b: during a shutdown, a CPU that never took the STOP IPI is
     // parked here, quietly (no dump: it would take the serial lock).
     #[cfg(feature = "power-stop-cpus")]
     crate::arch::x86_64::cpu_stop::park_from_nmi();
+    // B-38: from here this CPU's log lines only stage (it never returns, and
+    // it may have arrived between the scheduler's publication of the next
+    // thread and the switch).
+    #[cfg(not(feature = "sink-gate-stage-off"))]
+    crate::log::enter_terminal_trap();
     dump("NMI", &sf);
     // Serial B0's NMI legs: the dump reached here without deadlocking.
     #[cfg(feature = "neo-test-serial-b0-nmi-window")]

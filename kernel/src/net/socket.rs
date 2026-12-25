@@ -7,7 +7,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 
-use spin::{Lazy, Mutex};
+use crate::sync::spin::{Lazy, Mutex};
 
 use crate::drivers::net;
 use crate::net::arp;

@@ -25,10 +25,10 @@ pub mod intel_gen9_ppgtt;
 #[cfg(feature = "virtio-accel")]
 pub mod virtio_accel;
 
+use crate::sync::spin::Lazy;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::time::Duration;
-use spin::Lazy;
 
 use crate::ai::ops::{OpError, OpKind, TensorView};
 use crate::ai::tensor::{Device, Dtype, HostTensorStorage, Shape, TensorError};

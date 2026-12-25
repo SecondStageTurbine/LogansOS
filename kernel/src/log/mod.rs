@@ -8,9 +8,17 @@
 use core::fmt;
 
 pub mod block_sink;
+pub mod stage_route;
 
 pub fn write_fmt(args: fmt::Arguments<'_>) {
     block_sink::write_fmt(args);
+}
+
+/// B-38: an NMI or a fatal kernel trap, before it prints (`block_sink`).
+#[cfg(not(feature = "sink-gate-stage-off"))]
+#[inline]
+pub fn enter_terminal_trap() {
+    block_sink::enter_terminal_trap();
 }
 
 pub fn flush() {

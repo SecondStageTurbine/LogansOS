@@ -52,6 +52,10 @@ pub enum ElfError {
     NotExecutable,
     BadProgramHeader,
     SegmentInKernelHalf,
+    /// The segment reaches into the last page below the canonical boundary
+    /// (`mm::pmap::USER_SPACE_END`): an instruction could end at 2^47.
+    #[cfg(not(feature = "user-top-page-mappable"))]
+    SegmentAtUserTop,
     /// Per-segment p_flags has both PF_W and PF_X set. We refuse W+X mappings
     /// to enforce W^X — defends against malformed/malicious ELFs that would
     /// otherwise install writable+executable user pages.
@@ -173,6 +177,11 @@ impl<'a> Elf<'a> {
                 || vaddr.checked_add(memsz).is_none_or(|e| e > USER_HALF_LIMIT)
             {
                 return Err(ElfError::SegmentInKernelHalf);
+            }
+            // In the user half, but touching its last page.
+            #[cfg(not(feature = "user-top-page-mappable"))]
+            if vaddr + memsz > crate::mm::pmap::USER_SPACE_END {
+                return Err(ElfError::SegmentAtUserTop);
             }
 
             // W^X enforcement — refuse segments that are simultaneously

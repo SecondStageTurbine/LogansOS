@@ -44,7 +44,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use spin::Once;
+use crate::sync::spin::Once;
 
 use super::dw_logic::{self as dw, Regs};
 use super::hid_logic::{
@@ -243,8 +243,8 @@ fn error_code(e: dw::Error) -> u32 {
 /// Every bring-up line, kept so image A's touchpad check can print them again
 /// as the last block on the boot console (they scroll off above the USB
 /// summary otherwise). Boot and that check only; never the ISR.
-static BOOT_LINES: spin::Mutex<alloc::vec::Vec<alloc::string::String>> =
-    spin::Mutex::new(alloc::vec::Vec::new());
+static BOOT_LINES: crate::sync::spin::Mutex<alloc::vec::Vec<alloc::string::String>> =
+    crate::sync::spin::Mutex::new(alloc::vec::Vec::new());
 
 /// A bring-up line: printed, and kept for the touchpad check.
 macro_rules! say {

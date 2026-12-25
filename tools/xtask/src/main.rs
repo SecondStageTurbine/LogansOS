@@ -74,11 +74,14 @@ mod esp_template_tests;
 /// OT-58: `gate-plan`, the tier a diff needs.
 mod gate_plan;
 mod install_bundle;
+// The stack-depth report: what the interrupt entries and named chains use
+// of a kernel stack, read from a built kernel (OT-134).
 /// OT-87 R4.2: the install bundle (`NEOINST1`), one source of truth with the
 /// kernel's reader, its ESP templates (vendored `fatfs`), and its pin.
 #[path = "../../../kernel/src/install_bundle_logic.rs"]
 #[allow(dead_code)]
 mod install_bundle_logic;
+mod stack_depth;
 /// OT-61: vendored crates still match what crates.io published.
 mod vendor_verify;
 use gate_plan::{cmd_gate_plan, git_diff_added_lines};
@@ -6989,6 +6992,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // B-33: a USB-Ethernet (CDC-ECM) adapter hot-plugged behind a hub while
+    // the port service runs. Its bind runs on the usb-ports kthread's 32 KiB
+    // stack; a bind frame that doesn't fit overflows it (CP-128).
+    TestScenario {
+        name: "usb_net_hotplug",
+        feature: "neo-test-usb-net-hotplug",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // i8042 lane: HMP `sendkey` into QEMU's own PS/2 keyboard (q35's i8042;
     // no USB keyboard is attached, so the keys reach it) must decode to the
     // exact HID key events, through IRQ1 on the I/O APIC. Control:
@@ -8161,6 +8174,81 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // traced_under_lock).
         name: "admission_traces_after_lock",
         feature: "neo-test-admission-traces",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-37 (CP-129): a print in the virtio-blk completion interrupt, with
+        // the sink's staging buffer one line short of full, is staged: no
+        // flush (a block write) and no switch inside the interrupt, written
+        // out from thread context after. Needs NEO_SMP>=2. Control:
+        // NEO_TEST_EXTRA_FEATURES=irq-depth-off (must FAIL flush_in_interrupt).
+        name: "irq_sink_flush",
+        feature: "neo-test-irq-sink-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-37: a thread switched to from inside the timer resumes with its
+        // own interrupt count, 0. Needs NEO_SMP>=2.
+        name: "irq_depth_carry",
+        feature: "neo-test-irq-depth-carry",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1057 F1): a print and the panic drain on a GS that
+        // names no per-CPU slot stage and don't drain.
+        name: "sink_gate_gs_unknown",
+        feature: "neo-test-sink-gate-gs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1061 open 1): the same with another CPU's stage-only
+        // bit set.
+        name: "sink_gate_gs_mask",
+        feature: "neo-test-sink-gate-gs-mask",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1061 open 2): an NMI's print stages, never flushes.
+        // Needs NEO_SMP>=2.
+        name: "sink_gate_nmi_stage",
+        feature: "neo-test-sink-gate-nmi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1057 F2): a gate holder stopped by its stack canary at
+        // the switch: the panic doesn't drain to the disk whose gate it holds.
+        name: "sink_gate_canary_panic",
+        feature: "neo-test-sink-gate-panic",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (CP-130): a print from inside the sink device's own submit
+        // path stages instead of flushing. Needs NEO_SMP>=2.
+        name: "sink_gate_flush",
+        feature: "neo-test-sink-gate-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (CP-130): the same print under a second virtio-blk disk's
+        // gate stages too, with no lock-order panic. Needs NEO_SMP>=2.
+        name: "sink_gate_flush_two",
+        feature: "neo-test-sink-gate-flush-two",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -9523,6 +9611,59 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // THINK long-IF=0 §7: the interrupt-window primitive's acceptance (the
+    // held-spin count on every lock kind, a window taking a pending tick, a
+    // forced skip, per-thread attribution), and its count-off control, where
+    // the window under a lock opens.
+    TestScenario {
+        name: "irq_window_primitive",
+        feature: "neo-test-irq-window",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Relay 973 F6: an NMI on an AP whose GS base isn't the kernel's.
+        name: "irq_window_nmi_unknown_gs",
+        feature: "neo-test-irq-window-nmi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Its control: the NMI doesn't mark GS unknown, so the serial lock's
+        // GS read faults inside the NMI with the lock held. IGNORED in the
+        // gate: it must time out (run by hand with `--include-ignored`).
+        name: "irq_window_nmi_unknown_gs_control",
+        feature: "neo-test-irq-window-nmi-control",
+        user_feature: None,
+        ignored: true,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Relay 999 F6: a ring-0 #PF on an AP without the kernel's GS, traced.
+        name: "irq_window_pf_unknown_gs",
+        feature: "neo-test-irq-window-pf-unknown-gs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Its control: the #PF doesn't mark GS unknown, so its trace reads the
+        // bad GS and faults again. IGNORED in the gate: it must not pass.
+        name: "irq_window_pf_unknown_gs_control",
+        feature: "neo-test-irq-window-pf-unknown-gs-control",
+        user_feature: None,
+        ignored: true,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "irq_window_count_off_control",
+        feature: "neo-test-irq-window-count-off-control",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-123: the device-isolation state from the firmware tables, and the
     // no-IOMMU notice exactly once. `_none`: q35 with no IOMMU; `_dmar`: an
     // intel-iommu (a DMAR, not driven without `vtd`); `_ivrs`: an amd-iommu.
@@ -9553,6 +9694,28 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         name: "usb_ehci_iommu",
         feature: "neo-test-usb-ehci-iommu",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // The top page of the user half (`mm::pmap::USER_SPACE_END`). A program
+    // whose last two bytes, at the canonical boundary, are `syscall` is
+    // refused by the loader, by name. Control:
+    // NEO_TEST_EXTRA_FEATURES=user-top-page-mappable (must FAIL).
+    TestScenario {
+        name: "user_top_page_refused",
+        feature: "neo-test-user-top-page-refused",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // ...and with the loader half off, the syscall's return path refuses
+    // the non-canonical return address and kills the process before `iretq`.
+    // Control: NEO_TEST_EXTRA_FEATURES=user-return-rip-unchecked (the
+    // emulator's own ring-3 fault kills it instead: must FAIL).
+    TestScenario {
+        name: "user_top_page_belt",
+        feature: "neo-test-user-top-page-belt",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -9731,6 +9894,7 @@ fn main() -> ExitCode {
         "tzdata" => tzdata::cmd_tzdata(&args[1..], &workspace_root()),
         "product-elf-check" => cmd_product_elf_check(&args[1..]),
         "image-kernel-build" => cmd_image_kernel_build(&args[1..]),
+        "stack-depth" => cmd_stack_depth(&args[1..]),
         "size-budget" => cmd_size_budget(&args[1..]),
         "neo-test-build" => cmd_neo_test_build(&args[1..]),
         "ot61-closure-build" => cmd_ot61_closure_build(&args[1..]),
@@ -9899,6 +10063,9 @@ fn print_help() {
         "                  (--with-model <neom>: the product image; kernel at opt-level {PRODUCT_IMAGE_KERNEL_OPT_LEVEL})"
     );
     println!("    image-kernel-build  build exactly the product image's kernel (CI)");
+    println!(
+        "    stack-depth    report what interrupt entries and named chains use of a kernel stack, from a built kernel (OT-134); --chain <fn>, --why <part>, --strict"
+    );
     println!(
         "    size-budget   measure image A's kernel .text and ISO (less kernel debug sections) against {SIZE_BUDGET_REL} (CI); --stability: check a behaviour-free change barely moves them"
     );
@@ -10228,6 +10395,221 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
 /// `cargo xtask image-kernel-build`: build exactly the kernel
 /// `iso --with-model` ships (features and opt-level), without the model
 /// files. CI's product build runs it, so CI compiles what ships.
+/// `cargo xtask stack-depth [--elf <kernel>] [--code dev|product]
+/// [--strict] [--chain <name> [--without <name>]..] [--why <part>]`: a report,
+/// and three exit codes.
+///
+/// - **0**: every bound the check can make holds. Arrivals it cannot bound
+///   may exist; each is printed and counted, and each is on the recorded
+///   list (`stack_depth::RECORDED_UNBOUNDED`: what OT-134 closes).
+/// - **1**: a bound it made does not hold, or what it was given is wrong (an
+///   entry missing, an unknown installed handler, assembly that breaks its
+///   account, even on a recorded arrival), or the check could not run.
+/// - **2**: every bound made holds, and an arrival has no bound and is not
+///   on the recorded list. With `--strict`, any unbounded arrival: what
+///   the gate asks for once OT-134 has landed.
+///
+/// `--chain <name>` (with `--without <name>`) and `--why <part>` are
+/// reports only and check nothing.
+///
+/// Without `--elf` it builds the kernel with frame sizes recorded, in a
+/// target directory of its own (`target/stack-depth/<code>`), for each
+/// code generation named (both by default): the gate's (`dev`) and the
+/// product image's (its features, optimisation level and flags).
+fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
+    let mut elf = None;
+    let mut strict = false;
+    let mut why = None;
+    let mut chains: Vec<String> = Vec::new();
+    let mut without: Vec<String> = Vec::new();
+    let mut codes: Vec<&str> = Vec::new();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--elf" => elf = Some(iter.next().ok_or("--elf needs a path")?.clone()),
+            "--strict" => strict = true,
+            "--why" => why = Some(iter.next().ok_or("--why needs part of a name")?.clone()),
+            "--without" => without.push(iter.next().ok_or("--without needs a whole name")?.clone()),
+            "--chain" => chains.push(iter.next().ok_or("--chain needs a whole name")?.clone()),
+            "--code" => match iter.next().map(String::as_str) {
+                Some(code @ ("dev" | "product")) => codes.push(code),
+                _ => return Err("--code needs `dev` or `product`".to_string()),
+            },
+            other => return Err(format!("stack-depth: unknown option `{other}`")),
+        }
+    }
+    let mut kernels: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(elf) = elf {
+        kernels.push((elf.clone(), PathBuf::from(elf)));
+    } else {
+        if codes.is_empty() {
+            codes = vec!["dev", "product"];
+        }
+        for code in codes {
+            kernels.push((code.to_string(), build_stack_depth_kernel(code)?));
+        }
+    }
+    if let Some(part) = why {
+        // A diagnostic: which functions are proven never to return, and
+        // how control leaves the others. It checks nothing.
+        for (label, elf) in &kernels {
+            println!("stack-depth [{label}] --why {part}");
+            for line in stack_depth::why_elf(elf, &part)? {
+                println!("  {line}");
+            }
+        }
+        return Ok(());
+    }
+    if !chains.is_empty() {
+        // A report: everything each named function reaches, panic paths
+        // included. It checks nothing.
+        for (label, elf) in &kernels {
+            for name in &chains {
+                for (addr, whole) in stack_depth::whole_chain_elf(elf, name, &without)? {
+                    let bounded = whole.indirect.is_empty()
+                        && whole.cycles.is_empty()
+                        && whole.no_frame.is_empty();
+                    println!(
+                        "stack-depth [{label}] --chain {name} ({addr:#x}): {} bytes over {} frames, {} functions reached: {}",
+                        whole.depth,
+                        whole.chain.len(),
+                        whole.reachable,
+                        if bounded {
+                            "an upper bound"
+                        } else {
+                            "NOT a bound (see below)"
+                        }
+                    );
+                    for (function, frame) in &whole.chain {
+                        println!("  {frame:>6} B  {function}");
+                    }
+                    if !without.is_empty() {
+                        println!("  left out, on the caller's word: {}", without.join(", "));
+                    }
+                    for (what, list) in [
+                        ("through a pointer", &whole.indirect),
+                        ("cycle", &whole.cycles),
+                        ("no frame", &whole.no_frame),
+                    ] {
+                        println!("  {what}: {}", list.len());
+                        for item in list {
+                            println!("    {item}");
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut failed = Vec::new();
+    let mut gaps = Vec::new();
+    for (label, elf) in kernels {
+        let report = stack_depth::check_elf(&elf)?;
+        println!("stack-depth [{label}] {}", elf.display());
+        for line in &report.lines {
+            println!("  {line}");
+        }
+        let unrecorded = report.unrecorded();
+        for (which, why) in &report.unbounded {
+            let recorded = if unrecorded.contains(&which.as_str()) {
+                "NOT RECORDED"
+            } else {
+                stack_depth::recorded_reason(which)
+            };
+            println!("  UNBOUNDED ({recorded}): {why}");
+        }
+        for failure in &report.failures {
+            println!("  FAIL: {failure}");
+        }
+        println!(
+            "stack-depth [{label}] failed bounds: {}; unbounded arrivals: {} ({} not recorded)",
+            report.failures.len(),
+            report.unbounded.len(),
+            unrecorded.len()
+        );
+        if !report.failures.is_empty() {
+            failed.push(label.clone());
+        }
+        if !unrecorded.is_empty() || (strict && !report.unbounded.is_empty()) {
+            gaps.push(label);
+        }
+    }
+    if !failed.is_empty() {
+        // Exit 1: a bound the check made does not hold, or what it was
+        // given is wrong.
+        return Err(format!(
+            "stack-depth: a bound fails for {}",
+            failed.join(", ")
+        ));
+    }
+    if !gaps.is_empty() {
+        // Exit 2: every bound made holds, and there is an arrival with no
+        // bound that is not on the recorded list (or any, with --strict).
+        eprintln!(
+            "xtask: stack-depth: unbounded arrivals {} for {}",
+            if strict {
+                "(--strict)"
+            } else {
+                "that are not recorded"
+            },
+            gaps.join(", ")
+        );
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+/// The kernel with `-Z emit-stack-sizes`, as the gate builds it (`dev`) or
+/// as the product image does (`product`). Only code generation is read
+/// from it; no image is made from it.
+fn build_stack_depth_kernel(code: &str) -> Result<PathBuf, String> {
+    let target_dir = workspace_root().join("target/stack-depth").join(code);
+    let mut features: Vec<&str> = Vec::new();
+    let mut flags = String::from("-Zemit-stack-sizes");
+    let mut cmd = Command::new(env!("CARGO"));
+    if code == "product" {
+        features.extend(PRODUCT_IMAGE_KERNEL_FEATURES.iter().copied());
+        cmd.env(
+            "CARGO_PROFILE_DEV_OPT_LEVEL",
+            PRODUCT_IMAGE_KERNEL_OPT_LEVEL,
+        );
+        cmd.env(
+            "CARGO_PROFILE_DEV_CODEGEN_UNITS",
+            PRODUCT_IMAGE_KERNEL_CODEGEN_UNITS,
+        );
+        flags.push(' ');
+        flags.push_str(PRODUCT_IMAGE_UB_CHECKS_OFF);
+    }
+    eprintln!(
+        "[xtask] stack-depth: building the {code} kernel (features {}, flags {flags})",
+        features.join(",")
+    );
+    cmd.args(["build", "-Zjson-target-spec", "--package", KERNEL_PACKAGE])
+        .args(["--bin", KERNEL_BIN]);
+    if !features.is_empty() {
+        cmd.args(["--features", &features.join(",")]);
+    }
+    let status = cmd
+        .env("CARGO_TARGET_DIR", &target_dir)
+        .env(
+            format!(
+                "CARGO_TARGET_{}_RUSTFLAGS",
+                KERNEL_TARGET.to_ascii_uppercase().replace(['-', '.'], "_")
+            ),
+            flags,
+        )
+        .current_dir(workspace_root().join("kernel"))
+        .status()
+        .map_err(|e| format!("failed to invoke cargo for the stack-depth kernel: {e}"))?;
+    if !status.success() {
+        return Err(format!("the {code} stack-depth kernel did not build"));
+    }
+    Ok(target_dir
+        .join(KERNEL_TARGET)
+        .join("debug")
+        .join(KERNEL_BIN))
+}
+
 fn cmd_image_kernel_build(args: &[String]) -> Result<(), String> {
     parse_image_flags(args, "image-kernel-build")?;
     build_product_image_kernel()
@@ -19521,6 +19903,15 @@ fn run_qemu_test_invocation(
         qemu.arg("-device").arg("usb-mouse,bus=south.0,port=2.1");
     }
 
+    if scenario.name == "usb_net_hotplug" {
+        // B-33: an empty hub on root port 1 and a user netdev (built into
+        // QEMU, nothing leaves the runner); the script plugs a usb-net behind
+        // the hub (port 1.1), the deepest enumeration.
+        qemu.arg("-device").arg("qemu-xhci,id=xhci0");
+        qemu.arg("-device").arg("usb-hub,bus=xhci0.0,port=1");
+        qemu.args(["-netdev", "user,id=usbnet0"]);
+    }
+
     if scenario.name == "usb_hotplug" {
         // No input device at boot, only an empty hub on root port 1: the
         // script plugs the keyboard into root port 2, unplugs it, and plugs
@@ -19960,6 +20351,12 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
         "neo_shell_builtins" => Some(ScenarioScript {
             steps: NEO_SHELL_BUILTINS_SERIAL_STEPS,
             transport: ScriptTransport::Serial,
+            screenshot_rel: None,
+            screenshot_after_command: None,
+        }),
+        "usb_net_hotplug" => Some(ScenarioScript {
+            steps: USB_NET_HOTPLUG_HMP_STEPS,
+            transport: ScriptTransport::HmpKeyboard,
             screenshot_rel: None,
             screenshot_after_command: None,
         }),
@@ -20485,6 +20882,23 @@ const HMP_PAUSE_1S: u8 = 0x80;
 const HMP_HOTPLUG_ADD_KBD: u8 = 0x86;
 const HMP_HOTPLUG_DEL_KBD: u8 = 0x87;
 const HMP_HOTPLUG_ADD_KBD_HUB: u8 = 0x88;
+/// B-33 `usb_net_hotplug`: a usb-net behind the hub.
+const HMP_HOTPLUG_ADD_NET_HUB: u8 = 0xAC;
+/// B-33 `usb_net_hotplug`: then a boot mouse behind the same hub.
+const HMP_HOTPLUG_ADD_MOUSE_HUB: u8 = 0xAD;
+
+/// B-33 `usb_net_hotplug`: plug the adapter behind the hub once the guest's
+/// port service runs.
+const USB_NET_HOTPLUG_HMP_STEPS: &[SerialScriptStep] = &[
+    SerialScriptStep {
+        prompt: b"net-hotplug=ready-for-plug",
+        command: &[HMP_HOTPLUG_ADD_NET_HUB],
+    },
+    SerialScriptStep {
+        prompt: b"mouse-hotplug=ready-for-plug",
+        command: &[HMP_HOTPLUG_ADD_MOUSE_HUB],
+    },
+];
 
 /// usb_storage_unplug (#30): plug and pull the stick.
 const HMP_HOTPLUG_ADD_STICK: u8 = 0xA0;
@@ -20700,6 +21114,12 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
             Some("device_add usb-storage,drive=usbstick,bus=xhci0.0,port=2,id=hotstick\n")
         }
         HMP_HOTPLUG_DEL_STICK => Some("device_del hotstick\n"),
+        HMP_HOTPLUG_ADD_NET_HUB => {
+            Some("device_add usb-net,netdev=usbnet0,bus=xhci0.0,port=1.1,id=hotnet\n")
+        }
+        HMP_HOTPLUG_ADD_MOUSE_HUB => {
+            Some("device_add usb-mouse,bus=xhci0.0,port=1.2,id=hotmouse\n")
+        }
         // i8042 lane (`ps2_keyboard`): a shifted letter, an `E0` key, a
         // right-hand modifier, and the `E1` Pause sequence.
         0x82 => Some("sendkey shift-b\n"),
@@ -20968,6 +21388,13 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "serial_probe_present"
         || scenario.name == "serial_probe_sink_failed"
         || scenario.name == "panic_serial_absent"
+        || scenario.name == "irq_sink_flush"
+        || scenario.name == "sink_gate_flush"
+        || scenario.name == "sink_gate_flush_two"
+        || scenario.name == "sink_gate_gs_unknown"
+        || scenario.name == "sink_gate_gs_mask"
+        || scenario.name == "sink_gate_nmi_stage"
+        || scenario.name == "sink_gate_canary_panic"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -21223,11 +21650,26 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "serial_probe_present"
         || scenario_name == "serial_probe_sink_failed"
         || scenario_name == "panic_serial_absent"
+        || scenario_name == "irq_sink_flush"
+        || scenario_name == "sink_gate_flush"
+        || scenario_name == "sink_gate_gs_unknown"
+        || scenario_name == "sink_gate_gs_mask"
+        || scenario_name == "sink_gate_nmi_stage"
+        || scenario_name == "sink_gate_canary_panic"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =
             prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
         return Ok(vec![sink]);
+    }
+    // B-38: the log-sink disk as disk 0 and a second virtio-blk disk.
+    if scenario_name == "sink_gate_flush_two" {
+        let output_dir = workspace_root().join(TEST_OUTPUT_REL);
+        let sink =
+            prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
+        let other =
+            prepare_raw_storage_disk(&output_dir.join(format!("{scenario_name}.device1.raw")))?;
+        return Ok(vec![sink, other]);
     }
     if scenario_name == "block_write_guard" || scenario_name == "block_write_guard_4k" {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
@@ -27589,6 +28031,54 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "an inference-stack overflow must reach #DF on the low guard, named, after both controls",
             )?;
         }
+    }
+    if scenario.name == "irq_window_primitive" {
+        for needle in [
+            "irq_window counts switch=1 ticket=1 irqsafe=1 once=1 lazy=1 failed_try=0 if_restored=true balanced=true",
+            "irq_window take opened=true tick_taken=true if_after=off",
+            "irq_window skip opened=false tick_pending=true skipped=1",
+            "irq_window stretch on=true under_lock=skipped runs=1 if_restored=off",
+            "irq_window switch holder=1 main=0 holder_after=0",
+            "irq_window stretch restored if1_closure_off=on if0_skip_closure_on=off",
+            "irq_window switch_in_window switched=true xmm8_15=kept",
+            "irq_window quarantine exited_holding=quarantined force_unlock=safe",
+            "irq_window poison drained=poisoned window=refused quarantined=true",
+            "irq_window cross_cpu ",
+            "irq_window_primitive=ok counts=balanced window=tick skip=forced stretch=checked switch=per_thread",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "every spin lock must count once per holder, and a window must open only at count 0",
+            )?;
+        }
+    }
+    if scenario.name == "irq_window_nmi_unknown_gs" {
+        for needle in ["[ trap  ] NMI ", "irq_window_nmi_unknown_gs=ok "] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "an NMI on a CPU without the kernel's GS must print and mark GS unknown, never read it",
+            )?;
+        }
+    }
+    if scenario.name == "irq_window_pf_unknown_gs" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "irq_window_pf_unknown_gs=ok trace=gated gs_marked_unknown=true",
+            "a ring-0 #PF without the kernel's GS must mark GS unknown before its trace",
+        )?;
+    }
+    if scenario.name == "irq_window_count_off_control" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "irq_window_count_off_control=expected window_opened_under_lock tick_taken=true",
+            "with nothing counted, the window under a lock must open (the forced skip is what the count buys)",
+        )?;
     }
     if scenario.name == "inference_stack_shootdown" {
         for needle in [

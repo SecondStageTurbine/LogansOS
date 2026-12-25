@@ -27,9 +27,9 @@
 
 extern crate alloc;
 
+use crate::sync::spin::Mutex;
 use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Mutex;
 
 use crate::drivers::pci;
 use crate::serial_println;
