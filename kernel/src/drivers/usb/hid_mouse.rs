@@ -30,6 +30,7 @@
 
 extern crate alloc;
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -143,7 +144,7 @@ fn bind_inner(
         int_in,
         report_buf: report_buf.clone(),
         report_len,
-        report_table: [const { None }; super::host::SLOT_TABLE],
+        report_table: Box::new([const { None }; super::host::SLOT_TABLE]),
         decoder: BootMouseDecoder::new(),
         pending: Vec::with_capacity(PENDING_MAX),
         #[cfg(feature = "atrium-input-routing")]
@@ -243,7 +244,10 @@ struct Inner {
     int_in: Pipe,
     report_buf: Arc<DmaBuffer>,
     report_len: usize,
-    report_table: [Option<usize>; super::host::SLOT_TABLE],
+    /// On the heap (B-33): a kilobyte inline, moved by value into the lock
+    /// and the `Arc`, gave `bind_inner` a 14 KB frame on the 32 KiB kthread
+    /// stack of the hot-plug path (the keyboard's B-30 fix, #267).
+    report_table: Box<[Option<usize>; super::host::SLOT_TABLE]>,
     decoder: BootMouseDecoder,
     pending: Vec<PointerEvent>,
     /// S1-F1: decoded events not yet in `DELIVERY` (bounded, motion coalesces).

@@ -20322,13 +20322,21 @@ const HMP_HOTPLUG_DEL_KBD: u8 = 0x87;
 const HMP_HOTPLUG_ADD_KBD_HUB: u8 = 0x88;
 /// B-33 `usb_net_hotplug`: a usb-net behind the hub.
 const HMP_HOTPLUG_ADD_NET_HUB: u8 = 0xAC;
+/// B-33 `usb_net_hotplug`: then a boot mouse behind the same hub.
+const HMP_HOTPLUG_ADD_MOUSE_HUB: u8 = 0xAD;
 
 /// B-33 `usb_net_hotplug`: plug the adapter behind the hub once the guest's
 /// port service runs.
-const USB_NET_HOTPLUG_HMP_STEPS: &[SerialScriptStep] = &[SerialScriptStep {
-    prompt: b"net-hotplug=ready-for-plug",
-    command: &[HMP_HOTPLUG_ADD_NET_HUB],
-}];
+const USB_NET_HOTPLUG_HMP_STEPS: &[SerialScriptStep] = &[
+    SerialScriptStep {
+        prompt: b"net-hotplug=ready-for-plug",
+        command: &[HMP_HOTPLUG_ADD_NET_HUB],
+    },
+    SerialScriptStep {
+        prompt: b"mouse-hotplug=ready-for-plug",
+        command: &[HMP_HOTPLUG_ADD_MOUSE_HUB],
+    },
+];
 
 /// usb_storage_unplug (#30): plug and pull the stick.
 const HMP_HOTPLUG_ADD_STICK: u8 = 0xA0;
@@ -20546,6 +20554,9 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
         HMP_HOTPLUG_DEL_STICK => Some("device_del hotstick\n"),
         HMP_HOTPLUG_ADD_NET_HUB => {
             Some("device_add usb-net,netdev=usbnet0,bus=xhci0.0,port=1.1,id=hotnet\n")
+        }
+        HMP_HOTPLUG_ADD_MOUSE_HUB => {
+            Some("device_add usb-mouse,bus=xhci0.0,port=1.2,id=hotmouse\n")
         }
         // i8042 lane (`ps2_keyboard`): a shifted letter, an `E0` key, a
         // right-hand modifier, and the `E1` Pause sequence.
