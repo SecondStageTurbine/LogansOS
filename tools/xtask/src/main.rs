@@ -9441,6 +9441,27 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-134 F0, the fatal report. Ring 0 faults while holding the serial
+    // lock: the trap's lines must still come out. Control:
+    // NEO_TEST_EXTRA_FEATURES=fatal-report-flushes (waits for the lock for
+    // ever: must FAIL by timeout).
+    TestScenario {
+        name: "fatal_report_holding_serial",
+        feature: "neo-test-fatal-report-holding-serial",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // ...and in the product's order (the trap panics), with a log sink on
+    // the disk and lines staged: the panic must not write that disk.
+    // Control: the same kill-switch (it flushes: must FAIL).
+    TestScenario {
+        name: "fatal_report_no_flush",
+        feature: "neo-test-fatal-report-no-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-90 P2: power-off and restart. Judged by QMP (`qmp::judge`), not by
     // debug-exit; see `run_ot90_power_scenario`.
     TestScenario {
@@ -20810,6 +20831,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "serial_probe_present"
         || scenario.name == "serial_probe_sink_failed"
         || scenario.name == "panic_serial_absent"
+        || scenario.name == "fatal_report_no_flush"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -21065,6 +21087,7 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "serial_probe_present"
         || scenario_name == "serial_probe_sink_failed"
         || scenario_name == "panic_serial_absent"
+        || scenario_name == "fatal_report_no_flush"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =

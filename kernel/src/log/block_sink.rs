@@ -254,6 +254,8 @@ impl BlockDeviceLogSink {
     }
 
     fn flush_locked(&self, inner: &mut SinkInner) -> Option<DegradationMarker> {
+        #[cfg(feature = "neo-test-fatal-report-no-flush")]
+        FLUSHES.fetch_add(1, Ordering::AcqRel);
         if inner.staged == 0 {
             return None;
         }
@@ -650,6 +652,39 @@ impl Write for StageOnly<'_> {
     }
 }
 
+/// OT-134 F0: a fatal report has begun (a ring-0 trap, a stack canary).
+/// Whatever was interrupted may hold an allocator or a driver lock, or be
+/// in the middle of a request, so this report does no block I/O at all:
+/// [`panic_flush`] is skipped. The panic's lines are on the serial port and
+/// the screen; this one panic's durable copy is given up.
+#[cfg(not(feature = "fatal-report-flushes"))]
+static FATAL_REPORT: AtomicBool = AtomicBool::new(false);
+/// Panic flushes skipped because of [`FATAL_REPORT`].
+#[cfg(not(feature = "fatal-report-flushes"))]
+static PANIC_FLUSHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Flushes that reached the device ([`BlockDeviceLogSink::flush_locked`]),
+/// for `fatal_report_no_flush`.
+#[cfg(feature = "neo-test-fatal-report-no-flush")]
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// A fatal report begins on this machine. One store; no lock, no per-CPU
+/// state (the caller may be on any stack, with any GS base).
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn fatal_report_begins() {
+    FATAL_REPORT.store(true, Ordering::Release);
+}
+
+/// `fatal_report_no_flush`: (panic flushes skipped, flushes that reached the
+/// device).
+#[cfg(feature = "neo-test-fatal-report-no-flush")]
+pub fn fatal_report_counts_for_test() -> (u64, u64) {
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    let skipped = PANIC_FLUSHES_SKIPPED.load(Ordering::Acquire);
+    #[cfg(feature = "fatal-report-flushes")]
+    let skipped = 0;
+    (skipped, FLUSHES.load(Ordering::Acquire))
+}
+
 /// Panic path: one attempt to write the staged lines out, taking each lock
 /// only by a bounded try. Skipped if the panic came from inside a flush
 /// (its device I/O may be what failed, or hold the driver's lock). No
@@ -657,6 +692,11 @@ impl Write for StageOnly<'_> {
 #[cfg(any(feature = "fb-progress-console", serial_b0))]
 pub fn panic_flush() {
     if closed() {
+        return;
+    }
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if FATAL_REPORT.load(Ordering::Acquire) {
+        PANIC_FLUSHES_SKIPPED.fetch_add(1, Ordering::AcqRel);
         return;
     }
     if IN_FLUSH.load(Ordering::Acquire) {

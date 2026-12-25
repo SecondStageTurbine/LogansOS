@@ -781,6 +781,7 @@ impl core::fmt::Display for FatalTrap<'_> {
 /// the product order; its `-control` restores print-first (must time out).
 const FATAL_TRAP_PANICS_FIRST: bool = cfg!(any(
     not(feature = "neo-test"),
+    feature = "neo-test-fatal-report-no-flush",
     all(
         feature = "neo-test-fb-gp-holding-serial",
         not(feature = "neo-test-fb-gp-holding-serial-control")
@@ -815,6 +816,11 @@ fn fatal_kernel_trap(
         FATAL_GP_SEEN.store(true, Ordering::Release);
     }
     let _ = vector;
+    // OT-134 F0: from here this is a fatal report. The code that faulted
+    // may hold any lock: no block I/O (the panic's flush is skipped), and
+    // no print below waits for the serial lock.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    crate::log::fatal_report_begins();
     if FATAL_TRAP_PANICS_FIRST {
         // Ends in the panic screen (KERNEL PANIC bar; with the progress
         // console the message is on screen too), not a log that just stops
@@ -823,8 +829,10 @@ fn fatal_kernel_trap(
     }
     // Test harness: one line at a time, so a fault mid-print of the frame
     // still leaves the first line.
-    serial_println!("[ trap  ] {}", trap);
-    serial_println!("[ trap  ] {} {:?}", trap.name, trap.sf);
+    crate::fatal_println!("[ trap  ] {}", trap);
+    crate::fatal_println!("[ trap  ] {} {:?}", trap.name, trap.sf);
+    #[cfg(feature = "neo-test-fatal-report-holding-serial")]
+    crate::test_harness::fatal_report_printed();
     #[cfg(feature = "neo-test")]
     if let Some(kind) = test_trap {
         crate::test_harness::unexpected_trap(kind);
@@ -1139,7 +1147,7 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
                     f.frame.instruction_pointer.as_u64()
                 );
             }
-            serial_println!(
+            crate::fatal_println!(
                 "[ trap  ] inference stack overflow guard={:?} cr2={:#x} rsp={:#x} rip={:#x} — halting",
                 hit,
                 cr2,

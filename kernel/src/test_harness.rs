@@ -297,6 +297,13 @@ const SCENARIO: &str = "xsave_ebx_understated";
 const SCENARIO: &str = "irq_xmm_preserve";
 #[cfg(feature = "neo-test-xsave-area-over-cap")]
 const SCENARIO: &str = "xsave_area_over_cap";
+#[cfg(all(
+    feature = "neo-test-fatal-report-holding-serial",
+    not(feature = "neo-test-fatal-report-no-flush")
+))]
+const SCENARIO: &str = "fatal_report_holding_serial";
+#[cfg(feature = "neo-test-fatal-report-no-flush")]
+const SCENARIO: &str = "fatal_report_no_flush";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
 #[cfg(all(
@@ -2172,7 +2179,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-dmar",
     feature = "neo-test-dma-isolation-ivrs",
     feature = "neo-test-usb-ehci-iommu",
-    feature = "neo-test-kthread-stack-overflow"
+    feature = "neo-test-kthread-stack-overflow",
+    feature = "neo-test-fatal-report-holding-serial"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -6695,6 +6703,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-usb-ehci-iommu")]
     run_usb_ehci_iommu();
 
+    #[cfg(feature = "neo-test-fatal-report-holding-serial")]
+    run_fatal_report();
+
     #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
     run_ot90_s5_exits_qemu();
 
@@ -7495,7 +7506,9 @@ pub fn handle_page_fault(_sf: &InterruptStackFrame, err: PageFaultErrorCode) {
 }
 
 pub fn unexpected_trap(kind: &str) -> ! {
-    serial_println!(
+    // OT-134 F0: part of a fatal trap's report; the code that trapped may
+    // hold the serial lock.
+    crate::fatal_println!(
         "NEO_TEST/1 event=FAIL name={} reason=unexpected_trap trap={}",
         SCENARIO,
         kind
@@ -7504,6 +7517,8 @@ pub fn unexpected_trap(kind: &str) -> ! {
 }
 
 pub fn panic_failed(_info: &PanicInfo) -> ! {
+    #[cfg(feature = "neo-test-fatal-report-no-flush")]
+    fatal_report_no_flush_verdict();
     #[cfg(feature = "neo-test-fb-panic-holding-serial")]
     fb_panic_holding_serial_verdict();
     #[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
@@ -15604,6 +15619,106 @@ pub fn ring0_fault_reached_halt(vector: crate::user_fault_logic::Vector) {
         SCENARIO,
         vector.name(),
         RING0_FAULT_ARMED.load(Ordering::Acquire)
+    );
+    debug_exit(EXIT_FAILURE);
+}
+
+/// `fatal_report_*`: the fault below is the expected one.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+static FATAL_REPORT_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// `fatal_report_no_flush`: flushes that had reached the device before the
+/// fault.
+#[cfg(feature = "neo-test-fatal-report-no-flush")]
+static FATAL_REPORT_FLUSHES_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+/// OT-134 F0. Ring 0 takes an invalid-opcode fault while it holds the
+/// serial lock, as code that faults in the middle of a print does.
+///
+/// - `fatal_report_holding_serial` (the test kernels' order: the trap
+///   prints its lines, then stops): the lines must come out although the
+///   lock is held, and [`fatal_report_printed`] is reached.
+/// - `fatal_report_no_flush` (the product's order: the trap panics): a log
+///   sink is installed on the disk with lines staged in it; the panic must
+///   finish without starting a write to that disk
+///   ([`fatal_report_no_flush_verdict`]).
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+fn run_fatal_report() -> ! {
+    #[cfg(feature = "neo-test-fatal-report-no-flush")]
+    {
+        use crate::log::block_sink::{
+            BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE,
+        };
+        let Some(device) = crate::drivers::block::get_device(0) else {
+            fail("reason=no_sink_disk");
+        };
+        let sink = BlockDeviceLogSink::new(device, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+            .unwrap_or_else(|_| fail("reason=sink_geometry"));
+        if sink.install().is_err() {
+            fail("reason=sink_install");
+        }
+        // Lines for the sink to hold staged: a flush would have work to do.
+        for line in 0..4 {
+            serial_println!("fatal_report: staged line {}", line);
+        }
+        let (_, flushes) = crate::log::block_sink::fatal_report_counts_for_test();
+        FATAL_REPORT_FLUSHES_BEFORE.store(flushes, Ordering::Release);
+    }
+    serial_println!("fatal_report: taking the serial lock, then an invalid opcode in ring 0");
+    crate::arch::x86_64::disable_interrupts();
+    crate::drivers::console::serial::hold_lock_for_test();
+    FATAL_REPORT_ARMED.store(true, Ordering::Release);
+    // SAFETY: the fault is the scenario; nothing after it runs.
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
+}
+
+/// `fatal_report_holding_serial`: the trap's two lines are out (called
+/// right after them). The verdict goes out the same way: the lock is still
+/// held.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+pub fn fatal_report_printed() {
+    if cfg!(feature = "neo-test-fatal-report-no-flush") {
+        return;
+    }
+    if !FATAL_REPORT_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
+    crate::fatal_println!(
+        "NEO_TEST/1 event=PASS name={} trap_lines=printed serial_lock=held",
+        SCENARIO
+    );
+    debug_exit(EXIT_SUCCESS);
+}
+
+/// `fatal_report_no_flush`: in the panic handler, after its flush step.
+/// The panic owns the serial route here, so ordinary prints do not wait.
+#[cfg(feature = "neo-test-fatal-report-no-flush")]
+fn fatal_report_no_flush_verdict() {
+    if !FATAL_REPORT_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    let (skipped, flushes) = crate::log::block_sink::fatal_report_counts_for_test();
+    let before = FATAL_REPORT_FLUSHES_BEFORE.load(Ordering::Acquire);
+    serial_println!(
+        "fatal_report: panic_flushes_skipped={} device_flushes_before={} after={}",
+        skipped,
+        before,
+        flushes
+    );
+    if skipped == 1 && flushes == before {
+        crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
+        serial_println!(
+            "NEO_TEST/1 event=PASS name={} panic_flushes_skipped=1 device_flushes_during_report=0",
+            SCENARIO
+        );
+        debug_exit(EXIT_SUCCESS);
+    }
+    serial_println!(
+        "NEO_TEST/1 event=FAIL name={} reason=the_fatal_report_wrote_the_log_sink skipped={} flushes={}",
+        SCENARIO,
+        skipped,
+        flushes - before
     );
     debug_exit(EXIT_FAILURE);
 }

@@ -590,6 +590,19 @@ fn print_panicking(args: fmt::Arguments) {
     crate::log::write_fmt_panicking(args);
 }
 
+/// OT-134 F0: a line of a fatal trap's report, printed where the trap was
+/// taken. Like a panic's lines it never waits for `SERIAL`, whose holder may
+/// be the very code that faulted; it claims nothing, so other CPUs go on
+/// printing. In a kernel with neither panic route (`serial-panic-blocking`)
+/// it is an ordinary print.
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn print_fatal(args: fmt::Arguments) {
+    #[cfg(any(feature = "fb-progress-console", serial_b0))]
+    print_panicking(args);
+    #[cfg(not(any(feature = "fb-progress-console", serial_b0)))]
+    _print(args);
+}
+
 /// `fb_panic_holding_serial` control: the panic path waits for `SERIAL` (the
 /// pre-fix behaviour, which hangs when the panicking CPU holds it).
 #[cfg(feature = "fb-progress-console")]
@@ -607,6 +620,13 @@ pub fn panic_holding_lock_for_test() -> ! {
     let guard = SERIAL.lock();
     core::mem::forget(guard);
     panic!("fb_panic_holding_serial: panicked holding SERIAL");
+}
+
+/// `fatal_report_holding_serial`: take `SERIAL` and keep it, as code that
+/// faults in the middle of a print would.
+#[cfg(feature = "neo-test-fatal-report-holding-serial")]
+pub fn hold_lock_for_test() {
+    core::mem::forget(SERIAL.lock());
 }
 
 /// `ot90_stop_wedged`: take `SERIAL` (waiting for a holder to finish) and
@@ -1167,6 +1187,23 @@ macro_rules! serial_println {
     () => { $crate::serial_print!("\n") };
     ($($arg:tt)*) => {
         $crate::drivers::console::serial::_print(format_args!("{}\n", format_args!($($arg)*)));
+    };
+}
+
+/// A line of a fatal trap's report (OT-134 F0): never waits for the serial
+/// lock. With the kill-switch `fatal-report-flushes` it is `serial_println!`.
+#[cfg(not(feature = "fatal-report-flushes"))]
+#[macro_export]
+macro_rules! fatal_println {
+    ($($arg:tt)*) => {
+        $crate::drivers::console::serial::print_fatal(format_args!("{}\n", format_args!($($arg)*)));
+    };
+}
+#[cfg(feature = "fatal-report-flushes")]
+#[macro_export]
+macro_rules! fatal_println {
+    ($($arg:tt)*) => {
+        $crate::serial_println!($($arg)*);
     };
 }
 

@@ -53,6 +53,12 @@ pub fn write_fmt_panicking(args: fmt::Arguments<'_>) {
     block_sink::write_fmt_panicking(args);
 }
 
+/// OT-134 F0: a fatal report begins; it does no block I/O (`block_sink`).
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn fatal_report_begins() {
+    block_sink::fatal_report_begins();
+}
+
 /// Panic path: one bounded attempt to write the staged lines out.
 #[cfg(any(feature = "fb-progress-console", serial_b0))]
 pub fn panic_flush() {
