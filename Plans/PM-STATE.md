@@ -665,4 +665,12 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - Seat O: single-gate re-arm fix built at `claude/ot126-hda-rearm-race` `42269a2ed` (range `d76c8fec1..42269a2ed`; matched model at three handlers: zero differences from the base; exactly three product functions differ). **Review held** until one unattributed kernel panic (1 of 19 runs of `audio_hda_bringup_capture_lose` on the head, log lost) is counted on head and base, 60 runs each. Codec PR **#266** is a draft on #231 (`5fe025fb4`). `audio_hda_capture_scrub_kill` fails on #231's head too: its own lane, diagnosis first.
 - Next: Seat L merges main into #265 with the prepared resolution; then one narrow cross-family look (the resolution, `fee1d7396`, `15ccaacf8`, the size ceiling).
 
+### J.c.'s decision, 2026-12-25: interrupt stack, guard pages as follow-on
+
+**J.c.: "yes, go with the interrupt stack and guard pages as follow-on."** Context: the honest stack-depth checker cannot bound the timer, reschedule, AHCI, machine-check (and in product xHCI and I2C-HID) arrivals on a 32 KiB thread stack; and Seat L then observed a real overflow (`usb_hotplug` on #265's branch: 33,440 B used, the scheduler struct overwritten, one CPU spinning; main runs that path a few hundred bytes under the limit).
+
+- **OT-134 (new): per-CPU interrupt stack plus a dedicated machine-check IST stack.** Design note first (Seat Q, after the canary PR), cross-family review of the note, then the build. Core SMP: pitfall-bank consult, kill switch (old behaviour bit for bit), cross-family lens before landing.
+- **OT-135 (new, after OT-134): guard pages under kernel thread stacks** (they are heap Vecs today; needs the allocation changed). Design note first.
+- **Meanwhile:** 2b.3 (OT-129) lands with the residual stated in its design note and the checker's failing list recorded, not hidden: the checker runs as a report until OT-134 makes it pass, then becomes a gate. Seat L's `hid_keyboard` frame fix lands before #265. Seat Q's stack canary PR is the cheap detection backstop. B-30 records the missing guard.
+
 Next relay number: **1041**.
