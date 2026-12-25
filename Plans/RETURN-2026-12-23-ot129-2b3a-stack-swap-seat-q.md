@@ -818,3 +818,20 @@ follow the canary, and both are checker-only:
 
 On the rebuilt kernels: dev exit 0, 4 unbounded arrivals, none unrecorded; product exit 0, 6 unbounded, none
 unrecorded, the stop IPI 495 B; `--strict` 2 on both; entries and gap as in section 10.8.
+
+3. **The canary caught this rung's own measurement, and it was right to.** The scenario's caller-stack
+   measurement (`signed_install::witness::measure_caller_stack`) fills the unused part of the calling
+   thread's stack with a marker before the hashing and scans it afterwards. It filled from the stack's
+   lowest byte, which is now the canary: on the merged tree `install_signed_stack` and
+   `install_signed_stack_product` stopped with `kernel thread stack overflow: thread 13 'list' ... canary
+   word 3 ... holds 0xa5a5...` at the next timer tick. Nothing overflowed; test code wrote over the canary.
+   The fill now starts above the canary. This is scenario instrumentation only (the function exists in
+   `neo-test` builds).
+
+Run on the merged tree (`883f8424d` merged), local, first attempt each: `install_signed_stack` and
+`install_signed_stack_product` pass after that fix (product: high-water 95,424 B of 262,144, canary intact;
+caller stack across the hashing 9,568 B); `irq_xmm_preserve_signed`, `kill_ready_in_kernel_signed`,
+`xsave_ymm_context_switch_signed`, `kthread_stack_overflow`, `kthread_stack_overflow_exhausted` pass. The
+23-scenario set of section 9 was **not** rerun (the PM: the PR's own full run covers it). `cargo test -p
+xtask` 379 passed, 0 failed, 1 ignored at the checker commit; clippy on xtask clean; kernel clippy clean
+with `signed-install`, and with `signed-install` and the canary's kill-switch; fmt clean.

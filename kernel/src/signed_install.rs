@@ -248,6 +248,10 @@ pub mod witness {
         let Some((base, top)) = crate::sched::scheduler::current_stack_range_for_test() else {
             return f();
         };
+        // The stack's lowest bytes are its canary (`sched::stack_canary`),
+        // which the timer and every switch read: the fill starts above it.
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        let base = base + crate::sched::stack_canary_logic::BYTES as u64;
         let rsp: u64;
         // SAFETY: reads the stack pointer.
         unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
@@ -257,7 +261,7 @@ pub mod witness {
         // Well below this frame and anything it has already pushed.
         let fill_end = rsp - 1024;
         // SAFETY: `[base, fill_end)` is this thread's own stack below every
-        // live frame; nothing reads it before writing it.
+        // live frame and above its canary; nothing reads it before writing it.
         unsafe { core::ptr::write_bytes(base as *mut u8, FILL, (fill_end - base) as usize) };
         let result = f();
         let mut lowest = base;
