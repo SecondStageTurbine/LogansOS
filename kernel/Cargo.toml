@@ -249,6 +249,13 @@ serial-panic-blocking = []
 # block sink inside the handler, main's behaviour) and the switch wrappers
 # don't carry the count. Product `.text` equals main's.
 irq-depth-off = []
+# B-37 test-only control: the count is kept but the switch wrappers don't
+# carry it with the thread (a thread switched to from inside a handler then
+# resumes at the handler's depth). `irq_depth_carry` must fail with it.
+irq-depth-carry-off = []
+# B-37: a thread switched to from inside the timer (a preemption) resumes with
+# its own count, 0. Needs NEO_SMP>=2.
+neo-test-irq-depth-carry = ["neo-test"]
 # B-38 (CP-130) kill switch: a sink write while this thread holds a block
 # gate (a virtio-blk `io_gate`) flushes as on main instead of staging: on the
 # sink's own disk it waits for its own gate for good, on another disk the

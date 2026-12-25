@@ -29,6 +29,10 @@ pub const CPU_ID_OFFSET: usize = 24;
 #[allow(dead_code)]
 pub const IRQ_DEPTH_OFFSET: usize = 28;
 
+// B-37: the carry-off control leaves stale counts behind by design.
+#[cfg(all(feature = "irq-depth-carry-off", not(feature = "neo-test")))]
+compile_error!("irq-depth-carry-off is a test-only control");
+
 /// Per-CPU data block addressed through IA32_GS_BASE in kernel mode.
 ///
 /// Offsets 0 and 8 are consumed by syscall entry/exit assembly. Keep the
@@ -194,6 +198,15 @@ pub fn irq_depth() -> u32 {
         );
     }
     depth
+}
+
+/// B-37 test builds: an interrupt nests at most a few levels, so a larger
+/// count is an unbalanced raise or lower (a wrap past 0 reads as ~4 billion).
+#[cfg(all(feature = "neo-test", not(feature = "irq-depth-off")))]
+pub fn irq_depth_check_small(depth: u32, at: &str) {
+    if depth > 8 {
+        panic!("irq_depth={} at {}: the count is unbalanced", depth, at);
+    }
 }
 
 /// B-37: whether this CPU is inside a maskable interrupt's body, safely from

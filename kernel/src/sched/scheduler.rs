@@ -1268,17 +1268,20 @@ struct SwitchParams {
 /// and a new one, starts from its own value) and puts it back when that thread
 /// runs again, on whichever CPU. Today's timer preemption and the exits inside
 /// the timer and the reschedule IPI switch at depth 1 by design; their thread
-/// resumes at 1 and its entry's epilogue lowers it. No check here: that is a
-/// later OT-134 rung's (relay 1049).
-#[cfg(not(feature = "irq-depth-off"))]
+/// resumes at 1 and its entry's epilogue lowers it. No "depth is zero" check
+/// here: that is a later OT-134 rung's (relay 1049). Test builds check only
+/// that the count is small (`neo-test`: an unbalanced count wraps or grows).
+#[cfg(not(any(feature = "irq-depth-off", feature = "irq-depth-carry-off")))]
 macro_rules! carry_irq_depth {
     ($switch:block) => {{
         let depth = crate::arch::x86_64::per_cpu::irq_depth_take();
+        #[cfg(feature = "neo-test")]
+        crate::arch::x86_64::per_cpu::irq_depth_check_small(depth, "switch");
         $switch
         crate::arch::x86_64::per_cpu::irq_depth_restore(depth);
     }};
 }
-#[cfg(feature = "irq-depth-off")]
+#[cfg(any(feature = "irq-depth-off", feature = "irq-depth-carry-off"))]
 macro_rules! carry_irq_depth {
     ($switch:block) => {
         $switch

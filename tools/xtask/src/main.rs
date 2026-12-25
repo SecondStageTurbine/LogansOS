@@ -8030,6 +8030,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // B-37: a thread switched to from inside the timer resumes with its
+        // own interrupt count, 0. Needs NEO_SMP>=2.
+        name: "irq_depth_carry",
+        feature: "neo-test-irq-depth-carry",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // B-38 (CP-130): a print from inside the sink device's own submit
         // path stages instead of flushing. Needs NEO_SMP>=2.
         name: "sink_gate_flush",

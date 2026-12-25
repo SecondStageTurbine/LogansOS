@@ -993,6 +993,8 @@ const SCENARIO: &str = "serial_probe_sink_failed";
 const SCENARIO: &str = "admission_traces_after_lock";
 #[cfg(feature = "neo-test-irq-sink-flush")]
 const SCENARIO: &str = "irq_sink_flush";
+#[cfg(feature = "neo-test-irq-depth-carry")]
+const SCENARIO: &str = "irq_depth_carry";
 #[cfg(all(
     feature = "neo-test-sink-gate-flush",
     not(feature = "neo-test-sink-gate-flush-two")
@@ -1892,6 +1894,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-admission-traces",
     feature = "neo-test-admission-traces-seq",
     feature = "neo-test-irq-sink-flush",
+    feature = "neo-test-irq-depth-carry",
     feature = "neo-test-sink-gate-flush",
     feature = "neo-test-completion-errors-kbd",
     feature = "neo-test-completion-errors-mouse",
@@ -2333,6 +2336,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-admission-traces",
         feature = "neo-test-admission-traces-seq",
         feature = "neo-test-irq-sink-flush",
+        feature = "neo-test-irq-depth-carry",
         feature = "neo-test-sink-gate-flush",
         feature = "neo-test-completion-errors-kbd",
         feature = "neo-test-completion-errors-mouse",
@@ -6125,6 +6129,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_admission_traces();
     #[cfg(feature = "neo-test-irq-sink-flush")]
     run_irq_sink_flush();
+    #[cfg(feature = "neo-test-irq-depth-carry")]
+    run_irq_depth_carry();
     #[cfg(feature = "neo-test-sink-gate-flush")]
     run_sink_gate_flush();
     #[cfg(feature = "neo-test-admission-traces-seq")]
@@ -24254,6 +24260,158 @@ fn run_irq_sink_flush() -> ! {
         );
     }
     irq_sink_flush_report("cpu0-scenario");
+}
+
+#[cfg(all(feature = "neo-test-irq-depth-carry", feature = "irq-depth-off"))]
+compile_error!("irq_depth_carry tests the count; drop irq-depth-off");
+
+/// B-37: `irq_depth_carry`'s shared state.
+#[cfg(feature = "neo-test-irq-depth-carry")]
+mod irq_depth_carry {
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
+    /// The spinner's progress; a change across one `yield_now` means the
+    /// yielder came back through a timer preemption of the spinner.
+    pub static SPINS: AtomicU64 = AtomicU64::new(0);
+    pub static STOP: AtomicBool = AtomicBool::new(false);
+    /// Resumes that followed a preemption, and the largest count one saw.
+    pub static PREEMPT_RESUMES: AtomicU64 = AtomicU64::new(0);
+    pub static MAX_RESUME_DEPTH: AtomicU32 = AtomicU32::new(0);
+    /// Prints made after such a resume that the log treated as interrupt
+    /// context (stage-only).
+    pub static STAGED_AFTER_RESUME: AtomicU64 = AtomicU64::new(0);
+    pub static YIELDER_DONE: AtomicBool = AtomicBool::new(false);
+    /// Per CPU: the count a probe read in thread context, plus one (0: not yet).
+    pub static PROBE: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+}
+
+/// CPU 0: spins with interrupts on, so the timer preempts it.
+#[cfg(feature = "neo-test-irq-depth-carry")]
+extern "C" fn irq_depth_carry_spinner() -> ! {
+    use irq_depth_carry::*;
+    while !STOP.load(Ordering::Acquire) {
+        SPINS.fetch_add(1, Ordering::AcqRel);
+        core::hint::spin_loop();
+    }
+    crate::sched::exit();
+}
+
+/// CPU 0: yields voluntarily, so the timer's preemption of the spinner (or
+/// of the scenario's busy-waiting thread) switches back to it from inside the
+/// timer's body. Each time it comes back
+/// that way it reads its CPU's count, which must be 0.
+#[cfg(feature = "neo-test-irq-depth-carry")]
+extern "C" fn irq_depth_carry_yielder() -> ! {
+    use irq_depth_carry::*;
+    while PREEMPT_RESUMES.load(Ordering::Acquire) < 50 && !STOP.load(Ordering::Acquire) {
+        let before = SPINS.load(Ordering::Acquire);
+        crate::sched::yield_now();
+        if SPINS.load(Ordering::Acquire) != before {
+            let depth = x86_64::instructions::interrupts::without_interrupts(|| {
+                let depth = crate::arch::x86_64::per_cpu::irq_depth();
+                if crate::arch::x86_64::per_cpu::in_interrupt() {
+                    STAGED_AFTER_RESUME.fetch_add(1, Ordering::AcqRel);
+                }
+                depth
+            });
+            MAX_RESUME_DEPTH.fetch_max(depth, Ordering::AcqRel);
+            PREEMPT_RESUMES.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    YIELDER_DONE.store(true, Ordering::Release);
+    crate::sched::exit();
+}
+
+/// Each CPU: read the count in thread context once.
+#[cfg(feature = "neo-test-irq-depth-carry")]
+extern "C" fn irq_depth_carry_probe() -> ! {
+    use irq_depth_carry::*;
+    let (cpu, depth) = x86_64::instructions::interrupts::without_interrupts(|| {
+        (
+            crate::arch::x86_64::per_cpu::current_cpu_id() as usize,
+            crate::arch::x86_64::per_cpu::irq_depth(),
+        )
+    });
+    if cpu < PROBE.len() {
+        PROBE[cpu].store(depth.saturating_add(1), Ordering::Release);
+    }
+    crate::sched::exit();
+}
+
+/// B-37: a thread switched to from inside the timer's body (the timer
+/// preempting a spinner on CPU 0, a voluntary yielder taking over) resumes
+/// with its own count, 0, and its prints are not staged as an interrupt's.
+/// Afterwards a probe on each CPU reads 0 in thread context. Control
+/// `irq-depth-carry-off`: the yielder resumes at the timer's depth, 1.
+#[cfg(feature = "neo-test-irq-depth-carry")]
+fn run_irq_depth_carry() -> ! {
+    use irq_depth_carry::*;
+    let cpus = (0..4u32)
+        .take_while(|&c| crate::sched::scheduler::cpu_scheduler_ready(c))
+        .count();
+    if cpus < 2 {
+        fail("reason=cpu1_scheduler_not_ready (needs NEO_SMP>=2)");
+    }
+    let spinner = crate::sched::thread::Thread::new("irq-depth-spin", irq_depth_carry_spinner);
+    let yielder = crate::sched::thread::Thread::new("irq-depth-yield", irq_depth_carry_yielder);
+    // On the boot CPU, whose timer preempts. This thread busy-waits (it
+    // never yields), so the yielder only ever comes back through the timer
+    // preempting this thread or the spinner.
+    if crate::sched::scheduler::place_thread_on_cpu(spinner, 0).is_err()
+        || crate::sched::scheduler::place_thread_on_cpu(yielder, 0).is_err()
+    {
+        fail("reason=threads_not_placed");
+    }
+    let start = crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    while !YIELDER_DONE.load(Ordering::Acquire) {
+        if crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire) > start + 3000 {
+            break;
+        }
+        SPINS.fetch_add(1, Ordering::AcqRel);
+        core::hint::spin_loop();
+    }
+    STOP.store(true, Ordering::Release);
+    for cpu in 1..cpus.min(4) {
+        let probe = crate::sched::thread::Thread::new("irq-depth-probe", irq_depth_carry_probe);
+        if crate::sched::scheduler::place_thread_on_cpu(probe, cpu as u32).is_err() {
+            fail("reason=probe_not_placed");
+        }
+    }
+    let cpu0 = x86_64::instructions::interrupts::without_interrupts(
+        crate::arch::x86_64::per_cpu::irq_depth,
+    );
+    PROBE[0].store(cpu0.saturating_add(1), Ordering::Release);
+    let probe_start = crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    while (0..cpus.min(4)).any(|c| PROBE[c].load(Ordering::Acquire) == 0) {
+        if crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire) > probe_start + 500 {
+            fail("reason=probe_never_ran");
+        }
+        crate::sched::yield_now();
+    }
+    let resumes = PREEMPT_RESUMES.load(Ordering::Acquire);
+    let max_depth = MAX_RESUME_DEPTH.load(Ordering::Acquire);
+    let staged = STAGED_AFTER_RESUME.load(Ordering::Acquire);
+    let probes: [u32; 4] =
+        core::array::from_fn(|c| PROBE[c].load(Ordering::Acquire).saturating_sub(1));
+    serial_println!(
+        "irq_depth_carry: preempt_resumes={} max_resume_depth={} staged_after_resume={} probes={:?}",
+        resumes,
+        max_depth,
+        staged,
+        &probes[..cpus.min(4)]
+    );
+    if resumes < 50 {
+        fail("reason=too_few_preempt_resumes");
+    }
+    if max_depth != 0 {
+        fail("reason=thread_resumed_with_depth");
+    }
+    if staged != 0 {
+        fail("reason=thread_print_staged_as_interrupt");
+    }
+    if probes[..cpus.min(4)].iter().any(|&d| d != 0) {
+        fail("reason=cpu_count_not_zero_in_thread_context");
+    }
+    pass("");
 }
 
 /// B-38 (CP-130): a print from inside the sink device's own submit path.
