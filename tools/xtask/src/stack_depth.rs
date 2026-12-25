@@ -2850,7 +2850,35 @@ pub const RECORDED_UNBOUNDED: &[&str] = &[
     "xhci_msi_interrupt_entry",
     "i2c_hid_interrupt_entry",
     MACHINE_CHECK,
+    // Since PR #270 (`RECORDED_SINCE_270`).
+    "tlb_shootdown_ipi_entry",
+    "nvme_msi_interrupt_entry",
+    "spurious_interrupt_entry",
+    "i8042_interrupt_entry",
 ];
+
+/// Recorded by the PM's ruling of 2026-12-25, not modelled: every
+/// interrupt entry that can return to ring 3 reaches the refusal of a
+/// non-canonical return address (`user_return_rip_refused`), which kills
+/// the process and so never returns, without being a panic. The check
+/// gives that no depth. The fix is the kernel's (OT-134 P0b; backlog
+/// B-42), not an account here.
+const RECORDED_SINCE_270: &[&str] = &[
+    "tlb_shootdown_ipi_entry",
+    "nvme_msi_interrupt_entry",
+    "spurious_interrupt_entry",
+    "i8042_interrupt_entry",
+];
+
+/// Why a recorded arrival is recorded, for the report.
+pub fn recorded_reason(which: &str) -> &'static str {
+    if RECORDED_SINCE_270.contains(&which) {
+        "recorded: reaches the non-canonical-return refusal (PR #270), a process kill that \
+         never returns; bounded when OT-134 P0b moves exits to the outermost tail"
+    } else {
+        "recorded, closed by OT-134"
+    }
+}
 
 impl Report {
     /// Unbounded arrivals that are not on the recorded list.
@@ -4968,6 +4996,15 @@ mod tests {
         assert!(RECORDED_UNBOUNDED.contains(&"kernel::arch::x86_64::idt::machine_check"));
         assert!(!RECORDED_UNBOUNDED.iter().any(|r| r.ends_with("stop_ipi")));
         assert!(!RECORDED_UNBOUNDED.contains(&"machine_check"));
+        // The four recorded since #270 say why, and only they do.
+        for which in RECORDED_SINCE_270 {
+            assert!(RECORDED_UNBOUNDED.contains(which), "{which}");
+            assert!(recorded_reason(which).contains("PR #270"), "{which}");
+        }
+        assert_eq!(
+            recorded_reason("timer_isr_entry"),
+            "recorded, closed by OT-134"
+        );
     }
 
     /// Relay 1044, F1, the reviewer's input: the timer has no bound

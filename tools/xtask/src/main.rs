@@ -10360,7 +10360,7 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
             let recorded = if unrecorded.contains(&which.as_str()) {
                 "NOT RECORDED"
             } else {
-                "recorded, closed by OT-134"
+                stack_depth::recorded_reason(which)
             };
             println!("  UNBOUNDED ({recorded}): {why}");
         }
