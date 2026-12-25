@@ -3308,7 +3308,9 @@ pub fn check_image(
          the next, and this check does not prove that no handler turns interrupts back on); \
          an indirect jump is a jump table, staying in its function, when a `movslq (..,4)` and \
          an `addq` are among the three instructions before it (that run is not held to one \
-         way in); what an instruction does to the stack pointer is read from its mnemonic and \
+         way in); where a jump table can land is read only from the data section that \
+         holds the address the function names for it (a table whose selectable slots lie in \
+         another section is not covered); what an instruction does to the stack pointer is read from its mnemonic and \
          operands (pushes, `enter`, `leave`, writes to `rsp`), not from the mnemonic tables"
     ));
     Report {
@@ -4899,6 +4901,9 @@ mod tests {
                 && l.contains("one interrupt at a time on a stack")
                 && l.contains("does not prove that no handler turns interrupts back on")
                 && l.contains("an indirect jump is a jump table")
+                && l.contains(
+                    "a table whose selectable slots lie in another section is not covered",
+                )
                 && l.contains("read from its mnemonic and operands")
         }));
     }
@@ -5929,6 +5934,22 @@ mod tests {
         // With no slot on the move, the shape holds and nothing fails.
         let clean = run(&[-0xfeb, 0x7000, -0xfea]);
         assert!(clean.failures.is_empty(), "{:#?}", clean.failures);
+        // **A known limit, recorded as it behaves today** (relay 1064,
+        // backlog B-41): the same three words with the selected one in a
+        // second, adjacent data section. Only the section that holds the
+        // named address is read, so the landing on the move is missed and
+        // the shape is held. The report prints this limit. When the
+        // reader covers it, or refuses, this assertion changes with it.
+        let split = tiny_elf_of(&[(0x40_2000, &[-0xfeb, 0x7000]), (0x40_2008, &[-0xfe9])]);
+        let tables = |graph: &Graph| jump_table_landings(graph, &split).expect("a readable image");
+        let missed = check_image(&text, &sizes, &none(), Some(&tables));
+        assert!(missed.failures.is_empty(), "{:#?}", missed.failures);
+        assert!(
+            missed.lines.iter().any(|l| l
+                .contains("a table whose selectable slots lie in another section is not covered")),
+            "{:#?}",
+            missed.lines
+        );
     }
 
     /// Relay 1062, item 5B, the reviewer's input: the far return found
@@ -5970,12 +5991,21 @@ mod tests {
     /// An ELF file with one loaded data section at `addr` holding
     /// `entries` as 32-bit words.
     fn tiny_elf(addr: u64, entries: &[i32]) -> Vec<u8> {
+        tiny_elf_of(&[(addr, entries)])
+    }
+
+    /// An ELF file with one loaded data section for each (address, 32-bit
+    /// words).
+    fn tiny_elf_of(sections: &[(u64, &[i32])]) -> Vec<u8> {
         let names = b"\0.data\0.shstrtab\0";
-        let data: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
         let mut elf = vec![0u8; 0x40];
         elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
-        let data_at = (elf.len() as u64, data.len() as u64);
-        elf.extend_from_slice(&data);
+        let mut placed = Vec::new();
+        for (addr, entries) in sections {
+            let data: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
+            placed.push((*addr, (elf.len() as u64, data.len() as u64)));
+            elf.extend_from_slice(&data);
+        }
         let names_at = (elf.len() as u64, names.len() as u64);
         elf.extend_from_slice(names);
         let table = elf.len() as u64;
@@ -5990,12 +6020,15 @@ mod tests {
             elf.extend_from_slice(&h);
         };
         header(0, 0, 0, 0, (0, 0));
-        header(1, 1, SHF_ALLOC | 1, addr, data_at);
+        for (addr, at) in &placed {
+            header(1, 1, SHF_ALLOC | 1, *addr, *at);
+        }
         header(7, 3, 0, 0, names_at);
+        let count = placed.len() as u16 + 2;
         elf[0x28..0x30].copy_from_slice(&table.to_le_bytes());
         elf[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
-        elf[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
-        elf[0x3e..0x40].copy_from_slice(&2u16.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&count.to_le_bytes());
+        elf[0x3e..0x40].copy_from_slice(&(count - 1).to_le_bytes());
         elf
     }
 }

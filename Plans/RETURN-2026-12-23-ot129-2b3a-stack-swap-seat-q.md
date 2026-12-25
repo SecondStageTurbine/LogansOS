@@ -1099,3 +1099,15 @@ numbers in a comment line. The test that asserted the old stop rule now asserts 
 
 `cargo clippy -p xtask --all-targets -- -D warnings` and `cargo fmt --all --check` clean. Both real kernels:
 dev exit 0, product exit 0, reports unchanged. This range changes `tools/xtask` only.
+
+### 12.8 After relay 1064: cleared, with one more printed limit
+
+Relay 1064 closed all three items of 12.7 and cleared the checker for its PR, with one residual on a
+hand-built image: a table whose selected slot lies in a **different data section** from the address the
+function names for it. The reader looks only in the section that holds that address, so that landing is
+missed. 12.7's "a real entry is one of those slots whatever its index" was true only within one section.
+
+By the PM's ruling it is not fixed now. The report's "taken on trust" line states it ("where a jump table
+can land is read only from the data section that holds the address the function names for it"), the
+reviewer's two-section input is a test that records today's behaviour (the shape is held, nothing fails),
+and it is backlog row B-41. `cargo test -p xtask`: 400 passed, 0 failed, 1 ignored.
