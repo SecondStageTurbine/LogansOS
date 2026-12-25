@@ -7044,6 +7044,14 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-126 R3 (PM, 2026-12-25): the overrun's own stop fails; the dead slot is held until bring-up (B-32).
+        name: "audio_hda_capture_scrub_overrun",
+        feature: "neo-test-audio-hda-capture-scrub-overrun",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // OT-126 R3, relay 712: Janus F3: every framebuffer writer leaves the mic strip intact.
         name: "audio_hda_capture_console",
         feature: "neo-test-audio-hda-capture-console",
@@ -21382,6 +21390,7 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_capture_stopfail"
             | "audio_hda_capture_scrub_revoke"
             | "audio_hda_capture_scrub_kill"
+            | "audio_hda_capture_scrub_overrun"
             | "audio_hda_capture_console"
             | "audio_hda_no_vtd"
             | "audio_hda_admit_fail"

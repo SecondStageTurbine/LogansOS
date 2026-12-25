@@ -123,6 +123,17 @@ static CANARY_LEFT: AtomicU64 = AtomicU64::new(0);
 /// pattern (QEMU's input is silence). Scrub checks at slot destruction.
 #[cfg(feature = "neo-test")]
 static DEBUG_STOP_FAILS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The caller-specific form of `DEBUG_STOP_FAILS`: the next `n` stops made
+/// by one caller (`DEBUG_STOP_FAILS_SITE`) report a timeout, and no other
+/// caller's stop does. A cell that means to fail teardown's stop can't
+/// have an overrun's stop consume the failure first.
+#[cfg(feature = "neo-test")]
+static DEBUG_STOP_FAILS_AT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test")]
+static DEBUG_STOP_FAILS_SITE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Injected stop failures taken, by caller (`StopSite as usize`).
+#[cfg(feature = "neo-test")]
+static DEBUG_STOP_INJECTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 #[cfg(feature = "neo-test")]
 static DEBUG_ENGINES_STUCK: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -261,8 +272,8 @@ fn program(ctrl: &mut Controller, sd: usize) -> Result<(), Stage> {
 /// Clear RUN (read back), mute, zero the ring and staging. True when RUN
 /// read back clear. The indicator is the caller's: off only after this
 /// returned true.
-fn hw_stop(ctrl: &mut Controller, cap: &mut Capture) -> bool {
-    let stopped = capture_stream_stop(ctrl, cap.sd);
+fn hw_stop(ctrl: &mut Controller, cap: &mut Capture, site: StopSite) -> bool {
+    let stopped = capture_stream_stop(ctrl, cap.sd, site);
     ctrl.intctl &= !(1 << cap.sd_index);
     if let Some(words) = codec::amp_verbs(cap.cad, &cap.amps, true) {
         let _ = ctrl.send_all(&words);
@@ -280,24 +291,64 @@ fn hw_stop(ctrl: &mut Controller, cap: &mut Capture) -> bool {
     stopped
 }
 
-/// `stream_stop` for the capture descriptor (RUN cleared and read back),
-/// with the failure-path cells' injected timeouts.
-fn capture_stream_stop(ctrl: &Controller, sd: usize) -> bool {
+/// Which caller stops the capture stream: the failure-path cells inject a
+/// stop timeout at one caller only (`debug_stop_fails_at`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StopSite {
+    /// The stream's authority ended (`teardown`).
+    Teardown = 0,
+    /// The holder's STOP (`control`).
+    Control = 1,
+    /// A lost lap (`step`).
+    LapLost = 2,
+    /// An overrun (`stage_done`'s `StopOverrun`).
+    Overrun = 3,
+}
+
+impl StopSite {
     #[cfg(feature = "neo-test")]
-    if DEBUG_STOP_FAILS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-        .is_ok()
-    {
-        serial_println!("audio-hda: capture stop timeout (injected)");
-        return false;
+    fn label(self) -> &'static str {
+        match self {
+            StopSite::Teardown => "teardown",
+            StopSite::Control => "control",
+            StopSite::LapLost => "lap-lost",
+            StopSite::Overrun => "overrun",
+        }
     }
+}
+
+/// `stream_stop` for the capture descriptor (RUN cleared and read back),
+/// with the failure-path cells' injected timeouts: any caller's
+/// (`debug_stop_fails`) or one caller's (`debug_stop_fails_at`).
+fn capture_stream_stop(ctrl: &Controller, sd: usize, site: StopSite) -> bool {
+    #[cfg(feature = "neo-test")]
+    {
+        let any = DEBUG_STOP_FAILS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok();
+        let here = !any
+            && DEBUG_STOP_FAILS_SITE.load(Ordering::Acquire) == site as u8
+            && DEBUG_STOP_FAILS_AT
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                .is_ok();
+        if any || here {
+            DEBUG_STOP_INJECTED[site as usize].fetch_add(1, Ordering::Relaxed);
+            serial_println!(
+                "audio-hda: capture stop timeout (injected) at={}",
+                site.label()
+            );
+            return false;
+        }
+    }
+    #[cfg(not(feature = "neo-test"))]
+    let _ = site;
     logic::stream_stop(&mut RegsOnly(ctrl.regs), sd)
 }
 
 /// Stop for good: RUN cleared, muted, zeroed, then the indicator off; a
 /// stream that won't stop quarantines (the indicator stays on).
-fn stop_and_hide(ctrl: &mut Controller, cap: &mut Capture) -> bool {
-    if hw_stop(ctrl, cap) {
+fn stop_and_hide(ctrl: &mut Controller, cap: &mut Capture, site: StopSite) -> bool {
+    if hw_stop(ctrl, cap, site) {
         hide_if_quiet();
         true
     } else {
@@ -365,7 +416,7 @@ fn teardown(ctrl: &mut Controller, cap: &mut Capture) {
     if cap.slot.is_none() {
         return;
     }
-    let stopped = stop_and_hide(ctrl, cap);
+    let stopped = stop_and_hide(ctrl, cap, StopSite::Teardown);
     // Dropping the slot scrubs its staging (`Drop for CaptureSlot`).
     let slot = cap.slot.take();
     CAPTURE_TEARDOWNS.fetch_add(1, Ordering::Relaxed);
@@ -421,7 +472,7 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
     if elapsed >= LAP_TICKS {
         // A period may have been overwritten unread: stop, never guess.
         slot.queue.lap_lost();
-        if !hw_stop_keep_staging(ctrl, cap) {
+        if !hw_stop_keep_staging(ctrl, cap, StopSite::LapLost) {
             ctrl.quarantine("capture-stop-timeout");
         }
         return true;
@@ -453,7 +504,7 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
                 staged = true;
             }
             Some(abi::CaptureStep::StopOverrun) => {
-                if !hw_stop_keep_staging(ctrl, cap) {
+                if !hw_stop_keep_staging(ctrl, cap, StopSite::Overrun) {
                     ctrl.quarantine("capture-stop-timeout");
                 }
                 return true;
@@ -467,8 +518,8 @@ fn step(ctrl: &mut Controller, cap: &mut Capture) -> bool {
 /// An overrun or lost lap: stop the hardware (RUN read back), mute, zero
 /// the DMA ring; staging (already captured, the reader's) stays readable.
 /// The indicator stays on while the stream is open.
-fn hw_stop_keep_staging(ctrl: &mut Controller, cap: &mut Capture) -> bool {
-    let stopped = capture_stream_stop(ctrl, cap.sd);
+fn hw_stop_keep_staging(ctrl: &mut Controller, cap: &mut Capture, site: StopSite) -> bool {
+    let stopped = capture_stream_stop(ctrl, cap.sd, site);
     ctrl.intctl &= !(1 << cap.sd_index);
     if let Some(words) = codec::amp_verbs(cap.cad, &cap.amps, true) {
         let _ = ctrl.send_all(&words);
@@ -710,7 +761,7 @@ fn control_locked(obj: &AudioStream, action: u64, shown: bool) -> Result<(), Cal
             serial_println!("audio-hda: capture gen={} running", slot_generation(cap));
         } else {
             slot.queue.stop();
-            if !stop_and_hide(ctrl, cap) {
+            if !stop_and_hide(ctrl, cap, StopSite::Control) {
                 return Err(CallError::NoDevice);
             }
         }
@@ -814,6 +865,22 @@ pub fn debug_canary_left() -> u64 {
 #[allow(dead_code)]
 pub fn debug_stop_fails(n: u32) {
     DEBUG_STOP_FAILS.store(n, Ordering::Release);
+}
+
+/// The next `n` capture stops made by `site` report a timeout; no other
+/// caller's stop is touched.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_stop_fails_at(site: StopSite, n: u32) {
+    DEBUG_STOP_FAILS_SITE.store(site as u8, Ordering::Release);
+    DEBUG_STOP_FAILS_AT.store(n, Ordering::Release);
+}
+
+/// Injected stop failures taken so far by `site`.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_stop_injected(site: StopSite) -> u64 {
+    DEBUG_STOP_INJECTED[site as usize].load(Ordering::Relaxed)
 }
 
 #[cfg(feature = "neo-test")]

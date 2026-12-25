@@ -980,6 +980,8 @@ const SCENARIO: &str = "audio_hda_capture_stopfail";
 const SCENARIO: &str = "audio_hda_capture_scrub_revoke";
 #[cfg(feature = "neo-test-audio-hda-capture-scrub-kill")]
 const SCENARIO: &str = "audio_hda_capture_scrub_kill";
+#[cfg(feature = "neo-test-audio-hda-capture-scrub-overrun")]
+const SCENARIO: &str = "audio_hda_capture_scrub_overrun";
 #[cfg(feature = "neo-test-audio-hda-capture-console")]
 const SCENARIO: &str = "audio_hda_capture_console";
 #[cfg(feature = "neo-test-audio-hda-recovery")]
@@ -1842,6 +1844,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun",
     feature = "neo-test-audio-hda-capture-console",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-input-queue-flood",
@@ -5108,6 +5111,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-audio-hda-capture-stopfail",
         feature = "neo-test-audio-hda-capture-scrub-revoke",
         feature = "neo-test-audio-hda-capture-scrub-kill",
+        feature = "neo-test-audio-hda-capture-scrub-overrun",
         feature = "neo-test-audio-hda-capture-console"
     ))]
     match audio_capture_fail_legs() {
@@ -51993,6 +51997,7 @@ fn run_dma_isolation() -> ! {
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun",
     feature = "neo-test-audio-hda-capture-console"
 ))]
 #[allow(clippy::type_complexity)]
@@ -52040,6 +52045,7 @@ fn audio_capture_open(
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun",
     feature = "neo-test-audio-hda-capture-console"
 ))]
 fn audio_capture_await_staged(
@@ -52071,6 +52077,7 @@ fn audio_capture_await_staged(
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun",
     feature = "neo-test-audio-hda-capture-console"
 ))]
 fn audio_mic_strip_intact() -> bool {
@@ -52089,6 +52096,7 @@ fn audio_mic_strip_intact() -> bool {
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun",
     feature = "neo-test-audio-hda-capture-console"
 ))]
 fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
@@ -52309,7 +52317,13 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
         hda::control(&obj, abi::ACTION_START).map_err(|_| "start")?;
         audio_capture_await_staged(&obj)?;
         let (drops_before, _, _) = hda::debug_scrub_counts();
-        hda::debug_stop_fails(1);
+        // Teardown's stop fails, and only teardown's: an overrun that comes
+        // first (nobody reads the staged samples) stops the stream for real
+        // and leaves the failure for teardown (the B-31/B-32 diagnosis,
+        // 2026-12-25: an any-caller seam let the overrun's stop take it).
+        let teardown_before = hda::debug_stop_injected(hda::StopSite::Teardown);
+        let others_before = audio_capture_injected_elsewhere(hda::StopSite::Teardown);
+        hda::debug_stop_fails_at(hda::StopSite::Teardown, 1);
         drop(obj);
         #[cfg(feature = "neo-test-audio-hda-capture-scrub-revoke")]
         crate::sched::process::revoke_handle(proc.pid, root_idx).map_err(|_| "revoke")?;
@@ -52340,6 +52354,11 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
         if hda::state() != hda::State::Quarantined {
             return Err("first_stop_did_not_fail");
         }
+        if hda::debug_stop_injected(hda::StopSite::Teardown) != teardown_before + 1
+            || audio_capture_injected_elsewhere(hda::StopSite::Teardown) != others_before
+        {
+            return Err("injected_failure_not_taken_by_teardown");
+        }
         // Quarantine's retry stopped every engine: quiet is proven, the
         // ring zeroed, and only then the indicator off.
         if !hda::mic_quiet() || !r.ring_zero || indicator::is_on() || ordering().is_err() {
@@ -52354,6 +52373,91 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
             "audio_capture_scrub_kill=ran staged=nonzero first_stop=failed slot=scrubbed indicator=off_after_quiet",
         );
     }
+
+    #[cfg(feature = "neo-test-audio-hda-capture-scrub-overrun")]
+    {
+        // The overrun's own stop fails, on purpose (PM, 2026-12-25): the path
+        // the kill cell used to hit by accident, tested as itself. Nobody
+        // reads, staging fills, the overrun's stop times out and the
+        // controller quarantines with the stream still open.
+        let (proc, _root, _idx, obj) = audio_capture_open("cap-overrun")?;
+        hda::debug_fill(true);
+        hda::control(&obj, abi::ACTION_START).map_err(|_| "start")?;
+        audio_capture_await_staged(&obj)?;
+        let (drops_before, _, _) = hda::debug_scrub_counts();
+        let overrun_before = hda::debug_stop_injected(hda::StopSite::Overrun);
+        let others_before = audio_capture_injected_elsewhere(hda::StopSite::Overrun);
+        hda::debug_stop_fails_at(hda::StopSite::Overrun, 1);
+        for _ in 0..1000 {
+            if hda::state() == hda::State::Quarantined {
+                break;
+            }
+            sleep(1);
+        }
+        let r = report();
+        if hda::state() != hda::State::Quarantined {
+            return Err("overrun_never_quarantined");
+        }
+        if hda::debug_stop_injected(hda::StopSite::Overrun) != overrun_before + 1
+            || audio_capture_injected_elsewhere(hda::StopSite::Overrun) != others_before
+        {
+            return Err("injected_failure_not_taken_by_overrun");
+        }
+        // Quarantine's retry stopped every engine: staging scrubbed, quiet
+        // proven, the ring zeroed, and only then the indicator off.
+        if hda::debug_staging_is_zero() != Some(true) {
+            return Err("staging_not_scrubbed_at_quarantine");
+        }
+        if !hda::mic_quiet() || !r.ring_zero || indicator::is_on() || ordering().is_err() {
+            return Err("quiet_or_indicator");
+        }
+        // The holder dies on the quarantined controller.
+        drop(obj);
+        if crate::sched::process::terminate(proc.pid) != 0 {
+            return Err("kill");
+        }
+        drop(proc);
+        sleep(100);
+        let r = report();
+        let (drops, _held, dirty) = hda::debug_scrub_counts();
+        // B-32, as it stands today: nothing tears a dead slot down on a
+        // quarantined controller (no service pass runs there), so the slot
+        // and its stream are held until the next bring-up; its staging was
+        // scrubbed at quarantine. When B-32 is fixed these two checks flip:
+        // the slot is gone and one more slot drop is counted.
+        if !r.open {
+            return Err("dead_slot_torn_down_b32_changed_flip_this_check");
+        }
+        if drops != drops_before {
+            return Err("dead_slot_dropped_b32_changed_flip_this_check");
+        }
+        if dirty != 0 || hda::debug_staging_is_zero() != Some(true) {
+            return Err("held_slot_staging_not_scrubbed");
+        }
+        return Ok(
+            "audio_capture_scrub_overrun=ran overrun_stop=failed quarantined=yes staging=scrubbed indicator=off_after_quiet dead_slot=held_until_bring_up(B-32)",
+        );
+    }
+}
+
+/// Injected stop failures taken by every caller but `site`.
+#[cfg(any(
+    feature = "neo-test-audio-hda-capture-scrub-revoke",
+    feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun"
+))]
+fn audio_capture_injected_elsewhere(site: crate::drivers::audio::hda::StopSite) -> u64 {
+    use crate::drivers::audio::hda::{StopSite, debug_stop_injected};
+    [
+        StopSite::Teardown,
+        StopSite::Control,
+        StopSite::LapLost,
+        StopSite::Overrun,
+    ]
+    .into_iter()
+    .filter(|s| *s != site)
+    .map(debug_stop_injected)
+    .sum()
 }
 
 #[cfg(feature = "neo-test-audio-hda-revoke")]

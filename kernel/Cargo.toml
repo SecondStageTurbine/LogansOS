@@ -1134,6 +1134,10 @@ neo-test-audio-hda-capture-stopfail = ["neo-test", "audio-hda", "vtd", "audio-ca
 # read volatile).
 neo-test-audio-hda-capture-scrub-revoke = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
 neo-test-audio-hda-capture-scrub-kill = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
+# The overrun's own stop fails on purpose: the controller quarantines with
+# the stream open, staging scrubbed; the holder then dies and, until B-32,
+# its slot is held until the next bring-up.
+neo-test-audio-hda-capture-scrub-overrun = ["neo-test", "audio-hda", "vtd", "audio-capture-root"]
 # F3: with both consoles, console, progress-console, fill and scroll writes
 # while the indicator is on (before any capture, then during capture) must
 # leave every pixel of the strip intact.
