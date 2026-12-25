@@ -833,5 +833,5 @@ Run on the merged tree (`883f8424d` merged), local, first attempt each: `install
 caller stack across the hashing 9,568 B); `irq_xmm_preserve_signed`, `kill_ready_in_kernel_signed`,
 `xsave_ymm_context_switch_signed`, `kthread_stack_overflow`, `kthread_stack_overflow_exhausted` pass. The
 23-scenario set of section 9 was **not** rerun (the PM: the PR's own full run covers it). `cargo test -p
-xtask` 379 passed, 0 failed, 1 ignored at the checker commit; clippy on xtask clean; kernel clippy clean
+xtask` 378 passed, 0 failed, 1 ignored; clippy on xtask clean; kernel clippy clean
 with `signed-install`, and with `signed-install` and the canary's kill-switch; fmt clean.
