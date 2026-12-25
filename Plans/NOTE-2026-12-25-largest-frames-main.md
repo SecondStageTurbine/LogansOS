@@ -127,6 +127,6 @@ Counts: (A) 13 of 8,192 B or more, 28 of 4,096 B or more, 77 of 2,048 B or more;
   6; the write guard's arming (product) until someone is told to split it; the stable sorts (dev) unless they
   become `sort_unstable`; SHA-256's block functions (a dependency).
 - **Fixed, not excepted:** the three USB binds and the touchpad bring-up.
-- A cap on single frames does not bound a chain: Seat L's 29,768 B hot-plug chain had no single frame over
-  15 KiB. It is the cheap first net, and the per-thread chain report (section 16.3, items 2 and 3, of the
+- A cap on single frames does not bound a chain: a chain of frames that are each under the cap can still be
+  too deep (Seat L's hot-plug chain was measured at 29,768 B). It is the cheap first net, and the per-thread chain report (section 16.3, items 2 and 3, of the
   OT-134 note) is the second.
