@@ -306,10 +306,88 @@ fn publish_policy(requested: bool) {
     }
 
     let size = xsave_area_size_for(REQUIRED_XSTATE_MASK);
+    // A CPUID that asks for more than x87|SSE|AVX's area (no real CPU
+    // does; a hypervisor's might) is not published: every entry stub would
+    // reserve that much on the interrupted stack. Never shrunk to fit:
+    // XSAVE would write past a smaller area. FXSAVE instead, with this CPU
+    // put back as a CPU under an FXSAVE policy is everywhere else: AVX off
+    // in XCR0 (FXSAVE does not save the upper halves) and CR4.OSXSAVE
+    // clear. The application processors never set OSXSAVE under an FXSAVE
+    // policy (`prepare_cr4_for_xsave`), and ring 3 reads that bit through
+    // CPUID on whichever CPU it runs: left set here, a thread that saw
+    // XSAVE on the boot CPU would take #UD on XGETBV after migrating
+    // (#262 review, F1). `xsave-area-uncapped` is the kill-switch: the
+    // size is published as before.
+    #[cfg(not(feature = "xsave-area-uncapped"))]
+    if !super::fpu_logic::area_within_cap(size) {
+        AREA_OVER_CAP.store(size as u64, Ordering::Relaxed);
+        // SAFETY: CR4.OSXSAVE is set (above), and x87|SSE is a mask every
+        // XSAVE CPU accepts.
+        unsafe { write_xcr0(XSTATE_X87 | XSTATE_SSE) };
+        // SAFETY: early boot on the boot CPU, which owns its CR4 here (the
+        // caller wrote it just before); only OSXSAVE changes.
+        unsafe { super::write_cr4_raw(super::read_cr4_raw() & !CR4_OSXSAVE) };
+        publish_fxsave_fallback();
+        crate::serial_println!(
+            "[ kernel ] cpu: XSAVE area over cap: cpuid asks {} bytes for x87|SSE|AVX, the cap is {}; saving with FXSAVE, AVX and OSXSAVE off",
+            size,
+            super::fpu_logic::XSAVE_AREA_CAP
+        );
+        return;
+    }
     FPU_SAVE_AREA_SIZE.store(size as u64, Ordering::Relaxed);
     FPU_XSTATE_MASK_LO.store(REQUIRED_XSTATE_MASK as u32, Ordering::Relaxed);
     FPU_XSTATE_MASK_HI.store((REQUIRED_XSTATE_MASK >> 32) as u32, Ordering::Relaxed);
     FPU_XSAVE_ENABLED.store(1, Ordering::Release);
+}
+
+/// The area CPUID asked for when it was over the cap (0: it was not).
+#[cfg(not(feature = "xsave-area-uncapped"))]
+static AREA_OVER_CAP: AtomicU64 = AtomicU64::new(0);
+
+/// `xsave_area_over_cap`: the refused area (0 if none was).
+#[cfg(feature = "neo-test-xsave-area-over-cap")]
+pub fn over_cap_for_test() -> u64 {
+    #[cfg(not(feature = "xsave-area-uncapped"))]
+    let refused = AREA_OVER_CAP.load(Ordering::Relaxed);
+    #[cfg(feature = "xsave-area-uncapped")]
+    let refused = 0;
+    refused
+}
+
+/// `xsave_area_over_cap`: how many CPUs finished their FPU setup, how many
+/// of them with CR4.OSXSAVE set, and how many with CPUID.1:ECX.OSXSAVE set
+/// (what ring 3 reads on that CPU).
+#[cfg(feature = "neo-test-xsave-area-over-cap")]
+static OSXSAVE_CENSUS: [AtomicU32; 3] = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+
+/// This CPU's entry in the census, taken after its FPU setup is final.
+#[cfg(feature = "neo-test-xsave-area-over-cap")]
+pub fn note_osxsave_for_test() {
+    let (cr4, cpuid) = osxsave_here_for_test();
+    OSXSAVE_CENSUS[0].fetch_add(1, Ordering::AcqRel);
+    OSXSAVE_CENSUS[1].fetch_add(u32::from(cr4), Ordering::AcqRel);
+    OSXSAVE_CENSUS[2].fetch_add(u32::from(cpuid), Ordering::AcqRel);
+}
+
+/// (CPUs counted, with CR4.OSXSAVE, with CPUID's OSXSAVE).
+#[cfg(feature = "neo-test-xsave-area-over-cap")]
+pub fn osxsave_census_for_test() -> (u32, u32, u32) {
+    (
+        OSXSAVE_CENSUS[0].load(Ordering::Acquire),
+        OSXSAVE_CENSUS[1].load(Ordering::Acquire),
+        OSXSAVE_CENSUS[2].load(Ordering::Acquire),
+    )
+}
+
+/// The running CPU, now: (CR4.OSXSAVE, CPUID.1:ECX.OSXSAVE).
+#[cfg(feature = "neo-test-xsave-area-over-cap")]
+pub fn osxsave_here_for_test() -> (bool, bool) {
+    const CPUID_1_ECX_OSXSAVE: u32 = 1 << 27;
+    (
+        super::read_cr4_raw() & CR4_OSXSAVE != 0,
+        cpuid_count(1, 0).ecx & CPUID_1_ECX_OSXSAVE != 0,
+    )
 }
 
 /// Whether CPUID.(0DH,0):EBX understated the XSAVE area (seen at init).
@@ -337,7 +415,11 @@ fn xsave_area_size_quiet(mask: u64) -> (usize, u32) {
 
     // `xsave_ebx_understated` test: answer EBX the way WHPX did, x87|SSE's
     // size, whatever XCR0 holds.
-    #[cfg(not(feature = "test-xsave-ebx-576"))]
+    // `xsave_area_over_cap` test: answer EBX far above what x87|SSE|AVX
+    // need, as a hypervisor that got the leaf wrong the other way would.
+    #[cfg(feature = "test-xsave-ebx-16384")]
+    let ebx = 16_384_u32;
+    #[cfg(not(any(feature = "test-xsave-ebx-576", feature = "test-xsave-ebx-16384")))]
     let ebx = cpuid_count(0xD, 0).ebx;
     #[cfg(feature = "test-xsave-ebx-576")]
     let ebx = super::fpu_logic::XSAVE_LEGACY_AND_HEADER as u32;

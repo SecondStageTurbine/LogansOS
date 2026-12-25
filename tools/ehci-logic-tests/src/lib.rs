@@ -986,3 +986,49 @@ mod tt_block_tests {
         assert!(b.is_blocked(1, 99));
     }
 }
+
+/// #257 (relay 1018 item 1): a controller stopped after it ran is "not
+/// driven" in the summary, like one refused at boot; a boot refusal wins.
+#[cfg(test)]
+mod summary_reason_tests {
+    use super::ehci_logic::{STOP_CAUSES, stop_code, summary_reason};
+
+    #[test]
+    fn a_stopped_controller_is_not_driven() {
+        assert_eq!(summary_reason(None, 0), None);
+        assert_eq!(
+            summary_reason(None, stop_code("host system error")),
+            Some("stopped after a host system error")
+        );
+        assert_eq!(
+            summary_reason(None, stop_code("halted by itself")),
+            Some("stopped after it halted by itself")
+        );
+        assert_eq!(
+            summary_reason(None, stop_code("schedule would not pause")),
+            Some("stopped: schedule would not pause")
+        );
+        assert_eq!(
+            summary_reason(None, stop_code("schedule would not resume")),
+            Some("stopped: schedule would not resume")
+        );
+        // Every cause has its own code and its own summary.
+        for (i, cause) in STOP_CAUSES.iter().enumerate() {
+            assert_eq!(stop_code(cause), i as u8 + 1);
+        }
+        // A cause the table doesn't know is still "not driven".
+        assert_eq!(stop_code("something else"), u8::MAX);
+        assert_eq!(
+            summary_reason(None, u8::MAX),
+            Some("stopped after a failure")
+        );
+        // A boot refusal is reported over a later stop.
+        assert_eq!(
+            summary_reason(
+                Some("cannot reach the dma arena"),
+                stop_code("host system error")
+            ),
+            Some("cannot reach the dma arena")
+        );
+    }
+}

@@ -688,6 +688,9 @@ close-gate evidence and the AAG to match.
   8 shards and every other job green. It classifies what failed: scenario failures, build failures (`FAIL-build`:
   the scenario never reached QEMU), timeouts that failed their re-run, timeouts that passed it, and QEMU jobs with no
   timing table (infra).
+  - It also lists every scenario that **passed only after a retry** (`pass-retried` in the timing table), with its
+    attempt count and its first failure's class and message. Those are passes, and the batch stays green; they are
+    the marginal results a reviewer should see (`Plans/NOTE-2026-12-13-neo-test-retry-policy.md`).
 
 **Eight shards, balanced by measured time (2026-12-05).** The full tier's QEMU suite runs as 8 shards, not 4: each
 of the 4 took 70 to 120 minutes, and nothing else in a run takes 10.
@@ -932,6 +935,14 @@ surfaced in BUILD-3, forcing a four-file correction. An independent
 hand-computed byte fixture (now in ADR-028's "Authoritative worked example") would
 have caught it at BUILD-2. Treat the worked-example/oracle as a required
 deliverable in any dispatch that defines or implements a byte layout.
+
+**Corollary — every field in a byte example is distinct and non-zero (2026-12-23).** A hand-laid byte
+example must give every field a distinct, non-zero value wherever the format allows it, and must say why
+each exception can't be distinct (a field the format fixes at 0, or a layout rule that forces two fields
+equal). An example in which two fields hold the same value can't tell them apart: a reader that swaps them,
+or reads one from the other's offset, passes. Prove it with a negative test: swap two fields in the bytes and
+require the reader to refuse them or decode different values. Precedent: ADR-028's first worked example
+repeated values, so a node and io offset swap left its bytes identical; the second example closes it.
 
 **Corollary — exact bytes come from raw source, never a summarizing fetch.** A
 known-answer test vector / byte-oracle fixture is only as trustworthy as how it was
