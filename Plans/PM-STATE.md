@@ -645,4 +645,12 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 
 - Seat O, 23:17 UTC: **PR #263** byte tests (`claude/neom-adr-oracle-test-2` `e59bab9c0`, code tree equal to the cleared `9e29531f6`; relays 1025 and 1027), landing run fired. Codec-identity build `claude/ot126-codec-identity-deterministic` `2171bb971` (range `adb737f14..2171bb971`; 3 of 3 on the check and on its control at four CPUs), relay 1039.
 
+### Third round, 2026-12-25 00:30 UTC (RETURN files banked)
+
+- **Landed: #263** (ADR-028 byte tests), run 51685031773.
+- 1034 (J): one input left; J fixes, opens the PR, PM verifies the line. 1037 (L): two small items; L fixes, opens the PR, PM verifies. **PM rule applied: a lane whose remaining finding is a one-line host-tool fix is verified by the PM against the reviewer's input, not sent round again.**
+- 1038 (#262, Q): FAIL, real defect (OSXSAVE differs between the boot CPU and the others on the refused path); Q fixes; the PR run is void for the new head; needs a re-check.
+- 1035 (Q): `leave` not checked; the machine check to be reported NOT BOUNDED on both kernels (no chasing the panic handler).
+- 1039 (O): fixed at `ded8a47f7`, PM verifies. 1036 (O): two gates was the wrong shape; **single-gate plan approved** (`Plans/PLAN-2026-12-25-ot126-hda-rearm-single-gate.md` on `claude/ot126-hda-rearm-race` `d76c8fec1`): the base's service pass unchanged, only the INTCTL write deferred until the mask count reaches the entry count the re-arm consumed. Conditions: every counted entry that never counts a mask is enumerated; no enable after stop or quarantine; the matched model at three or more interrupts first.
+
 Next relay number: **1040**.
