@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 
-use crate::hda_logic::{ServiceVerdict, StormGate};
+use crate::hda_logic::{ServiceVerdict, StormGate, rearm_enable_due};
 
 const ENABLED: u8 = 1;
 
@@ -195,7 +195,7 @@ impl MaskModel {
                     } else {
                         s.unmasked
                     };
-                    if s.masks + unmasked >= want {
+                    if rearm_enable_due(want as u64, (s.masks + unmasked) as u64) {
                         s.want = None;
                         self.post_enable(s);
                     }
@@ -361,6 +361,160 @@ fn without_counting_early_returns_the_deferral_can_hang() {
 
 // ── The gate ─────────────────────────────────────────────────────────────────
 
+// --- relay 1041 item 1: the counter boundaries -------------------------------------------
+
+/// The deferred enable's test, as the product makes it: armed (a flag, not
+/// a reserved count) and due by wrapping distance.
+fn product_due(armed: bool, want: u64, done: u64) -> bool {
+    armed && rearm_enable_due(want, done)
+}
+
+/// The form reviewed in relay 1041: `u64::MAX` reserved for "none", and a
+/// plain comparison.
+fn reviewed_due(want: u64, done: u64) -> bool {
+    want != u64::MAX && done >= want
+}
+
+#[test]
+fn a_want_of_u64_max_is_an_ordinary_count() {
+    // Reviewer's boundary A: IRQS, MASKS and seen_irqs at M-1; one entry
+    // takes all three to M and the service decides Rearm with want = M.
+    let m = u64::MAX;
+    assert!(!product_due(true, m, m - 1), "not yet masked");
+    assert!(product_due(true, m, m), "masked: the enable is due");
+    assert!(!product_due(false, m, m), "nothing armed");
+    // The reviewed form never wrote it: M was its "none".
+    assert!(!reviewed_due(m, m));
+}
+
+#[test]
+fn a_want_past_the_wrap_waits_for_the_wrapped_count() {
+    // Reviewer's boundary B: both totals at M-1; two entries wrap IRQS to
+    // 0 (want = 0); only one has masked, so done = M.
+    let m = u64::MAX;
+    assert!(!product_due(true, 0, m), "one entry still unmasked");
+    assert!(product_due(true, 0, 0), "both masked: done wrapped to 0");
+    assert!(product_due(true, 0, 1), "a later entry's completion too");
+    // The reviewed form accepted M >= 0 and enabled one entry early.
+    assert!(reviewed_due(0, m));
+}
+
+#[test]
+fn the_due_test_holds_across_the_whole_ring() {
+    // Wherever the counters are, `done` behind `want` by up to 2^63 - 1 is
+    // not due, and at or ahead of it by up to 2^63 - 1 is.
+    for want in [
+        0,
+        1,
+        7,
+        u64::MAX / 2,
+        u64::MAX / 2 + 1,
+        u64::MAX - 1,
+        u64::MAX,
+    ] {
+        for lag in [1u64, 2, 4, 1 << 20, (1 << 63) - 1] {
+            assert!(
+                !rearm_enable_due(want, want.wrapping_sub(lag)),
+                "{want} {lag}"
+            );
+        }
+        for lead in [0u64, 1, 4, 1 << 20, (1 << 63) - 1] {
+            assert!(
+                rearm_enable_due(want, want.wrapping_add(lead)),
+                "{want} {lead}"
+            );
+        }
+    }
+}
+
+// --- relay 1041 item 2: a later entry's mask stands in for an earlier one -------------------
+
+/// The reviewer's witness, replayed through the mask model's own steps:
+/// H1 counts itself and pauses before masking; the service snapshots 1; H2
+/// enters, masks, reads back and publishes MASKS = 1; the service decides
+/// Rearm (want = 1), finds 1 done and enables while H1 has not masked. H1's
+/// mask then lands after that enable. The next pass sees H2's entry, so it
+/// decides Rearm again and waits for both; once H1's count is published the
+/// controller is re-armed. The ordering claim is the eventual one.
+#[test]
+fn a_later_mask_can_stand_in_for_an_earlier_one_and_the_next_pass_re_arms() {
+    let model = MaskModel {
+        fix: Fix::Deferred,
+        memo: HashMap::new(),
+    };
+    let mut s = M {
+        intctl: ENABLED,
+        queue: Default::default(),
+        irqs: 0,
+        masks: 0,
+        unmasked: 0,
+        pcs: [0; ENTRIES],
+        stray: true,
+        seen: 0,
+        sstep: 0,
+        delta: 0,
+        passes_left: PASSES,
+        gate: (0, false),
+        quarantined: false,
+        want: None,
+        enabled_after_quarantine: false,
+    };
+    let land = |s: &mut M, q: usize| {
+        while !s.queue[q].is_empty() {
+            s.intctl = s.queue[q].remove(0);
+        }
+    };
+    let service = |s: &mut M| model.service(s);
+    let step = |s: &mut M, i: usize| assert!(model.handler(s, i), "handler {i} blocked");
+    // H1 enters and pauses before its mask.
+    step(&mut s, 0);
+    // The service snapshots IRQS = 1.
+    service(&mut s);
+    assert_eq!((s.seen, s.delta), (1, 1));
+    // H2 enters, masks (landed), reads back and publishes MASKS = 1.
+    step(&mut s, 1);
+    step(&mut s, 1);
+    land(&mut s, 1);
+    step(&mut s, 1);
+    step(&mut s, 1);
+    assert_eq!((s.irqs, s.masks, s.intctl), (2, 1, 0));
+    // The decision (Rearm, want = 1) and the deferred check: 1 done, so the
+    // enable is written while H1, the entry the decision counted, has not
+    // masked. This is the reviewer's state.
+    service(&mut s);
+    assert_eq!(s.want, Some(1));
+    service(&mut s);
+    assert_eq!(s.want, None, "enabled on the count of H2's mask");
+    land(&mut s, ENTRIES);
+    assert_eq!(s.intctl, ENABLED);
+    assert_eq!(s.pcs[0], 1, "H1 has not masked");
+    // H1's mask lands after that enable: masked, Running.
+    step(&mut s, 0);
+    land(&mut s, 0);
+    assert_eq!(s.intctl, 0);
+    // Next pass: H2's entry is a new delta, so Rearm again, waiting for 2.
+    for _ in 0..3 {
+        service(&mut s);
+    }
+    assert_eq!(s.want, Some(2));
+    assert_eq!(s.intctl, 0);
+    assert!(!s.quarantined);
+    // H1 reads back and publishes; the pass after re-arms the controller.
+    step(&mut s, 0);
+    step(&mut s, 0);
+    assert_eq!(s.masks, 2);
+    for _ in 0..3 {
+        service(&mut s);
+    }
+    land(&mut s, ENTRIES);
+    assert_eq!(s.want, None);
+    assert_eq!(
+        s.intctl, ENABLED,
+        "re-armed after the last outstanding mask"
+    );
+    assert!(!s.quarantined);
+}
+
 #[test]
 fn the_real_gate_gives_rearm_rearm_quarantine_on_fruitless_passes() {
     let mut g = StormGate::new();
@@ -416,6 +570,8 @@ struct Side {
     gate: (u8, bool),
     entry_gate: (u8, bool),
     quarantined: bool,
+    /// The pass on which this side first quarantined.
+    quarantined_at: Option<u8>,
     want: Option<u8>,
 }
 
@@ -434,6 +590,8 @@ struct Joint {
     event: bool,
     sstep: u8,
     passes_left: u8,
+    /// Passes completed so far, cleanup passes included.
+    pass: u8,
     sides: [Side; 2],
     /// The two sides' gate verdicts differed on some pass.
     verdicts_diverged: bool,
@@ -450,7 +608,8 @@ struct Cmp {
     quarantined: u64,
     unequal_overruns: u64,
     unequal_verdicts: u64,
-    unequal_quarantine: u64,
+    /// The two sides first quarantined on different passes (or one never).
+    unequal_quarantine_pass: u64,
     /// A fix enable that no base enable at or before it justifies.
     unjustified_enable: u64,
     /// A base enable never followed by a fix enable, the controller still
@@ -467,7 +626,7 @@ impl std::ops::AddAssign for Cmp {
         self.quarantined += o.quarantined;
         self.unequal_overruns += o.unequal_overruns;
         self.unequal_verdicts += o.unequal_verdicts;
-        self.unequal_quarantine += o.unequal_quarantine;
+        self.unequal_quarantine_pass += o.unequal_quarantine_pass;
         self.unjustified_enable += o.unjustified_enable;
         self.uncovered_enable += o.uncovered_enable;
         self.base_lost += o.base_lost;
@@ -485,6 +644,7 @@ impl Matched {
     fn service(&self, j: &mut Joint) {
         let mut verdicts = [None, None];
         let mut enabled = [false, false];
+        let pass = j.pass;
         for k in 0..2 {
             let p = self.policies[k];
             let (irqs, masks, leaf) = (j.irqs, j.masks, j.leaf);
@@ -533,12 +693,15 @@ impl Matched {
                                 s.want = Some(s.seen);
                             }
                         },
-                        ServiceVerdict::Quarantine => s.quarantined = true,
+                        ServiceVerdict::Quarantine => {
+                            s.quarantined = true;
+                            s.quarantined_at.get_or_insert(pass);
+                        }
                     }
                     if p == Policy::Deferred
                         && !s.quarantined
                         && let Some(want) = s.want
-                        && masks >= want
+                        && rearm_enable_due(want as u64, masks as u64)
                     {
                         s.want = None;
                         enabled[k] = true;
@@ -562,6 +725,7 @@ impl Matched {
         }
         if j.sstep == 2 {
             j.passes_left -= 1;
+            j.pass += 1;
             j.sstep = 0;
         } else {
             j.sstep += 1;
@@ -633,7 +797,7 @@ impl Matched {
                 quarantined: b.quarantined as u64,
                 unequal_overruns: (b.overruns != f.overruns) as u64,
                 unequal_verdicts: n.verdicts_diverged as u64,
-                unequal_quarantine: (b.quarantined != f.quarantined) as u64,
+                unequal_quarantine_pass: (b.quarantined_at != f.quarantined_at) as u64,
                 unjustified_enable: n.unjustified as u64,
                 uncovered_enable: (!b.quarantined && n.base_since_fix) as u64,
                 base_lost: (n.event && b.overruns == 0) as u64,
@@ -679,6 +843,7 @@ fn matched_with(fix: Policy, handlers: usize) -> Cmp {
             event: false,
             sstep: 0,
             passes_left: PASSES,
+            pass: 0,
             sides: [Side::default(); 2],
             verdicts_diverged: false,
             base_since_fix: false,
@@ -703,7 +868,7 @@ fn the_fix_decides_what_the_base_decides() {
     );
     assert_eq!(c.unequal_overruns, 0, "{c:?}");
     assert_eq!(c.unequal_verdicts, 0, "{c:?}");
-    assert_eq!(c.unequal_quarantine, 0, "{c:?}");
+    assert_eq!(c.unequal_quarantine_pass, 0, "{c:?}");
     assert_eq!(c.unjustified_enable, 0, "{c:?}");
     assert_eq!(c.uncovered_enable, 0, "{c:?}");
 }
@@ -714,7 +879,7 @@ fn the_fix_decides_what_the_base_decides() {
 fn the_two_gate_fix_differs_from_the_base() {
     let c = matched(Policy::TwoGate);
     assert!(c.unequal_verdicts > 0, "{c:?}");
-    assert!(c.unequal_quarantine > 0, "{c:?}");
+    assert!(c.unequal_quarantine_pass > 0, "{c:?}");
     assert!(c.unequal_overruns > 0, "{c:?}");
 }
 

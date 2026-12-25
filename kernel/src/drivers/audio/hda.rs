@@ -135,16 +135,17 @@ static STREAMS: AtomicU8 = AtomicU8::new(0);
 /// fix, `MASKS` is published (Release) only once the mask write has
 /// completed, and `UNMASKED` counts entries that returned without touching
 /// the controller (`MMIO == 0`), so every entry is eventually one or the
-/// other. `REARM_WANT` is the entry count a Rearm decision consumed whose
-/// enable is still deferred (`REARM_NONE` when none): the driver has one
-/// controller (`CTRL` holds at most one), so one value suffices; it is
-/// written only by the service under `CTRL` and cleared at bring-up.
+/// other. `REARM_WANT` is the entry count a Rearm decision consumed, and
+/// `REARM_ARMED` says its enable is still deferred (a flag, not a reserved
+/// count, so every count value is usable). The driver has one controller
+/// (`CTRL` holds at most one), so one pair suffices; both are written only
+/// by the service under `CTRL`, and the flag is cleared at bring-up.
 #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
 static UNMASKED: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
-static REARM_WANT: AtomicU64 = AtomicU64::new(REARM_NONE);
+static REARM_WANT: AtomicU64 = AtomicU64::new(0);
 #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
-const REARM_NONE: u64 = u64::MAX;
+static REARM_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static IRQS: AtomicU64 = AtomicU64::new(0);
 static MASKS: AtomicU64 = AtomicU64::new(0);
 /// Events left for the service, at most [`logic::PENDING_MAX`].
@@ -1239,7 +1240,7 @@ fn bring_up(dev: Device) -> Result<(), Refused> {
     // A deferred enable left by a controller that stopped never carries over
     // to this one (the fix; see `deferred_enable`).
     #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
-    REARM_WANT.store(REARM_NONE, Ordering::Relaxed);
+    REARM_ARMED.store(false, Ordering::Relaxed);
     set_state(State::Running);
     *CTRL.lock() = Some(ctrl);
     Ok(())
@@ -1371,7 +1372,10 @@ fn service_pass(ctrl: &mut Controller) {
             #[cfg(feature = "audio-hda-rearm-on-entry")]
             ctrl.regs.w32(reg::INTCTL, ctrl.intctl);
             #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
-            REARM_WANT.store(ctrl.seen_irqs, Ordering::Relaxed);
+            {
+                REARM_WANT.store(ctrl.seen_irqs, Ordering::Relaxed);
+                REARM_ARMED.store(true, Ordering::Relaxed);
+            }
         }
         logic::ServiceVerdict::Quarantine => ctrl.quarantine("irq-storm"),
     }
@@ -1381,26 +1385,31 @@ fn service_pass(ctrl: &mut Controller) {
 
 /// The fix's one change to the service (OT-126 re-arm race; plan
 /// `Plans/PLAN-2026-12-25-ot126-hda-rearm-single-gate.md`): the enable a
-/// Rearm decided is written only once every entry that decision counted
-/// (`REARM_WANT`, an `IRQS` value) has either masked (`MASKS`, published
-/// after the mask's read-back) or returned without touching the controller
-/// (`UNMASKED`). Written under `CTRL`, only while Running: stop and
-/// quarantine change the state under `CTRL` too, so a deferred enable can
-/// never follow them. When nothing is still masking, this is the base's
-/// pass and moment.
+/// Rearm decided is written only once as many entries have completed as
+/// that decision counted (`REARM_WANT`, an `IRQS` value): masked (`MASKS`,
+/// published after the mask's read-back) or returned without touching the
+/// controller (`UNMASKED`). It is a count, not a record of which entries:
+/// a later entry's mask can stand in for an earlier one still on its way
+/// (relay 1041 item 2). That earlier mask may then land after this enable,
+/// but the later entry moved `IRQS`, so the next pass decides again
+/// (Rearm waits for both, or Quarantine) and the controller is re-armed
+/// after the last outstanding mask. Written under `CTRL`, only while
+/// Running: stop and quarantine change the state under `CTRL` too, so a
+/// deferred enable can never follow them. When nothing is still masking,
+/// this is the base's pass and moment.
 #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
 fn deferred_enable(ctrl: &mut Controller) {
-    let want = REARM_WANT.load(Ordering::Relaxed);
-    if want == REARM_NONE || state() != State::Running {
+    if !REARM_ARMED.load(Ordering::Relaxed) || state() != State::Running {
         return;
     }
+    let want = REARM_WANT.load(Ordering::Relaxed);
     let done = MASKS
         .load(Ordering::Acquire)
         .wrapping_add(UNMASKED.load(Ordering::Acquire));
-    if done < want {
+    if !logic::rearm_enable_due(want, done) {
         return;
     }
-    REARM_WANT.store(REARM_NONE, Ordering::Relaxed);
+    REARM_ARMED.store(false, Ordering::Relaxed);
     // The race cell credits a leg only after the enable that followed its
     // handler's mask (relay 1024 item 5).
     #[cfg(feature = "neo-test-audio-hda-rearm-race")]

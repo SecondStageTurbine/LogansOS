@@ -1177,6 +1177,16 @@ pub const PENDING_MAX: u32 = 32;
 /// controller is quarantined.
 pub const FRUITLESS_LIMIT: u8 = 3;
 
+/// OT-126 re-arm: whether a deferred INTCTL enable that waits for `want`
+/// completed entries is due, `done` entries (masks plus early returns)
+/// having completed. Both are free-running `u64` counters that wrap, so the
+/// test is the wrapping distance: due once `done` has reached `want`,
+/// counted forward. Correct while the two are less than 2^63 apart; they
+/// differ by at most the handler entries still in flight, one per CPU.
+pub fn rearm_enable_due(want: u64, done: u64) -> bool {
+    (done.wrapping_sub(want) as i64) >= 0
+}
+
 /// What one interrupt pass acknowledges: the streams whose summary bit is
 /// set (only descriptors that exist, at most 30), and whether the controller
 /// summary (the RIRB) is.
