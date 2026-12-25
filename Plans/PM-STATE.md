@@ -673,4 +673,7 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **OT-135 (new, after OT-134): guard pages under kernel thread stacks** (they are heap Vecs today; needs the allocation changed). Design note first.
 - **Meanwhile:** 2b.3 (OT-129) lands with the residual stated in its design note and the checker's failing list recorded, not hidden: the checker runs as a report until OT-134 makes it pass, then becomes a gate. Seat L's `hid_keyboard` frame fix lands before #265. Seat Q's stack canary PR is the cheap detection backstop. B-30 records the missing guard.
 
-Next relay number: **1041**.
+- 03:36 UTC, Seat O: the panic is the base's: `audio_hda_bringup_capture_lose`, 60 alternated runs each: head 60 pass; base 59 pass, one panic at `capture.rs:600` (`stage_period`: the queue staged a period the ring had no room for). **B-31** (Seat O writes the row). The single-gate range `d76c8fec1..42269a2ed` is relay 1041. Codec PR #266 is ready again (`5fe025fb4`); the PM verified the post-1039 change (`2171bb971..ded8a47f7`: the post-check wait now needs one pass, four lines in the harness). `audio_hda_capture_scrub_kill`: hypothesis (an overrun takes the injected stop failure and quarantines before the kill, so the dead slot is never torn down); falsification test named; no fix before the PM decides.
+- Backlog numbers: B-30 Seat L (kernel thread stacks have no guard page), B-31 Seat O (capture staging assertion). Next free B-32.
+
+Next relay number: **1042**.
