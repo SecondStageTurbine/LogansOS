@@ -699,14 +699,14 @@ Hard failures still come before exit 2, with `--strict` too (`cmd_stack_depth` t
 **What F3's fix found, in the real product kernel.** The shutdown's stop IPI handler is
 `kernel::arch::x86_64::cpu_stop::stop_ipi`: it is not in the `idt` namespace. Under the old name test it
 therefore matched neither "arrives and halts" list entry, fell through to the default, and **was counted as a
-synchronous fault**: section 10.4's "28 installed entries, 15 faults" for the product build had the stop IPI
-among the faults that are not in the reserve. That was wrong: it is a maskable interrupt, installed through an
+synchronous fault**: the product build's report said "28 entries installed; 16 are synchronous faults", and
+the stop IPI was one of the 16 that are not in the reserve. That was wrong: it is a maskable interrupt, installed through an
 exception shim, it arrives on the interrupted stack, and it never returns. (The dev build has no stop IPI:
 `power-stop-cpus` is a product feature.)
 
 With whole names the check now says, on the product kernel:
 
-- installed entries 28: **14** synchronous faults (was reported as 15), 2 with stacks of their own, and the
+- installed entries 28: **15** synchronous faults (was reported as 16), 2 with stacks of their own, and the
   rest arrivals;
 - **7 unbounded arrivals, one of them not recorded: the stop IPI** ("`stop_ipi` never returns and is not a
   known panic path"). Exit code **2** on the product kernel, where section 11 said 0. The dev kernel is
