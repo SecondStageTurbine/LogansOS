@@ -57,4 +57,4 @@ Reproduced the fixed mask model's 102,585,655,833,641 terminal paths, zero stuck
 
 `git diff --check 42269a2ed 1193d0ab1` passed. Semantic search was unavailable; used direct reads and exact-symbol searches. No QEMU, silicon, scenario-feature builds or close-gate run; NOTE:682's scenario results are Seat O's, not mine.
 
-Cleanup: after pushing this RETURN, remove the two clean throwaway worktrees `.relay1050` and `.relay1050-base`, their build outputs (cargo clean in each), prune worktree registrations, and remove this relay's local comparison scripts, disassemblies and logs; no pre-existing files or outputs are removed.
+Cleanup: removed the two clean throwaway worktrees `.relay1050` and `.relay1050-base` after pushing, cleaned their build outputs with cargo clean, pruned worktree registrations, and removed this relay's local comparison scripts, disassemblies and logs. No pre-existing files or outputs were removed.
