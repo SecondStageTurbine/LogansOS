@@ -936,6 +936,7 @@ fn decimator_taps_meet_the_documented_limits_across_the_band() {
     assert!(worst_stop <= -71.8, "stopband {worst_stop} dB");
 }
 
+<<<<<<< HEAD
 // --- B-31: the capture ledger and the staging ring stay in step ----------------------------
 
 /// One driver path over the real `CaptureQueue` (the ledger) and the real
@@ -1071,11 +1072,26 @@ fn b31_the_lose_control_parts_them_and_the_fifth_period_is_clamped() {
     let mut q = CaptureQueue::new(CFG);
     let mut r = Staging::new();
     q.start().unwrap();
+=======
+/// B-31, through the real lose control (`CaptureQueue::debug_lose`, armed
+/// once by `debug_lose_period` and applied in `stage_period` right after
+/// the push). One drop leaves the ledger a period short for good; with no
+/// reader, the ring fills at four periods while the ledger counts three,
+/// so `period_done` admits a fifth that `ByteRing::push` clamps to 0: the
+/// `debug_assert_eq!(pushed, period.len())` in `stage_period`.
+#[test]
+fn b31_one_lose_control_drop_lets_a_fifth_period_into_a_full_ring() {
+    let mut q = CaptureQueue::new(CFG);
+    let mut ring = ByteRing::<STAGING_BYTES>::new();
+    q.start().unwrap();
+    let mut armed = true;
+>>>>>>> bdcfd5693 (B-31: the lose control's replay through the real debug_lose (one drop lets a fifth period into a full ring))
     let mut pushed = Vec::new();
     for _ in 0..5 {
         let Some(CaptureStep::Stage(_)) = q.period_done() else {
             panic!("the ledger refused period {}", pushed.len() + 1);
         };
+<<<<<<< HEAD
         pushed.push(r.push(&[0x5a; 480 * 4]));
         if q.staged() >= 480 {
             q.commit_read(480); // the control's drop, bytes left in the ring
@@ -1089,4 +1105,26 @@ fn b31_the_lose_control_parts_them_and_the_fifth_period_is_clamped() {
     let (e, path) = cap_search(&ops).unwrap_err();
     assert_eq!(e, "the ledger and the ring disagree", "{path:?}");
     assert!(matches!(path.last(), Some(CapOp::LoseControl)), "{path:?}");
+=======
+        let period = [0x5au8; 480 * 4];
+        pushed.push(ring.push(&period));
+        if std::mem::replace(&mut armed, false) {
+            q.debug_lose(period.len() as u32 / 4);
+        }
+    }
+    assert_eq!(pushed, [1920, 1920, 1920, 1920, 0]);
+    assert_eq!(ring.len(), STAGING_BYTES);
+    assert_eq!(
+        q.staged() as usize * 4,
+        STAGING_BYTES,
+        "the ledger caught up only by the clamped period"
+    );
+    // Without the drop the ledger refuses the fifth as an overrun.
+    let mut q = CaptureQueue::new(CFG);
+    q.start().unwrap();
+    for _ in 0..4 {
+        assert!(matches!(q.period_done(), Some(CaptureStep::Stage(_))));
+    }
+    assert_eq!(q.period_done(), Some(CaptureStep::StopOverrun));
+>>>>>>> bdcfd5693 (B-31: the lose control's replay through the real debug_lose (one drop lets a fifth period into a full ring))
 }
