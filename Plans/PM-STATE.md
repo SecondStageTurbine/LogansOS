@@ -751,4 +751,11 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - #270 on `3d82abcfe`: run in flight.
 - Landing order as runs go green: #270, #269, #265, #271 (each trial-merged; #265 and #271 meet at the switch sites: the second merges main).
 
-Next relay number: **1058**. Next backlog row: **B-40**.
+### 2026-12-25 09:35 UTC
+
+- Relay 1057 (#271) NOT CLEAR: F1 unchecked GS read in the gate query on NMI and panic paths from ring 3; F2 the incoming thread's id is published before the canary check, so a gate holder's canary panic drains into its own gate. Count and carry pass. To Seat J.
+- Relay 1056 (checker) NOT CLEAR, fifth round: the property is sound for modelled control flow; LOOP-family transfers are unmodelled (must be refused); the canary account checks CLI adjacency by text, not by path. To Seat Q.
+- Audio stack merged up (Seat O): heads #221 `fe5a37b1e`, #222 `76a5f1ec1`, #223 `c064238ab`, #224 `def675746`, #231 `b26649991`, #266 `b5e631453`, re-arm now **PR #272** `e0eeae2ca` (on #266). All full-alone; land in that order, one at a time, each green on its own head first. Regression set 52/52 on the top. Relay 1058 reviews the resolutions. #232 (one xtask conflict) and #246 (clean) measured, not moved.
+- Runs in flight on own heads: #270 `3d82abcfe`, #269 `80d332517`, #265 `9c6a09179`, #271 `b1c5a0698`.
+
+Next relay number: **1059**. Next backlog row: **B-40**.
