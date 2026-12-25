@@ -653,4 +653,7 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - 1035 (Q): `leave` not checked; the machine check to be reported NOT BOUNDED on both kernels (no chasing the panic handler).
 - 1039 (O): fixed at `ded8a47f7`, PM verifies. 1036 (O): two gates was the wrong shape; **single-gate plan approved** (`Plans/PLAN-2026-12-25-ot126-hda-rearm-single-gate.md` on `claude/ot126-hda-rearm-race` `d76c8fec1`): the base's service pass unchanged, only the INTCTL write deferred until the mask count reaches the entry count the re-arm consumed. Conditions: every counted entry that never counts a mask is enumerated; no enable after stop or quarantine; the matched model at three or more interrupts first.
 
-Next relay number: **1040**.
+- 00:30 UTC: **PR #264** print-sites (`claude/print-sites-build` `732ebf951`; the PM verified the post-1034 change, 19 lines in the host checker). Its first landing run 51694179271 was refused by the plan job: the PR's own run (51693612286) was not yet green. PM error (fired too early); re-fire when it is green. **PR #265** the interrupt-window primitive (`claude/irq-window-primitive` `1ad012c87`; R5.1 and R5.2 closed in a tool-and-report commit) conflicts with #264 in `kernel/src/log/block_sink.rs`: lands after #264, with Seat L's merge resolution given one narrow cross-family look first.
+- 00:52 UTC: #262 fixed at `9f18c3153` (boot CPU clears CR4.OSXSAVE on the refused path; per-CPU census asserted), relay 1040.
+
+Next relay number: **1041**.
