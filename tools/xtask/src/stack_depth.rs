@@ -26,9 +26,10 @@
 //! a caller chain that reaches the hashing through a pointer. None of these is given a stand-in
 //! number (relay 1026, F1 to F3).
 //!
-//! What it takes on trust, and says so in its report: the size of the
-//! extended-state area ([`XSAVE_AREA`]), which the kernel reads from CPUID
-//! at boot; the size of a kernel thread's stack ([`THREAD_STACK`]); and
+//! The extended-state area an entry reserves is the kernel's own cap
+//! ([`XSAVE_AREA`]). What the check takes on trust, and says so in its
+//! report: the size of a kernel thread's stack ([`THREAD_STACK`]); that
+//! the non-maskable interrupt and the double fault have their own stacks; and
 //! that interrupts do not nest on one stack. An interrupt gate masks the
 //! next interrupt, but a handler's code could unmask: the locks restore
 //! the saved state with a conditional `sti`, which this check cannot tell
@@ -51,14 +52,19 @@ const INFERENCE_STACK_GUARD_LOW: u64 = inference_stack_logic::GUARD_LOW_WIDE;
 /// address. `prologue_is_as_accounted` holds the disassembly to it.
 const ENTRY_PROLOGUE: u64 = 24;
 
-/// The extended-state save area an entry stub reserves. **Taken on trust:**
-/// the kernel reserves what CPUID reports at boot for the one mask it
-/// enables, x87, SSE and AVX (`arch/x86_64/fpu.rs`, `REQUIRED_XSTATE_MASK`),
-/// and that is 832 bytes in the standard format (512 legacy, 64 header,
-/// 256 for AVX at offset 576). Nothing in the kernel refuses a larger
-/// report, so the report also says how large the area could be before each
-/// bound stops holding.
-pub const XSAVE_AREA: u64 = 832;
+/// The kernel's own rule for the extended-state area it publishes.
+#[allow(dead_code)]
+#[path = "../../../kernel/src/arch/x86_64/fpu_logic.rs"]
+mod fpu_logic;
+
+/// The extended-state save area an entry stub reserves: at most the
+/// kernel's cap. The boot CPU publishes no larger area (`arch/x86_64/
+/// fpu.rs`, `publish_policy`: a CPUID that asks for more gets FXSAVE's 512
+/// bytes instead), and an application processor that needs more than the
+/// published size stays offline. The figure is the kernel's constant, not
+/// a copy of it. It does not hold for a kernel built with the cap's
+/// kill-switch, `xsave-area-uncapped`, which is never in an image.
+pub const XSAVE_AREA: u64 = fpu_logic::XSAVE_AREA_CAP as u64;
 
 /// A kernel thread's stack (`sched/thread.rs`, `STACK_SIZE`, outside the
 /// one test configuration that enlarges it). **Taken on trust:** this tool
@@ -1599,7 +1605,7 @@ pub fn check(
         && deepest_entry + reserve <= capacity
     {
         lines.push(format!(
-            "    holds while the extended-state area is at most {} bytes (taken as {XSAVE_AREA})",
+            "    holds while the extended-state area is at most {} bytes (the cap is {XSAVE_AREA})",
             XSAVE_AREA + (capacity - deepest_entry - reserve)
         ));
     }
@@ -1707,8 +1713,8 @@ pub fn check(
                 } else if reserve.is_some() {
                     // Two areas: the syscall's entry and the interrupt's.
                     lines.push(format!(
-                        "    holds while the extended-state area is at most {} bytes (taken \
-                         as {XSAVE_AREA})",
+                        "    holds while the extended-state area is at most {} bytes (the cap \
+                         is {XSAVE_AREA})",
                         XSAVE_AREA + (THREAD_STACK - total) / 2
                     ));
                 }
@@ -1720,9 +1726,12 @@ pub fn check(
         )),
     }
     lines.push(format!(
-        "taken on trust: the extended-state area is {XSAVE_AREA} bytes (what CPUID reports \
-         for x87, SSE and AVX; the kernel refuses no larger report); a thread stack is \
-         {THREAD_STACK} bytes; the non-maskable interrupt and the double fault have stacks \
+        "the extended-state area is at most {XSAVE_AREA} bytes: the kernel's cap \
+         (`fpu_logic::XSAVE_AREA_CAP`; the boot CPU publishes no larger area), unless the \
+         kernel was built with `xsave-area-uncapped`"
+    ));
+    lines.push(format!(
+        "taken on trust: a thread stack is {THREAD_STACK} bytes; the non-maskable interrupt and the double fault have stacks \
          of their own; one interrupt at a time on a stack (an interrupt gate masks \
          the next, and this check does not prove that no handler turns interrupts back on)"
     ));

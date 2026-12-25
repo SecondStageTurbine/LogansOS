@@ -611,3 +611,23 @@ Run for this: `cargo test -p xtask stack_depth`, 35 passed (34 before; one added
 `cargo fmt --all --check` clean; `cargo xtask stack-depth` on both kernels rebuilt at this head: exits 1, with 4
 failures (dev) and 6 (product). No kernel code changed; no QEMU run was repeated.
 
+### 10.8 The 832-byte figure is now the kernel's cap (2026-12-25)
+
+PR #262 landed on `main` as `6e7aac8d8`: the boot CPU publishes no extended-state area larger than 832 bytes
+and falls back to FXSAVE's 512 if CPUID asks for more. `main` was merged into this branch (two conflicts, each
+this branch's addition and `main`'s side by side: the harness's `irq_xmm_preserve` scenario name, and xtask's
+oracles).
+
+The depth check no longer takes 832 on trust. It includes the kernel's `fpu_logic.rs` and uses
+`XSAVE_AREA_CAP` itself, so the figure cannot drift from the rule that enforces it, and its report says so in a
+line of its own. The one condition printed with it: a kernel built with the cap's kill-switch,
+`xsave-area-uncapped`, which is never in an image. Three premises remain on the "taken on trust" line: a thread
+stack is 32,768 bytes; the non-maskable interrupt and the double fault have their own stacks; one interrupt at a
+time on a stack.
+
+Run on the merged tree: `cargo test -p xtask`, 359 passed (the depth check's own: 35); clippy on xtask and
+`cargo fmt --all --check` clean; `irq_xmm_preserve`, `irq_xmm_preserve_signed`, `xsave_area_over_cap` and
+`install_signed_stack` in local QEMU, each once, first attempt; `cargo xtask stack-depth` on both kernels
+rebuilt with the cap in them: every figure in 9.3 and 10.7 unchanged, exits 1 with the same 4 and 6 failures.
+The other scenarios of 9.10 were not rerun after this merge.
+
