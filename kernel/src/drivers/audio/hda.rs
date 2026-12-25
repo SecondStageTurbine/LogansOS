@@ -1280,22 +1280,37 @@ pub fn handle_interrupt() {
     // certain; test kernels only, bounded).
     #[cfg(feature = "neo-test-audio-hda-rearm-race")]
     debug_rearm_race_hold();
-    // Mask first: nothing more arrives until the service re-enables.
-    regs.w32(reg::INTCTL, 0);
-    // The service's deferred enable waits on `MASKS`, a count published
-    // only after the mask has reached the controller: the read-back is
-    // non-posted, so it can't complete before the mask write has, and the
-    // Release orders both before the count (OT-126 re-arm race; CP-124's
-    // product finding). Built with `audio-hda-rearm-on-entry` (the off mode),
-    // this is today's code: no read-back, a Relaxed count, and the service
-    // enables at its Rearm decision.
-    #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
+    // Mask first: nothing more arrives until the service re-enables. The
+    // codec-identity control (`neo-test-audio-hda-isr-unmasked`) builds a
+    // handler that skips the mask and its count, so the isolated check must
+    // catch it; that handler counts the entry in `UNMASKED` instead (below).
+    #[cfg(not(feature = "neo-test-audio-hda-isr-unmasked"))]
     {
-        let _ = regs.r32(reg::INTCTL);
-        MASKS.fetch_add(1, Ordering::Release);
+        regs.w32(reg::INTCTL, 0);
+        // The service's deferred enable waits on `MASKS`, a count published
+        // only after the mask has reached the controller: the read-back is
+        // non-posted, so it can't complete before the mask write has, and
+        // the Release orders both before the count (OT-126 re-arm race;
+        // CP-124's product finding). Built with `audio-hda-rearm-on-entry`
+        // (the off mode), this is today's code: no read-back, a Relaxed
+        // count, and the service enables at its Rearm decision.
+        #[cfg(not(feature = "audio-hda-rearm-on-entry"))]
+        {
+            let _ = regs.r32(reg::INTCTL);
+            MASKS.fetch_add(1, Ordering::Release);
+        }
+        #[cfg(feature = "audio-hda-rearm-on-entry")]
+        MASKS.fetch_add(1, Ordering::Relaxed);
     }
-    #[cfg(feature = "audio-hda-rearm-on-entry")]
-    MASKS.fetch_add(1, Ordering::Relaxed);
+    // The control's skipped mask is counted as an entry that touched
+    // nothing, so a deferred enable never waits on a mask that will not
+    // come: a control that never re-armed would look like a hang, not a
+    // verdict (PM, 2026-12-25).
+    #[cfg(all(
+        feature = "neo-test-audio-hda-isr-unmasked",
+        not(feature = "audio-hda-rearm-on-entry")
+    ))]
+    UNMASKED.fetch_add(1, Ordering::Release);
 
     let plan = logic::isr_plan(intsts, STREAMS.load(Ordering::Acquire));
     let mut streams = plan.streams;
@@ -1487,7 +1502,7 @@ extern "C" fn service_thread() -> ! {
         // window for as long as the test chooses; the service stays off the
         // lock meanwhile (it would wait with interrupts off, and on the
         // timer CPU that would stop the ticks the leg's own waits use).
-        #[cfg(feature = "neo-test-audio-hda-revoke")]
+        #[cfg(feature = "neo-test")]
         if DEBUG_PAUSE.load(Ordering::Acquire) {
             DEBUG_PAUSED.store(true, Ordering::Release);
             continue;
@@ -2775,23 +2790,95 @@ pub fn debug_rearm_race_counts() -> (u64, u64, u64) {
 ))]
 static DEBUG_STALL_TICKS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "neo-test-audio-hda-revoke")]
+#[cfg(feature = "neo-test")]
 static DEBUG_PAUSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-#[cfg(feature = "neo-test-audio-hda-revoke")]
+#[cfg(feature = "neo-test")]
 static DEBUG_PAUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// The revoke cell's race leg: keep the service off the driver lock
-/// (`true`), or let it run again. [`debug_service_paused`] says the service
-/// has seen the pause (it is between passes, not waiting on the lock).
-#[cfg(feature = "neo-test-audio-hda-revoke")]
+/// Keep the service off the driver lock (`true`), or let it run again
+/// (the revoke cell's race leg, and the codec-identity check).
+/// [`debug_service_paused`] says the service has seen the pause (it is
+/// between passes, not waiting on the lock).
+#[cfg(feature = "neo-test")]
 pub fn debug_pause_service(on: bool) {
     DEBUG_PAUSED.store(false, Ordering::Release);
     DEBUG_PAUSE.store(on, Ordering::Release);
 }
 
-#[cfg(feature = "neo-test-audio-hda-revoke")]
+#[cfg(feature = "neo-test")]
 pub fn debug_service_paused() -> bool {
     DEBUG_PAUSED.load(Ordering::Acquire)
+}
+
+/// What the isolated mask check saw: the enable value written, what INTCTL
+/// read back before the call (did the enable take), what it read after the
+/// direct handler call, and how far the two counters moved across it.
+#[cfg(feature = "neo-test")]
+pub struct IsolatedMaskCheck {
+    pub enabled: u32,
+    pub took: u32,
+    pub after: u32,
+    pub irqs_delta: u64,
+    pub masks_delta: u64,
+}
+
+/// The codec-identity check (`Plans/NOTE-2026-12-13-ot126-codec-identity-redesign.md`),
+/// steps 2-6, run with the service already paused. The driver lock is taken
+/// with `try_lock`, at most `ATTEMPTS` times, yielding with interrupts on
+/// between attempts (a failed attempt restores IF), so interrupts are off
+/// only while the lock is held. Under it: the CPU and the MSI routing are
+/// checked, INTCTL is enabled and read back, the handler is called directly,
+/// INTCTL is read again and restored. Nothing waits, allocates or prints
+/// while the lock is held; the caller prints.
+#[cfg(feature = "neo-test")]
+pub fn debug_isolated_mask_check() -> Result<IsolatedMaskCheck, &'static str> {
+    const ATTEMPTS: u32 = 1_000;
+    let mut held = None;
+    for _ in 0..ATTEMPTS {
+        if let Some(guard) = CTRL.try_lock() {
+            held = Some(guard);
+            break;
+        }
+        crate::sched::yield_now();
+    }
+    let Some(guard) = held else {
+        return Err("audio_hda_ctrl_busy");
+    };
+    let result = match guard.as_ref() {
+        None => Err("audio_hda_no_controller"),
+        Some(ctrl) => isolated_mask_check_locked(ctrl),
+    };
+    drop(guard);
+    result
+}
+
+#[cfg(feature = "neo-test")]
+fn isolated_mask_check_locked(ctrl: &Controller) -> Result<IsolatedMaskCheck, &'static str> {
+    if crate::arch::x86_64::per_cpu::current_cpu_id() != 0 {
+        return Err("audio_hda_check_not_on_msi_cpu");
+    }
+    let want =
+        crate::arch::x86_64::apic::msi_address_for_bsp().ok_or("audio_hda_check_not_on_msi_cpu")?;
+    match pci::msi_address_readback(ctrl.dev) {
+        Some((address, true)) if address == want => {}
+        _ => return Err("audio_hda_check_not_on_msi_cpu"),
+    }
+    let regs = ctrl.regs;
+    let enabled = ctrl.intctl;
+    regs.w32(reg::INTCTL, enabled);
+    let took = regs.r32(reg::INTCTL);
+    let (irqs0, masks0) = (IRQS.load(Ordering::SeqCst), MASKS.load(Ordering::SeqCst));
+    handle_interrupt();
+    let after = regs.r32(reg::INTCTL);
+    let (irqs1, masks1) = (IRQS.load(Ordering::SeqCst), MASKS.load(Ordering::SeqCst));
+    regs.w32(reg::INTCTL, enabled);
+    Ok(IsolatedMaskCheck {
+        enabled,
+        took,
+        after,
+        irqs_delta: irqs1.wrapping_sub(irqs0),
+        masks_delta: masks1.wrapping_sub(masks0),
+    })
 }
 
 #[cfg(feature = "neo-test-audio-hda-recovery")]

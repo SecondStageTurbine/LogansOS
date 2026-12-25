@@ -1130,6 +1130,9 @@ neo-test-audio-hda-rearm-race-off = ["neo-test-audio-hda-rearm-race", "audio-hda
 # that window, and the cell must still credit the leg only after its mask and
 # a re-arm that consumed it.
 neo-test-audio-hda-rearm-race-late-mask = ["neo-test-audio-hda-rearm-race"]
+# - control: `audio_hda_isr_unmasked`, the same scenario with a handler that
+#   skips its INTCTL mask write; the handler's read-back must catch it.
+neo-test-audio-hda-isr-unmasked = ["neo-test-audio-hda-codec-identity"]
 # - no IOMMU on the machine (no DMAR, no IVRS): `audio_hda_no_iommu`. The
 #   controller runs under the fenced arena alone, the notice is raised once,
 #   and the same transport works. `vtd` is built in: the outcome follows the
