@@ -112,7 +112,8 @@ decision counted. The rows below say that; earlier wording about a gate reading 
 
 **Teardown rows (relay 1007).** Closing the last handle while an interrupt is pending removes that stream's bit
 (`hw_stop`, from `teardown`), as above. If that interrupt's entry is counted after the pass that tore the stream
-down, the next pass sees the entry delta, decides Rearm, and writes the enable once the entry's mask is counted, with
+down, the next pass sees the entry delta, decides Rearm, and writes the enable once as many completions are counted as
+that decision saw entries (an aggregate count), with
 the current `intctl`, which lacks the bit. That is one harmless re-enable of the controller summary bit, bounded by
 the storm gate.
 
@@ -478,10 +479,11 @@ below.
 - The one change is to the base's `w32(INTCTL, ctrl.intctl)` on Rearm, which is still written in the off mode
   (`:1372`). The fix instead records the entry count the decision consumed, `REARM_WANT = ctrl.seen_irqs` (`:1374`).
   `deferred_enable` (`:1392`) runs at the end of every pass. It writes the enable once
-  `MASKS + UNMASKED >= REARM_WANT` and the controller is Running, then clears `REARM_WANT`.
+  `MASKS + UNMASKED` has reached `REARM_WANT` and the controller is Running, then disarms (since relay 1041 a flag,
+  `REARM_ARMED`, with the wrapping-distance test `hda_logic::rearm_enable_due`).
 - `UNMASKED` (`:143`) counts handler entries that returned at `MMIO == 0` without touching a register (`:1270`).
 - The handler keeps the read-back and the Release publication of `MASKS` (`:1291-1295`).
-- `bring_up` clears `REARM_WANT` before it sets Running (`:1242`).
+- `bring_up` clears the pending enable before it sets Running (`:1242`; since relay 1041 it clears `REARM_ARMED`).
 - Off mode (`audio-hda-rearm-on-entry`): the base, with no read-back, no `UNMASKED` and no deferral.
 
 ### Condition 1: liveness, every way `IRQS` is counted without `MASKS`
@@ -502,8 +504,9 @@ below.
   an assertion, not a bound, and the reviewer gave two states where it mattered: `REARM_WANT = u64::MAX` collided
   with the "none" sentinel, and a plain `done >= want` accepted one entry early across the wrap. Both are now handled
   rather than argued: a separate armed flag (`REARM_ARMED`), and the wrapping-distance test
-  `hda_logic::rearm_enable_due`, correct while the counts differ by less than 2^63. They differ by at most the
-  entries in flight, one per CPU. The two states are host tests.
+  `hda_logic::rearm_enable_due`, correct while the counts differ by less than 2^63. That is an assumption, not a
+  derived bound (relay 1050 corrected my "at most the entries in flight": completed entries after the snapshot also
+  count); reaching it would take 2^63 entries between a decision and its check. The two states are host tests.
 - **Another pass is always coming.** The service thread naps one tick and runs a pass (`service_thread`, the
   `nap(SERVICE_TICKS)` loop). A deferred enable is retried every tick, with or without interrupts.
 - **Counts can be reordered, so the claim is the eventual one.** The deferred enable waits for a *number* of
@@ -521,8 +524,9 @@ below.
   (from `service_thread`). It returns unless the state is Running (`:1394`). So no deferred enable follows a stop or
   a quarantine.
 - `service_pass` itself returns early when the state isn't Running, before the gate (`:1353`), just as the base does.
-- A deferred enable that was pending at a stop is not written later. `bring_up` clears `REARM_WANT` before Running
-  (`:1242`), so a stale want can't be carried into a new bring-up.
+- A deferred enable that was pending at a stop is not written later. `bring_up` clears `REARM_ARMED` before Running
+  (relay 1041; `REARM_WANT` keeps its stale value, which is inert while the flag is clear), so a stale want can't
+  be carried into a new bring-up.
 - The write uses the current `ctrl.intctl`, so a stream bit removed by `hw_stop` while the enable waits isn't
   re-enabled.
 
@@ -695,3 +699,12 @@ Kernel text against `4834bae87`, with `fncmp2.py`:
 
 Also from the review: the `stage_period` assertion (B-31) is reachable with no re-arm change, through the lose
 control's `debug_lose` and `period_done`'s admission of a fifth period. That is recorded in B-31, not here.
+
+## Relay 1050 (Jarvis): the re-check (2026-12-25)
+The review is `Plans/RETURN-2026-12-25-hda-rearm-single-gate-recheck-jarvis.md` on `main`. It closed the product
+findings at the stated scope. It listed comments that still contradicted the design; they are fixed, comments and docs
+only:
+- the Rearm comment in `service_pass` now uses the aggregate-count, eventual wording;
+- `seen_irqs`' field comment says `IRQS` in both modes;
+- `rearm_enable_due`'s comment states the 2^63 limit as an assumption, not a bound derived from entries in flight;
+- the note's teardown paragraph, its wrap line and its bring-up lines name the aggregate count and `REARM_ARMED`.

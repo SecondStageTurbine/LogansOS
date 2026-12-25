@@ -593,8 +593,7 @@ struct Controller {
     /// INTCTL when the controller may interrupt.
     intctl: u32,
     gate: logic::StormGate,
-    /// The re-arm count the last service pass saw (`MASKS`; `IRQS` in the
-    /// off mode).
+    /// The entry count (`IRQS`) the last service pass saw, in both modes.
     seen_irqs: u64,
     seen_answered: u32,
     /// One ring recovery is allowed; a second failure quarantines.
@@ -1362,8 +1361,10 @@ fn service_pass(ctrl: &mut Controller) {
             IRQ_SDSTS.store(0, Ordering::Release);
             REARMS.fetch_add(1, Ordering::Relaxed);
             // The off mode (today's code) enables now. The fix defers the
-            // enable until every entry this decision counted has masked
-            // (below); nothing else in this pass changes.
+            // enable until as many entries have completed as this decision
+            // counted (`deferred_enable`, below; an aggregate count, so the
+            // re-arm is after the last outstanding mask, eventually);
+            // nothing else in this pass changes.
             #[cfg(all(
                 feature = "audio-hda-rearm-on-entry",
                 feature = "neo-test-audio-hda-rearm-race"

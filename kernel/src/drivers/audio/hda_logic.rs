@@ -1181,8 +1181,9 @@ pub const FRUITLESS_LIMIT: u8 = 3;
 /// completed entries is due, `done` entries (masks plus early returns)
 /// having completed. Both are free-running `u64` counters that wrap, so the
 /// test is the wrapping distance: due once `done` has reached `want`,
-/// counted forward. Correct while the two are less than 2^63 apart; they
-/// differ by at most the handler entries still in flight, one per CPU.
+/// counted forward. Correct while the two are less than 2^63 apart, an
+/// assumption, not a derived bound (relay 1050): reaching it would take 2^63
+/// handler entries between a Rearm decision and the check that serves it.
 pub fn rearm_enable_due(want: u64, done: u64) -> bool {
     (done.wrapping_sub(want) as i64) >= 0
 }
