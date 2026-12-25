@@ -280,3 +280,17 @@ involved.)
   survive; the scenario proves the refusal and the belt, not the hardware behaviour they prevent.
 - **Tier:** the loader and the syscall path: full tier; the belt touches `syscall.rs`, which the plan may
   class as core.
+
+## 11. Since section 10 (2026-12-25)
+
+- **10.2 is built:** PR #270, `claude/user-top-page-guard`. The loader refuses a segment in the last page below
+  2^47, the thread-entry checks use the same limit, and every path back to ring 3 refuses a return address at
+  or above 2^47. The vendor manuals' statements for IRET are not quoted there: both hosts are refused by this
+  session's network policy.
+- **10.1 waits**, at the PM's word, until the OT-134 note's amendment is reviewed, because the machine-check
+  bit interlocks with OT-134's rung R4. Its backlog row, as text for `docs/BACKLOG.md` (the number is the
+  PM's):
+
+| # | What the owner gets | Needs first | Asked | State |
+|---|---|---|---|---|
+| B-36 | **The kernel decides two processor settings itself instead of inheriting them from the firmware.** `CR4.FSGSBASE` (whether programs may set their own GS base) is cleared on every CPU: nothing we ship uses it, and the kernel's fatal-error paths rely on a program's GS base being zero. `CR4.MCE` (whether a hardware machine check calls our handler or just stops the CPU) is cleared for now, and set by the change that gives that handler its own stack (OT-134 R4), which is the first time a machine check would be reported by name. Under QEMU both are already clear as handed over (measured 2026-12-25 on the boot CPU and three others, two CPU models); real firmware is not measured, and today the kernel takes whatever it is given. With a boot-log line per CPU (as found, as set), a kill-switch, and a scenario that sets both bits before CPU init and requires them cleared. | OT-134's amended note reviewed (R4 sets `CR4.MCE`); nothing else. | Seat Q's SYSCALL-window note, sections 9 and 10.1, 2026-12-25 | Not started |
