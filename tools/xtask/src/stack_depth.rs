@@ -71,6 +71,9 @@ pub const XSAVE_AREA: u64 = fpu_logic::XSAVE_AREA_CAP as u64;
 /// does not read that constant.
 pub const THREAD_STACK: u64 = 32 * 1024;
 
+/// Why assembly nobody has accounted for has no number.
+const NO_ACCOUNT: &str = "has no recorded frame and no reviewed account";
+
 /// The symbol an entry stub's extended-state reservation names.
 const FPU_AREA_SYMBOL: &str = "<FPU_SAVE_AREA_SIZE>";
 
@@ -768,6 +771,11 @@ pub struct Bound {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unbounded {
     pub reasons: Vec<String>,
+    /// The reasons that are not "this chain has no bound" but "this code
+    /// breaks its frame or its account": a stack pointer set at run time,
+    /// more pushed or aligned than an account allows, growth in a loop.
+    /// A subset of `reasons`.
+    pub broken: Vec<String>,
     /// The largest frame seen on the way, for the gap check.
     pub largest_frame: u64,
 }
@@ -876,10 +884,7 @@ impl Graph {
             return Ok(size);
         }
         let Some(account) = Self::account(function) else {
-            return Err(format!(
-                "{} has no recorded frame and no reviewed account",
-                function.name
-            ));
+            return Err(format!("{} {NO_ACCOUNT}", function.name));
         };
         if function.grows_in_a_loop() {
             return Err(format!(
@@ -959,6 +964,7 @@ impl Graph {
         let mut largest = 0;
         // Depth-first, without recursion: (function, callees still to do).
         let mut work: Vec<(u64, Vec<u64>)> = Vec::new();
+        let broken = std::cell::RefCell::new(BTreeSet::<String>::new());
         let open = |addr: u64,
                     work: &mut Vec<(u64, Vec<u64>)>,
                     state: &mut BTreeMap<u64, State>,
@@ -973,7 +979,9 @@ impl Graph {
             for site in &function.indirect {
                 problems.insert(format!("indirect transfer in {}: {site}", function.name));
             }
-            problems.extend(self.stack_pointer_problems(addr, sizes));
+            let moves = self.stack_pointer_problems(addr, sizes);
+            broken.borrow_mut().extend(moves.iter().cloned());
+            problems.extend(moves);
             match self.frame(addr, sizes) {
                 Ok(frame) => {
                     *largest = (*largest).max(frame);
@@ -983,6 +991,11 @@ impl Graph {
                     // A size the compiler recorded still counts for the
                     // gap, whatever else is wrong with the function.
                     *largest = (*largest).max(sizes.get(&addr).copied().unwrap_or(0));
+                    // Assembly nobody has accounted for has no number;
+                    // code that breaks the number it has is broken.
+                    if !why.ends_with(NO_ACCOUNT) {
+                        broken.borrow_mut().insert(why.clone());
+                    }
                     problems.insert(why);
                 }
             }
@@ -1047,6 +1060,7 @@ impl Graph {
         if !problems.is_empty() {
             return Err(Unbounded {
                 reasons: problems.into_iter().collect(),
+                broken: broken.into_inner().into_iter().collect(),
                 largest_frame: largest,
             });
         }
@@ -1257,7 +1271,38 @@ impl Graph {
 /// What the check concluded for one code generation.
 pub struct Report {
     pub lines: Vec<String>,
+    /// Bounds the check made and that do not hold, and anything wrong with
+    /// what it was given (a missing entry, an unknown installed handler, an
+    /// account its assembly breaks).
     pub failures: Vec<String>,
+    /// Arrivals on the interrupted stack that are installed and that the
+    /// check cannot bound: (which, why). No total includes them.
+    pub unbounded: Vec<(String, String)>,
+}
+
+/// The arrivals known to have no bound, recorded when OT-129 2b.3 landed
+/// and closed by OT-134 (a per-CPU interrupt stack and a machine-check
+/// stack of its own, after which these no longer run on the interrupted
+/// stack). `cargo xtask stack-depth` reports them and does not fail on
+/// them; an unbounded arrival that is not here is a new gap and does.
+pub const RECORDED_UNBOUNDED: &[&str] = &[
+    "timer_isr_entry",
+    "reschedule_ipi_entry",
+    "ahci_msi_interrupt_entry",
+    "xhci_msi_interrupt_entry",
+    "i2c_hid_interrupt_entry",
+    "machine_check",
+];
+
+impl Report {
+    /// Unbounded arrivals that are not on the recorded list.
+    pub fn unrecorded(&self) -> Vec<&str> {
+        self.unbounded
+            .iter()
+            .map(|(which, _)| which.as_str())
+            .filter(|which| !RECORDED_UNBOUNDED.contains(which))
+            .collect()
+    }
 }
 
 fn short(name: &str) -> String {
@@ -1301,6 +1346,7 @@ pub fn check(
     let graph = parse_disassembly(disassembly);
     let mut lines = Vec::new();
     let mut failures = Vec::new();
+    let mut unbounded: Vec<(String, String)> = Vec::new();
     let capacity = stack::SIZE - stack::CANARY_LEN as u64;
     let gap_limit = stack::GUARD_LOW;
     // The largest single frame anywhere in what was looked at, bounded or
@@ -1399,6 +1445,13 @@ pub fn check(
         // reserve needs: the panic handler prints, draws and flushes on
         // this stack. Not followed, so not bounded (relay 1035, h).
         let halts = what != "interrupt";
+        // What the recorded list calls it: an interrupt's entry by its own
+        // name; a halting arrival by its handler (the shims share a name).
+        let which = ARRIVES_AND_HALTS
+            .iter()
+            .find(|ending| halts && reaches(ending))
+            .map_or(name, |ending| ending.trim_start_matches("::"))
+            .to_string();
         let stops = if halts {
             graph.stops_at_a_panic(*addr)
         } else {
@@ -1408,12 +1461,15 @@ pub fn check(
             Ok(bound) if !stops.is_empty() => {
                 largest_frame = largest_frame.max(bound.largest_frame);
                 reserve = None;
-                failures.push(format!(
-                    "{what} {name} cannot be bounded: its halt is a panic ({}), which runs on \
-                     the interrupted stack and whose depth this check does not follow; the \
-                     {} bytes it can state end where the panic begins",
-                    short(&stops[0]),
-                    bound.depth
+                unbounded.push((
+                    which,
+                    format!(
+                        "{what} {name} cannot be bounded: its halt is a panic ({}), which \
+                         runs on the interrupted stack and whose depth this check does not \
+                         follow; the {} bytes it can state end where the panic begins",
+                        short(&stops[0]),
+                        bound.depth
+                    ),
                 ));
                 lines.push(format!(
                     "{what} {name}: NOT BOUNDED: {} bytes down to the panic's entry, and the \
@@ -1435,9 +1491,15 @@ pub fn check(
             Err(why) => {
                 largest_frame = largest_frame.max(why.largest_frame);
                 reserve = None;
-                failures.push(format!(
-                    "{what} {name} cannot be bounded: {}",
-                    reasons(&why.reasons)
+                // Code on the way that breaks its own frame or account is
+                // a failure, whichever arrival it is on: the recorded gap
+                // is chains with no bound, not assembly that changed.
+                for broke in &why.broken {
+                    failures.push(format!("{what} {name}: {broke}"));
+                }
+                unbounded.push((
+                    which,
+                    format!("{what} {name} cannot be bounded: {}", reasons(&why.reasons)),
                 ));
                 lines.push(format!("{what} {name}: NOT BOUNDED, every reason:"));
                 lines.extend(why.reasons.iter().map(|w| format!("    {}", short(w))));
@@ -1544,7 +1606,8 @@ pub fn check(
              that arrive on the interrupted stack, one at a time)"
         )),
         None => lines.push(
-            "asynchronous reserve: NOT BOUNDED (see the failures); no total below includes it"
+            "asynchronous reserve: NOT BOUNDED (see the unbounded arrivals); no total below \
+             includes it"
                 .to_string(),
         ),
     }
@@ -1735,7 +1798,11 @@ pub fn check(
          of their own; one interrupt at a time on a stack (an interrupt gate masks \
          the next, and this check does not prove that no handler turns interrupts back on)"
     ));
-    Report { lines, failures }
+    Report {
+        lines,
+        failures,
+        unbounded,
+    }
 }
 
 /// `llvm-objdump` from the pinned toolchain's `llvm-tools-preview`.
@@ -2048,6 +2115,11 @@ mod tests {
         report.failures.iter().any(|f| f.contains(needle))
     }
 
+    /// An arrival reported as having no bound, by its reason.
+    fn unbounded_with(report: &Report, needle: &str) -> bool {
+        report.unbounded.iter().any(|(_, why)| why.contains(needle))
+    }
+
     #[test]
     fn a_whole_kernel_that_is_bounded_passes_and_adds_up() {
         let report = check(&whole(), &whole_sizes(), &none());
@@ -2146,7 +2218,7 @@ mod tests {
         sizes.insert(0x16000, 4096);
         let report = check(&text, &sizes, &none());
         assert!(
-            failed_with(
+            unbounded_with(
                 &report,
                 "interrupt timer_isr_entry cannot be bounded: 1 reason(s): recursion through \
                  timer_rust_handler"
@@ -2314,7 +2386,7 @@ mod tests {
         sizes.insert(0x1b000, 24);
         let report = check(&text, &sizes, &none());
         assert!(
-            failed_with(
+            unbounded_with(
                 &report,
                 "the 524375 bytes it can state end where the panic begins"
             ),
@@ -2327,9 +2399,14 @@ mod tests {
         // handler runs on this stack too.
         sizes.insert(0x18000, 2_000);
         let report = check(&text, &sizes, &none());
-        assert_eq!(report.failures.len(), 1, "{:#?}", report.failures);
+        assert_eq!(
+            (report.failures.len(), report.unbounded.len()),
+            (0, 1),
+            "{:#?}",
+            report.failures
+        );
         assert!(
-            failed_with(
+            unbounded_with(
                 &report,
                 "cannot be bounded: its halt is a panic (kernel::arch::x86_64::idt::machine_check), which \
                  runs on the interrupted stack and whose depth this check does not follow; \
@@ -2354,7 +2431,7 @@ mod tests {
         );
         let report = check(&deep, &sizes, &none());
         assert!(
-            failed_with(
+            unbounded_with(
                 &report,
                 "the 479 bytes it can state end where the panic begins"
             ),
@@ -2368,7 +2445,7 @@ mod tests {
         let text = installing(&[(0x18100, SHIM)]) + &shim + &spins;
         let report = check(&text, &sizes, &none());
         assert!(
-            failed_with(
+            unbounded_with(
                 &report,
                 &format!("{HANDLER} never returns and is not a known panic path")
             ),
@@ -2557,6 +2634,65 @@ mod tests {
                 report.failures
             );
         }
+    }
+
+    #[test]
+    fn an_unbounded_arrival_is_reported_apart_from_a_failed_bound() {
+        // The timer's handler makes an indirect call: no bound, no failed
+        // bound, and the timer is on the recorded list.
+        let text = whole().replace(
+            "   16000:\tretq",
+            "   16000:\tcallq\t*%rax\n   16002:\tretq",
+        );
+        let report = check(&text, &whole_sizes(), &none());
+        assert_eq!(report.failures, Vec::<String>::new());
+        assert_eq!(report.unbounded.len(), 1);
+        assert_eq!(report.unbounded[0].0, "timer_isr_entry");
+        assert!(unbounded_with(
+            &report,
+            "indirect transfer in timer_rust_handler: callq *%rax"
+        ));
+        assert!(report.unrecorded().is_empty());
+        // The synchronous totals are still checked without a reserve: a
+        // hashing chain too deep by itself is a failed bound.
+        let mut sizes = whole_sizes();
+        sizes.insert(0x12000, 40_000);
+        let report = check(&text, &sizes, &none());
+        assert_eq!(report.unbounded.len(), 1);
+        assert!(failed_with(&report, "a thread stack has 32768"));
+        // The same on an entry nobody recorded: a new gap.
+        let other = text
+            .replace("timer_isr_entry", "mystery_interrupt_entry")
+            .replace("   15000:\tmovq\t%r10, %rsp\n", "");
+        let report = check(&other, &whole_sizes(), &none());
+        assert_eq!(report.failures, Vec::<String>::new());
+        assert_eq!(report.unrecorded(), ["mystery_interrupt_entry"]);
+    }
+
+    #[test]
+    fn a_recorded_arrival_does_not_excuse_assembly_that_breaks_its_account() {
+        // The timer's handler has no bound (recorded) and its stub also
+        // pushes more than its account allows: that is a failure.
+        let text = whole()
+            .replace(
+                "   16000:\tretq",
+                "   16000:\tcallq\t*%rax\n   16002:\tretq",
+            )
+            .replace("   15003:\tpushq\t%rax", "   15003:\tsubq\t$0x1000, %rsp");
+        let report = check(&text, &whole_sizes(), &none());
+        assert!(report.unrecorded().is_empty());
+        assert_eq!(
+            report.failures,
+            [
+                "interrupt timer_isr_entry: timer_isr_entry pushes 4096 bytes; its account allows 136"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_machine_check_is_recorded_by_its_handler() {
+        assert!(RECORDED_UNBOUNDED.contains(&"machine_check"));
+        assert!(!RECORDED_UNBOUNDED.contains(&"stop_ipi"));
     }
 
     /// Relay 1030, g, the reviewer's input: a timer handler that turns

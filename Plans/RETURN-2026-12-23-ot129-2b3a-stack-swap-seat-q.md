@@ -631,3 +631,54 @@ Run on the merged tree: `cargo test -p xtask`, 359 passed (the depth check's own
 rebuilt with the cap in them: every figure in 9.3 and 10.7 unchanged, exits 1 with the same 4 and 6 failures.
 The other scenarios of 9.10 were not rerun after this merge.
 
+## 11. The residual this rung lands with (2026-12-25)
+
+J.c. has decided the open question of 9.3: "yes, go with the interrupt stack and guard pages as follow-on"
+(recorded on `main`, `Plans/PM-STATE.md`, `2a84a86dc`). That is **OT-134** (a per-CPU interrupt stack and a
+machine-check stack of its own) and, after it, **OT-135** (guard pages under kernel thread stacks). This rung
+lands before them, with the gap stated here and in the design note.
+
+**What is proved for this rung.** On both code generations: each signature check's call chain on the borrowed
+stack (at most 94,688 B of 262,080 B); the hashing's whole caller chain from the base of the caller's stack
+(22,807 B dev, 8,743 B product, of 32,768 B); every frame and every constant step in assembly against the 1 MiB
+unmapped extent (largest 51,832 B); the extended-state area at the kernel's own cap.
+
+**What is not.** What an asynchronous arrival adds on top of those. The check's list, as it is today:
+
+| Arrival with no bound | Gate (dev) | Product | Why, in one line |
+|---|---|---|---|
+| `timer_isr_entry` | yes | yes | its handler runs the scheduler: recursion, indirect calls, `sched::exit`, unaccounted BLAKE3 assembly |
+| `reschedule_ipi_entry` | yes | yes | `sched::exit` never returns and is not a panic |
+| `ahci_msi_interrupt_entry` | yes | yes | an indirect call in a lazy initialiser |
+| `xhci_msi_interrupt_entry` | not installed | yes | indirect calls in `spin::Once` |
+| `i2c_hid_interrupt_entry` | not installed | yes | the timer's set |
+| the machine check | yes | yes | it halts through code the check does not follow |
+
+So the totals above are without a reserve: the borrowed stack has 167,392 B left for an arrival whose depth is
+not stated, and a thread stack under the hashing has 9,961 B (dev) or 24,025 B (product). The same arrivals run
+on every kernel thread stack today, with or without this rung. **OT-134 closes this list:** on their own
+stacks these arrivals stop being charged to the interrupted stack, and the reserve becomes the entry stub's
+frame, which the check bounds now. Until OT-134 lands, an overflow of the borrowed stack is still a named halt
+on its guard, and (PR #268) an overflow of a thread stack is a named halt at the next timer tick or switch,
+after the fact.
+
+**The check as a report.** `cargo xtask stack-depth` no longer fails on that recorded list:
+
+| Exit | Meaning |
+|---|---|
+| 0 | Every bound the check can make holds. Unbounded arrivals are printed and counted, and each is on the recorded list (`stack_depth::RECORDED_UNBOUNDED`) |
+| 1 | A bound it made does not hold, or what it was given is wrong: an entry missing, an unknown installed handler, assembly that breaks its account (even on a recorded arrival), or the check could not run |
+| 2 | Every bound made holds, and an arrival has no bound and is **not** on the recorded list: a new gap. With `--strict`, any unbounded arrival: what the gate asks for once OT-134 has landed, when the recorded list is emptied |
+
+A recorded arrival does not excuse broken assembly: if the timer's stub pushes more than its account allows,
+that is exit 1 although the timer is on the list
+(`a_recorded_arrival_does_not_excuse_assembly_that_breaks_its_account`). On the two kernels today: exit 0, with
+4 (dev) and 6 (product) unbounded arrivals, none unrecorded; `--strict` exits 2.
+
+**Changed for the standing item:** the command went from "exits 1 on the unbounded arrivals" (9.3, 10.7) to
+"exits 0 and lists them". That is a loosening of an exit code, by the PM's order and with the list recorded in
+the tool; what the check refuses is unchanged, and `--strict` is the old strictness.
+
+Run for this: `cargo test -p xtask`, 362 passed (the depth check's own: 38); clippy on xtask and
+`cargo fmt --all --check` clean; the command on both kernels as above. No kernel code changed.
+

@@ -9971,7 +9971,21 @@ fn cmd_image_kernel_build(args: &[String]) -> Result<(), String> {
     build_product_image_kernel()
 }
 
-/// `cargo xtask stack-depth [--elf <kernel>] [--code dev|product]`: the
+/// `cargo xtask stack-depth [--elf <kernel>] [--code dev|product]
+/// [--strict]`: a report, and three exit codes.
+///
+/// - **0**: every bound the check can make holds. Arrivals it cannot bound
+///   may exist; each is printed and counted, and each is on the recorded
+///   list (`stack_depth::RECORDED_UNBOUNDED`: the gap OT-129 2b.3 landed
+///   with and OT-134 closes).
+/// - **1**: a bound it made does not hold, or what it was given is wrong (an
+///   entry missing, an unknown installed handler, assembly that breaks its
+///   account, even on a recorded arrival), or the check could not run.
+/// - **2**: every bound made holds, and an arrival has no bound and is not
+///   on the recorded list. With `--strict`, any unbounded arrival: what
+///   the gate asks for once OT-134 has landed.
+///
+/// The
 /// static bound on what the signature checks use of the inference stack
 /// (`stack_depth`). Without `--elf` it builds a `signed-install` kernel
 /// with frame sizes recorded, in a target directory of its own
@@ -9980,11 +9994,13 @@ fn cmd_image_kernel_build(args: &[String]) -> Result<(), String> {
 /// optimisation level and flags, plus `signed-install`).
 fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
     let mut elf = None;
+    let mut strict = false;
     let mut codes: Vec<&str> = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--elf" => elf = Some(iter.next().ok_or("--elf needs a path")?.clone()),
+            "--strict" => strict = true,
             "--code" => match iter.next().map(String::as_str) {
                 Some(code @ ("dev" | "product")) => codes.push(code),
                 _ => return Err("--code needs `dev` or `product`".to_string()),
@@ -10004,29 +10020,61 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
         }
     }
     let mut failed = Vec::new();
+    let mut gaps = Vec::new();
     for (label, elf) in kernels {
         let report = stack_depth::check_elf(&elf)?;
         println!("stack-depth [{label}] {}", elf.display());
         for line in &report.lines {
             println!("  {line}");
         }
+        let unrecorded = report.unrecorded();
+        for (which, why) in &report.unbounded {
+            let recorded = if unrecorded.contains(&which.as_str()) {
+                "NOT RECORDED"
+            } else {
+                "recorded, closed by OT-134"
+            };
+            println!("  UNBOUNDED ({recorded}): {why}");
+        }
         for failure in &report.failures {
             println!("  FAIL: {failure}");
         }
-        if report.failures.is_empty() {
-            println!("stack-depth [{label}] OK");
-        } else {
-            failed.push(label);
+        println!(
+            "stack-depth [{label}] failed bounds: {}; unbounded arrivals: {} ({} not recorded)",
+            report.failures.len(),
+            report.unbounded.len(),
+            unrecorded.len()
+        );
+        if !report.failures.is_empty() {
+            failed.push(label.clone());
+        }
+        if !unrecorded.is_empty() || (strict && !report.unbounded.is_empty()) {
+            gaps.push(label);
         }
     }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "stack-depth: not bounded for {}",
+    if !failed.is_empty() {
+        // Exit 1: a bound the check made does not hold, or what it was
+        // given is wrong.
+        return Err(format!(
+            "stack-depth: a bound fails for {}",
             failed.join(", ")
-        ))
+        ));
     }
+    if !gaps.is_empty() {
+        // Exit 2: every bound made holds, and there is an arrival with no
+        // bound that is not on the recorded list (or any, with --strict).
+        eprintln!(
+            "xtask: stack-depth: unbounded arrivals {} for {}",
+            if strict {
+                "(--strict)"
+            } else {
+                "that are not recorded"
+            },
+            gaps.join(", ")
+        );
+        std::process::exit(2);
+    }
+    Ok(())
 }
 
 /// A `signed-install` kernel with `-Z emit-stack-sizes`, as the gate
