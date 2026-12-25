@@ -940,6 +940,12 @@ fn rotate_compute(
     prev.state = prev_state;
     s.current.state = ThreadState::Running;
     per_cpu::set_current_thread_id(s.current.id.0);
+    // At every switch site, the canary check (#268) comes before the
+    // held-count publish (#265), and the four other sites do the same.
+    // `at_switch` checks `prev`'s stack, and on a damaged canary it panics,
+    // taking the serial lock; this CPU still charges that lock to `prev`, the
+    // thread whose stack it runs on. Either order is correct, since the panic
+    // halts; this one keeps the count true to the stack.
     #[cfg(not(feature = "kthread-stack-unchecked"))]
     super::stack_canary::at_switch(&prev, &s.current);
     crate::sync::held::publish(&s.current.held_spin);
