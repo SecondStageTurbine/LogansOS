@@ -995,3 +995,76 @@ plain mnemonics against the instruction set's definition (it is the 378 seen, an
 transfers is what keeps an unseen one from being called plain: an unseen plain one is refused, which is the
 safe side). Faults raised by an instruction are arrivals, counted where the report counts exceptions, not
 edges here. Jump tables are still recognised by their three-instruction shape.
+
+### 12.6 After relay 1060: accepted shapes have one way in, proven against the image
+
+Relay 1060 (`Plans/RETURN-2026-12-25-ot129-2b3a-mnemonic-table-chad.md` on `main`): the tables and the
+default refusal hold. Four things open, all fixed here.
+
+**Two corrections to 12.5, which claimed too much.**
+
+- "Every instruction that transfers control" was wrong: the reviewer found six the table lacked (`vmrun`,
+  `retw`, `lretw`, `lcallw`, `ljmpw`, `enclu`). They are added, with others of their families (72 entries
+  now), and **the table no longer claims to be a census**. What keeps an unlisted transfer from being read
+  as plain is that a mnemonic in no table is refused; 12.5's last paragraph gave the transfer list that job,
+  which it cannot do. An entry in the table only makes the refusal say why.
+- "Any other line inside a function refuses the function" was not true of lines beginning `# `: all were
+  discarded. A comment line is now read only as `# 0x<hex>` or `# 0x<hex> <symbol>`, after an instruction
+  of the function; anything else refuses.
+
+**One rule for every shape read from its neighbours** (`Graph::hold_shapes`). Three places read a short
+run of instructions as one thing because of what the earlier ones set up: the stack switch (four
+instructions, then `callq *%rdx`), the stack left after `cli`, and the far return that reloads CS. 12.5
+proved the paths into the second only, and only against the code. All three are now held to **one way
+in**, or are read as what their last instruction is without the setup (a run-time move of the stack
+pointer; a far return to an unknown place, which refuses the function):
+
+- the instructions are consecutive;
+- nothing lands on any but the first: no direct jump or call from any function, no address named in code,
+  **no code pointer in the image's data** (the reviewer's item 5: `check` had that map and did not use it
+  here), and **no jump-table entry** (below);
+- the function has no jump to an unknown place and nothing unread;
+- the far return is `lretq` only (`lretl` is refused: the reviewer's second input), and goes on at the
+  instruction after it.
+
+**Jump tables are read from the image for this.** The first run of the stricter rule against the real
+kernels failed the product kernel: the stack switch is inlined into `installer::preflight`, which also has
+a jump table, and "a table can land anywhere" refused it. Rather than exempt it, the check reads where the
+tables land (`jump_table_landings`): a table is the position-independent kind (32-bit entries relative to
+the table's own address, which is what the recognised three-instruction shape computes), its address is
+one the function names, so every address the function names that lies in the image's data is tried as a
+table and read for as long as each entry lands on an instruction of that function. A real table's entries
+all do, so none is missed; reading past a table's end, or trying an address that is no table, can only add
+landings. Without an image (the parser alone, as most tests use it) a shape in a function with a table is
+not held.
+
+**The report names what it accepted.** One line: `accepted shapes, each with one way in (taken as what
+they set up, not followed): N; <what> in <function>; ...`. Dev: 4 (the canary's stack leave, two stack
+switches, the CS reload). Product: 9 (seven stack switches, the canary's, the CS reload).
+
+**Tests** (6 added; the checker's own are 67, `cargo test -p xtask` 398 passed, 0 failed, 1 ignored):
+each of the reviewer's inputs (the six transfers; the branch onto the far return's `push`, and onto the
+`lret`, and a data pointer to the `push`; `lretl`; `# garbage` and five more malformed comments, with four
+well-formed ones; the data pointer to the canary's move, with a pointer to the `cli` itself still
+accepted); the stack switch entered after its first instruction; a jump table that lands before the
+canary's `cli` (held) and on its move (revoked), with the table reader's own stop rule, on an ELF file
+built by hand.
+
+One thing the reviewer's item 5 input shows that is not a defect of this change: with the canary's move
+revoked, the reviewer's fixture still reported nothing, because its caller reached the function on every
+path and was therefore a panic path itself, which no bound follows (12.4). The test calls it on one path
+only, and then the chain fails as it should.
+
+**The real kernels** (the builds of 12.4): each report is what it was plus the two lines above; `unread:
+0`; dev exit 0, product exit 0, `--strict` 2 for both. `cargo clippy -p xtask --all-targets -- -D
+warnings` and `cargo fmt --all --check` clean. This range changes `tools/xtask` only.
+
+**What is still read from text and not proven** (so that the next reader does not have to find it):
+
+- **That a jump table is one.** `jmpq *%r` is taken to stay inside its function when a `movslq (..,4)` and
+  an `addq` are among the three instructions before it. Nothing holds *that* run to one way in: the rule
+  above cannot be applied to it without first knowing where tables land, which is what it decides.
+- **Stack effects by name:** pushes, `enter`, `leave`, and writes to `rsp` are recognised by mnemonic and
+  operand text. An instruction that moved the stack pointer in a way none of those patterns sees would be
+  counted as moving nothing. The mnemonic tables say what control does, not what the stack does.
+- **`ud2` ends a path** (a fatal trap in ring 0), and `hlt` and `int3` go on.

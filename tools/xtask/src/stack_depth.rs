@@ -598,9 +598,33 @@ impl Function {
     }
 }
 
+/// A run of instructions read as one thing ([`Graph::hold_shapes`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accepted {
+    /// [`SWITCH`], then `callq *%rdx`.
+    StackSwitch,
+    /// `cli`, then a move into `rsp`.
+    LeavesAfterCli,
+    /// `lea next(%rip), %r; push %r; lretq`, going on at `next`.
+    FarReturn(u64),
+}
+
+#[derive(Debug, Clone)]
+struct Shape {
+    function: u64,
+    what: Accepted,
+    /// Its instructions, in order.
+    at: Vec<u64>,
+    revoked: bool,
+}
+
 /// The kernel's functions by address.
 #[derive(Debug, Default)]
 pub struct Graph {
+    /// The accepted shapes found, held or revoked.
+    shapes: Vec<Shape>,
+    /// Everywhere a direct jump or call lands, from any function.
+    landings: BTreeSet<u64>,
     functions: BTreeMap<u64, Function>,
     /// Address-like values the code loads or names outside a call or a
     /// jump. One that is a function's address means that function can be
@@ -660,12 +684,18 @@ enum Kind {
 /// Prefixes, as `llvm-objdump` writes them.
 const PREFIXES: &[&str] = &["addr32", "lock", "rep", "repne", "{vex}"];
 
-/// Every instruction that transfers control, modelled or refused, in the
-/// spellings of the pinned `llvm-objdump` (taken from its output for a
-/// file assembled with each of them; `int1`, `ud0` and `into` it prints as
-/// `<unknown>`, which is in no table). Sorted.
+/// The instructions that transfer control which this check knows by
+/// name, modelled or refused, in the spellings of the pinned
+/// `llvm-objdump`. **Not a complete census, and nothing relies on it
+/// being one** (relay 1060 found six it lacked): what keeps an unlisted
+/// transfer from being read as plain is that a mnemonic in no table is
+/// refused. An entry here only makes the refusal's message say why.
+/// Sorted.
 const TRANSFERS: &[(&str, Kind)] = &[
     ("callq", Kind::Call),
+    ("encls", Kind::Refused),
+    ("enclu", Kind::Refused),
+    ("enclv", Kind::Refused),
     ("erets", Kind::Refused),
     ("eretu", Kind::Refused),
     ("int", Kind::Refused),
@@ -695,21 +725,31 @@ const TRANSFERS: &[(&str, Kind)] = &[
     ("js", Kind::Branch),
     ("lcalll", Kind::Refused),
     ("lcallq", Kind::Refused),
+    ("lcallw", Kind::Refused),
     ("ljmpl", Kind::Refused),
     ("ljmpq", Kind::Refused),
+    ("ljmpw", Kind::Refused),
     ("loop", Kind::Branch),
     ("loope", Kind::Branch),
     ("loopne", Kind::Branch),
-    ("lretl", Kind::FarReturn),
+    ("lretl", Kind::Refused),
     ("lretq", Kind::FarReturn),
+    ("lretw", Kind::Refused),
     ("retq", Kind::Return),
+    ("retw", Kind::Refused),
     ("rsm", Kind::Refused),
+    ("seamcall", Kind::Refused),
+    ("seamops", Kind::Refused),
+    ("seamret", Kind::Refused),
     ("syscall", Kind::Refused),
     ("sysenter", Kind::Refused),
     ("sysexitl", Kind::Refused),
     ("sysexitq", Kind::Refused),
+    ("sysexitw", Kind::Refused),
     ("sysretl", Kind::Return),
     ("sysretq", Kind::Return),
+    ("sysretw", Kind::Refused),
+    ("tdcall", Kind::Refused),
     ("ud1l", Kind::Refused),
     ("ud1q", Kind::Refused),
     ("ud1w", Kind::Refused),
@@ -717,9 +757,11 @@ const TRANSFERS: &[(&str, Kind)] = &[
     ("uiret", Kind::Refused),
     ("vmcall", Kind::Refused),
     ("vmfunc", Kind::Refused),
+    ("vmgexit", Kind::Refused),
     ("vmlaunch", Kind::Refused),
     ("vmmcall", Kind::Refused),
     ("vmresume", Kind::Refused),
+    ("vmrun", Kind::Refused),
     ("xabort", Kind::Refused),
     ("xbegin", Kind::Refused),
 ];
@@ -1133,27 +1175,40 @@ const SWITCH: [&str; 4] = [
 /// `llvm-objdump -d --no-show-raw-insn --demangle` (AT&T syntax) as a call
 /// graph. Functions are told apart by address; names are for the entries,
 /// the accounts, the panic paths and the report.
+///
+/// With no image beside it, nothing is known of where a jump table
+/// lands, so an accepted shape in a function that has one is not held
+/// ([`Graph::hold_shapes`]). [`check_image`] reads the tables.
 pub fn parse_disassembly(text: &str) -> Graph {
+    let mut graph = parse_unheld(text);
+    graph.hold_shapes(&BTreeSet::new(), false);
+    graph
+}
+
+/// [`parse_disassembly`] before the accepted shapes are held and before
+/// anything is settled.
+fn parse_unheld(text: &str) -> Graph {
     struct Jump {
         function: u64,
         from: u64,
         to: u64,
         unconditional: bool,
     }
-    /// How far into `lea next(%rip), %r; push %r; lret` the last
-    /// instructions are.
+    /// How far into `lea next(%rip), %r; push %r; lretq` the last
+    /// instructions are: the register and `next`, then where the `lea`
+    /// and the `push` are.
     enum Far {
         None,
-        Loaded(String, u64),
-        Pushed(u64),
+        Loaded(String, u64, u64),
+        Pushed(u64, u64, u64),
     }
     let mut graph = Graph::default();
     let mut current: Option<u64> = None;
     let mut recent: Vec<String> = Vec::new();
     let mut jumps: Vec<Jump> = Vec::new();
+    // Where the instructions of `recent` are.
+    let mut recent_at: Vec<u64> = Vec::new();
     let mut far = Far::None;
-    // (function, the `lret`, where it must go on).
-    let mut far_returns: Vec<(u64, u64, u64)> = Vec::new();
     // The instruction above was a call or a jump: its comment names a
     // target, not something loaded.
     let mut after_transfer = false;
@@ -1173,6 +1228,7 @@ pub fn parse_disassembly(text: &str) -> Graph {
             );
             current = Some(addr);
             recent.clear();
+            recent_at.clear();
             far = Far::None;
             after_transfer = false;
             continue;
@@ -1190,10 +1246,22 @@ pub fn parse_disassembly(text: &str) -> Graph {
             // The second comment of the instruction above, on a line of
             // its own (`movl $imm, sym(%rip) # imm = ...` is followed by
             // `# 0x... <sym>`): what its memory operand refers to.
-            if !after_transfer && let Some(value) = more.split_whitespace().next().and_then(hex) {
-                graph.constants.insert(value);
-                let function = graph.functions.get_mut(&at).expect("current function");
-                function.loads_code.insert(value);
+            // Exactly `0x<hex>` or `0x<hex> <symbol>`; anything else is a
+            // line this check cannot read, like any other (relay 1060).
+            let (address, symbol) = more.split_once(' ').unwrap_or((more, ""));
+            let value = address.strip_prefix("0x").and_then(hex);
+            let named = symbol.is_empty() || (symbol.starts_with('<') && symbol.ends_with('>'));
+            let function = graph.functions.get_mut(&at).expect("current function");
+            match value {
+                Some(value) if named && !function.steps.is_empty() => {
+                    if !after_transfer {
+                        graph.constants.insert(value);
+                        function.loads_code.insert(value);
+                    }
+                }
+                _ => function
+                    .unread
+                    .push(format!("a comment line of no known shape: `{text}`")),
             }
             continue;
         }
@@ -1252,8 +1320,13 @@ pub fn parse_disassembly(text: &str) -> Graph {
             Some(Kind::FarReturn) => match far {
                 // `lea next(%rip), %r; push %r; lret`: goes on at `next`,
                 // which the last pass holds to be the next instruction.
-                Far::Pushed(next) if args.is_empty() => {
-                    far_returns.push((at, here, next));
+                Far::Pushed(next, lea, push) if args.is_empty() && op == "lretq" => {
+                    graph.shapes.push(Shape {
+                        function: at,
+                        what: Accepted::FarReturn(next),
+                        at: vec![lea, push, here],
+                        revoked: false,
+                    });
                     Step::Fall
                 }
                 _ => {
@@ -1284,11 +1357,13 @@ pub fn parse_disassembly(text: &str) -> Graph {
                     args.rsplit_once(", ").map(|(_, r)| r),
                     comment.split_whitespace().next().and_then(hex),
                 ) {
-                    (Some(register), Some(next)) => Far::Loaded(register.to_string(), next),
+                    (Some(register), Some(next)) => Far::Loaded(register.to_string(), next, here),
                     _ => Far::None,
                 }
             }
-            (Far::Loaded(register, next), "pushq") if args == register => Far::Pushed(next),
+            (Far::Loaded(register, next, lea), "pushq") if args == register => {
+                Far::Pushed(next, lea, here)
+            }
             _ => Far::None,
         };
         let transfer = is_call || is_jump;
@@ -1321,6 +1396,12 @@ pub fn parse_disassembly(text: &str) -> Graph {
         {
             function.leaves_after_cli.push(squeeze(code));
             function.cli_moves_at.push(here);
+            graph.shapes.push(Shape {
+                function: at,
+                what: Accepted::LeavesAfterCli,
+                at: vec![*recent_at.last().expect("as long as `recent`"), here],
+                revoked: false,
+            });
         }
         if op == "cli" {
             function.cli_at.push(here);
@@ -1339,6 +1420,14 @@ pub fn parse_disassembly(text: &str) -> Graph {
                 // stays indirect, so no bound passes through it.
                 function.dynamic_rsp.retain(|site| site != SWITCH[1]);
                 function.switches += 1;
+                let mut at_all = recent_at.clone();
+                at_all.push(here);
+                graph.shapes.push(Shape {
+                    function: at,
+                    what: Accepted::StackSwitch,
+                    at: at_all,
+                    revoked: false,
+                });
             }
             function.calls_at.push(here);
             match (args.starts_with('*'), target()) {
@@ -1477,60 +1566,16 @@ pub fn parse_disassembly(text: &str) -> Graph {
             }
         }
         recent.push(squeeze(code));
+        recent_at.push(here);
         if recent.len() > 4 {
             recent.remove(0);
+            recent_at.remove(0);
         }
     }
     // Everywhere a direct jump or call lands, from any function.
-    let mut landings: BTreeSet<u64> = jumps.iter().map(|jump| jump.to).collect();
+    graph.landings = jumps.iter().map(|jump| jump.to).collect();
     for function in graph.functions.values() {
-        landings.extend(function.callees.iter().copied());
-    }
-    for (addr, function) in graph.functions.iter_mut() {
-        // A far return goes on at the next instruction, or is not read.
-        for (_, at, next) in far_returns.iter().filter(|(owner, _, _)| owner == addr) {
-            let i = function
-                .steps
-                .binary_search_by_key(at, |(a, _)| *a)
-                .expect("recorded when it was pushed");
-            if function.steps.get(i + 1).map(|(a, _)| *a) != Some(*next) {
-                function.steps[i].1 = Step::Wild;
-                function.unread.push(format!(
-                    "`lret` at {at:#x}: the address it was given is not the next instruction"
-                ));
-            }
-        }
-        // A stack-pointer move counts as "after `cli`" only if the `cli`
-        // is its one way in (relay 1056, F2): it is the instruction
-        // before it, no direct jump or call from anywhere lands on the
-        // move, the function has no jump whose target is unknown (a jump
-        // table can land on any instruction), and nothing takes the
-        // move's address.
-        let unknown_landing = !function.unread.is_empty()
-            || function
-                .steps
-                .iter()
-                .any(|(_, step)| matches!(step, Step::Table | Step::Wild));
-        let mut kept = Vec::new();
-        let mut kept_at = Vec::new();
-        for (site, at) in function.leaves_after_cli.iter().zip(&function.cli_moves_at) {
-            let after_the_cli = function
-                .steps
-                .binary_search_by_key(at, |(a, _)| *a)
-                .ok()
-                .and_then(|i| i.checked_sub(1))
-                .is_some_and(|before| function.cli_at.contains(&function.steps[before].0));
-            if after_the_cli
-                && !unknown_landing
-                && !landings.contains(at)
-                && !graph.constants.contains(at)
-            {
-                kept.push(site.clone());
-                kept_at.push(*at);
-            }
-        }
-        function.leaves_after_cli = kept;
-        function.cli_moves_at = kept_at;
+        graph.landings.extend(function.callees.iter().copied());
     }
     for jump in jumps {
         let owner = graph
@@ -1553,7 +1598,6 @@ pub fn parse_disassembly(text: &str) -> Graph {
             function.leaves_by_jump = true;
         }
     }
-    graph.settle();
     graph
 }
 
@@ -1709,6 +1753,70 @@ pub fn code_pointers_in_data(elf: &[u8]) -> Result<BTreeMap<u64, u64>, String> {
     Ok(found)
 }
 
+/// Everywhere a jump table of a function with one can land, as a set
+/// that **contains** every real target.
+///
+/// The recognised table is the position-independent one: 32-bit entries,
+/// each the target's distance from the table's own address (`movslq
+/// (%base,%index,4), %r; addq %base, %r; jmpq *%r`). The table's address
+/// is one the function names (a `lea` of it), so every address the
+/// function names that lies in the image's data is tried as a table: its
+/// entries are read for as long as each lands on an instruction of the
+/// function. A real table's entries all do, so none of them is missed;
+/// reading on past its end, or trying an address that is no table, can
+/// only add landings.
+pub fn jump_table_landings(graph: &Graph, elf: &[u8]) -> Result<BTreeSet<u64>, String> {
+    let sections = elf_sections(elf)?;
+    let data: Vec<&Section<'_>> = sections
+        .iter()
+        .filter(|s| {
+            s.flags & SHF_ALLOC != 0
+                && s.flags & SHF_EXECINSTR == 0
+                && s.kind != SHT_RELA
+                && s.kind != SHT_NOBITS
+        })
+        .collect();
+    let entry_at = |at: u64| -> Option<i32> {
+        let section = data.iter().find(|s| {
+            at >= s.addr
+                && at
+                    .checked_add(4)
+                    .is_some_and(|end| end <= s.addr + s.data.len() as u64)
+        })?;
+        let offset = (at - section.addr) as usize;
+        Some(i32::from_le_bytes(
+            section.data[offset..offset + 4]
+                .try_into()
+                .expect("4 bytes"),
+        ))
+    };
+    let mut landings = BTreeSet::new();
+    for function in graph.functions.values() {
+        if !function.steps.iter().any(|(_, step)| *step == Step::Table) {
+            continue;
+        }
+        for table in &function.loads_code {
+            let mut slot = *table;
+            while let Some(entry) = entry_at(slot) {
+                let target = table.wrapping_add(entry as i64 as u64);
+                if function
+                    .steps
+                    .binary_search_by_key(&target, |(a, _)| *a)
+                    .is_err()
+                {
+                    break;
+                }
+                landings.insert(target);
+                let Some(next) = slot.checked_add(4) else {
+                    break;
+                };
+                slot = next;
+            }
+        }
+    }
+    Ok(landings)
+}
+
 /// The deepest chain from one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bound {
@@ -1757,6 +1865,106 @@ impl Graph {
     /// another function, running off the end into the next symbol) goes to
     /// a function that qualifies. A direct call to a qualifying function
     /// ends its path.
+    /// Hold every accepted shape to **one way in**, then settle what never
+    /// returns. A shape is a short run of instructions this check reads
+    /// as one thing because of what the instructions before the last one
+    /// set up: the stack switch, the stack left after `cli`, the far
+    /// return that reloads CS. That reading is only true if the run is
+    /// always executed from its first instruction (relays 1056, 1060).
+    /// So, for each: its instructions are consecutive; nothing lands on
+    /// any but the first (no direct jump or call from any function, no
+    /// address named in code, no pointer in the image's data: `data`);
+    /// its function has no jump to an unknown place and no jump table
+    /// (either could land inside it) and nothing unread. A shape that
+    /// fails is read as what its last instruction is without the setup:
+    /// a run-time move of the stack pointer, or a far return to an
+    /// unknown place.
+    ///
+    /// `tables_read`: `data` also holds everywhere the function's jump
+    /// tables can land ([`jump_table_landings`]). Without that, a jump
+    /// table could land inside the shape and the shape is not held.
+    ///
+    /// Called once per graph.
+    fn hold_shapes(&mut self, data: &BTreeSet<u64>, tables_read: bool) {
+        let mut shapes = std::mem::take(&mut self.shapes);
+        for shape in shapes.iter_mut().filter(|shape| !shape.revoked) {
+            let function = &self.functions[&shape.function];
+            let first = function
+                .steps
+                .binary_search_by_key(&shape.at[0], |(a, _)| *a)
+                .ok();
+            let consecutive = first.is_some_and(|first| {
+                shape
+                    .at
+                    .iter()
+                    .enumerate()
+                    .all(|(i, at)| function.steps.get(first + i).map(|(a, _)| a) == Some(at))
+            });
+            let goes_on_at_next = match shape.what {
+                Accepted::FarReturn(next) => first.is_some_and(|first| {
+                    function.steps.get(first + shape.at.len()).map(|(a, _)| *a) == Some(next)
+                }),
+                _ => true,
+            };
+            let unknown_landing = !function.unread.is_empty()
+                || function.steps.iter().any(|(_, step)| match step {
+                    Step::Wild => true,
+                    Step::Table => !tables_read,
+                    _ => false,
+                });
+            let entered_inside = shape.at[1..].iter().any(|at| {
+                self.landings.contains(at) || self.constants.contains(at) || data.contains(at)
+            });
+            if consecutive && goes_on_at_next && !unknown_landing && !entered_inside {
+                continue;
+            }
+            shape.revoked = true;
+            let last = *shape.at.last().expect("a shape has instructions");
+            let function = self
+                .functions
+                .get_mut(&shape.function)
+                .expect("the shape's function");
+            match shape.what {
+                Accepted::LeavesAfterCli => {
+                    if let Some(i) = function.cli_moves_at.iter().position(|at| *at == last) {
+                        function.cli_moves_at.remove(i);
+                        function.leaves_after_cli.remove(i);
+                    }
+                }
+                Accepted::StackSwitch => {
+                    function.switches -= 1;
+                    function.dynamic_rsp.push(SWITCH[1].to_string());
+                }
+                Accepted::FarReturn(_) => {
+                    if let Ok(i) = function.steps.binary_search_by_key(&last, |(a, _)| *a) {
+                        function.steps[i].1 = Step::Wild;
+                    }
+                    function.unread.push(format!(
+                        "`lretq` at {last:#x}: not the reload of CS with one way in"
+                    ));
+                }
+            }
+        }
+        self.shapes = shapes;
+        self.settle();
+    }
+
+    /// The accepted shapes that held, for the report: (what, function).
+    fn shapes_held(&self) -> Vec<(&'static str, String)> {
+        self.shapes
+            .iter()
+            .filter(|shape| !shape.revoked)
+            .map(|shape| {
+                let what = match shape.what {
+                    Accepted::StackSwitch => "stack switch",
+                    Accepted::LeavesAfterCli => "stack left after cli",
+                    Accepted::FarReturn(_) => "far return that reloads CS",
+                };
+                (what, self.name(shape.function))
+            })
+            .collect()
+    }
+
     fn settle(&mut self) {
         let successor: BTreeMap<u64, Option<u64>> = self
             .functions
@@ -2518,13 +2726,38 @@ fn is_interrupt_handler(name: &str) -> bool {
 
 /// The whole check on one kernel's disassembly and frame sizes.
 /// `pointers_in_data`: [`code_pointers_in_data`] for the same kernel.
+#[cfg(test)]
 pub fn check(
     disassembly: &str,
     sizes: &BTreeMap<u64, u64>,
     pointers_in_data: &BTreeMap<u64, u64>,
 ) -> Report {
+    check_image(disassembly, sizes, pointers_in_data, None)
+}
+
+/// Where every jump table of a graph can land, read from the image.
+pub type TableLandings<'a> = &'a dyn Fn(&Graph) -> BTreeSet<u64>;
+
+/// [`check`], with the image's jump tables readable (`table_landings`:
+/// [`jump_table_landings`] over the same kernel). Without them an
+/// accepted shape in a function that has a jump table is refused.
+pub fn check_image(
+    disassembly: &str,
+    sizes: &BTreeMap<u64, u64>,
+    pointers_in_data: &BTreeMap<u64, u64>,
+    table_landings: Option<TableLandings<'_>>,
+) -> Report {
     use inference_stack_logic as stack;
-    let graph = parse_disassembly(disassembly);
+    let mut graph = parse_unheld(disassembly);
+    // The accepted shapes, held against every code address the image's
+    // data holds and everywhere its jump tables land: a pointer or a
+    // table entry into the middle of one is a way in.
+    let mut ways_in: BTreeSet<u64> = pointers_in_data.values().copied().collect();
+    if let Some(landings) = table_landings {
+        ways_in.extend(landings(&graph));
+    }
+    graph.hold_shapes(&ways_in, table_landings.is_some());
+    let graph = graph;
     let mut lines = Vec::new();
     let mut failures = Vec::new();
     let mut unbounded: Vec<(String, String)> = Vec::new();
@@ -2556,6 +2789,14 @@ pub fn check(
             first.name
         ));
     }
+    let held = graph.shapes_held();
+    lines.push(format!(
+        "accepted shapes, each with one way in (taken as what they set up, not followed): {}{}",
+        held.len(),
+        held.iter()
+            .map(|(what, name)| format!("; {what} in {name}"))
+            .collect::<String>()
+    ));
     lines.push(format!(
         "instructions: every mnemonic is classified ({} that transfer control, {} prefixes, {} that do not); unread: {}",
         TRANSFERS.len(),
@@ -3088,7 +3329,15 @@ pub fn check_elf(elf: &Path) -> Result<Report, String> {
     let bytes = std::fs::read(elf).map_err(|e| format!("read {}: {e}", elf.display()))?;
     let sizes = parse_stack_sizes(elf_section(&bytes, ".stack_sizes")?)?;
     let pointers = code_pointers_in_data(&bytes)?;
-    Ok(check(&disassemble(elf)?, &sizes, &pointers))
+    // Checked once here, so the closure below cannot fail.
+    elf_sections(&bytes)?;
+    let tables = |graph: &Graph| jump_table_landings(graph, &bytes).unwrap_or_default();
+    Ok(check_image(
+        &disassemble(elf)?,
+        &sizes,
+        &pointers,
+        Some(&tables),
+    ))
 }
 
 #[cfg(test)]
@@ -5336,5 +5585,285 @@ mod tests {
                 "{odd}"
             );
         }
+    }
+    /// Relay 1060, item 2: six transfers the table lacked. Each is in it
+    /// now, refused; and the table is not what the refusal rests on.
+    #[test]
+    fn reviewer_1060_the_transfers_the_table_lacked_are_refused_by_name() {
+        for name in [
+            "vmrun", "retw", "lretw", "lcallw", "ljmpw", "enclu", "lretl",
+        ] {
+            assert_eq!(kind(name), Some(Kind::Refused), "{name}");
+        }
+        // A transfer nobody has listed is refused all the same.
+        assert_eq!(kind("some_future_transfer"), None);
+    }
+
+    /// Relay 1060, item 3, the reviewer's two inputs: a branch lands on
+    /// the far return's `push`, past the `lea`; and a 32-bit far return.
+    #[test]
+    fn reviewer_1060_the_far_return_has_one_way_in_and_one_width() {
+        let entered = "\
+0000000000001000 <f>:
+    1000:\tpushq\t$0x8
+    1002:\tjne\t0x100b <f+0xb>
+    1004:\tleaq\t0x3(%rip), %rax # 0x100e <f+0xe>
+    100b:\tpushq\t%rax
+    100c:\tlretq
+    100e:\tcallq\t0x2000 <core::panicking::panic_fmt>
+    1013:\tud2
+
+0000000000002000 <core::panicking::panic_fmt>:
+    2000:\tud2
+";
+        let sizes = sizes(&[(0x1000, 16), (0x2000, 0)]);
+        let graph = parse_disassembly(entered);
+        let function = &graph.functions[&0x1000];
+        assert_eq!(function.unread.len(), 1, "{:?}", function.unread);
+        assert!(!function.never_returns);
+        assert!(!graph.is_panic_path(0x1000, &mut BTreeSet::new()));
+        assert!(graph.bound(0x1000, &sizes).is_err());
+        // Without the branch it is the reload, and the function a panic
+        // path.
+        let straight = entered.replace("    1002:\tjne\t0x100b <f+0xb>\n", "");
+        let graph = parse_disassembly(&straight);
+        assert!(graph.functions[&0x1000].unread.is_empty());
+        assert!(graph.is_panic_path(0x1000, &mut BTreeSet::new()));
+        // The `lret` itself landed on.
+        let on_the_return = entered.replace("jne\t0x100b <f+0xb>", "jne\t0x100c <f+0xc>");
+        assert_eq!(
+            parse_disassembly(&on_the_return).functions[&0x1000]
+                .unread
+                .len(),
+            1
+        );
+        // A pointer in the image's data to the `push`.
+        let report = check(
+            &(whole() + &straight.replace("0000000000001000 <f>", "0000000000001000 <far>")),
+            &whole_sizes(),
+            &BTreeMap::from([(0x50000, 0x100b)]),
+        );
+        assert!(failed_with(&report, "not the reload of CS with one way in"));
+        // The 32-bit far return is not this shape at any address.
+        let narrow = "\
+0000000800001000 <f>:
+   800001000:\tleaq\t0x2(%rip), %rax # 0x800001009 <f+0x9>
+   800001007:\tpushq\t%rax
+   800001008:\tlretl
+   800001009:\tcallq\t0x800002000 <core::panicking::panic_fmt>
+   80000100e:\tud2
+
+0000000800002000 <core::panicking::panic_fmt>:
+   800002000:\tud2
+";
+        let graph = parse_disassembly(narrow);
+        assert_eq!(graph.functions[&0x8_0000_1000].unread.len(), 1);
+        assert!(!graph.is_panic_path(0x8_0000_1000, &mut BTreeSet::new()));
+    }
+
+    /// Relay 1060, item 4, the reviewer's inputs: a comment line is read
+    /// only in its one shape.
+    #[test]
+    fn reviewer_1060_a_comment_line_of_another_shape_refuses() {
+        let with = |comment: &str| {
+            format!("0000000000001000 <f>:\n    1000:\tnop\n{comment}\n    1001:\tretq\n")
+        };
+        for odd in [
+            "# garbage",
+            "# 0x2003 this is not the documented symbol comment",
+            "# 2003 <g>",
+            "# 0x <g>",
+            "# 0x2003 <g",
+            "#",
+        ] {
+            let graph = parse_disassembly(&with(odd));
+            assert_eq!(graph.functions[&0x1000].unread.len(), 1, "{odd:?}");
+            assert!(
+                graph.bound(0x1000, &sizes(&[(0x1000, 0)])).is_err(),
+                "{odd:?}"
+            );
+        }
+        for good in [
+            "# 0x2003 <g>",
+            "    # 0x2003 <g+0x3>",
+            "# 0x2003",
+            "# 0x2003 <a::b<c d>>",
+        ] {
+            let graph = parse_disassembly(&with(good));
+            assert!(graph.functions[&0x1000].unread.is_empty(), "{good:?}");
+        }
+        // Before any instruction of the function it is a comment on
+        // nothing.
+        let first = "0000000000001000 <f>:\n# 0x2003 <g>\n    1000:\tretq\n";
+        assert_eq!(parse_disassembly(first).functions[&0x1000].unread.len(), 1);
+    }
+
+    /// Relay 1060, item 5, the reviewer's input: a pointer in the image's
+    /// data to the canary's move is a way in round its `cli`.
+    #[test]
+    fn reviewer_1060_a_data_pointer_into_an_accepted_shape_revokes_it() {
+        let text = whole().replace(
+            "   13000:\tretq",
+            // On one path only: a caller that always reaches it would be
+            // a panic path itself, which no bound follows.
+            "   13000:\tje\t0x13007 <c+0x7>\n   13002:\tcallq\t0x20000 \
+             <kernel::sched::stack_canary::overflowed>\n   13007:\tretq",
+        ) + "
+0000000000020000 <kernel::sched::stack_canary::overflowed>:
+   20000:\tnop
+   20001:\tcli
+   20002:\tmovq\t%rax, %rsp
+   20005:\tcallq\t0x21000 <core::panicking::panic_fmt>
+   2000a:\tud2
+
+0000000000021000 <core::panicking::panic_fmt>:
+   21000:\tud2
+
+0000000000022000 <elsewhere>:
+   22000:\tjmpq\t*0x2dffa(%rip) # 0x50000 <slot>
+";
+        let mut sizes = whole_sizes();
+        for addr in [0x20000, 0x21000, 0x22000] {
+            sizes.insert(addr, 0);
+        }
+        // With no such pointer the account holds and nothing fails.
+        let clean = check(&text, &sizes, &none());
+        assert!(clean.failures.is_empty(), "{:#?}", clean.failures);
+        assert!(
+            clean
+                .lines
+                .iter()
+                .any(|l| l
+                    .contains("stack left after cli in kernel::sched::stack_canary::overflowed")),
+            "{:#?}",
+            clean.lines
+        );
+        // With it, the move is a run-time move and the chain through it
+        // fails.
+        let report = check(&text, &sizes, &BTreeMap::from([(0x50000, 0x20002)]));
+        assert!(
+            failed_with(&report, "the stack pointer is set at run time in"),
+            "{:#?}",
+            report.failures
+        );
+        assert!(
+            !report
+                .lines
+                .iter()
+                .any(|l| l.contains("stack left after cli in")),
+            "{:#?}",
+            report.lines
+        );
+        // A pointer to the `cli` itself, the shape's first instruction, is
+        // an entry at its start: still one way in.
+        let at_start = check(&text, &sizes, &BTreeMap::from([(0x50000, 0x20001)]));
+        assert!(at_start.failures.is_empty(), "{:#?}", at_start.failures);
+    }
+
+    /// The stack switch is held the same way: entered after its first
+    /// instruction it is a run-time move.
+    #[test]
+    fn the_stack_switch_is_held_to_one_way_in() {
+        let entered = whole()
+            + "
+0000000000018000 <elsewhere>:
+   18000:\tjmp\t0x17006 <kernel::mm::inference_stack::call_on_stack::<()>+0x6>
+";
+        let graph = parse_disassembly(&entered);
+        let switch = &graph.functions[&0x17000];
+        assert_eq!(switch.switches, 0);
+        assert_eq!(switch.dynamic_rsp, [SWITCH[1]]);
+        let held = parse_disassembly(&whole());
+        assert_eq!(held.functions[&0x17000].switches, 1);
+        assert!(held.functions[&0x17000].dynamic_rsp.is_empty());
+    }
+
+    /// A jump table in a shape's function: not held with no image; held
+    /// with the image's tables read and none landing inside; revoked
+    /// when one does.
+    #[test]
+    fn a_jump_table_is_read_from_the_image_before_a_shape_beside_it_is_held() {
+        const OVERFLOWED: &str = "kernel::sched::stack_canary::overflowed";
+        let text = format!(
+            "\
+0000000000001000 <caller>:
+    1000:\tcallq\t0x401000 <{OVERFLOWED}>
+    1005:\tretq
+
+0000000000401000 <{OVERFLOWED}>:
+  401000:\tleaq\t0xff9(%rip), %rcx # 0x402000 <table>
+  401007:\tmovslq\t(%rcx,%rax,4), %rax
+  40100b:\taddq\t%rcx, %rax
+  40100e:\tjmpq\t*%rax
+  401010:\tnop
+  401011:\tcli
+  401012:\tmovq\t%rdx, %rsp
+  401015:\tcallq\t0x403000 <core::panicking::panic_fmt>
+  40101a:\tud2
+
+0000000000403000 <core::panicking::panic_fmt>:
+  403000:\tud2
+"
+        );
+        let sizes = sizes(&[(0x1000, 8), (0x40_1000, 0), (0x40_3000, 0)]);
+        // No image: where the table lands is unknown.
+        assert!(
+            parse_disassembly(&text).functions[&0x40_1000]
+                .leaves_after_cli
+                .is_empty()
+        );
+        let held = |entries: &[i32]| {
+            let elf = tiny_elf(0x40_2000, entries);
+            let tables =
+                |graph: &Graph| jump_table_landings(graph, &elf).expect("a readable image");
+            let report = check_image(&text, &sizes, &none(), Some(&tables));
+            report
+                .lines
+                .iter()
+                .any(|l| l.contains("stack left after cli in"))
+        };
+        // The table lands on the `nop` and the `cli`: before the move.
+        assert!(held(&[-0xff0, -0xfef]));
+        // It lands on the move, round the `cli`.
+        assert!(!held(&[-0xff0, -0xfee]));
+        // The reader: entries are read while they land on an instruction
+        // of the function, and no further.
+        let elf = tiny_elf(0x40_2000, &[-0xff0, -0xfef, 0x7000, -0xfee]);
+        assert_eq!(
+            jump_table_landings(&parse_disassembly(&text), &elf).unwrap(),
+            BTreeSet::from([0x40_1010, 0x40_1011])
+        );
+    }
+
+    /// An ELF file with one loaded data section at `addr` holding
+    /// `entries` as 32-bit words.
+    fn tiny_elf(addr: u64, entries: &[i32]) -> Vec<u8> {
+        let names = b"\0.data\0.shstrtab\0";
+        let data: Vec<u8> = entries.iter().flat_map(|e| e.to_le_bytes()).collect();
+        let mut elf = vec![0u8; 0x40];
+        elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        let data_at = (elf.len() as u64, data.len() as u64);
+        elf.extend_from_slice(&data);
+        let names_at = (elf.len() as u64, names.len() as u64);
+        elf.extend_from_slice(names);
+        let table = elf.len() as u64;
+        let mut header = |name: u32, kind: u32, flags: u64, addr: u64, at: (u64, u64)| {
+            let mut h = [0u8; 0x40];
+            h[..4].copy_from_slice(&name.to_le_bytes());
+            h[4..8].copy_from_slice(&kind.to_le_bytes());
+            h[8..16].copy_from_slice(&flags.to_le_bytes());
+            h[0x10..0x18].copy_from_slice(&addr.to_le_bytes());
+            h[0x18..0x20].copy_from_slice(&at.0.to_le_bytes());
+            h[0x20..0x28].copy_from_slice(&at.1.to_le_bytes());
+            elf.extend_from_slice(&h);
+        };
+        header(0, 0, 0, 0, (0, 0));
+        header(1, 1, SHF_ALLOC | 1, addr, data_at);
+        header(7, 3, 0, 0, names_at);
+        elf[0x28..0x30].copy_from_slice(&table.to_le_bytes());
+        elf[0x3a..0x3c].copy_from_slice(&0x40u16.to_le_bytes());
+        elf[0x3c..0x3e].copy_from_slice(&3u16.to_le_bytes());
+        elf[0x3e..0x40].copy_from_slice(&2u16.to_le_bytes());
+        elf
     }
 }
