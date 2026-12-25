@@ -213,6 +213,8 @@ impl BlockDeviceLogSink {
     }
 
     fn append(&self, bytes: &[u8]) {
+        #[cfg(feature = "neo-test-irq-sink-flush")]
+        crate::test_harness::irq_sink_flush::note_step(3);
         let mut degradation = None;
         let mut inner = self.inner.lock();
         let mut remaining = bytes;
@@ -254,6 +256,10 @@ impl BlockDeviceLogSink {
     }
 
     fn flush_locked(&self, inner: &mut SinkInner) -> Option<DegradationMarker> {
+        #[cfg(feature = "neo-test-irq-sink-flush")]
+        crate::test_harness::irq_sink_flush::note_flush();
+        #[cfg(feature = "neo-test-irq-sink-flush")]
+        crate::test_harness::irq_sink_flush::note_step(4);
         if inner.staged == 0 {
             return None;
         }
@@ -513,6 +519,8 @@ pub fn serialize_header(
 }
 
 pub fn write_fmt(args: fmt::Arguments<'_>) {
+    #[cfg(feature = "neo-test-irq-sink-flush")]
+    crate::test_harness::irq_sink_flush::note_step(1);
     if closed() {
         return;
     }
@@ -553,6 +561,8 @@ pub fn write_fmt(args: fmt::Arguments<'_>) {
         DROPPED_CONTENDED_LOGS.fetch_add(1, Ordering::AcqRel);
         return;
     };
+    #[cfg(feature = "neo-test-irq-sink-flush")]
+    crate::test_harness::irq_sink_flush::note_step(2);
     let Some(sink) = guard.as_ref() else {
         return;
     };
@@ -672,6 +682,16 @@ pub fn panic_flush() {
         return;
     };
     let _ = sink.flush_locked(&mut inner);
+}
+
+/// B-37 confirmation: free bytes in the staging buffer, if the sink is
+/// installed and both locks are free.
+#[cfg(feature = "neo-test-irq-sink-flush")]
+pub fn debug_staging_free() -> Option<usize> {
+    let guard = SINK.try_lock()?;
+    let sink = guard.as_ref()?;
+    let inner = sink.inner.try_lock()?;
+    Some(STAGING_SIZE - inner.staged)
 }
 
 /// Enter a stage-only section on this CPU (OT-83 F1, CP-71). Until

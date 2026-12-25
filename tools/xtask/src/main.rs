@@ -8018,6 +8018,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // B-37 (CP-129): a print in the virtio-blk completion interrupt fills
+        // the log sink's staging buffer; the witness counts a flush (a block
+        // write) and a context switch inside the interrupt. Needs NEO_SMP>=2.
+        name: "irq_sink_flush",
+        feature: "neo-test-irq-sink-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // Print sites follow-up A.3: two threads chaining admissions; the
         // trace numbers are the decision order. Needs NEO_SMP>=2.
         name: "admission_traces_seq",
@@ -20778,6 +20788,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "serial_probe_present"
         || scenario.name == "serial_probe_sink_failed"
         || scenario.name == "panic_serial_absent"
+        || scenario.name == "irq_sink_flush"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -21033,6 +21044,7 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "serial_probe_present"
         || scenario_name == "serial_probe_sink_failed"
         || scenario_name == "panic_serial_absent"
+        || scenario_name == "irq_sink_flush"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =

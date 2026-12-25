@@ -1232,7 +1232,11 @@ extern "C" fn virtio_blk_msi_interrupt_body(from_ring3: u64) {
     #[cfg(feature = "virtio-blk-irq")]
     {
         record_irq_entry(IRQ_RING3_VIRTIO_BLK, from_ring3);
+        #[cfg(feature = "neo-test-irq-sink-flush")]
+        crate::test_harness::irq_sink_flush::enter();
         crate::drivers::block::virtio_blk::handle_interrupt();
+        #[cfg(feature = "neo-test-irq-sink-flush")]
+        crate::test_harness::irq_sink_flush::leave();
     }
     #[cfg(not(feature = "virtio-blk-irq"))]
     let _ = from_ring3;

@@ -991,6 +991,8 @@ const SCENARIO: &str = "serial_probe_present";
 const SCENARIO: &str = "serial_probe_sink_failed";
 #[cfg(feature = "neo-test-admission-traces")]
 const SCENARIO: &str = "admission_traces_after_lock";
+#[cfg(feature = "neo-test-irq-sink-flush")]
+const SCENARIO: &str = "irq_sink_flush";
 #[cfg(feature = "neo-test-admission-traces-seq")]
 const SCENARIO: &str = "admission_traces_seq";
 #[cfg(feature = "neo-test-completion-errors-kbd")]
@@ -1882,6 +1884,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-serial-probe-sink-failed",
     feature = "neo-test-admission-traces",
     feature = "neo-test-admission-traces-seq",
+    feature = "neo-test-irq-sink-flush",
     feature = "neo-test-completion-errors-kbd",
     feature = "neo-test-completion-errors-mouse",
     feature = "neo-test-completion-errors-rx",
@@ -2321,6 +2324,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-serial-probe-sink-failed",
         feature = "neo-test-admission-traces",
         feature = "neo-test-admission-traces-seq",
+        feature = "neo-test-irq-sink-flush",
         feature = "neo-test-completion-errors-kbd",
         feature = "neo-test-completion-errors-mouse",
         feature = "neo-test-completion-errors-rx",
@@ -6110,6 +6114,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_serial_b0();
     #[cfg(feature = "neo-test-admission-traces")]
     run_admission_traces();
+    #[cfg(feature = "neo-test-irq-sink-flush")]
+    run_irq_sink_flush();
     #[cfg(feature = "neo-test-admission-traces-seq")]
     run_admission_traces_seq();
     #[cfg(any(
@@ -23929,6 +23935,273 @@ extern "C" fn serial_b0_ap() -> ! {
         }
         panic!("serial_b0: second-cpu panic from cpu1");
     }
+}
+
+/// B-37 (CP-129) confirmation: a print inside the virtio-blk completion
+/// interrupt fills the log sink's staging buffer. Does the sink then flush (a
+/// block write) inside the interrupt, and switch context there? The witness is
+/// a test-only per-CPU interrupt depth, raised around the virtio-blk interrupt
+/// body (`idt.rs`) and read at `flush_locked` and the three switch wrappers.
+#[cfg(feature = "neo-test-irq-sink-flush")]
+pub mod irq_sink_flush {
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+    static DEPTH: [AtomicU32; 64] = [const { AtomicU32::new(0) }; 64];
+    pub static ARMED: AtomicBool = AtomicBool::new(false);
+    pub static FLUSHES: AtomicU64 = AtomicU64::new(0);
+    pub static FLUSH_IN_IRQ: AtomicU64 = AtomicU64::new(0);
+    pub static FLUSH_IN_IRQ_CPU: AtomicU64 = AtomicU64::new(u64::MAX);
+    pub static SWITCH_IN_IRQ: AtomicU64 = AtomicU64::new(0);
+    pub static REPORTED: AtomicBool = AtomicBool::new(false);
+    pub static WATCHER_READY: AtomicBool = AtomicBool::new(false);
+    /// The scenario is about to read with completions held.
+    pub static READ_STARTED: AtomicBool = AtomicBool::new(false);
+
+    fn cpu() -> usize {
+        crate::arch::x86_64::per_cpu::current_cpu_id() as usize % 64
+    }
+    pub static ENTERS: AtomicU64 = AtomicU64::new(0);
+    pub static ANY_STEP: AtomicU64 = AtomicU64::new(0);
+    pub fn enter() {
+        ENTERS.fetch_add(1, Ordering::AcqRel);
+        DEPTH[cpu()].fetch_add(1, Ordering::AcqRel);
+    }
+    pub fn leave() {
+        DEPTH[cpu()].fetch_sub(1, Ordering::AcqRel);
+    }
+    fn in_irq() -> bool {
+        DEPTH[cpu()].load(Ordering::Acquire) != 0
+    }
+    /// The furthest step a print inside the interrupt reached (1 sink
+    /// `write_fmt`, 2 the sink lock taken, 3 `append`, 4 `flush_locked`).
+    pub static IRQ_STEP: AtomicU64 = AtomicU64::new(0);
+    /// The last 8 armed sink entries: step | depth << 8 | IF << 16 | cpu << 24
+    /// | thread << 32.
+    pub static LOG: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+    pub static LOG_N: AtomicU64 = AtomicU64::new(0);
+    pub fn note_step(step: u64) {
+        if ARMED.load(Ordering::Acquire) {
+            ANY_STEP.fetch_max(step, Ordering::AcqRel);
+            let c = cpu();
+            let word = step
+                | ((DEPTH[c].load(Ordering::Acquire) as u64 & 0xff) << 8)
+                | ((x86_64::instructions::interrupts::are_enabled() as u64) << 16)
+                | ((c as u64 & 0xff) << 24)
+                | ((crate::arch::x86_64::per_cpu::current_thread_id() & 0xffff_ffff) << 32);
+            let n = LOG_N.fetch_add(1, Ordering::AcqRel);
+            LOG[(n % 32) as usize].store(word, Ordering::Release);
+        }
+        if ARMED.load(Ordering::Acquire) && in_irq() {
+            IRQ_STEP.fetch_max(step, Ordering::AcqRel);
+        }
+    }
+    /// Raw COM1, no lock: the watcher's only output while CPU 0 may be stuck
+    /// holding anything.
+    pub fn raw_com1(text: &str) {
+        for &b in text.as_bytes() {
+            // SAFETY: COM1's data and line-status ports, polled for THRE.
+            unsafe {
+                let mut lsr = x86_64::instructions::port::Port::<u8>::new(0x3FD);
+                let mut data = x86_64::instructions::port::Port::<u8>::new(0x3F8);
+                for _ in 0..100_000 {
+                    if lsr.read() & 0x20 != 0 {
+                        break;
+                    }
+                }
+                data.write(b);
+            }
+        }
+    }
+    /// At the top of `flush_locked`.
+    pub fn note_flush() {
+        if !ARMED.load(Ordering::Acquire) {
+            return;
+        }
+        FLUSHES.fetch_add(1, Ordering::AcqRel);
+        if in_irq() {
+            FLUSH_IN_IRQ.fetch_add(1, Ordering::AcqRel);
+            FLUSH_IN_IRQ_CPU.store(cpu() as u64, Ordering::Release);
+        }
+    }
+    /// The completion trace print: step 9 in the log.
+    pub fn note_completion_print() {
+        note_step(9);
+    }
+    /// At the top of each switch wrapper.
+    pub fn note_switch() {
+        if ARMED.load(Ordering::Acquire) && in_irq() {
+            SWITCH_IN_IRQ.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(feature = "neo-test-irq-sink-flush")]
+fn irq_sink_flush_report(by: &str) -> ! {
+    use irq_sink_flush::*;
+    if REPORTED.swap(true, Ordering::AcqRel) {
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    let flush_in_irq = FLUSH_IN_IRQ.load(Ordering::Acquire);
+    // COM1 only, and a direct exit: the CPU that flushed inside the interrupt
+    // may hold the sink's lock, which `pass` (it flushes the log) would wait
+    // on for good.
+    crate::serial_println_isr!(
+        "irq_sink_flush: by={} flushes={} flush_in_irq={} flush_cpu={} switch_in_irq={} virtio_blk_irqs={}",
+        by,
+        FLUSHES.load(Ordering::Acquire),
+        flush_in_irq,
+        FLUSH_IN_IRQ_CPU.load(Ordering::Acquire) as i64,
+        SWITCH_IN_IRQ.load(Ordering::Acquire),
+        crate::drivers::block::virtio_blk::debug_interrupt_count()
+    );
+    if flush_in_irq > 0 {
+        crate::serial_println_isr!("NEO_TEST/1 event=PASS name={} defect=reproduced", SCENARIO);
+        write_debug_exit_port(EXIT_SUCCESS);
+    } else {
+        crate::serial_println_isr!(
+            "NEO_TEST/1 event=FAIL name={} reason=no_flush_in_interrupt",
+            SCENARIO
+        );
+        write_debug_exit_port(EXIT_FAILURE);
+    }
+    crate::arch::halt_forever();
+}
+
+/// CPU 1: reports as soon as a flush ran inside the interrupt, in case the
+/// CPU that took it never comes back.
+#[cfg(feature = "neo-test-irq-sink-flush")]
+extern "C" fn irq_sink_flush_watcher() -> ! {
+    use irq_sink_flush::*;
+    WATCHER_READY.store(true, Ordering::Release);
+    let mut spins = 0u64;
+    loop {
+        spins += 1;
+        if spins.is_multiple_of(400_000_000) {
+            let mut line = alloc::string::String::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut line,
+                format_args!(
+                    "irq_sink_flush watch: enters={} any_step={} armed={} irq_step={} flushes={} flush_in_irq={} switch_in_irq={}\n",
+                    ENTERS.load(Ordering::Acquire),
+                    ANY_STEP.load(Ordering::Acquire),
+                    ARMED.load(Ordering::Acquire),
+                    IRQ_STEP.load(Ordering::Acquire),
+                    FLUSHES.load(Ordering::Acquire),
+                    FLUSH_IN_IRQ.load(Ordering::Acquire),
+                    SWITCH_IN_IRQ.load(Ordering::Acquire)
+                ),
+            );
+            raw_com1(&line);
+            let mut l2 = alloc::string::String::new();
+            let n = LOG_N.load(Ordering::Acquire);
+            let _ =
+                core::fmt::Write::write_fmt(&mut l2, format_args!("irq_sink_flush log n={}", n));
+            for i in n.saturating_sub(32)..n {
+                let w = LOG[(i % 32) as usize].load(Ordering::Acquire);
+                let _ = core::fmt::Write::write_fmt(
+                    &mut l2,
+                    format_args!(
+                        " [step={} depth={} if={} cpu={} tid={}]",
+                        w & 0xff,
+                        (w >> 8) & 0xff,
+                        (w >> 16) & 1,
+                        (w >> 24) & 0xff,
+                        w >> 32
+                    ),
+                );
+            }
+            l2.push('\n');
+            raw_com1(&l2);
+        }
+        // Once the submitter has parked (completions held), release them and
+        // run the device's interrupt entry on CPU 0, where the request's
+        // waiter is: the completion is then finished, and printed, inside it.
+        if READ_STARTED.swap(false, Ordering::AcqRel) {
+            for _ in 0..200_000_000u64 {
+                core::hint::spin_loop();
+            }
+            crate::drivers::block::virtio_blk::debug_set_completion_hold(false);
+            crate::arch::x86_64::apic::send_test_vector_ipi(
+                0,
+                crate::drivers::block::virtio_blk::VIRTIO_BLK_MSI_VECTOR,
+            );
+        }
+        if FLUSH_IN_IRQ.load(Ordering::Acquire) > 0 {
+            // Give a switch inside the interrupt a moment to be counted.
+            for _ in 0..50_000_000u64 {
+                if SWITCH_IN_IRQ.load(Ordering::Acquire) > 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            irq_sink_flush_report("cpu1-watcher");
+        }
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(feature = "neo-test-irq-sink-flush")]
+fn run_irq_sink_flush() -> ! {
+    use crate::drivers::block::DmaBuffer;
+    use crate::log::block_sink::{BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE};
+    use irq_sink_flush::*;
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device.clone(), DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+    if !crate::sched::scheduler::cpu_scheduler_ready(1) {
+        fail("reason=cpu1_scheduler_not_ready (needs NEO_SMP>=2)");
+    }
+    let watcher = crate::sched::thread::Thread::new("irq-sink-watch", irq_sink_flush_watcher);
+    if crate::sched::scheduler::place_thread_on_cpu(watcher, 1).is_err() {
+        fail("reason=watcher_not_placed");
+    }
+    while !WATCHER_READY.load(Ordering::Acquire) {
+        crate::sched::yield_now();
+    }
+    let Ok(buffer) = DmaBuffer::alloc_zeroed(512) else {
+        fail("reason=dma_alloc");
+    };
+    for attempt in 0..32u32 {
+        let Some(free) = crate::log::block_sink::debug_staging_free() else {
+            crate::sched::yield_now();
+            continue;
+        };
+        // Leave less room than one completion line: the completion's own
+        // line then fills the buffer and the sink flushes.
+        if free > 80 {
+            serial_println!("irq_sink_flush fill {:x<1$}", "", free - 80);
+        }
+        ARMED.store(true, Ordering::Release);
+        crate::drivers::block::virtio_blk::debug_reset_completion_trace();
+        // Held, so the submitter parks with its waiter attached; CPU 1 then
+        // releases and delivers the interrupt.
+        crate::drivers::block::virtio_blk::debug_set_completion_hold(true);
+        READ_STARTED.store(true, Ordering::Release);
+        if device
+            .read_block(0, core::slice::from_ref(&buffer))
+            .is_err()
+        {
+            fail("reason=read_failed");
+        }
+        ARMED.store(false, Ordering::Release);
+        if FLUSH_IN_IRQ.load(Ordering::Acquire) > 0 {
+            irq_sink_flush_report("cpu0-scenario");
+        }
+        serial_println!(
+            "irq_sink_flush: attempt={} free_before={} flushes={}",
+            attempt,
+            free,
+            FLUSHES.load(Ordering::Acquire)
+        );
+    }
+    irq_sink_flush_report("cpu0-scenario");
 }
 
 /// B0: put `serial_b0_ap` on CPU 1 and wait until it is in place.

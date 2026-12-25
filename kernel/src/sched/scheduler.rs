@@ -1264,6 +1264,8 @@ struct SwitchParams {
 }
 
 unsafe fn switch_context(params: SwitchParams) {
+    #[cfg(feature = "neo-test-irq-sink-flush")]
+    crate::test_harness::irq_sink_flush::note_switch();
     #[cfg(not(feature = "xsave-fpu"))]
     {
         // SAFETY: caller upholds the scheduler/context_switch invariants for
@@ -1293,6 +1295,8 @@ unsafe fn switch_context_with_release2(
     channel_lock: *const AtomicBool,
     sched_lock: *const AtomicBool,
 ) {
+    #[cfg(feature = "neo-test-irq-sink-flush")]
+    crate::test_harness::irq_sink_flush::note_switch();
     #[cfg(not(feature = "xsave-fpu"))]
     {
         // SAFETY: caller upholds the release-on-new-stack contract.
@@ -1329,6 +1333,8 @@ unsafe fn switch_context_with_release2(
 /// pop and `Thread::free` the zombie) cannot free a stack this CPU is still
 /// executing on. See OT-31.
 unsafe fn switch_context_with_release1(params: SwitchParams, sched_lock: *const AtomicBool) {
+    #[cfg(feature = "neo-test-irq-sink-flush")]
+    crate::test_harness::irq_sink_flush::note_switch();
     #[cfg(not(feature = "xsave-fpu"))]
     {
         // SAFETY: caller upholds the release-on-new-stack contract.

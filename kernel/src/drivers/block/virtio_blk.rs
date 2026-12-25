@@ -464,6 +464,12 @@ pub fn last_probe_snapshot() -> ProbeSnapshot {
     }
 }
 
+/// B-37 confirmation: let the next completions print their trace line again.
+#[cfg(feature = "neo-test-irq-sink-flush")]
+pub fn debug_reset_completion_trace() {
+    COMPLETION_TRACE_EMITTED.store(0, Ordering::Relaxed);
+}
+
 #[allow(dead_code)]
 pub fn handle_interrupt() {
     INTERRUPTS.fetch_add(1, Ordering::AcqRel);
@@ -1093,6 +1099,8 @@ impl VirtioBlkDevice {
         {
             let emitted = COMPLETION_TRACE_EMITTED.fetch_add(1, Ordering::Relaxed);
             if emitted < COMPLETION_TRACE_LIMIT {
+                #[cfg(feature = "neo-test-irq-sink-flush")]
+                crate::test_harness::irq_sink_flush::note_completion_print();
                 serial_println!(
                     "[ kernel ] virtio-blk: completion bdf=0x{:06x} status={} claim={} completion_cpu={} token_cpu={} token_slot={} wake={}",
                     _bdf,

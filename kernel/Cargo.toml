@@ -1142,6 +1142,10 @@ neo-test-serial-probe-sink-failed = ["neo-test", "neo-test-serial-probe-hooks"]
 neo-test-admission-traces-hooks = ["neo-test", "print-after-lock"]
 # The recorder's exits, failed wakes, the ninth event and many, at SMP=1.
 neo-test-admission-traces = ["neo-test-admission-traces-hooks"]
+# B-37 (CP-129) confirmation: a print in the virtio-blk completion interrupt
+# fills the sink staging buffer; does the flush (a block write) run in the
+# interrupt? A test-only per-CPU interrupt depth is the witness.
+neo-test-irq-sink-flush = ["neo-test", "virtio-blk-irq"]
 # Control: print each event when it is recorded, under `QUEUES`: must FAIL.
 neo-test-admission-traces-control = ["neo-test-admission-traces"]
 # Two threads chaining admissions on one device; the trace numbers' order.
