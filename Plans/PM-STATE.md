@@ -758,4 +758,6 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - Audio stack merged up (Seat O): heads #221 `fe5a37b1e`, #222 `76a5f1ec1`, #223 `c064238ab`, #224 `def675746`, #231 `b26649991`, #266 `b5e631453`, re-arm now **PR #272** `e0eeae2ca` (on #266). All full-alone; land in that order, one at a time, each green on its own head first. Regression set 52/52 on the top. Relay 1058 reviews the resolutions. #232 (one xtask conflict) and #246 (clean) measured, not moved.
 - Runs in flight on own heads: #270 `3d82abcfe`, #269 `80d332517`, #265 `9c6a09179`, #271 `b1c5a0698`.
 
-Next relay number: **1059**. Next backlog row: **B-40**.
+- **09:55 UTC:** OT-134 rung F0 is **PR #273** (Seat Q, `claude/ot134-f0-fatal-report` `b80539a9f`, full-alone): relay 1059. The seat states there is no static stack bound for the fatal report (measured about 3 KB; `core::fmt` not closed); the relay asks whether that is enough. OT-134 note third amendment `236304c76` (section 19); re-read when P0b is next. Largest-frames branch rebased, head `5b9ad73ad`.
+
+Next relay number: **1060**. Next backlog row: **B-40**.
