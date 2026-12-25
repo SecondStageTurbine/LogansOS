@@ -245,18 +245,84 @@ const EXCEPTION_ENTRIES: &str = "kernel::arch::x86_64::idt::";
 /// code address it loads is an installed handler.
 const IDT_BUILDER: &str = "kernel::arch::x86_64::idt::IDT::{closure#0}";
 
-/// Handlers that arrive asynchronously on the interrupted stack and never
-/// return: the machine check (no stack of its own, `idt.rs`) and the
-/// shutdown's stop IPI. They run on that stack before they halt, so their
-/// depth is part of the reserve (design note, 3.1; relay 1030, h). As the
-/// check stands none of them can be bounded: a function that never
-/// returns is refused unless it is a panic path, and a panic path is not
-/// followed, so the check says NOT BOUNDED for each (relay 1035, h).
-const ARRIVES_AND_HALTS: &[&str] = &["::machine_check", "::stop_ipi"];
+/// What an exception handler is to a stack it interrupts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exception {
+    /// Arrives on the interrupted stack and never returns: the machine
+    /// check (no stack of its own, `idt.rs`) and the shutdown's stop IPI.
+    /// It runs on that stack before it halts, so its depth is part of the
+    /// reserve (design note, 3.1; relay 1030, h). As the check stands none
+    /// can be bounded: a function that never returns is refused unless it
+    /// is a panic path, and a panic path is not followed (relay 1035, h).
+    ArrivesAndHalts,
+    /// `idt.rs` gives it a stack of its own. **Taken on trust:** the stack
+    /// index is set in the table at run time and is not read here.
+    OwnStack,
+    /// A synchronous fault: a fault in the code that raised it.
+    Fault,
+}
 
-/// Handlers `idt.rs` gives a stack of their own. **Taken on trust:** the
-/// stack index is set in the table at run time and is not read here.
-const OWN_STACK: &[&str] = &["::double_fault", "::nmi"];
+/// Every exception handler `idt.rs` installs, by its **whole** name. An
+/// installed exception entry must be, or reach through its shim, exactly
+/// one of these: a handler under any other name, however close, is not a
+/// handler this check has read (relay 1044, F3).
+const EXCEPTION_HANDLERS: &[(&str, Exception)] = &[
+    (
+        "kernel::arch::x86_64::idt::machine_check",
+        Exception::ArrivesAndHalts,
+    ),
+    (
+        "kernel::arch::x86_64::cpu_stop::stop_ipi",
+        Exception::ArrivesAndHalts,
+    ),
+    (
+        "kernel::arch::x86_64::idt::double_fault",
+        Exception::OwnStack,
+    ),
+    ("kernel::arch::x86_64::idt::nmi", Exception::OwnStack),
+    ("kernel::arch::x86_64::idt::divide_error", Exception::Fault),
+    ("kernel::arch::x86_64::idt::debug", Exception::Fault),
+    ("kernel::arch::x86_64::idt::breakpoint", Exception::Fault),
+    ("kernel::arch::x86_64::idt::overflow", Exception::Fault),
+    ("kernel::arch::x86_64::idt::bound_range", Exception::Fault),
+    (
+        "kernel::arch::x86_64::idt::invalid_opcode",
+        Exception::Fault,
+    ),
+    (
+        "kernel::arch::x86_64::idt::device_not_available",
+        Exception::Fault,
+    ),
+    ("kernel::arch::x86_64::idt::invalid_tss", Exception::Fault),
+    (
+        "kernel::arch::x86_64::idt::segment_not_present",
+        Exception::Fault,
+    ),
+    (
+        "kernel::arch::x86_64::idt::stack_segment_fault",
+        Exception::Fault,
+    ),
+    (
+        "kernel::arch::x86_64::idt::general_protection_fault",
+        Exception::Fault,
+    ),
+    ("kernel::arch::x86_64::idt::page_fault", Exception::Fault),
+    (
+        "kernel::arch::x86_64::idt::x87_floating_point",
+        Exception::Fault,
+    ),
+    (
+        "kernel::arch::x86_64::idt::alignment_check",
+        Exception::Fault,
+    ),
+    (
+        "kernel::arch::x86_64::idt::simd_floating_point",
+        Exception::Fault,
+    ),
+];
+
+/// The machine check's handler, as the recorded list names it.
+pub const MACHINE_CHECK: &str = "kernel::arch::x86_64::idt::machine_check";
 
 /// Functions that never return and end in the panic handler, which halts
 /// the machine (the kernel aborts on panic). A chain is not followed into
@@ -972,7 +1038,12 @@ impl Graph {
                     frames: &mut BTreeMap<u64, u64>,
                     largest: &mut u64| {
             let Some(function) = self.functions.get(&addr) else {
-                problems.insert(format!("a call to {addr:#x}, which is not a function"));
+                // The image names a callee it does not contain: what this
+                // check was given is wrong, not a chain it cannot bound
+                // (relay 1044, F2).
+                let why = format!("a call to {addr:#x}, which is not a function");
+                broken.borrow_mut().insert(why.clone());
+                problems.insert(why);
                 state.insert(addr, State::Done(0, None));
                 return;
             };
@@ -1291,7 +1362,7 @@ pub const RECORDED_UNBOUNDED: &[&str] = &[
     "ahci_msi_interrupt_entry",
     "xhci_msi_interrupt_entry",
     "i2c_hid_interrupt_entry",
-    "machine_check",
+    MACHINE_CHECK,
 ];
 
 impl Report {
@@ -1365,6 +1436,10 @@ pub fn check(
     // from which functions end in `iretq`: a handler that never returns,
     // the machine check's, has none.)
     let mut reserve: Option<u64> = Some(0);
+    // The deepest arrival that does have a bound. An arrival without one
+    // takes the reserve away; it must not take this with it (relay 1044,
+    // F1): what was bounded is still held to every capacity below.
+    let mut bounded_arrival: u64 = 0;
     let mut entries_seen = 0;
     let mut faults = 0;
     let mut own_stack = 0;
@@ -1406,16 +1481,18 @@ pub fn check(
             continue;
         }
         // An exception's handler: the entry itself, or what its shim
-        // reaches.
-        let reaches = |ending: &str| {
-            std::iter::once(addr)
-                .chain(function.callees.iter())
-                .any(|a| {
-                    graph.functions.get(a).is_some_and(|f| {
-                        f.name.starts_with(EXCEPTION_ENTRIES) && f.name.ends_with(ending)
-                    })
-                })
-        };
+        // reaches, by its whole name.
+        let handlers: Vec<(&str, Exception)> = std::iter::once(addr)
+            .chain(function.callees.iter())
+            .filter_map(|a| graph.functions.get(a))
+            .filter_map(|f| {
+                EXCEPTION_HANDLERS
+                    .iter()
+                    .find(|(known, _)| *known == f.name)
+                    .copied()
+            })
+            .collect();
+        let mut handler = "";
         let what = if is_interrupt_entry(name) {
             entries_seen += 1;
             "interrupt"
@@ -1426,17 +1503,42 @@ pub fn check(
                  entry this check knows"
             ));
             continue;
-        } else if ARRIVES_AND_HALTS.iter().any(|ending| reaches(ending)) {
-            // Asynchronous, on the interrupted stack, and it runs there
-            // before it halts: part of the reserve.
-            entries_seen += 1;
-            "machine check or stop entry"
-        } else if OWN_STACK.iter().any(|ending| reaches(ending)) {
-            own_stack += 1;
-            continue;
         } else {
-            faults += 1;
-            continue;
+            match handlers.as_slice() {
+                [(known, Exception::ArrivesAndHalts)] => {
+                    // Asynchronous, on the interrupted stack, and it runs
+                    // there before it halts: part of the reserve.
+                    handler = known;
+                    entries_seen += 1;
+                    "machine check or stop entry"
+                }
+                [(_, Exception::OwnStack)] => {
+                    own_stack += 1;
+                    continue;
+                }
+                [(_, Exception::Fault)] => {
+                    faults += 1;
+                    continue;
+                }
+                found => {
+                    // Not a fault by default: a handler this check has not
+                    // read could be anything (relay 1044, F3).
+                    reserve = None;
+                    failures.push(format!(
+                        "the interrupt table installs {name}, which is, or reaches, {} of the \
+                         exception handlers this check knows by name; it must be exactly one \
+                         (it calls: {})",
+                        found.len(),
+                        function
+                            .callees
+                            .iter()
+                            .map(|a| short(&graph.name(*a)))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                    continue;
+                }
+            }
         };
         // A handler that arrives and halts runs its halt on the
         // interrupted stack. Where the halt is a panic, the bound above
@@ -1446,12 +1548,9 @@ pub fn check(
         // this stack. Not followed, so not bounded (relay 1035, h).
         let halts = what != "interrupt";
         // What the recorded list calls it: an interrupt's entry by its own
-        // name; a halting arrival by its handler (the shims share a name).
-        let which = ARRIVES_AND_HALTS
-            .iter()
-            .find(|ending| halts && reaches(ending))
-            .map_or(name, |ending| ending.trim_start_matches("::"))
-            .to_string();
+        // name; a halting arrival by its handler's whole name (the shims
+        // share a name).
+        let which = if halts { handler } else { name }.to_string();
         let stops = if halts {
             graph.stops_at_a_panic(*addr)
         } else {
@@ -1480,6 +1579,14 @@ pub fn check(
             Ok(bound) => {
                 largest_frame = largest_frame.max(bound.largest_frame);
                 reserve = reserve.map(|r| r.max(bound.depth));
+                bounded_arrival = bounded_arrival.max(bound.depth);
+                if bound.depth > THREAD_STACK {
+                    failures.push(format!(
+                        "{what} {name} needs {} bytes below the interrupted stack pointer; a \
+                         thread stack has {THREAD_STACK}",
+                        bound.depth
+                    ));
+                }
                 lines.push(format!(
                     "{what} {name}: {} bytes below the interrupted stack pointer, over {} \
                      frames ({} functions reachable)",
@@ -1542,10 +1649,9 @@ pub fn check(
     // A handler that arrives and halts, by name, that no installed entry
     // reaches: its depth would be missing from the reserve.
     for (addr, function) in &graph.functions {
-        let named = function.name.starts_with(EXCEPTION_ENTRIES)
-            && ARRIVES_AND_HALTS
-                .iter()
-                .any(|ending| function.name.ends_with(ending));
+        let named = EXCEPTION_HANDLERS
+            .iter()
+            .any(|(known, kind)| *kind == Exception::ArrivesAndHalts && *known == function.name);
         if !named || handled.contains(addr) {
             continue;
         }
@@ -1605,11 +1711,11 @@ pub fn check(
             "asynchronous reserve: {reserve} bytes (the deepest of {entries_seen} entries \
              that arrive on the interrupted stack, one at a time)"
         )),
-        None => lines.push(
-            "asynchronous reserve: NOT BOUNDED (see the unbounded arrivals); no total below \
-             includes it"
-                .to_string(),
-        ),
+        None => lines.push(format!(
+            "asynchronous reserve: NOT BOUNDED (see the unbounded arrivals); the totals below \
+             are held to the deepest arrival that is bounded, {bounded_arrival} bytes, and to \
+             nothing for the others"
+        )),
     }
 
     // The two entries on the borrowed stack.
@@ -1645,7 +1751,7 @@ pub fn check(
                 for (name, frame) in &bound.chain {
                     lines.push(format!("    {frame:>6}  {}", short(name)));
                 }
-                let total = ENTRY_PROLOGUE + bound.depth + reserve.unwrap_or(0);
+                let total = ENTRY_PROLOGUE + bound.depth + reserve.unwrap_or(bounded_arrival);
                 if total > capacity {
                     failures.push(format!(
                         "entry {} needs {total} bytes; the stack has {capacity}",
@@ -1763,7 +1869,7 @@ pub fn check(
             }
             if let (Ok(bound), Ok(above)) = (&below, &above) {
                 let synchronous = above.depth + bound.depth;
-                let total = synchronous + reserve.unwrap_or(0);
+                let total = synchronous + reserve.unwrap_or(bounded_arrival);
                 lines.push(format!(
                     "hashing: {synchronous} of {THREAD_STACK} bytes of a thread stack{}",
                     reserve.map_or(String::new(), |_| format!(", with the reserve {total}"))
@@ -2691,8 +2797,120 @@ mod tests {
 
     #[test]
     fn the_machine_check_is_recorded_by_its_handler() {
-        assert!(RECORDED_UNBOUNDED.contains(&"machine_check"));
-        assert!(!RECORDED_UNBOUNDED.contains(&"stop_ipi"));
+        // By its whole name (relay 1044, F3), and the stop IPI is not.
+        assert!(RECORDED_UNBOUNDED.contains(&"kernel::arch::x86_64::idt::machine_check"));
+        assert!(!RECORDED_UNBOUNDED.iter().any(|r| r.ends_with("stop_ipi")));
+        assert!(!RECORDED_UNBOUNDED.contains(&"machine_check"));
+    }
+
+    /// Relay 1044, F1, the reviewer's input: the timer has no bound
+    /// (recorded), and a second interrupt IS bounded, at 300,008 bytes.
+    /// The missing bound must not take the bounded one out of the
+    /// capacity checks.
+    #[test]
+    fn reviewer_1044_f1_a_bounded_arrival_too_deep_fails_beside_a_recorded_one() {
+        let text = installing(&[(0x18000, "other_interrupt_entry")]).replace(
+            "   16000:\tretq",
+            "   16000:\tcallq\t*%rax\n   16002:\tretq",
+        ) + "
+0000000000018000 <other_interrupt_entry>:
+   18000:\tcallq\t0x19000 <other_body>
+   18005:\tiretq
+
+0000000000019000 <other_body>:
+   19000:\tretq
+";
+        let mut sizes = whole_sizes();
+        sizes.insert(0x18000, 0);
+        sizes.insert(0x19000, 300_000);
+        let report = check(&text, &sizes, &none());
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.contains("other_interrupt_entry: 300008 bytes below")),
+            "{:#?}",
+            report.lines
+        );
+        // The timer is still the one recorded arrival without a bound...
+        assert_eq!(report.unbounded.len(), 1);
+        assert!(report.unrecorded().is_empty());
+        // ...and the bounded one fails every capacity it exceeds.
+        assert!(failed_with(
+            &report,
+            "interrupt other_interrupt_entry needs 300008 bytes below the interrupted stack \
+             pointer; a thread stack has 32768"
+        ));
+        assert!(failed_with(&report, "bytes; the stack has 262080"));
+        assert!(failed_with(&report, "a thread stack has 32768"));
+        // Within every capacity, the same shape passes.
+        sizes.insert(0x19000, 200);
+        let report = check(&text, &sizes, &none());
+        assert_eq!(report.failures, Vec::<String>::new());
+    }
+
+    /// Relay 1044, F2, the reviewer's input: the timer's handler calls an
+    /// address the image has no function at. That is a wrong input, not a
+    /// chain without a bound, and the recorded list does not cover it.
+    #[test]
+    fn reviewer_1044_f2_a_call_to_a_missing_function_fails_on_a_recorded_arrival() {
+        let text = whole().replace(
+            "   16000:\tretq",
+            "   16000:\tcallq\t0xdead0 <missing>\n   16005:\tretq",
+        );
+        let report = check(&text, &whole_sizes(), &none());
+        assert!(
+            failed_with(
+                &report,
+                "interrupt timer_isr_entry: a call to 0xdead0, which is not a function"
+            ),
+            "{:#?}",
+            report.failures
+        );
+    }
+
+    /// Relay 1044, F3, the reviewer's two inputs: an installed halting
+    /// handler under a name this check has not read. Neither a synchronous
+    /// fault by default, nor the recorded machine check by its ending.
+    #[test]
+    fn reviewer_1044_f3_a_handler_under_another_name_is_not_one_this_check_knows() {
+        for name in [
+            "kernel::arch::x86_64::idt::machine_check_v2",
+            "kernel::arch::x86_64::idt::new_vector::machine_check",
+        ] {
+            let text = installing(&[(0x18000, name)])
+                + &format!("\n0000000000018000 <{name}>:\n   18000:\tud2\n");
+            let mut sizes = whole_sizes();
+            sizes.insert(0x18000, 8);
+            let report = check(&text, &sizes, &none());
+            assert!(
+                failed_with(
+                    &report,
+                    &format!(
+                        "the interrupt table installs {name}, which is, or reaches, 0 of the \
+                         exception handlers this check knows by name"
+                    )
+                ),
+                "{name}: {:#?}",
+                report.failures
+            );
+            // And it is not filed under the recorded machine check.
+            assert!(
+                report.unbounded.is_empty(),
+                "{name}: {:#?}",
+                report.unbounded
+            );
+        }
+        // The handler under its own whole name is the recorded arrival.
+        let name = "kernel::arch::x86_64::idt::machine_check";
+        let text = installing(&[(0x18000, name)])
+            + &format!("\n0000000000018000 <{name}>:\n   18000:\tud2\n");
+        let mut sizes = whole_sizes();
+        sizes.insert(0x18000, 8);
+        let report = check(&text, &sizes, &none());
+        assert_eq!(report.unbounded.len(), 1, "{:#?}", report.failures);
+        assert_eq!(report.unbounded[0].0, name);
+        assert!(report.unrecorded().is_empty());
     }
 
     /// Relay 1030, g, the reviewer's input: a timer handler that turns

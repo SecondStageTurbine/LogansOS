@@ -682,3 +682,53 @@ the tool; what the check refuses is unchanged, and `--strict` is the old strictn
 Run for this: `cargo test -p xtask`, 362 passed (the depth check's own: 38); clippy on xtask and
 `cargo fmt --all --check` clean; the command on both kernels as above. No kernel code changed.
 
+
+## 12. Relay 1044: three contract fails in the report, and what fixing the third one found
+
+Relay 1044 (cross-family, range `0b36ad7f0..71106d68d`): not clear, three findings, all in the report's
+classification. Each is fixed with the reviewer's own input kept as a test.
+
+| Finding | What was wrong | Fix | Test |
+|---|---|---|---|
+| F1 | An arrival that **has** a bound dropped out of every capacity check as soon as another arrival had none: the reserve became "none" and took the bounded depth with it. A bounded arrival of 300,008 B exited 0 | The deepest bounded arrival is kept apart from the reserve. Every total is held to it when the reserve is unbounded, and each bounded arrival is also held, alone, to a thread stack | `reviewer_1044_f1_a_bounded_arrival_too_deep_fails_beside_a_recorded_one` |
+| F2 | A direct call to an address the image has no function at was filed as a reason for a missing bound, which the recorded list then excused | It is a wrong input: a failure, on a recorded arrival too | `reviewer_1044_f2_a_call_to_a_missing_function_fails_on_a_recorded_arrival` |
+| F3 | Exception handlers were recognised by a name's beginning and ending. A handler under a new name inside the namespace was counted as a synchronous fault and not looked at; one ending in `::machine_check` was filed under the recorded machine check | Every exception handler `idt.rs` installs is listed by its **whole** name (`EXCEPTION_HANDLERS`: two that arrive and halt, two with stacks of their own, fifteen faults). An installed exception entry must be, or reach through its shim, exactly one of them, or the check fails. The recorded list holds the machine check's whole name | `reviewer_1044_f3_a_handler_under_another_name_is_not_one_this_check_knows` |
+
+Hard failures still come before exit 2, with `--strict` too (`cmd_stack_depth` tests the failures first).
+
+**What F3's fix found, in the real product kernel.** The shutdown's stop IPI handler is
+`kernel::arch::x86_64::cpu_stop::stop_ipi`: it is not in the `idt` namespace. Under the old name test it
+therefore matched neither "arrives and halts" list entry, fell through to the default, and **was counted as a
+synchronous fault**: section 10.4's "28 installed entries, 15 faults" for the product build had the stop IPI
+among the faults that are not in the reserve. That was wrong: it is a maskable interrupt, installed through an
+exception shim, it arrives on the interrupted stack, and it never returns. (The dev build has no stop IPI:
+`power-stop-cpus` is a product feature.)
+
+With whole names the check now says, on the product kernel:
+
+- installed entries 28: **14** synchronous faults (was reported as 15), 2 with stacks of their own, and the
+  rest arrivals;
+- **7 unbounded arrivals, one of them not recorded: the stop IPI** ("`stop_ipi` never returns and is not a
+  known panic path"). Exit code **2** on the product kernel, where section 11 said 0. The dev kernel is
+  unchanged: exit 0, 4 unbounded arrivals, none unrecorded.
+
+I did **not** add the stop IPI to the recorded list: that list is the residual the PM accepted, and widening it
+is not mine to do. Two ways to close it, for the PM:
+
+1. **Bound it.** In truth it is small: an EOI, then `cpu_stop::park`, which stores one byte and loops on
+   `cli; hlt`. The check refuses it only because it refuses every function that never returns unless it is a
+   panic path. A narrow rule would do: a function that never returns, makes only direct calls, and whose last
+   stop is a `hlt` loop is a halt with a depth (its frames). That is new checker code and another re-check.
+2. **Record it**, with the machine check, as an arrival that halts on the interrupted stack; OT-134's
+   interrupt stack then has to count it (it is installed through an exception shim, so it is not one of the
+   `swapgs_irq_entry` stubs the OT-134 note's census lists: that census needs it too).
+
+Until one is chosen the product kernel exits 2, which is the report telling the truth.
+
+**Also changed:** the reserve line, when unbounded, now says what the totals are held to (the deepest bounded
+arrival: 1,687 B dev, 1,223 B product). The synchronous totals of sections 10 and 11 do not move.
+
+Run for this: `cargo test -p xtask` 365 passed, 0 failed, 1 ignored (the depth check's own: 41); clippy on
+xtask and `cargo fmt --all --check` clean; the command on both kernels' existing builds: dev exit 0 (strict 2),
+product exit 2 (strict 2). No kernel code changed. Nothing weakened: the three fixes each turn an exit 0 into
+an exit 1, and the product kernel's exit went from 0 to 2.
