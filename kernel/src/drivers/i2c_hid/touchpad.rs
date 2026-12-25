@@ -1533,7 +1533,7 @@ pub fn replay_boot_lines_for_test() -> (usize, bool) {
 /// before the desktop takes the framebuffer. With the touchpad bound, up to
 /// `check_ticks` for a report (a finger moved or a click), then the counter
 /// line; with nothing received, the screen is held up to `hold_ticks` (a
-/// report ends the hold). The events read here are discarded, so the desktop
+/// report or a PS/2 key press ends the hold). The events read here are discarded, so the desktop
 /// does not start with a jump.
 #[cfg(all(feature = "fb-progress-console", feature = "desktop-session"))]
 pub fn evidence_check(check_ticks: u64, hold_ticks: u64) {
@@ -1568,16 +1568,30 @@ pub fn evidence_check(check_ticks: u64, hold_ticks: u64) {
     crate::log::flush();
     if !got {
         crate::serial_println!(
-            "i2c-hid: holding this screen up to {} s (touching the touchpad ends the hold)",
+            "i2c-hid: holding this screen up to {} s (touching the touchpad, or a key press, ends the hold)",
             hold_ticks / 100
         );
         crate::log::flush();
-        if wait(hold_ticks) {
-            crate::serial_println!(
-                "i2c-hid: input arrived during the hold: {}",
-                Counters::now()
-            );
-            crate::log::flush();
+        // A PS/2 key ends it too (relay 895 (8)); with no input it ends at
+        // the deadline.
+        let reports_before = REPORTS.load(Ordering::Relaxed);
+        let keys_before = ps2_key_bytes();
+        let deadline = ticks_now().saturating_add(hold_ticks);
+        while ticks_now() < deadline {
+            if REPORTS.load(Ordering::Relaxed) > reports_before {
+                crate::serial_println!(
+                    "i2c-hid: input arrived during the hold: {}",
+                    Counters::now()
+                );
+                crate::log::flush();
+                break;
+            }
+            if ps2_key_bytes() != keys_before {
+                crate::serial_println!("i2c-hid: hold ended by a key press");
+                crate::log::flush();
+                break;
+            }
+            nap_ticks(10);
         }
     }
     // Discard what the check queued (the pump has not run yet).
@@ -1655,6 +1669,19 @@ fn not_working_lines() {
     crate::serial_println!("{}", Counters::now());
 }
 
+/// Bytes the PS/2 controller has delivered (0 without `ps2-keyboard`): a
+/// change means a key was pressed. Every evidence hold ends on one.
+#[cfg(any(
+    all(feature = "fb-progress-console", feature = "desktop-session"),
+    feature = "neo-test-i2c-hid-absent"
+))]
+fn ps2_key_bytes() -> u64 {
+    #[cfg(feature = "ps2-keyboard")]
+    return crate::drivers::ps2::i8042::Counters::now().bytes;
+    #[cfg(not(feature = "ps2-keyboard"))]
+    0
+}
+
 #[cfg(any(
     all(feature = "fb-progress-console", feature = "desktop-session"),
     feature = "neo-test-i2c-hid-absent"
@@ -1667,10 +1694,7 @@ fn not_working_hold(hold_ticks: u64) -> bool {
     );
     crate::log::flush();
     let ticks_now = || crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
-    #[cfg(feature = "ps2-keyboard")]
-    let key_bytes = || crate::drivers::ps2::i8042::Counters::now().bytes;
-    #[cfg(not(feature = "ps2-keyboard"))]
-    let key_bytes = || 0u64;
+    let key_bytes = ps2_key_bytes;
     let before = key_bytes();
     let start = ticks_now();
     let deadline = start.saturating_add(hold_ticks);

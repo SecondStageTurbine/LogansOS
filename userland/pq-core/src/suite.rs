@@ -26,6 +26,7 @@
 //! | `0x0201` | ML-KEM-768 key encapsulation (FIPS 203) |
 //! | `0x0301` | X25519 key exchange |
 //! | `0x0302` | X25519MLKEM768 hybrid key exchange |
+//! | `0x0401` | SHA-512 digest (FIPS 180-4) |
 //!
 //! An identifier is never reused or renumbered. A change in what one means
 //! is a new identifier. This module only names algorithms; whether one is
@@ -42,6 +43,7 @@ pub enum Class {
     Signature,
     Kem,
     KeyExchange,
+    Hash,
 }
 
 /// An algorithm this registry names.
@@ -52,16 +54,18 @@ pub enum Algorithm {
     MlKem768,
     X25519,
     X25519MlKem768,
+    Sha512,
 }
 
 impl Algorithm {
     /// Every algorithm in the registry.
-    pub const ALL: [Algorithm; 5] = [
+    pub const ALL: [Algorithm; 6] = [
         Algorithm::Ed25519,
         Algorithm::MlDsa87,
         Algorithm::MlKem768,
         Algorithm::X25519,
         Algorithm::X25519MlKem768,
+        Algorithm::Sha512,
     ];
 
     /// The identifier that goes on the wire and on disk.
@@ -72,6 +76,7 @@ impl Algorithm {
             Algorithm::MlKem768 => 0x0201,
             Algorithm::X25519 => 0x0301,
             Algorithm::X25519MlKem768 => 0x0302,
+            Algorithm::Sha512 => 0x0401,
         }
     }
 
@@ -84,6 +89,7 @@ impl Algorithm {
             0x0201 => Some(Algorithm::MlKem768),
             0x0301 => Some(Algorithm::X25519),
             0x0302 => Some(Algorithm::X25519MlKem768),
+            0x0401 => Some(Algorithm::Sha512),
             _ => None,
         }
     }
@@ -93,15 +99,20 @@ impl Algorithm {
             Algorithm::Ed25519 | Algorithm::MlDsa87 => Class::Signature,
             Algorithm::MlKem768 => Class::Kem,
             Algorithm::X25519 | Algorithm::X25519MlKem768 => Class::KeyExchange,
+            Algorithm::Sha512 => Class::Hash,
         }
     }
 
     /// Whether the algorithm is believed to hold against a quantum computer.
-    /// A hybrid counts: it holds if either half does.
+    /// A hybrid counts: it holds if either half does. SHA-512 counts: its
+    /// 512-bit output keeps collision search out of reach either way.
     pub const fn post_quantum(self) -> bool {
         matches!(
             self,
-            Algorithm::MlDsa87 | Algorithm::MlKem768 | Algorithm::X25519MlKem768
+            Algorithm::MlDsa87
+                | Algorithm::MlKem768
+                | Algorithm::X25519MlKem768
+                | Algorithm::Sha512
         )
     }
 }
@@ -164,12 +175,13 @@ mod tests {
     /// The byte oracle: every tag, laid out by hand from the table in this
     /// module's documentation, against the encoder and the decoder
     /// separately.
-    const HAND_LAID: [(Algorithm, [u8; 4]); 5] = [
+    const HAND_LAID: [(Algorithm, [u8; 4]); 6] = [
         (Algorithm::Ed25519, [0x01, 0x00, 0x01, 0x01]),
         (Algorithm::MlDsa87, [0x01, 0x00, 0x02, 0x01]),
         (Algorithm::MlKem768, [0x01, 0x00, 0x01, 0x02]),
         (Algorithm::X25519, [0x01, 0x00, 0x01, 0x03]),
         (Algorithm::X25519MlKem768, [0x01, 0x00, 0x02, 0x03]),
+        (Algorithm::Sha512, [0x01, 0x00, 0x01, 0x04]),
     ];
 
     #[test]
@@ -198,13 +210,14 @@ mod tests {
     #[test]
     fn identifiers_are_fixed_unique_and_classed() {
         let ids: std::vec::Vec<u16> = Algorithm::ALL.iter().map(|a| a.id()).collect();
-        assert_eq!(ids, [0x0101, 0x0102, 0x0201, 0x0301, 0x0302]);
+        assert_eq!(ids, [0x0101, 0x0102, 0x0201, 0x0301, 0x0302, 0x0401]);
         for algorithm in Algorithm::ALL {
             assert_eq!(Algorithm::from_id(algorithm.id()), Some(algorithm));
             let class = match algorithm.id() >> 8 {
                 1 => Class::Signature,
                 2 => Class::Kem,
                 3 => Class::KeyExchange,
+                4 => Class::Hash,
                 other => panic!("class byte {other}"),
             };
             assert_eq!(algorithm.class(), class);
@@ -218,12 +231,13 @@ mod tests {
             [
                 Algorithm::MlDsa87,
                 Algorithm::MlKem768,
-                Algorithm::X25519MlKem768
+                Algorithm::X25519MlKem768,
+                Algorithm::Sha512
             ]
         );
     }
 
-    /// Every identifier but the five named ones is refused, and so is every
+    /// Every identifier but the six named ones is refused, and so is every
     /// other version and every non-zero reserved byte. Nothing is read as a
     /// default.
     #[test]
@@ -239,7 +253,7 @@ mod tests {
                 Err(e) => assert_eq!(e, TagError::UnknownAlgorithm(id)),
             }
         }
-        assert_eq!(known, 5);
+        assert_eq!(known, 6);
         assert_eq!(
             SuiteTag::decode(&[1, 0, 0, 0]),
             Err(TagError::UnknownAlgorithm(0))

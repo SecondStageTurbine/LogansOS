@@ -5101,8 +5101,9 @@ pub fn name_of(pid: ProcessId) -> Option<&'static str> {
 /// True iff any non-kernel process is currently registered. Phase 1.4
 /// uses this from main's wait loop to detect when neo-init has been
 /// fully reaped. O(N) walk; N ≤ 1 in Phase 1.4.
-/// OT-90 P3a (K1): the pids of every user process registered now.
-#[cfg(feature = "power-clean")]
+/// OT-90 P3a (K1): the pids of every user process registered now. Also
+/// `tick_preempt_ring3`'s window set (`SYS_TEST_TICK_PHASE`).
+#[cfg(any(feature = "power-clean", feature = "neo-test-tick-preempt-ring3"))]
 pub fn user_pids() -> Vec<ProcessId> {
     let n = without_interrupts(|| PROCESSES.lock().len());
     let mut out = Vec::with_capacity(n + 4);
@@ -6586,9 +6587,12 @@ pub fn terminate(target_pid: ProcessId) -> i64 {
         // handoff, the PM's bounce, item 3): the completion doesn't depend on
         // finding it (`finish_kill` counts threads), so that is a diagnostic,
         // not a panic.
+        // OT-101 F3 (CP-114): or it is parked holding a parking lock or an
+        // I/O gate, and exits at its boundary once it has released.
         if !(found_blocked
             || survivors > 0
             || late > 0
+            || scheduler::mark_park_deferred(target_pid) > 0
             || killed_thread_left_kernel(target_pid, &proc_arc))
         {
             note_kill_unlocated(target_pid);
@@ -6630,6 +6634,7 @@ pub fn terminate(target_pid: ProcessId) -> i64 {
             || in_admission != 0
             || survivors > 0
             || late > 0
+            || scheduler::mark_park_deferred(target_pid) > 0
             || killed_thread_left_kernel(target_pid, &proc_arc))
         {
             note_kill_unlocated(target_pid);

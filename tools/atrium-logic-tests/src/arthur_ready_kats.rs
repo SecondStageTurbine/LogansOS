@@ -19,7 +19,10 @@ fn the_constants_are_the_think_s() {
 #[test]
 fn a_bare_g_is_bounded_as_a_4_gib_model() {
     assert_eq!(ready_bound_ns(None), 1_144_000_000_000);
-    assert_eq!(ready_bound_ns(Some(0)), 120_000_000_000);
+    // Relay 978 item 6: a reported 0 is no size, so the bare G's bound, not
+    // the floor; the smallest real size gets the floor plus one MiB's 0.25 s.
+    assert_eq!(ready_bound_ns(Some(0)), 1_144_000_000_000);
+    assert_eq!(ready_bound_ns(Some(1)), 120_250_000_000);
     assert_eq!(ready_bound_ns(Some(531_000_000)), 246_750_000_000);
 }
 
@@ -77,4 +80,36 @@ fn a_bare_g_reports_no_size_and_others_are_not_a_g() {
     assert_eq!(decode_ready(&[0x47, 0x01]), None);
     assert_eq!(decode_ready(&[0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0]), None);
     assert_eq!(decode_ready(&[0x4D, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+}
+
+/// OT-133 (a): the product Arthur's sized `G` for his pinned boot module. The
+/// expected size is the model-pin workflow's measurement, written here by
+/// hand (669,799,936 B), not read from the constant under test.
+#[test]
+fn the_pinned_boot_module_reports_its_pinned_size() {
+    use super::arthur_ready::pinned_model_bytes;
+    use super::boot_model_logic::QWEN25_05B_BYTES;
+    assert_eq!(
+        pinned_model_bytes("/boot/models/model-qwen2.5-0.5b.neom"),
+        Some(669_799_936)
+    );
+    assert_eq!(QWEN25_05B_BYTES, 669_799_936);
+    // The WM's bound for it: 120 s + 639 MiB x 0.25 s = 279.75 s.
+    assert_eq!(ready_bound_ns(Some(669_799_936)), 279_750_000_000);
+}
+
+#[test]
+fn any_other_path_has_no_pinned_size() {
+    use super::arthur_ready::pinned_model_bytes;
+    for path in [
+        "/neofs/model-qwen2.5-0.5b.neom",
+        "/boot/models/kv-persist-kat.neom",
+        "/boot/models/model-qwen2.5-1.5b.neom",
+        "/boot/models/",
+        "/boot/models/sub/model-qwen2.5-0.5b.neom",
+        "/boot/vocab/model-qwen2.5-0.5b.vocab",
+        "model-qwen2.5-0.5b.neom",
+    ] {
+        assert_eq!(pinned_model_bytes(path), None, "{path}");
+    }
 }

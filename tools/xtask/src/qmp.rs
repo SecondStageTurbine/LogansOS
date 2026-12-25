@@ -60,8 +60,8 @@ impl QmpRecorder {
     /// Listen on a free loopback port and start the recorder. Every line
     /// QEMU sends is appended to `log` as it arrives.
     pub fn start(log: &Path) -> Result<QmpRecorder, String> {
-        let listener =
-            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("qmp: bind loopback: {e}"))?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| super::neo_test_retry::host_error(format!("qmp: bind loopback: {e}")))?;
         let port = listener
             .local_addr()
             .map_err(|e| format!("qmp: local addr: {e}"))?
@@ -103,10 +103,10 @@ fn accept(listener: &TcpListener) -> Result<TcpStream, String> {
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if start.elapsed() > CONNECT_TIMEOUT {
-                    return Err(format!(
+                    return Err(super::neo_test_retry::host_error(format!(
                         "qmp: QEMU did not connect within {}s",
                         CONNECT_TIMEOUT.as_secs()
-                    ));
+                    )));
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
