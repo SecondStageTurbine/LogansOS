@@ -24117,11 +24117,19 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
     let expected = ordered.then(after_lock_expected_events);
     // Every admission line the fixture prints is a numbered event or an
     // omission; one that isn't (unnumbered, an unknown kind, a malformed
-    // number) is a line the check can't compare, so it fails.
+    // number) is a line the check can't compare, so it fails. A line counts as
+    // an admission line by any spelling of the tag (any case, `_` for `-`,
+    // with or without the space after it), so a near-miss prefix can't hide
+    // one (relay 1034).
+    let admission_line = |l: &str| {
+        l.to_ascii_lowercase()
+            .replace('_', "-")
+            .contains("accel-sched")
+    };
     if ordered
         && let Some(bad) = serial
             .lines()
-            .find(|l| l.contains("accel-sched: ") && parse_trace_line(l).is_none())
+            .find(|l| admission_line(l) && parse_trace_line(l).is_none())
     {
         return Err(format!("unreadable admission line `{bad}`"));
     }
@@ -33675,6 +33683,13 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
         // unknown kind, a malformed principal; and an omission range that runs
         // backwards.
         for bad in [
+            // Relay 1034's input, and the other near-miss spellings of the tag.
+            "accel-sched:garbage",
+            "accel-sched:\tseq=124 infer principal=PID911 device=0x80000007 priority=0 ADMITTED",
+            "  accel-sched:seq=124 infer principal=PID911 device=0x80000007 priority=0 ADMITTED",
+            "Accel-Sched: seq=124 infer principal=PID911 device=0x80000007 priority=0 ADMITTED",
+            "accel_sched: seq=124 infer principal=PID911 device=0x80000007 priority=0 ADMITTED",
+            "accel-sched : seq=124 infer principal=PID911 device=0x80000007 priority=0 ADMITTED",
             "accel-sched: infer principal=PID911 device=0x80000007 priority=0 ADMITTED",
             "accel-sched: seq=124 infer principal=PID911 device=0x80000007 REORDERED",
             "accel-sched: seq=124 infer principal=PIDx device=0x80000007 priority=0 ADMITTED",
