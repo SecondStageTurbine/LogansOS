@@ -210,3 +210,11 @@ CP-124 is updated to match.
 **Kernel text at `3a626d0df`**, against base `4834bae87`: release, `-Zlocation-detail=none`, compared per function with
 addresses and hashes masked. default+audio-hda has 1138 functions and default+audio-bringup-capture has 1178. **0
 differ** in either. The product handler is the base's.
+
+**Re-measured at `ded8a47f7` (2026-12-25).** The figure above came from `fncmp.py`, which masked every hex
+immediate, field offsets included. On the re-arm branch, that hid real layout shifts. So I re-ran this branch's
+kernel text with `fncmp2.py`, which keeps displacements and immediates and masks only addresses, symbol hashes and
+`int3` padding. Base `4834bae87` against head `ded8a47f7`, the same two builds:
+- **0 functions differ in either build.**
+- Every text symbol has the same name and size: 1152 and 1192 of them.
+- **`.text` is byte-identical** in both builds, so this result doesn't rest on the masking at all.
