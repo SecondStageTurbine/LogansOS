@@ -465,7 +465,7 @@ fn no_capture_dma_before_the_indicator_and_no_indicator_off_before_stop() {
     assert!(stopped.find("staging.scrub()").unwrap() < ok);
     // The stop path and the START failure paths hide only through the check.
     let stop = body(&capture, "fn stop_and_hide(");
-    assert!(stop.find("hw_stop(ctrl, cap)").unwrap() < stop.find("hide_if_quiet()").unwrap());
+    assert!(stop.find("hw_stop(ctrl, cap, site)").unwrap() < stop.find("hide_if_quiet()").unwrap());
     // Depak relay 742, item 3: a refused START discards what an XRUN left
     // staged before the indicator can go off.
     let refused = locked
@@ -879,4 +879,159 @@ fn decimator_taps_meet_the_documented_limits_across_the_band() {
         worst_stop = worst_stop.max(taps_db(f));
     }
     assert!(worst_stop <= -71.8, "stopband {worst_stop} dB");
+}
+
+// --- B-31: the capture ledger and the staging ring stay in step ----------------------------
+
+/// One driver path over the real `CaptureQueue` (the ledger) and the real
+/// `ByteRing` (staging), as `capture.rs` composes them.
+#[derive(Clone, Copy, Debug)]
+enum CapOp {
+    /// `step`: a finished period is staged (`stage_period` pushes it), or
+    /// the queue stops as an overrun and staging is kept.
+    PeriodDone,
+    /// `read`: `read_span`, then `pop_scrub_into` and `commit_read`.
+    Read(u64),
+    /// The holder's STOP: `queue.stop()`, then `hw_stop` scrubs staging.
+    Stop,
+    /// A START refused while the indicator isn't shown: stop and scrub.
+    RefusedStart,
+    /// A lost lap: `lap_lost`, staging kept.
+    LapLost,
+    /// START: from STOPPED or XRUN; staging kept.
+    Start,
+    /// A failed stop or start: `fail`, and quarantine scrubs staging.
+    Fail,
+    /// The lose control's effect on the ledger (B-31): frames leave the
+    /// ledger and their bytes stay in the ring. Not a product path; used
+    /// only to show the search finds a parting.
+    LoseControl,
+}
+
+type Staging = ByteRing<STAGING_BYTES>;
+
+/// Applies `op`; `Err` names what broke.
+fn cap_apply(q: &mut CaptureQueue, ring: &mut Staging, op: CapOp) -> Result<(), &'static str> {
+    let fb = CFG.frame_bytes() as usize;
+    match op {
+        CapOp::PeriodDone => {
+            if let Some(CaptureStep::Stage(_)) = q.period_done() {
+                let period = [0x5au8; 480 * 4];
+                if ring.push(&period) != period.len() {
+                    return Err("staged a period the ring had no room for");
+                }
+            }
+        }
+        CapOp::Read(frames) => {
+            if let Ok((n, len)) = q.read_span(frames)
+                && n > 0
+            {
+                let mut out = [0u8; 480 * 4];
+                if ring.pop_scrub_into(&mut out[..len as usize]) != len as usize {
+                    return Err("the ledger offered bytes the ring didn't hold");
+                }
+                q.commit_read(n);
+            }
+        }
+        CapOp::Stop | CapOp::RefusedStart => {
+            q.stop();
+            ring.scrub();
+        }
+        CapOp::LapLost => q.lap_lost(),
+        CapOp::Start => {
+            let _ = q.start();
+        }
+        CapOp::Fail => {
+            q.fail();
+            ring.scrub();
+        }
+        CapOp::LoseControl => {
+            if q.staged() >= 480 {
+                q.commit_read(480);
+            }
+        }
+    }
+    if ring.len() != q.staged() as usize * fb {
+        return Err("the ledger and the ring disagree");
+    }
+    Ok(())
+}
+
+/// Every state reachable from a fresh stream by `ops`, closed under them
+/// (deduplicated on what the transitions read). `Err` is the first
+/// violation, with the path to it.
+fn cap_search(ops: &[CapOp]) -> Result<usize, (&'static str, Vec<CapOp>)> {
+    use std::collections::{HashSet, VecDeque};
+    let key =
+        |q: &CaptureQueue, r: &Staging| (q.state() as u8, q.staged(), q.next_period(), r.len());
+    let q = CaptureQueue::new(CFG);
+    let r = Staging::new();
+    let mut seen = HashSet::new();
+    seen.insert(key(&q, &r));
+    let mut todo = VecDeque::from([(q, Box::new(r), Vec::new())]);
+    while let Some((q, r, path)) = todo.pop_front() {
+        for &op in ops {
+            let (mut q2, mut r2) = (q.clone(), r.clone());
+            let mut p2 = path.clone();
+            p2.push(op);
+            cap_apply(&mut q2, &mut r2, op).map_err(|e| (e, p2.clone()))?;
+            if seen.insert(key(&q2, &r2)) {
+                todo.push_back((q2, r2, p2));
+            }
+        }
+    }
+    Ok(seen.len())
+}
+
+const CAP_PRODUCT_OPS: [CapOp; 11] = [
+    CapOp::PeriodDone,
+    CapOp::Read(1),
+    CapOp::Read(240),
+    CapOp::Read(479),
+    CapOp::Read(480),
+    CapOp::Read(4096),
+    CapOp::Stop,
+    CapOp::RefusedStart,
+    CapOp::LapLost,
+    CapOp::Start,
+    CapOp::Fail,
+];
+
+/// B-31's question about the product: no sequence of the driver's own
+/// paths parts the ledger from the ring, so no product path can stage a
+/// period the ring can't take.
+#[test]
+fn b31_no_product_path_parts_the_capture_ledger_from_the_ring() {
+    let states = cap_search(&CAP_PRODUCT_OPS).unwrap_or_else(|(e, p)| panic!("{e}: {p:?}"));
+    // The search is not vacuous: XRUN, partial reads and every staged
+    // level were reached.
+    assert!(states > 40, "{states}");
+}
+
+/// The relay 1041 reviewer's replay (B-31): with the lose control's ledger
+/// drop and no reader, the fifth period is admitted from the ledger and the
+/// full ring takes none of it.
+#[test]
+fn b31_the_lose_control_parts_them_and_the_fifth_period_is_clamped() {
+    let mut q = CaptureQueue::new(CFG);
+    let mut r = Staging::new();
+    q.start().unwrap();
+    let mut pushed = Vec::new();
+    for _ in 0..5 {
+        let Some(CaptureStep::Stage(_)) = q.period_done() else {
+            panic!("the ledger refused period {}", pushed.len() + 1);
+        };
+        pushed.push(r.push(&[0x5a; 480 * 4]));
+        if q.staged() >= 480 {
+            q.commit_read(480); // the control's drop, bytes left in the ring
+        }
+    }
+    assert_eq!(pushed, [1920, 1920, 1920, 1920, 0]);
+    assert_eq!(r.len(), STAGING_BYTES);
+    // And the search finds the same parting once the control is allowed.
+    let mut ops = CAP_PRODUCT_OPS.to_vec();
+    ops.push(CapOp::LoseControl);
+    let (e, path) = cap_search(&ops).unwrap_err();
+    assert_eq!(e, "the ledger and the ring disagree", "{path:?}");
+    assert!(matches!(path.last(), Some(CapOp::LoseControl)), "{path:?}");
 }

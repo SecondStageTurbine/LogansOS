@@ -64,6 +64,18 @@ fn bit(word: u32, n: u32) -> u8 {
     ((word >> n) & 1) as u8
 }
 
+/// `Display` for the `build:` line printed just before `cpu:` (without the
+/// `[ kernel ]` prefix): the kernel's build id (`NEO_BUILD_ID`), so a photo of
+/// the screen names the exact image. The banner prints it too, but before the
+/// progress console starts mirroring.
+pub struct BuildLine<'a>(pub &'a str);
+
+impl fmt::Display for BuildLine<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "build: id={}", self.0)
+    }
+}
+
 /// `Display` for the `cpu:` line (without the `[ kernel ]` prefix).
 pub struct CpuLine(pub CpuWords);
 

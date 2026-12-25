@@ -146,8 +146,9 @@ mod capture;
 #[cfg(all(feature = "audio-capture", feature = "neo-test"))]
 #[allow(unused_imports)]
 pub use capture::{
-    CANARY, debug_canary, debug_canary_left, debug_engines_stuck, debug_fill, debug_filled_periods,
-    debug_hide_indicator, debug_scrub_counts, debug_staging_is_zero, debug_stop_fails, mic_quiet,
+    CANARY, StopSite, debug_canary, debug_canary_left, debug_engines_stuck, debug_fill,
+    debug_filled_periods, debug_hide_indicator, debug_scrub_counts, debug_staging_is_zero,
+    debug_stop_fails, debug_stop_fails_at, debug_stop_injected, mic_quiet,
 };
 #[cfg(feature = "audio-capture")]
 #[allow(unused_imports)] // gate-consumed

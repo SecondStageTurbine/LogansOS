@@ -122,7 +122,7 @@ pub fn init(pages: u64) -> Result<(), DmaFault> {
         order += 1;
     }
     let frame = mm::with_frame_alloc(|fa| fa.allocate_blocks(order)).ok_or(DmaFault::Overflow)?;
-    let base = frame.start_address().as_u64();
+    let base = place_arena(frame, order, covered);
     let len = covered.checked_mul(PAGE_SIZE).ok_or(DmaFault::Overflow)?;
     *SPANS.lock() = Some(SpanTable::new(covered));
     ARENA_BASE.store(base, Ordering::Release);
@@ -204,4 +204,91 @@ pub(crate) fn release_span(phys: PhysAddr) -> bool {
 #[allow(dead_code)] // I-14(c1) discriminator surface — gate-consumed (Rule 5: never dead)
 pub fn used_pages() -> u64 {
     SPANS.lock().as_ref().map(|t| t.used_pages()).unwrap_or(0)
+}
+
+// Added at the end of the file so no existing line moves: with `usb-ehci` off
+// the kernel is byte-identical to the one before (panic locations included).
+
+/// Where the arena goes. Without `usb-ehci`: the allocator's block, as before.
+#[cfg(not(feature = "usb-ehci"))]
+#[inline(always)]
+fn place_arena(frame: x86_64::structures::paging::PhysFrame, _order: usize, _pages: u64) -> u64 {
+    frame.start_address().as_u64()
+}
+
+/// Where the arena goes, with `usb-ehci` (trap E6: a 32-bit-only EHCI can't
+/// reach an arena above 4 GiB). If the allocator's block ends above 4 GiB, it
+/// is given back and the below-4-GiB spare from [`note_low_spare`] is used, if
+/// there is one and it is big enough. Otherwise the block is kept and the line
+/// says so: EHCI then refuses the arena and the usb-summary says why; xHCI and
+/// the other drivers take 64-bit addresses. Never a panic.
+#[cfg(feature = "usb-ehci")]
+fn place_arena(frame: x86_64::structures::paging::PhysFrame, order: usize, pages: u64) -> u64 {
+    let base = frame.start_address().as_u64();
+    let low = pages
+        .checked_mul(PAGE_SIZE)
+        .and_then(|len| base.checked_add(len))
+        .is_some_and(|end| end <= LOW_CEILING);
+    if low {
+        return base;
+    }
+    if order > LOW_SPARE_ORDER {
+        crate::serial_println!(
+            "[ kernel ] dma-arena: at {:#x}, above 4 GiB, and larger than the spare",
+            base
+        );
+        return base;
+    }
+    let spare = LOW_SPARE.swap(0, Ordering::AcqRel);
+    if spare == 0 {
+        crate::serial_println!(
+            "[ kernel ] dma-arena: at {:#x}, above 4 GiB, and no spare below",
+            base
+        );
+        return base;
+    }
+    mm::with_frame_alloc(|fa| fa.deallocate_blocks(frame, order));
+    crate::serial_println!(
+        "[ kernel ] dma-arena: allocator block {:#x} is above 4 GiB; arena placed at {:#x}",
+        base,
+        spare
+    );
+    spare
+}
+
+/// A 32-bit-only controller (EHCI, trap E6) can't reach memory above this.
+#[cfg(feature = "usb-ehci")]
+const LOW_CEILING: u64 = 1 << 32;
+
+/// Buddy order of the below-4-GiB spare block: 256 pages (1 MiB), room for
+/// any driver's arena (the largest asks for 128 pages).
+#[cfg(feature = "usb-ehci")]
+const LOW_SPARE_ORDER: usize = 8;
+
+/// Physical base of the below-4-GiB spare block, or 0 when none was found or
+/// it has been taken. Set once at boot by [`note_low_spare`].
+#[cfg(feature = "usb-ehci")]
+static LOW_SPARE: AtomicU64 = AtomicU64::new(0);
+
+/// Boot (`mm::init`, through `BuddyAllocator::new_noting_low_spare`): set
+/// aside a 1 MiB block below 4 GiB, from usable memory the frame allocator
+/// does not manage (`alloc_span`), for the arena in case the allocator's own
+/// memory lies above 4 GiB (on a 6 GiB machine the largest usable region, the
+/// only one the allocator manages, can start at 4 GiB). Only built with an
+/// EHCI driver; nothing else ever uses the block, and it is never freed.
+#[cfg(feature = "usb-ehci")]
+pub fn note_low_spare(regions: impl IntoIterator<Item = (u64, u64)>, alloc_span: (u64, u64)) {
+    let spare =
+        dma_arena_logic::pick_low_block(regions, alloc_span, LOW_SPARE_ORDER as u32, LOW_CEILING);
+    match spare {
+        Some(b) => {
+            LOW_SPARE.store(b, Ordering::Release);
+            crate::serial_println!("[ kernel ] dma-arena: below-4GiB spare at {:#x} (1 MiB)", b);
+        }
+        None => {
+            crate::serial_println!(
+                "[ kernel ] dma-arena: no below-4GiB spare outside the allocator"
+            );
+        }
+    }
 }
