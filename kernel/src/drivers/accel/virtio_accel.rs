@@ -752,6 +752,11 @@ impl VirtioAccelInner {
         }
         let status_code = read_le_u32(&status, 0);
         let output_len = read_le_u64(&status, 8);
+        // Print sites follow-up B.3: the injection hook at the decode (the
+        // status word and the reported output length).
+        #[cfg(feature = "neo-test-inject-completion-codes")]
+        let (status_code, output_len) =
+            crate::test_harness::completion_inject::accel(status_code, output_len);
         let ok = descriptor_id == 0
             && status_code == STATUS_OK
             && output_len == pending.output_len as u64
@@ -781,6 +786,7 @@ impl VirtioAccelInner {
             IRQ_COMPLETIONS.fetch_add(1, Ordering::AcqRel);
         }
         let _isr = unsafe { mmio_read8(self.isr, 0) };
+        #[cfg(not(feature = "print-throttle"))]
         serial_println!(
             "[ kernel ] virtio-accel: completion bdf=0x{:06x} token={} status={} output_len={}",
             self.bdf,
@@ -788,6 +794,42 @@ impl VirtioAccelInner {
             status_code,
             output_len
         );
+        // Print sites follow-up B.2: successes and failures (by the driver's
+        // own `ok`) throttled apart; failures by a bounded set of classes.
+        #[cfg(feature = "print-throttle")]
+        {
+            let line = format_args!(
+                "[ kernel ] virtio-accel: completion bdf=0x{:06x} token={} status={} output_len={}{}",
+                self.bdf,
+                pending.token.sequence,
+                status_code,
+                output_len,
+                if !ok && status_code == STATUS_OK {
+                    " malformed"
+                } else {
+                    ""
+                }
+            );
+            if ok {
+                crate::drivers::console::serial::throttled(
+                    &SUCCESS_LINES,
+                    None,
+                    line,
+                    format_args!(
+                        "[ kernel ] virtio-accel: completions: repeats throttled after 8; failures still print; COMPLETIONS keeps the total"
+                    ),
+                );
+            } else {
+                crate::drivers::console::serial::throttled(
+                    &FAILURE_LINES,
+                    Some(failure_class(status_code)),
+                    line,
+                    format_args!(
+                        "[ kernel ] virtio-accel: completion failures: repeats throttled after 8; a new failure class still prints; COMPLETIONS keeps the total"
+                    ),
+                );
+            }
+        }
     }
 }
 
@@ -1210,6 +1252,29 @@ fn record_completion_oracles(op: OpKind, output: &[u8], status: &[u8; STATUS_LEN
         Ordering::Release,
     );
 }
+
+/// Print sites follow-up B.2: the accelerator's failure classes, a bounded
+/// set: one per known failure status, `malformed` (status OK but a wrong
+/// descriptor or length), and `unknown` (any other status).
+#[cfg(feature = "print-throttle")]
+fn failure_class(status: u32) -> u8 {
+    match status {
+        STATUS_OK => 0,
+        STATUS_UNSUPPORTED_OP => 1,
+        STATUS_UNSUPPORTED_DTYPE => 2,
+        STATUS_BAD_REQUEST => 3,
+        STATUS_SHAPE_MISMATCH => 4,
+        STATUS_INTERNAL => 5,
+        _ => 6,
+    }
+}
+
+#[cfg(feature = "print-throttle")]
+static SUCCESS_LINES: crate::drivers::console::serial_logic::CompletionThrottle =
+    crate::drivers::console::serial_logic::CompletionThrottle::new();
+#[cfg(feature = "print-throttle")]
+static FAILURE_LINES: crate::drivers::console::serial_logic::CompletionThrottle =
+    crate::drivers::console::serial_logic::CompletionThrottle::new();
 
 fn status_to_error(status: u32) -> AccelError {
     match status {

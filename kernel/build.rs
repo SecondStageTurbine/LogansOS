@@ -38,6 +38,26 @@ fn main() {
             "unknown-build-id".to_string()
         });
     println!("cargo:rustc-env=NEO_BUILD_ID={build_id}");
+
+    serial_b0_cfgs();
+}
+
+/// Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`): the panic
+/// path never waits for the serial lock. Console builds have their own
+/// (`fb-progress-console`), so `serial_b0` is set only without it, and not
+/// with the kill-switch `serial-panic-blocking`. `serial_verdict`: the
+/// presence probe runs (phase A's `serial-probe`, or B0, which needs it).
+fn serial_b0_cfgs() {
+    println!("cargo:rustc-check-cfg=cfg(serial_b0)");
+    println!("cargo:rustc-check-cfg=cfg(serial_verdict)");
+    let feature = |name: &str| env::var_os(format!("CARGO_FEATURE_{name}")).is_some();
+    let b0 = !feature("FB_PROGRESS_CONSOLE") && !feature("SERIAL_PANIC_BLOCKING");
+    if b0 {
+        println!("cargo:rustc-cfg=serial_b0");
+    }
+    if b0 || feature("SERIAL_PROBE") {
+        println!("cargo:rustc-cfg=serial_verdict");
+    }
 }
 
 /// `cargo:rerun-if-changed` for the files a new commit, checkout or reset

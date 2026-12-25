@@ -634,4 +634,35 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 | 1032 | PR #261 `9bf65511a` | passes except: logs not readable by the reviewer (PM verifies), `--logs` writes a cache (wording) | PM verifies, then lands |
 | 1033 | primitive round 4 `6dd25c38c` | R3.1 closed; OPEN on the comparator only (R4.1 trailing-immediate target, R4.2 exit code) | Seat L |
 
-Next relay number: **1034**.
+### Second round of answers, 2026-12-24 23:15 UTC
+
+- **Landed: #261** (shard timing table and its refresh script), landing run 51674832072. The PM re-derived the table from the 80 shard logs of the ten runs with the script's `--check`: no change (closes relay 1032's item 3).
+- Seat J: `claude/print-sites-build` `a59a19aff`, relay 1034. Rebases onto #261 for its close-gate.
+- Seat Q: checker `0b36ad7f0`, relay 1035. Reported against itself: the F2 pointer scan read zero bytes (now reads relocations); bounded installed entries are 3 of 6 (dev) and 4 of 9 (product). **PR #262** `claude/xsave-area-cap` `ec1e9d765` (PM decision: build the cap; FXSAVE fallback, never clamp, kill switch `xsave-area-uncapped`), relay 1038; full-alone. A separate interrupt stack would not carry the machine check: it needs its own IST slot (passed to J.c. with the open decision).
+- Seat O: `claude/ot126-hda-rearm-race` `f4f4ec48a`, relay 1036: the fix now moves only the INTCTL enable and clears the shadow where the base did (status delivery equal to the base schedule for schedule; the PM's "clear only the bits read" was shown worse in 2,313 schedules). Opening the byte-tests PR, then the codec build.
+- Seat L: `claude/irq-window-primitive` `787c1e6a8`, relay 1037: the off-mode claim now rests on a whole-image comparison (`image-compare.py`); the per-symbol script is a diagnostic.
+- **Open with J.c.:** the unbounded interrupt entries (PM recommends a per-CPU interrupt stack plus a machine-check IST stack as one work item, residual stated meanwhile).
+
+- Seat O, 23:17 UTC: **PR #263** byte tests (`claude/neom-adr-oracle-test-2` `e59bab9c0`, code tree equal to the cleared `9e29531f6`; relays 1025 and 1027), landing run fired. Codec-identity build `claude/ot126-codec-identity-deterministic` `2171bb971` (range `adb737f14..2171bb971`; 3 of 3 on the check and on its control at four CPUs), relay 1039.
+
+### Third round, 2026-12-25 00:30 UTC (RETURN files banked)
+
+- **Landed: #263** (ADR-028 byte tests), run 51685031773.
+- 1034 (J): one input left; J fixes, opens the PR, PM verifies the line. 1037 (L): two small items; L fixes, opens the PR, PM verifies. **PM rule applied: a lane whose remaining finding is a one-line host-tool fix is verified by the PM against the reviewer's input, not sent round again.**
+- 1038 (#262, Q): FAIL, real defect (OSXSAVE differs between the boot CPU and the others on the refused path); Q fixes; the PR run is void for the new head; needs a re-check.
+- 1035 (Q): `leave` not checked; the machine check to be reported NOT BOUNDED on both kernels (no chasing the panic handler).
+- 1039 (O): fixed at `ded8a47f7`, PM verifies. 1036 (O): two gates was the wrong shape; **single-gate plan approved** (`Plans/PLAN-2026-12-25-ot126-hda-rearm-single-gate.md` on `claude/ot126-hda-rearm-race` `d76c8fec1`): the base's service pass unchanged, only the INTCTL write deferred until the mask count reaches the entry count the re-arm consumed. Conditions: every counted entry that never counts a mask is enumerated; no enable after stop or quarantine; the matched model at three or more interrupts first.
+
+- 00:30 UTC: **PR #264** print-sites (`claude/print-sites-build` `732ebf951`; the PM verified the post-1034 change, 19 lines in the host checker). Its first landing run 51694179271 was refused by the plan job: the PR's own run (51693612286) was not yet green. PM error (fired too early); re-fire when it is green. **PR #265** the interrupt-window primitive (`claude/irq-window-primitive` `1ad012c87`; R5.1 and R5.2 closed in a tool-and-report commit) conflicts with #264 in `kernel/src/log/block_sink.rs`: lands after #264, with Seat L's merge resolution given one narrow cross-family look first.
+- 00:52 UTC: #262 fixed at `9f18c3153` (boot CPU clears CR4.OSXSAVE on the refused path; per-CPU census asserted), relay 1040.
+
+- 01:27 UTC: relay 1040 CLOSED, **#262 clear to land at `9f18c3153`**; lands with #264 as a stack (#262 first; they merge cleanly) once each PR's own run is green.
+- Seat Q's checker at `9fda06e06` (`leave` read; a handler whose chain ends in a panic is NOT BOUNDED): no open review item; exits 1 with 4 (dev) and 6 (product) unbounded arrivals, the machine check on both. 2b.3 waits only on J.c.'s interrupt-stack decision.
+- #265 (Seat L) head `769fde1d1`: two real reds fixed: the `.text` size ceiling raised 1,633,221 to 1,709,957 bytes (the counted locks add about 48 KB after two cold paths were moved out of line; **PM accepted the raise, told J.c.**), and `obj_quota` check 6 corrected with a new check 7 (test only; the kernel keeps one table slot charged after a refused pair by design). Three conflicts with #264 prepared (`block_sink.rs`, `apic.rs`, the pitfall doc), 20 of 20 on the merged tree. Narrow cross-family look after the merge: the resolution, `fee1d7396`, `15ccaacf8`, the ceiling.
+
+- **Landed 2026-12-25: #262** (XSAVE area cap) `6e7aac8d8`, run 51702308753; **#264** (serial B0 and print sites), run 51705098430, stacked on #262. Four landings since the review box was fixed: #261, #263, #262, #264.
+- Seat Q's 2b.3 branch `fc7845246`: the checker now takes the 832-byte figure from the kernel's `XSAVE_AREA_CAP`; still exits 1 (4 dev, 6 product). Waits on J.c.
+- Seat O: single-gate re-arm fix built at `claude/ot126-hda-rearm-race` `42269a2ed` (range `d76c8fec1..42269a2ed`; matched model at three handlers: zero differences from the base; exactly three product functions differ). **Review held** until one unattributed kernel panic (1 of 19 runs of `audio_hda_bringup_capture_lose` on the head, log lost) is counted on head and base, 60 runs each. Codec PR **#266** is a draft on #231 (`5fe025fb4`). `audio_hda_capture_scrub_kill` fails on #231's head too: its own lane, diagnosis first.
+- Next: Seat L merges main into #265 with the prepared resolution; then one narrow cross-family look (the resolution, `fee1d7396`, `15ccaacf8`, the size ceiling).
+
+Next relay number: **1041**.
