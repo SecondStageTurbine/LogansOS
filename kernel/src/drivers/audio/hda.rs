@@ -1281,7 +1281,7 @@ pub fn handle_interrupt() {
     debug_rearm_race_hold();
     // Mask first: nothing more arrives until the service re-enables.
     regs.w32(reg::INTCTL, 0);
-    // The service's deferred enable waits for `MASKS`, a count published
+    // The service's deferred enable waits on `MASKS`, a count published
     // only after the mask has reached the controller: the read-back is
     // non-posted, so it can't complete before the mask write has, and the
     // Release orders both before the count (OT-126 re-arm race; CP-124's

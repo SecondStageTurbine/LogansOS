@@ -612,8 +612,10 @@ why `.rodata` jump tables and `.rela.dyn` differ by address only. I checked this
 the masking.
 
 ### Results at `11796bb1c` (local QEMU, NEO_SMP=4)
-The commit after `11796bb1c` changes only two code comments (the handler's and the race cell's) and these notes,
-so the kernel text and the runs above stand for it.
+The commits after `11796bb1c` change only two code comments (the handler's and the race cell's) and these notes,
+so the kernel text and the runs above stand for them. A host source check (`interrupt_handler_takes_no_lock_and_does_no_slow_work`
+counts `for ` in the handler's text) caught my first wording of the handler comment; the comment was reworded, the
+check is unchanged.
 
 - `audio_hda_rearm_race`: 3/3 pass. The last run's line: `held=4 rearmed=4 left_masked=0 timeouts=0`, interrupt on CPU 1.
 - `audio_hda_rearm_race_off`: 3/3 pass, `held=1 left_masked=1`: the race reproduced on the base's code.
