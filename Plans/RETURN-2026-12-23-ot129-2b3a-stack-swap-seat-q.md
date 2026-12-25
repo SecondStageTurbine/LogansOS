@@ -1068,3 +1068,34 @@ warnings` and `cargo fmt --all --check` clean. This range changes `tools/xtask` 
   operand text. An instruction that moved the stack pointer in a way none of those patterns sees would be
   counted as moving nothing. The mnemonic tables say what control does, not what the stack does.
 - **`ud2` ends a path** (a fatal trap in ring 0), and `hlt` and `int3` go on.
+
+### 12.7 After relay 1062: the table reader assumes no bounds; shapes are held to a fixed point
+
+Relay 1062 (`Plans/RETURN-2026-12-25-ot129-2b3a-hold-shapes-chad.md` on `main`): three things open.
+
+- **The table reader was not a superset** (item 6). 12.6 argued "a real table's entries all land in the
+  function, so reading until one misses loses none". That is wrong: a slot no index selects can sit before
+  one that is selected, and the reader stopped there. **It now assumes nothing about a table's bounds or
+  which slots are selectable.** For each address the function names that lies in a data section, every
+  4-byte slot of that whole section on that address's 4-byte grid, before the address and after it, is read
+  as an entry relative to that address; each that lands on an instruction of the function is a landing. A
+  real entry is one of those slots whatever its index. Only functions that have an accepted shape are asked
+  about, which is what keeps this cheap.
+- **Cost on the two real kernels:** none that shows. The reports are line-for-line what they were (dev 4
+  shapes held, product 9; no shape lost to the wider set of landings), and the whole check takes 18.4 s
+  against 19.3 s before on the dev kernel and 9.7 s against 10.2 s on the product kernel (one run each, the
+  difference is noise).
+- **The comment line's number** (item 3) took a second `0x` or a sign, through the general hex reader. It
+  is now exactly one `0x` and then hexadecimal digits.
+- **Shapes were decided once, in the order found** (item 5B), so a far return revoked second left a stack
+  leave found first in the same function held, in a function that had just become unread. Holding now runs
+  to a fixed point: after any revocation every remaining shape is looked at again.
+
+**Tests** (2 added, 2 extended; the checker's own are 69, `cargo test -p xtask` 400 passed, 0 failed, 1
+ignored): the reviewer's whole-check input for item 6 (`[-0xfeb, 0x7000, -0xfe9]`: fails with the run-time
+move; with no slot on the move, clean); a slot before the named address; a function with no shape is not
+asked about; the reviewer's item 5B input, and the same two shapes in the other order; four malformed
+numbers in a comment line. The test that asserted the old stop rule now asserts every slot is read.
+
+`cargo clippy -p xtask --all-targets -- -D warnings` and `cargo fmt --all --check` clean. Both real kernels:
+dev exit 0, product exit 0, reports unchanged. This range changes `tools/xtask` only.

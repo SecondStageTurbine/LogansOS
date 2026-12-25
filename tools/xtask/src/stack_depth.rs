@@ -1249,7 +1249,14 @@ fn parse_unheld(text: &str) -> Graph {
             // Exactly `0x<hex>` or `0x<hex> <symbol>`; anything else is a
             // line this check cannot read, like any other (relay 1060).
             let (address, symbol) = more.split_once(' ').unwrap_or((more, ""));
-            let value = address.strip_prefix("0x").and_then(hex);
+            // One `0x`, then hexadecimal digits and nothing else (`hex`
+            // alone would take a second prefix or a sign: relay 1062).
+            let value = address
+                .strip_prefix("0x")
+                .filter(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .and_then(hex);
             let named = symbol.is_empty() || (symbol.starts_with('<') && symbol.ends_with('>'));
             let function = graph.functions.get_mut(&at).expect("current function");
             match value {
@@ -1753,18 +1760,23 @@ pub fn code_pointers_in_data(elf: &[u8]) -> Result<BTreeMap<u64, u64>, String> {
     Ok(found)
 }
 
-/// Everywhere a jump table of a function with one can land, as a set
-/// that **contains** every real target.
+/// Everywhere a jump table can land **in a function that has an accepted
+/// shape**, as a set that contains every real target. (Only those
+/// functions are asked about: the landings are used to hold shapes.)
 ///
 /// The recognised table is the position-independent one: 32-bit entries,
 /// each the target's distance from the table's own address (`movslq
-/// (%base,%index,4), %r; addq %base, %r; jmpq *%r`). The table's address
-/// is one the function names (a `lea` of it), so every address the
-/// function names that lies in the image's data is tried as a table: its
-/// entries are read for as long as each lands on an instruction of the
-/// function. A real table's entries all do, so none of them is missed;
-/// reading on past its end, or trying an address that is no table, can
-/// only add landings.
+/// (%base,%index,4), %r; addq %base, %r; jmpq *%r`). Nothing here knows a
+/// table's bounds, or which of its slots an index can select (relay 1062:
+/// reading forward from the base until an entry misses is not a superset,
+/// since an unselected slot can sit before a selected one). So no bound
+/// is assumed: for every address the function names that lies in a data
+/// section (the table's address is one of them), **every** 4-byte slot of
+/// that section at a multiple of four bytes from that address, before it
+/// and after it, is read as an entry relative to that address; each one
+/// that lands on an instruction of the function is a landing. A real
+/// entry is such a slot, whatever its index, so none is missed; every
+/// other slot can only add landings.
 pub fn jump_table_landings(graph: &Graph, elf: &[u8]) -> Result<BTreeSet<u64>, String> {
     let sections = elf_sections(elf)?;
     let data: Vec<&Section<'_>> = sections
@@ -1776,41 +1788,34 @@ pub fn jump_table_landings(graph: &Graph, elf: &[u8]) -> Result<BTreeSet<u64>, S
                 && s.kind != SHT_NOBITS
         })
         .collect();
-    let entry_at = |at: u64| -> Option<i32> {
-        let section = data.iter().find(|s| {
-            at >= s.addr
-                && at
-                    .checked_add(4)
-                    .is_some_and(|end| end <= s.addr + s.data.len() as u64)
-        })?;
-        let offset = (at - section.addr) as usize;
-        Some(i32::from_le_bytes(
-            section.data[offset..offset + 4]
-                .try_into()
-                .expect("4 bytes"),
-        ))
-    };
+    let with_shapes: BTreeSet<u64> = graph.shapes.iter().map(|shape| shape.function).collect();
     let mut landings = BTreeSet::new();
-    for function in graph.functions.values() {
+    for addr in with_shapes {
+        let Some(function) = graph.functions.get(&addr) else {
+            continue;
+        };
         if !function.steps.iter().any(|(_, step)| *step == Step::Table) {
             continue;
         }
         for table in &function.loads_code {
-            let mut slot = *table;
-            while let Some(entry) = entry_at(slot) {
+            let Some(section) = data
+                .iter()
+                .find(|s| *table >= s.addr && *table < s.addr + s.data.len() as u64)
+            else {
+                continue;
+            };
+            // The first slot of the section on this table's 4-byte grid.
+            let phase = ((*table - section.addr) % 4) as usize;
+            for entry in section.data[phase..].chunks_exact(4) {
+                let entry = i32::from_le_bytes(entry.try_into().expect("4 bytes"));
                 let target = table.wrapping_add(entry as i64 as u64);
                 if function
                     .steps
                     .binary_search_by_key(&target, |(a, _)| *a)
-                    .is_err()
+                    .is_ok()
                 {
-                    break;
+                    landings.insert(target);
                 }
-                landings.insert(target);
-                let Some(next) = slot.checked_add(4) else {
-                    break;
-                };
-                slot = next;
             }
         }
     }
@@ -1887,62 +1892,71 @@ impl Graph {
     /// Called once per graph.
     fn hold_shapes(&mut self, data: &BTreeSet<u64>, tables_read: bool) {
         let mut shapes = std::mem::take(&mut self.shapes);
-        for shape in shapes.iter_mut().filter(|shape| !shape.revoked) {
-            let function = &self.functions[&shape.function];
-            let first = function
-                .steps
-                .binary_search_by_key(&shape.at[0], |(a, _)| *a)
-                .ok();
-            let consecutive = first.is_some_and(|first| {
-                shape
-                    .at
-                    .iter()
-                    .enumerate()
-                    .all(|(i, at)| function.steps.get(first + i).map(|(a, _)| a) == Some(at))
-            });
-            let goes_on_at_next = match shape.what {
-                Accepted::FarReturn(next) => first.is_some_and(|first| {
-                    function.steps.get(first + shape.at.len()).map(|(a, _)| *a) == Some(next)
-                }),
-                _ => true,
-            };
-            let unknown_landing = !function.unread.is_empty()
-                || function.steps.iter().any(|(_, step)| match step {
-                    Step::Wild => true,
-                    Step::Table => !tables_read,
-                    _ => false,
+        // To a fixed point: revoking a far return makes its function
+        // unread, which revokes every other shape in that function, in
+        // whatever order they were found (relay 1062).
+        loop {
+            let mut revoked_one = false;
+            for shape in shapes.iter_mut().filter(|shape| !shape.revoked) {
+                let function = &self.functions[&shape.function];
+                let first = function
+                    .steps
+                    .binary_search_by_key(&shape.at[0], |(a, _)| *a)
+                    .ok();
+                let consecutive =
+                    first.is_some_and(|first| {
+                        shape.at.iter().enumerate().all(|(i, at)| {
+                            function.steps.get(first + i).map(|(a, _)| a) == Some(at)
+                        })
+                    });
+                let goes_on_at_next = match shape.what {
+                    Accepted::FarReturn(next) => first.is_some_and(|first| {
+                        function.steps.get(first + shape.at.len()).map(|(a, _)| *a) == Some(next)
+                    }),
+                    _ => true,
+                };
+                let unknown_landing = !function.unread.is_empty()
+                    || function.steps.iter().any(|(_, step)| match step {
+                        Step::Wild => true,
+                        Step::Table => !tables_read,
+                        _ => false,
+                    });
+                let entered_inside = shape.at[1..].iter().any(|at| {
+                    self.landings.contains(at) || self.constants.contains(at) || data.contains(at)
                 });
-            let entered_inside = shape.at[1..].iter().any(|at| {
-                self.landings.contains(at) || self.constants.contains(at) || data.contains(at)
-            });
-            if consecutive && goes_on_at_next && !unknown_landing && !entered_inside {
-                continue;
+                if consecutive && goes_on_at_next && !unknown_landing && !entered_inside {
+                    continue;
+                }
+                shape.revoked = true;
+                revoked_one = true;
+                let last = *shape.at.last().expect("a shape has instructions");
+                let function = self
+                    .functions
+                    .get_mut(&shape.function)
+                    .expect("the shape's function");
+                match shape.what {
+                    Accepted::LeavesAfterCli => {
+                        if let Some(i) = function.cli_moves_at.iter().position(|at| *at == last) {
+                            function.cli_moves_at.remove(i);
+                            function.leaves_after_cli.remove(i);
+                        }
+                    }
+                    Accepted::StackSwitch => {
+                        function.switches -= 1;
+                        function.dynamic_rsp.push(SWITCH[1].to_string());
+                    }
+                    Accepted::FarReturn(_) => {
+                        if let Ok(i) = function.steps.binary_search_by_key(&last, |(a, _)| *a) {
+                            function.steps[i].1 = Step::Wild;
+                        }
+                        function.unread.push(format!(
+                            "`lretq` at {last:#x}: not the reload of CS with one way in"
+                        ));
+                    }
+                }
             }
-            shape.revoked = true;
-            let last = *shape.at.last().expect("a shape has instructions");
-            let function = self
-                .functions
-                .get_mut(&shape.function)
-                .expect("the shape's function");
-            match shape.what {
-                Accepted::LeavesAfterCli => {
-                    if let Some(i) = function.cli_moves_at.iter().position(|at| *at == last) {
-                        function.cli_moves_at.remove(i);
-                        function.leaves_after_cli.remove(i);
-                    }
-                }
-                Accepted::StackSwitch => {
-                    function.switches -= 1;
-                    function.dynamic_rsp.push(SWITCH[1].to_string());
-                }
-                Accepted::FarReturn(_) => {
-                    if let Ok(i) = function.steps.binary_search_by_key(&last, |(a, _)| *a) {
-                        function.steps[i].1 = Step::Wild;
-                    }
-                    function.unread.push(format!(
-                        "`lretq` at {last:#x}: not the reload of CS with one way in"
-                    ));
-                }
+            if !revoked_one {
+                break;
             }
         }
         self.shapes = shapes;
@@ -5675,6 +5689,11 @@ mod tests {
             format!("0000000000001000 <f>:\n    1000:\tnop\n{comment}\n    1001:\tretq\n")
         };
         for odd in [
+            // Relay 1062, item 3: one prefix, then digits only.
+            "# 0x0x2003 <g>",
+            "# 0x+2003 <g>",
+            "# 0x-2003 <g>",
+            "# 0x20g3 <g>",
             "# garbage",
             "# 0x2003 this is not the documented symbol comment",
             "# 2003 <g>",
@@ -5832,13 +5851,120 @@ mod tests {
         assert!(held(&[-0xff0, -0xfef]));
         // It lands on the move, round the `cli`.
         assert!(!held(&[-0xff0, -0xfee]));
-        // The reader: entries are read while they land on an instruction
-        // of the function, and no further.
+        // Relay 1062, item 6: a slot nothing selects, which lands
+        // nowhere, sits before the one that lands on the move. Every slot
+        // is read, so the move's landing is seen.
+        assert!(!held(&[-0xff0, 0x7000, -0xfee]));
         let elf = tiny_elf(0x40_2000, &[-0xff0, -0xfef, 0x7000, -0xfee]);
         assert_eq!(
             jump_table_landings(&parse_disassembly(&text), &elf).unwrap(),
-            BTreeSet::from([0x40_1010, 0x40_1011])
+            BTreeSet::from([0x40_1010, 0x40_1011, 0x40_1012])
         );
+        // A slot before the address the function names (an index below
+        // zero) is read too: the same words, with the named address two
+        // slots into them.
+        let later = text.replace(
+            "leaq\t0xff9(%rip), %rcx # 0x402000 <table>",
+            "leaq\t0x1001(%rip), %rcx # 0x402008 <table+0x8>",
+        );
+        let elf = tiny_elf(0x40_2000, &[-0xff6, 0x7000, 0x7000]);
+        assert_eq!(
+            jump_table_landings(&parse_disassembly(&later), &elf).unwrap(),
+            BTreeSet::from([0x40_1012])
+        );
+        // A function with no accepted shape is not asked about.
+        let no_shape = text.replace("  401011:\tcli\n", "  401011:\tnop\n");
+        assert!(
+            jump_table_landings(&parse_disassembly(&no_shape), &elf)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// Relay 1062, item 6, the reviewer's whole-check input: the table's
+    /// only selected slot is its third, and lands on the canary's move;
+    /// its second lands nowhere.
+    #[test]
+    fn reviewer_1062_an_unselected_slot_does_not_hide_a_landing() {
+        const OVERFLOWED: &str = "kernel::sched::stack_canary::overflowed";
+        let text = whole().replace(
+            "   13000:\tretq",
+            &format!(
+                "   13000:\tje\t0x13007 <c+0x7>\n   13002:\tcallq\t0x401000 <{OVERFLOWED}>\n   \
+                 13007:\tretq"
+            ),
+        ) + &format!(
+            "
+0000000000401000 <{OVERFLOWED}>:
+  401000:\tmovl\t$0x2, %eax
+  401005:\tleaq\t0xff4(%rip), %rcx # 0x402000 <table>
+  40100c:\tmovslq\t(%rcx,%rax,4), %rax
+  401010:\taddq\t%rcx, %rax
+  401013:\tjmpq\t*%rax
+  401015:\tnop
+  401016:\tcli
+  401017:\tmovq\t%rdx, %rsp
+  40101a:\tcallq\t0x403000 <core::panicking::panic_fmt>
+  40101f:\tud2
+
+0000000000403000 <core::panicking::panic_fmt>:
+  403000:\tud2
+"
+        );
+        let mut sizes = whole_sizes();
+        sizes.insert(0x40_1000, 0);
+        sizes.insert(0x40_3000, 0);
+        let run = |entries: &[i32]| {
+            let elf = tiny_elf(0x40_2000, entries);
+            let tables =
+                |graph: &Graph| jump_table_landings(graph, &elf).expect("a readable image");
+            check_image(&text, &sizes, &none(), Some(&tables))
+        };
+        let report = run(&[-0xfeb, 0x7000, -0xfe9]);
+        assert!(
+            failed_with(&report, "the stack pointer is set at run time in"),
+            "{:#?}",
+            report.failures
+        );
+        // With no slot on the move, the shape holds and nothing fails.
+        let clean = run(&[-0xfeb, 0x7000, -0xfea]);
+        assert!(clean.failures.is_empty(), "{:#?}", clean.failures);
+    }
+
+    /// Relay 1062, item 5B, the reviewer's input: the far return found
+    /// second is not the reload of CS, which makes the function unread;
+    /// the stack leave found first in the same function is then not held
+    /// either.
+    #[test]
+    fn reviewer_1062_a_later_revocation_reaches_an_earlier_shape() {
+        let text = "\
+0000000000001000 <f>:
+    1000:\tcli
+    1001:\tmovq\t%rax, %rsp
+    1004:\tleaq\t0x4(%rip), %rax # 0x100f <f+0xf>
+    100b:\tpushq\t%rax
+    100c:\tlretq
+    100e:\tnop
+    100f:\tretq
+";
+        let graph = parse_disassembly(text);
+        let function = &graph.functions[&0x1000];
+        assert_eq!(function.unread.len(), 1);
+        assert!(function.leaves_after_cli.is_empty());
+        assert!(graph.shapes_held().is_empty());
+        // And in the other order of discovery.
+        let other = "\
+0000000000001000 <f>:
+    1004:\tleaq\t0x4(%rip), %rax # 0x100f <f+0xf>
+    100b:\tpushq\t%rax
+    100c:\tlretq
+    100e:\tcli
+    100f:\tmovq\t%rax, %rsp
+    1012:\tretq
+";
+        let graph = parse_disassembly(other);
+        assert_eq!(graph.functions[&0x1000].unread.len(), 1);
+        assert!(graph.shapes_held().is_empty());
     }
 
     /// An ELF file with one loaded data section at `addr` holding
