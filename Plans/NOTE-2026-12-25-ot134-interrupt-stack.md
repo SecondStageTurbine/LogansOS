@@ -1229,3 +1229,56 @@ A reporter of its own for every fatal entry, in the product and the test kernels
 **P0b and every rung after it wait on F0b's closed account, not on F0a.** Where 17, 18 and 19 say "F0"
 as a dependency or as "F0's chain", read F0b; where they describe skipping the flush and the non-waiting
 print, read F0a.
+
+## 21. Fifth amendment: the return-address refusal is an exit in the interrupt's tail (P0b owns it)
+
+**What was found** (the stack-depth report on `main`, PR #275; backlog B-42). PR #270 put a check on every
+return to ring 3: a saved return address that is not canonical is refused, and the process is killed
+(`user_return_rip_refused` → `user_return_rip_refused_rust` → `fault_kill_current_user_exception`), which
+never returns. The check sits in each interrupt stub's ring-3 return path (`swapgs_irq_entry`'s, the
+timer's two, both trampolines) as well as the syscall exits. So since #270 **every interrupt entry that can
+return to ring 3 ends, on one path, in a process kill**: a second producer of an exit from interrupt
+context, beside the reschedule IPI's force-kill that 17.1 and 18.1 were written for. The report records
+those entries as unbounded for that reason.
+
+**The rule (added to P0b, 18.1):** a process kill that never returns, reached from an interrupt's exit,
+**must not run on, or be left on, the per-CPU interrupt stack, and must not run at a non-zero `irq_depth`.**
+For the refusal that means:
+
+1. **It is an exit of the outermost tail, like any other.** It can only be reached on a return to ring 3,
+   and an entry that interrupted ring 3 is outermost by definition (a nested arrival interrupted ring 0 and
+   returns there, where the check does not apply). So it needs no request word: it is decided where the
+   tail already is.
+2. **It comes after the count is lowered and, from R1 on, after the hop back.** The tail's order is: body
+   returns; decide (`rotate` or exit); lower `irq_depth` to 0; hop back to the interrupted stack (R1, R2);
+   switch or exit if asked; otherwise restore registers and reach the return check. The refusal is taken at
+   that last point: `irq_depth` is 0 and `rsp` is on the interrupted thread's kernel stack, which for an
+   entry from ring 3 holds only the entry's own frame. Its kill then goes through `sched::exit` and a switch
+   wrapper with the assertion satisfied.
+3. **No stub may place the check before the hop back.** R1's and R2's stubs keep the check where it is
+   today, in the restore path after the registers are popped, which is after the hop. The macro's use sites
+   are the list to hold to that: `idt.rs` (`swapgs_irq_entry`), `timer.rs` (two), `context.rs` (two),
+   `syscall.rs` (two, not interrupt paths).
+4. **The refusal's own assembly** (`cli`, an alignment of up to 15 bytes, one call) stays on whatever stack
+   it is entered on. That is why 2 matters: entered on the interrupt stack it would leave a dead thread's
+   kill running there, with the stack never handed back.
+
+**Which rung:** P0b states the rule and has the assertion that enforces it (a kill at non-zero depth stops
+at the wrapper's assertion, by name). R1 and R2 each re-prove 3 for the stubs they change.
+
+**Discriminators:**
+
+- **P0b, positive:** a test stub corrupts the saved return address of an interrupt that arrived from ring 3
+  (the address is canonical by construction otherwise). The process is killed by the refusal; at the kill
+  the scenario reads `irq_depth == 0` on that CPU; the machine goes on and a second process runs to its
+  exit. Today's `user_top_page_belt` covers the syscall exit only.
+- **P0b, negative:** the same with the count's lowering moved after the return check (control): the exit's
+  wrapper assertion stops the machine, by name.
+- **R1 and R2:** the same scenario, and at the kill `rsp` is inside the dying thread's own stack and outside
+  the interrupt-stack range; afterwards the CPU's interrupt stack is at its base (its saved-pointer slot is
+  empty) and the next interrupt on that CPU uses it. Control: the check placed before the hop back; the
+  kill runs on the interrupt stack and the scenario fails on both fields.
+- **The checker:** once exits are taken in the tail with the count at 0, the refusal is an exit with the
+  depth of an exit, and `tlb_shootdown_ipi_entry`, `nvme_msi_interrupt_entry`, `spurious_interrupt_entry`
+  and `i8042_interrupt_entry` come off the recorded list (`RECORDED_SINCE_270` in
+  `tools/xtask/src/stack_depth.rs`). That removal is P0b's to make, with the account for an exit's depth.
