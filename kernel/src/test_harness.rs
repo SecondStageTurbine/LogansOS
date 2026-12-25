@@ -24957,10 +24957,14 @@ fn run_sink_gate_gs_unknown() -> ! {
         // only someone else (no other CPU's lines stage and count here).
         crate::log::block_sink::debug_set_stage_only_mask(1u64 << 63);
         x86_64::instructions::interrupts::without_interrupts(|| {
+            // As an NMI or #MC from ring 3 does first (#265, relay 973 F6):
+            // mark GS unknown, so no lock reads it; undone after.
+            crate::sync::held::enter_unknown_gs();
             let kernel_gs = GsBase::read();
             GsBase::write(x86_64::VirtAddr::new(0));
             crate::log::write_fmt(format_args!("sink_gate_gs: a line on user GS, mask set\n"));
             GsBase::write(kernel_gs);
+            crate::sync::held::debug_leave_unknown_gs();
         });
         crate::log::block_sink::debug_set_stage_only_mask(0);
         let after = crate::log::block_sink::debug_staging_free().unwrap_or(0);
@@ -24979,11 +24983,15 @@ fn run_sink_gate_gs_unknown() -> ! {
     #[cfg(not(feature = "neo-test-sink-gate-gs-mask"))]
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
+            // As an NMI or #MC from ring 3 does first (#265, relay 973 F6):
+            // mark GS unknown, so no lock reads it; undone after.
+            crate::sync::held::enter_unknown_gs();
             let kernel_gs = GsBase::read();
             GsBase::write(x86_64::VirtAddr::new(0));
             crate::log::write_fmt(format_args!("sink_gate_gs: a line on user GS\n"));
             crate::log::panic_flush();
             GsBase::write(kernel_gs);
+            crate::sync::held::debug_leave_unknown_gs();
         });
         let after = crate::log::block_sink::debug_staging_free().unwrap_or(0);
         let staged = GATE_STAGED.load(Ordering::Acquire);

@@ -822,38 +822,10 @@ fn on_stage_only_cpu() -> bool {
     // B-38 (relay 1061 open 1, CP-44): another CPU's bit says nothing about
     // this CPU's GS (a ring-3 NMI arrives on the user's GS), so name this CPU
     // through the checked GS base, and stage when it can't be named.
-    // `must_stage` (#265, CP-127) reads the bit only with the mask non-zero
-    // and GS marked ready; the B-38 reader also checks the base itself, so a
-    // CPU on the user's GS that no one has marked (a ring-3 NMI before its
-    // mark, or this branch's GS-zero leg) stages instead of reading `gs:`.
-    #[cfg(all(
-        not(feature = "sink-gate-stage-off"),
-        not(feature = "sink-gate-gs-unchecked")
-    ))]
-    {
-        super::stage_route::must_stage(mask, crate::sync::held::per_cpu_is_ready(), || {
-            checked_cpu_bit().unwrap_or(u64::MAX)
-        })
-    }
-    // Main's route (and the test-only unchecked control).
-    #[cfg(any(feature = "sink-gate-stage-off", feature = "sink-gate-gs-unchecked"))]
-    {
-        super::stage_route::must_stage(mask, crate::sync::held::per_cpu_is_ready(), cpu_bit)
-    }
-}
-
-/// B-38 (relay 1061 open 1): this CPU's stage-only bit, through the checked GS
-/// base; `None` when GS names no per-CPU slot.
-#[cfg(all(
-    not(feature = "sink-gate-stage-off"),
-    not(feature = "sink-gate-gs-unchecked")
-))]
-fn checked_cpu_bit() -> Option<u64> {
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        crate::arch::x86_64::per_cpu::kernel_gs_slot()
-            // SAFETY: the slot's `cpu_id`, written once at its CPU's init.
-            .map(|slot| 1u64 << (unsafe { *slot.cpu_id.get() } as u64 % 64))
-    })
+    // Relay 1061 open 1 (a ring-3 NMI printing while another CPU's bit is
+    // set) is closed by #265's route: such a handler marks GS unknown first,
+    // so `must_stage` stages without reading this CPU's bit.
+    super::stage_route::must_stage(mask, crate::sync::held::per_cpu_is_ready(), cpu_bit)
 }
 
 /// B-38 (relay 1061 open 2): CPUs in a terminal trap, by APIC id plus one,

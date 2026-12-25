@@ -5296,10 +5296,11 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     with the published id ahead of the running thread; ordinary prints, which the scheduler's code there doesn't
     make, still ask by identity. Not covered: `#BP` (`dump`, then it returns) is an ordinary print; no `int3` sits
     in that window.
-  - **The stage-only mask names the CPU through the checked GS too (relay 1061 open 1, CP-44).** With another
-    CPU's stage-only bit set (a ring-3 fault kill in progress there), `on_stage_only_cpu` used to read this CPU's id
-    through `gs:` to test its own bit. It now reads the id from `kernel_gs_slot`, and an unknown GS counts as
-    stage-only.
+  - **The stage-only mask's own-bit read (relay 1061 open 1, CP-44; closed by CP-127).** With another CPU's
+    stage-only bit set, `on_stage_only_cpu` reads this CPU's bit through `gs:`. A ring-3 NMI or machine check that
+    prints there would fault. #265's route (`stage_route::must_stage`, CP-127) closes it: such a handler marks GS
+    unknown first (`held::enter_unknown_gs`), and with GS unknown the route stages without reading the bit. B-38
+    adds nothing of its own here.
 - **Where the lines go.** They stay in the one staging buffer with every other line (it is not per thread) and go
   out at the next flush after the gate is released: a print that fills the buffer, `flush_pending` (the admission
   path, the reaper), `log::flush`, or the panic path's drain. A thread that exits loses nothing. A panic while no
@@ -5312,15 +5313,16 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   returned, `flush_pending` wrote it out. Control `sink-gate-stage-off`: FAIL `read_wedged_at_own_gate`, reported
   by a CPU-1 watcher 300 ticks into the read. `sink_gate_flush_two`: the same with the read on a second virtio-blk
   disk. Pass: staged, no lock-order panic, written out after. Control: panics "lock-order inversion: acquiring
-  level 5 while holding level 5". `sink_gate_gs_unknown`: with a sink and a claimed slot, `IA32_GS_BASE` set to 0
-  (interrupts off) as a ring-3 NMI or machine check finds it; a print and the panic drain run. Pass: the line
+  level 5 while holding level 5". `sink_gate_gs_unknown`: with a sink and a claimed slot, GS marked unknown and
+  `IA32_GS_BASE` set to 0 (interrupts off), as a ring-3 NMI or machine check finds it; a print and the panic drain
+  run. Pass: the line
   staged, the drain skipped, no fault. Control `sink-gate-gs-unchecked` (the unchecked `gs:[24]` read): `#PF` at
   `cr2=0x18`. `sink_gate_canary_panic`: a kernel thread takes the sink disk's gate, damages its own canary and
   parks for a held completion; the switch publishes the next thread, then the canary stops the holder. Pass: the
   named canary panic reaches the harness with its drain skipped. Control `sink-gate-panic-by-id` (the drain gated by
   the published id): the drain waits for the stopped holder's gate and the run times out. `sink_gate_gs_mask`: as
-  `sink_gate_gs_unknown`, with another CPU's stage-only bit set. Pass: staged through the stage-only route, no
-  fault. Control `sink-gate-gs-unchecked`: `#PF` in the mask test's `gs:` read. `sink_gate_nmi_stage`: a sink one
+  `sink_gate_gs_unknown`, with another CPU's stage-only bit set (bit 63). Pass: staged through the stage-only route,
+  no fault. It is a regression leg for the merged route; CP-127's host test is the route's discriminator. `sink_gate_nmi_stage`: a sink one
   frame line short of full, then a real NMI to CPU 1, whose handler prints and halts. Pass: its line staged, no
   flush while the NMI ran, then written out from CPU 0. Control `sink-gate-nmi-unstaged`: the NMI's print flushes
   on CPU 1.

@@ -213,6 +213,14 @@ pub fn enter_unknown_gs() {
     STATE.fetch_add(UNKNOWN_GS, Ordering::AcqRel);
 }
 
+/// B-38 test legs (`sink_gate_gs_unknown`, `sink_gate_gs_mask`): undo one
+/// [`enter_unknown_gs`] after a simulated user-GS window, so the scenario can
+/// finish on normal locks.
+#[cfg(feature = "neo-test-sink-gate-gs")]
+pub fn debug_leave_unknown_gs() {
+    STATE.fetch_sub(UNKNOWN_GS, Ordering::AcqRel);
+}
+
 /// A thread is being reaped: whether its storage may be reused, which it
 /// may only if its counter is zero. A nonzero (or poisoned) counter means a
 /// lock may still point at it (a forgotten guard), so the caller keeps the
