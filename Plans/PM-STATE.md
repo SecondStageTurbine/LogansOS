@@ -809,4 +809,11 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **#271** green on `5dc1e2e7f` after merging #265; the seat dropped its own checked bit reader as redundant with #265's route, so it gets a cross-family check, not a PM-only one: relay 1066.
 - Backlog rows B-41, B-42.
 
+### 2026-12-25 19:15 UTC
+
+- Three reviews back, all clear: **1065 (#273 F0a) clear to land**; **1067 (#275 checker) clear to land**; **1066 (#271)** no production blocker, one CP-130 wording item, fixed in docs after landing.
+- Trial merges onto `67aef29bf`: #271, #273, #275, #223 each clean. Pairwise: only **#271 and #273 conflict** (4 files). Landing order: **#271** (run dispatched after this push; main frozen), then **#275**, then **#223** when its run `51828725197` is green, then **#273** after Seat Q merges main and its run is green.
+- Do not edit `docs/BACKLOG.md` on main until #223 lands (it carries rows there).
+- After #273: F0b (the closed reporter) is the next OT-134 rung; not started, needs a design section review first.
+
 Next relay number: **1068**. Next backlog row: **B-43**. Next backlog row: **B-40**.
