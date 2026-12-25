@@ -570,3 +570,34 @@ their own kill protection.
 | F1, wording | "No verification-long masked section", consistently with the allocator row |
 | F4. A thread parked on virtio I/O is protected by its I/O gate's hold, so the device-park control passes without the marker | The device-park leg is kept as positive coverage of overlapping protections, with the two marker-entry witnesses. The marker's own discriminator is a named test hook, `installer::test_park_with_claim`: a plain token park after the claim is taken, with every other kill-protection predicate asserted false; marker removed, it must fail on the claim's lifetime. No production protection is disabled. Section 2's kill row and the CP-30 row acknowledge CP-114 and say where the marker is the only protection (a park that exists only in that test today) |
 | Editorial | Section 12's row for the dev profile no longer says "pending"; the prior-art row refers to both corrected checks; every `main` citation re-checked at `bc1ae803b` (the scheduler's kill predicates moved to `:1391`, `:1397`, `:1652-1672`) |
+
+## 15. The depth requirement as the first half lands (2026-12-25; relays 1026, 1030, 1035)
+
+Section 3.1's row "Size, and the depth bound" asked for a bound, per entry, that includes "the deepest handler
+that can run on the interrupted stack", and said a chain that cannot be bounded fails the check. The build made
+the check honest, and it showed that **the handlers cannot be bounded as the kernel stands**: the timer's handler
+runs the scheduler (recursion, indirect calls, a function that never returns), three device interrupts and the
+reschedule IPI have unresolved calls, and the machine check halts through code the check does not follow. The
+full list, with the reason for each, is section 11 of the build's RETURN
+(`Plans/RETURN-2026-12-23-ot129-2b3a-stack-swap-seat-q.md` on `claude/ot129-pq-2b-3a`).
+
+This requirement is therefore **met in part, and the rest is recorded**:
+
+- **Met:** the synchronous bound per entry on both code generations; the hashing's whole caller chain on the
+  32 KiB stack; the largest untouched gap against the 1 MiB extent, over every frame and every constant step in
+  assembly; the extended-state area, now at the kernel's own cap (PR #262).
+- **Not met:** the asynchronous reserve. No total includes one.
+- **Why the rung lands anyway:** the same handlers run on every 32 KiB thread stack today, so this rung adds no
+  exposure that `main` does not already have, and on the borrowed stack it has the larger margin (167,392 B
+  spare, and 1 MiB of unmapped space below). J.c.'s decision of 2026-12-25 ("go with the interrupt stack and
+  guard pages as follow-on") makes the remedy its own work: **OT-134**, a per-CPU interrupt stack and a
+  machine-check stack of its own, **closes the list**: those arrivals stop being charged to the interrupted
+  stack, and the reserve becomes the entry stub's own frame, which the check bounds today. OT-135 then puts
+  guard pages under kernel thread stacks.
+- **How the check stands meanwhile:** `cargo xtask stack-depth` is a report. It exits 0 when every bound it can
+  make holds and every unbounded arrival is on its recorded list; 1 when a bound fails or its input is wrong; 2
+  when an arrival has no bound and is not recorded, or (with `--strict`) when any arrival has no bound. OT-134's
+  close condition is `--strict` passing with the recorded list empty.
+
+The row's sentence "the machine-check handler's depth is part of the asynchronous reserve" stands until OT-134
+gives the machine check its own stack; until then it is one of the unbounded arrivals on both kernels.
