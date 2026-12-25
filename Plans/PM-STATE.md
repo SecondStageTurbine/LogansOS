@@ -760,4 +760,13 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 
 - **09:55 UTC:** OT-134 rung F0 is **PR #273** (Seat Q, `claude/ot134-f0-fatal-report` `b80539a9f`, full-alone): relay 1059. The seat states there is no static stack bound for the fatal report (measured about 3 KB; `core::fmt` not closed); the relay asks whether that is enough. OT-134 note third amendment `236304c76` (section 19); re-read when P0b is next. Largest-frames branch rebased, head `5b9ad73ad`.
 
-Next relay number: **1060**. Next backlog row: **B-40**.
+### 2026-12-25 11:20 UTC
+
+- **PR #269 (CDC-ECM and HID mouse binds off the stack) LANDED** as `3618261bd` (run 51767253105, batch-land-check exit 0, deletions 0, scan clean). Seven landed this session.
+- **#270** green on `3d82abcfe` (run 51751893135), trial merge clean: landing run dispatched after this push. **Main frozen until it ends.**
+- **#265** green on `9c6a09179` (run 51754784429, no retries), relay 1055 clear, trial merge clean: lands after #270. `tick_preempt_ring3` fails on main too (3 in 52 so far against 2 in 20 on #265; totals pending): a flaky test on main, to get a backlog row.
+- **#271** relay 1057's F1 and F2 fixed, `b1c5a0698..9abd14ebf`: relay 1061. Conflicts with main after #269; merges main after #265 lands.
+- **#273** (F0) green on `b80539a9f`; relay 1059 out; conflicts with main after #269: Seat Q merges.
+- Checker: mnemonic table, `cf53af7ac..6423ca4e0`: relay 1060.
+
+Next relay number: **1062**. Next backlog row: **B-40**. Next backlog row: **B-40**.
