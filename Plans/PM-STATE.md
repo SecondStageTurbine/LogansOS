@@ -816,4 +816,10 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - Do not edit `docs/BACKLOG.md` on main until #223 lands (it carries rows there).
 - After #273: F0b (the closed reporter) is the next OT-134 rung; not started, needs a design section review first.
 
-Next relay number: **1068**. Next backlog row: **B-43**. Next backlog row: **B-40**.
+### 2026-12-25 20:15 UTC
+
+- **PR #271 (OT-134 P0a: interrupt and fatal paths stage only) LANDED** (run 51833675963). Twelve code PRs landed this session. Seat J follows with a docs-only CP-130 wording PR, then waits.
+- **#275** (checker) landing run dispatched after this push; main frozen. Then **#223** (green on `01016d689`). Then **#273** after Seat Q merges main (conflicts with #271).
+- **F0b design**: note section 22, `10dce2249..8b9055ca2`: relay 1068. No F0b code until it returns READY.
+
+Next relay number: **1069**. Next backlog row: **B-43**. Next backlog row: **B-40**.
