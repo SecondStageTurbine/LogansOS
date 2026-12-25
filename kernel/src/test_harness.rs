@@ -33906,6 +33906,27 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
     }
     // Real-interrupt evidence, before the direct call. The control's handler
     // skips the mask and its count, so only a real message is required there.
+    // First, bounded, the service's first Rearm decision (the message alone
+    // for the control): the verbs can finish by polling before the service
+    // has made its first pass, and reading the counts then judged nothing
+    // (PM, 2026-12-25). The condition judged below is unchanged; a service
+    // that never decides fails here, with its own reason.
+    if !audio_hda_wait(|| {
+        if control {
+            hda::irqs() > 0
+        } else {
+            hda::rearms() > 0
+        }
+    }) {
+        fail(&format!(
+            "reason=audio_hda_no_first_rearm control={} irqs={} masks={} rearms={} passes={}",
+            control,
+            hda::irqs(),
+            hda::masks(),
+            hda::rearms(),
+            hda::service_passes()
+        ));
+    }
     let (irqs, masks, rearms) = (hda::irqs(), hda::masks(), hda::rearms());
     let evidence_ok = if control {
         irqs > 0
