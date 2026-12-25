@@ -38,9 +38,9 @@
 
 extern crate alloc;
 
+use crate::sync::spin::Lazy;
 use alloc::string::String;
 use alloc::vec::Vec;
-use spin::Lazy;
 
 use crate::net::identity_logic::{self, IfClass};
 use crate::net::{LinkState, NetDeviceIdentity};

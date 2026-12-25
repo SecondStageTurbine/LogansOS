@@ -776,4 +776,21 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **#265**: green, review clear, trial merge onto `44f6f15f5` clean. Held only for Seat L's flake totals on `tick_preempt_ring3`.
 - **Audio stack**: resolutions clear; each PR needs a green run on its own head, then lands in order #221, #222, #223, #224, #231, #266, #272.
 
-Next relay number: **1062**. Next backlog row: **B-40**. Next backlog row: **B-40**.
+### 2026-12-25 14:05 UTC
+
+- **PR #221 (audio, first of the stack) LANDED** as `ed60bf1e2` (run 51786788756, batch-land-check exit 0, deletions 0, scan clean). Nine landed this session. Seat O now merges main into #222 and up the stack.
+- **#265**: Seat L's totals: #265 2 fails in 30, main 3 in 52, identical failure. Not worse than main: lands now (landing run dispatched after this push; **main frozen**). Backlog row B-40 for the test's margin.
+- **#271**: relay 1061's two items fixed in `9abd14ebf..3ee00003c`: relay 1063. Merges main after #265 lands.
+- **Checker**: relay 1060's four fixed, `6423ca4e0..4ee8f88ea`: relay 1062. PM ruling: the three shapes stay checked; jump-table recognition and text-read stack effects are printed assumptions.
+- **#273** becomes **F0a** (PM ruling): no block I/O and no lock wait in the report's own calls; clears no dependent rung. **F0b** = the closed reporter (no `core::fmt`, checker-bounded, second-fatal record), before P0b; not started. Note section 20 on `claude/ot134-interrupt-stack-design` `5d427481d`. #273 head `927b791d0` (main merged), CI running; re-check `b80539a9f..0b27e07c3` queued when green.
+- Seat O corrected B-31's coverage wording on #223 (`004e4ed2b`).
+
+### 2026-12-25 15:25 UTC
+
+- **PR #265 (irq-window primitive) LANDED** as `b81c484ec` (run 51796138419, batch-land-check exit 0, deletions 0, scan clean). Ten landed this session. Main is NOT frozen: no landing run in flight.
+- **#271**: relay 1063: production closed. Two test-build paths print before the terminal record. Seat J moves the record ahead of both, merges main (#265), runs CI; PM checks the diff and lands on green. No further relay.
+- **Checker**: relay 1062 not clear, round seven, three synthetic inputs (table reader stops early; comment grammar; shape held before a later revocation). Seat Q fixes. PM position: one more round; if round eight finds only synthetic inputs again, the checker opens as a report-only PR with its limits printed.
+- **#273 (F0a)**: CI went red on `927b791d0` (shard 6, `panic_serial_wedged_other`, the seat's own change); fixed in `373f762e1`; CI running. Needs main merged after #265 if it conflicts. Re-check `b80539a9f..<green head>` is relay 1064 when green.
+- **#222**: head `a051a4c84` predates #265; Seat O merges main again; lands when green.
+
+Next relay number: **1064**. Next backlog row: **B-41**. Next backlog row: **B-40**.

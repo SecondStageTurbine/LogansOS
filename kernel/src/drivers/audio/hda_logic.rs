@@ -219,6 +219,7 @@ impl Stage {
             Stage::Verb(VerbError::Unexpected) => "verb-unexpected-response",
             Stage::Verb(VerbError::Invalid) => "verb-transport-invalid",
             Stage::Verb(VerbError::BadField) => "verb-bad-field",
+            Stage::Verb(VerbError::Unfenced) => "verb-recovery-unfenced",
             Stage::MalformedCodec => "malformed-codec",
         }
     }
@@ -408,6 +409,9 @@ pub enum VerbError {
     Invalid,
     /// The command's fields do not pack.
     BadField,
+    /// A ring restart with nothing to re-synchronise against (no answer of
+    /// this codec known yet): recovery is refused (Chad, relay 552).
+    Unfenced,
 }
 
 /// Responses consumed per poll pass, at most.
@@ -491,7 +495,13 @@ pub fn send_verb<H: Hw>(hw: &mut H, t: &mut Transport, word: u32) -> Result<u32,
     hw.corb_put(slot, word);
     hw.w16(reg::CORBWP, slot);
     t.corb_wp = slot;
+    await_response(hw, t, cad)
+}
 
+/// Wait for the next solicited response from `cad` (one verb outstanding).
+/// Unsolicited entries are counted and skipped; a solicited one from
+/// another codec, an overrun or the deadline invalidates the transport.
+fn await_response<H: Hw>(hw: &mut H, t: &mut Transport, cad: u8) -> Result<u32, VerbError> {
     let mut left = polls(VERB_DEADLINE_US);
     loop {
         let status = hw.r8(reg::RIRBSTS) | hw.take_irq_rirbsts();
@@ -527,6 +537,83 @@ pub fn send_verb<H: Hw>(hw: &mut H, t: &mut Transport, word: u32) -> Result<u32,
         }
         left -= 1;
         hw.delay_us(POLL_STEP_US);
+    }
+}
+
+/// Late answers a fence discards before it gives up.
+pub const FENCE_STALE_MAX: u32 = 4;
+
+/// After a ring restart, re-synchronise with codec `cad` before any real
+/// verb: HDA responses carry no tag, so a late answer to a verb abandoned
+/// before the restart would otherwise complete the next verb. For each
+/// `(parameter, answer)` in `known` (root-node GetParameter values already
+/// read from this codec: its vendor id, then its revision id when known),
+/// send that query and discard solicited answers until the known one
+/// arrives, at most `FENCE_STALE_MAX` per step (counted in `t.stray`). A
+/// codec answers in order, so everything before a known answer is stale.
+/// The second step closes the case where a late answer happens to equal
+/// the first known value (QEMU's codec answers its subsystem id with its
+/// vendor id): the first step's own answer is then still in line, and the
+/// second step discards it. Anything else invalidates the transport.
+pub fn fence<H: Hw>(
+    hw: &mut H,
+    t: &mut Transport,
+    cad: u8,
+    known: &[(u8, u32)],
+) -> Result<(), VerbError> {
+    for &(param, value) in known {
+        let Some(word) = verb12(cad, 0, VERB_GET_PARAMETER, param) else {
+            return Err(VerbError::BadField);
+        };
+        let mut answer = send_verb(hw, t, word)?;
+        let mut stale = 0;
+        while answer != value {
+            if stale == FENCE_STALE_MAX {
+                t.invalid = true;
+                return Err(VerbError::Unexpected);
+            }
+            stale += 1;
+            t.stray += 1;
+            answer = await_response(hw, t, cad)?;
+        }
+    }
+    Ok(())
+}
+
+/// After a ring restart, before any verb is resent to codec `cad`: fence
+/// with what is known of it (see [`fence`]), or, when nothing is known yet,
+/// refuse. Before the first vendor answer there is no reply whose value
+/// tells this codec's answers apart: a retried vendor query's own late
+/// answer could complete the next, different verb (Chad, relay 552), so the
+/// transport is invalidated and the codec's identification fails.
+pub fn resync<H: Hw>(
+    hw: &mut H,
+    t: &mut Transport,
+    cad: u8,
+    known: &[(u8, u32)],
+) -> Result<(), VerbError> {
+    if known.is_empty() {
+        t.invalid = true;
+        return Err(VerbError::Unfenced);
+    }
+    fence(hw, t, cad, known)
+}
+
+/// What a fence can check for codec `cad`: its vendor id once read, and its
+/// revision id too when read and different from the vendor id. Returns the
+/// steps and how many are used (none when nothing is known yet).
+pub fn fence_known(vendor: Option<u32>, revision: Option<u32>) -> ([(u8, u32); 2], usize) {
+    let mut v = [(0, 0); 2];
+    let Some(vendor) = vendor else {
+        return (v, 0);
+    };
+    v[0] = (PARAM_VENDOR_ID, vendor);
+    match revision.filter(|&r| r != vendor) {
+        Some(revision) => {
+            v[1] = (PARAM_REVISION_ID, revision);
+            (v, 2)
+        }
+        None => (v, 1),
     }
 }
 

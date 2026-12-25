@@ -6,7 +6,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::{Lazy, Mutex};
+use crate::sync::spin::{Lazy, Mutex};
 
 use crate::net::dns;
 use crate::net::icmpv6::{self, PrefixInformation, RouterAdvertisement};

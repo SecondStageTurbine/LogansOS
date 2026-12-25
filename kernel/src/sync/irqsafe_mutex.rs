@@ -24,6 +24,17 @@ pub struct IrqSafeGuard<'a, T> {
 }
 
 impl<T> IrqSafeMutex<T> {
+    /// Test hook (`irq_window_primitive`): release a lock whose guard was
+    /// forgotten, discharging its holder's count.
+    ///
+    /// # Safety
+    /// As `SwitchMutex::force_unlock`: no live guard is used afterwards.
+    #[cfg(feature = "neo-test-irq-window")]
+    pub unsafe fn force_unlock_for_test(&self) {
+        // SAFETY: the caller's contract.
+        unsafe { self.inner.force_unlock() }
+    }
+
     #[inline(always)]
     pub const fn new(value: T) -> Self {
         Self {

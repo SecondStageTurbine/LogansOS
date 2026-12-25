@@ -13,7 +13,7 @@
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use spin::Mutex;
+use crate::sync::spin::Mutex;
 
 use super::progress_logic::{Cursor, GLYPH_H, GLYPH_W, Step, grid, scale_for, text_height};
 use super::{Color, font, try_with_fb};

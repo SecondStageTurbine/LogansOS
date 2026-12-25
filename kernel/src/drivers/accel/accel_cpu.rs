@@ -3,9 +3,9 @@
 
 extern crate alloc;
 
+use crate::sync::spin::Lazy;
 use alloc::sync::Arc;
 use core::time::Duration;
-use spin::Lazy;
 
 use crate::ai::ops::{self, OpKind};
 use crate::ai::tensor::{Device, Dtype, HostTensorStorage, PAGE_SIZE};

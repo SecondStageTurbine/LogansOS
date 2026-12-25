@@ -34,6 +34,7 @@
         feature = "socket-teardown-test",
         feature = "obj-quota-test",
         feature = "exit-codes-test",
+        feature = "audio-playback-test",
         feature = "mount-authority-test",
         feature = "arthur-store-test",
         feature = "atrium-surface-protocol",
@@ -578,6 +579,11 @@ pub extern "C" fn _start() -> ! {
         sys_exit(exit_codes_worker());
     }
 
+    #[cfg(feature = "audio-playback-test")]
+    {
+        sys_exit(audio_playback_worker());
+    }
+
     #[cfg(feature = "mount-authority-test")]
     {
         sys_exit(mount_authority_worker());
@@ -687,6 +693,7 @@ pub extern "C" fn _start() -> ! {
         feature = "socket-teardown-test",
         feature = "obj-quota-test",
         feature = "exit-codes-test",
+        feature = "audio-playback-test",
         feature = "mount-authority-test",
         feature = "arthur-store-test",
         feature = "atrium-surface-protocol",
@@ -3128,12 +3135,15 @@ fn obj_quota_worker() -> i32 {
             }
             let mut pairs = 0u64;
             let mut cost = 0u64;
+            // What the account held after the last pair that was created.
+            let mut last_ok = start;
             let refused = loop {
                 match sys_chan_create() {
                     Ok(_) => {
                         pairs += 1;
+                        last_ok = used().map(|(u, _)| u).unwrap_or(0);
                         if pairs == 1 {
-                            cost = used().map(|(u, _)| u - start).unwrap_or(0);
+                            cost = last_ok - start;
                         }
                     }
                     Err(e) => break e,
@@ -3147,13 +3157,20 @@ fn obj_quota_worker() -> i32 {
                 return 3;
             };
             // Refused with ENOMEM, at the limit: within one pair of it, and
-            // never over it.
+            // never over it. Every created pair cost the same (6). The refused
+            // create may leave the table slot its first endpoint made: the
+            // endpoint is closed, but a slot stays charged while it exists
+            // (#165 F2) and the next install reuses it. That residue is less
+            // than one pair (7). (PR #265: the counted locks made a channel
+            // bigger, and the limit now falls where that slot fits.)
             let code = if refused != ENOMEM {
                 4
             } else if cost == 0 || now > limit || now + cost <= limit {
                 5
-            } else if now - start != pairs * cost {
+            } else if last_ok - start != pairs * cost {
                 6
+            } else if now < last_ok || now - last_ok >= cost {
+                7
             } else {
                 0
             };
@@ -3278,4 +3295,58 @@ fn obj_quota_worker() -> i32 {
         }
         _ => 91,
     }
+}
+
+/// OT-126 rung 1B (the playback fixture's cross-process leg): receive a
+/// granted playback stream on `MAIN`, write one period through it, show a
+/// descendant can't widen its rights, report, then (once neo-init has
+/// revoked the playback cap above the stream) show the stream is gone here
+/// too. 0 on success; a distinct code per failing step.
+#[cfg(feature = "audio-playback-test")]
+fn audio_playback_worker() -> i32 {
+    use libneo::audio_abi as abi;
+    use libneo::{CapRights, meta_rights, sys_audio_query, sys_audio_write, sys_derive};
+    const EBADF: i64 = -9;
+    let Ok(stream) = libneo::sys_recv_grant(
+        MAIN,
+        CapRights {
+            meta: meta_rights::USE | meta_rights::DERIVE,
+            semantic: abi::rights::ALL,
+        },
+    ) else {
+        return 80;
+    };
+    if sys_audio_write(stream.0, &[0u8; 1920]) != 480 {
+        return 81;
+    }
+    if sys_audio_query(stream.0, abi::QUERY_STATE) != 0 {
+        return 82;
+    }
+    // Granted without CONTROL: a child can't add it.
+    if sys_derive(
+        stream,
+        CapRights {
+            meta: meta_rights::USE,
+            semantic: abi::rights::CONTROL,
+        },
+    )
+    .is_ok()
+    {
+        return 83;
+    }
+    if sys_send(MAIN, b"1") < 0 {
+        return 84;
+    }
+    let mut buf = [0u8; 8];
+    if sys_recv(MAIN, &mut buf) < 1 || buf[0] != b'R' {
+        return 85;
+    }
+    // The cap above the stream was revoked in neo-init.
+    if sys_audio_write(stream.0, &[0u8; 1920]) != EBADF {
+        return 86;
+    }
+    if sys_audio_query(stream.0, abi::QUERY_STATE) != EBADF {
+        return 87;
+    }
+    0
 }

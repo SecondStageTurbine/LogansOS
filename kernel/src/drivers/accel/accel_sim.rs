@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+use crate::sync::spin::Lazy;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -10,7 +11,6 @@ use core::ptr;
 #[cfg(feature = "neo-test")]
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
-use spin::Lazy;
 
 use crate::ai::ops::{self, OpKind, TensorView};
 use crate::ai::tensor::{Device, Dtype, PAGE_SIZE, Shape};

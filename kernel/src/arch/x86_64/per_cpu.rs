@@ -38,6 +38,10 @@ pub struct PerCpu {
     pub scheduler_ptr: AtomicPtr<()>,
     pub tss_ptr: AtomicPtr<TaskStateSegment>,
     pub current_thread_id: AtomicU64,
+    /// The held-spin-lock counter of the thread this CPU runs
+    /// (`sync::held`); null until this CPU's scheduler first publishes one,
+    /// which charges the boot counter meanwhile.
+    pub held_spin: AtomicPtr<core::sync::atomic::AtomicU32>,
     pub pending_shootdown: AtomicPtr<ShootdownPayload>,
     pub tlb_shootdown_ready: AtomicBool,
     /// The lowest address of the kernel stack of the thread this CPU last
@@ -110,6 +114,7 @@ impl PerCpu {
         scheduler_ptr: AtomicPtr::new(core::ptr::null_mut()),
         tss_ptr: AtomicPtr::new(core::ptr::null_mut()),
         current_thread_id: AtomicU64::new(u64::MAX),
+        held_spin: AtomicPtr::new(core::ptr::null_mut()),
         pending_shootdown: AtomicPtr::new(core::ptr::null_mut()),
         tlb_shootdown_ready: AtomicBool::new(false),
         #[cfg(not(feature = "kthread-stack-unchecked"))]
