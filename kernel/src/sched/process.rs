@@ -4620,6 +4620,8 @@ pub fn debug_exit_state_for_test(pid: ProcessId) -> Option<u8> {
 /// Top of the user stack. Sits high in the canonical lower half so it
 /// doesn't collide with any reasonable ELF segment placement.
 const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
+// The stack lies below where user space ends, with either limit.
+const _: () = assert!(USER_STACK_TOP <= crate::mm::pmap::USER_SPACE_END);
 // Phase 4 rustls handshakes need more userspace call-stack headroom than the
 // original IPC/VFS smoke programs.
 const USER_STACK_SIZE: usize = 64 * 1024;

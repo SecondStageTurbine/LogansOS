@@ -100,6 +100,27 @@ pub const USER_HEAP_BASE: u64 = 0x0000_4000_0000_0000;
 /// `USER_HEAP_BASE` and a comfortable gap before the user stack.
 pub const USER_HEAP_LIMIT: u64 = 0x0000_7000_0000_0000;
 
+/// Where user space ends: nothing ring 3 can execute may be mapped at or
+/// above this, one page short of the canonical boundary (2^47).
+///
+/// Why a page short. `SYSCALL` saves the address of the *next* instruction
+/// as the return address, and an interrupt taken after the last instruction
+/// below 2^47 saves 2^47 too. That value is not canonical, and `iretq` to a
+/// non-canonical address faults in ring 0, on the user's GS, which this
+/// kernel treats as fatal. With the last page unmappable no instruction can
+/// end at 2^47. The user stack's top is this address already
+/// (`sched::process::USER_STACK_TOP`), and `USER_HEAP_LIMIT` is far below.
+///
+/// One constant, used by the program loader (`loader::elf`) and by the
+/// thread-entry checks (`arch::x86_64::syscall`). Data pointers are still
+/// validated against the canonical boundary (`validate_user_buf`): a buffer
+/// in the last page is simply unmapped.
+#[cfg(not(feature = "user-top-page-mappable"))]
+pub const USER_SPACE_END: u64 = 0x0000_7fff_ffff_f000;
+/// Kill-switch: the limit as it was.
+#[cfg(feature = "user-top-page-mappable")]
+pub const USER_SPACE_END: u64 = 0x0000_8000_0000_0000;
+
 /// Convenience flag bundles for user-space mappings. Callers compose these
 /// per-segment in the ELF loader (e.g., R+X = FLAGS_USER_CODE; R+W = FLAGS_USER_DATA_RW).
 pub mod flags {
