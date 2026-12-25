@@ -29914,14 +29914,16 @@ extern "C" fn wa_sender() -> ! {
     use crate::ipc::EndpointSide;
     let race_pid = WA_RACE_PID.load(Ordering::Acquire);
     if race_pid != u32::MAX {
-        // Race leg: fire only once the waiter is in the table, i.e. inside
-        // the window the race hook holds open before the park.
+        // Race leg: fire only once the waiter is inside the window the race
+        // hook holds open before the park: in the table, and past its
+        // readiness scan (`RACE_IN_WINDOW`, set on entry to the hook; PR #265).
         // Back off between polls: a tight loop on the table lock from this
         // CPU starves the waiter's `register` on the BSP (an unfair spin,
         // IF=0, so the BSP takes no ticks while it waits).
         while crate::sched::wait_any::debug_entries(Some(crate::sched::process::ProcessId(
             race_pid,
         ))) == 0
+            || !crate::sched::wait_any::RACE_IN_WINDOW.load(Ordering::Acquire)
         {
             for _ in 0..2_000 {
                 core::hint::spin_loop();
@@ -30191,6 +30193,7 @@ fn run_wait_any_core() -> ! {
     let mut woken = 0;
     for _ in 0..RACE_ROUNDS {
         let pid = wa_arm("wa-race");
+        crate::sched::wait_any::RACE_IN_WINDOW.store(false, Ordering::Release);
         WA_RACE_PID.store(pid.0, Ordering::Release);
         WA_SENDER_DONE.store(false, Ordering::Release);
         let sender = crate::sched::thread::Thread::new("wa-race-sender", wa_sender);
@@ -30449,6 +30452,7 @@ fn run_wait_any_core() -> ! {
     const LAST_ROUNDS: usize = 8;
     for _ in 0..LAST_ROUNDS {
         let pid = wa_arm_multi("wa-race-16", wait_any::ITEMS_MAX);
+        crate::sched::wait_any::RACE_IN_WINDOW.store(false, Ordering::Release);
         WA_RACE_PID.store(pid.0, Ordering::Release);
         WA_SENDER_DONE.store(false, Ordering::Release);
         let sender = crate::sched::thread::Thread::new("wa-race-sender", wa_sender);
