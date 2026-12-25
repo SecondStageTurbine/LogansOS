@@ -233,7 +233,7 @@ files fall under the existing vendoring rule, so that needed no decision.
 
 **Backlog row numbers are claimed here too (2026-12-13).** `docs/BACKLOG.md` on main ends at B-16. Claimed: B-17 #249 (Seat N, boot thread yield-spin); B-18, B-19, B-20 the T0c branch (Seat N; it wrote them as 17-19); B-21 the revoke build (Seat L; it wrote B-17); B-22 the ELF loader accepting a segment inside the heap window (Seat L); B-23 USB HID and CDC-ECM have no endpoint-halt recovery (Seat K, design note first); B-24 a stat-only split for an Arthur that reads his model from the installed volume (Seat K, row rides with the pinned-size PR); B-25 send on a dead TCP handle answers no-such-syscall on kernels without the dial-capability arm where it should answer bad-handle (Seat D, after K1 lands). B-26 `sys_wait` returns before the child's memory is uncharged, so a parent that allocates at once can be refused for a short window (Seat D; found from the mem_quota retries; a THINK first). B-27 a reset for a loopback connection reaches the peer only at the next dial, send or the once-a-second net tick (Seat D; found when K1's lineage scenarios first ran past T9). Next free: B-28. Ask the PM before using a number.
 
-number. **Updated 2026-12-13:** main's highest is CP-117, which the PM gave to Seat J's park entry on main without reading this list (it had been claimed by Seat K); that is the PM's error, and it cost the audio stack a second renumbering. Claimed now: CP-114 Seat Q (#115); CP-118, 119, 120 Seat R (OT-132, PR #245); CP-121 Seat K (x87 pointer scrub, moved from 117); CP-122, 123, 124 Seat O (the audio stack's entry, the print-under-a-driver-lock entry, the shared-counter entry). CP-115 is free. CP-125 Seat J (serial B0: a non-owner CPU's one admitted UART section racing the panic owner's unlocked output). Next free: CP-126. **The PM reads this list before putting any pitfall entry on main, and adds the claim here in the same push.**
+number. **Updated 2026-12-13:** main's highest is CP-117, which the PM gave to Seat J's park entry on main without reading this list (it had been claimed by Seat K); that is the PM's error, and it cost the audio stack a second renumbering. Claimed now: CP-114 Seat Q (#115); CP-118, 119, 120 Seat R (OT-132, PR #245); CP-121 Seat K (x87 pointer scrub, moved from 117); CP-122, 123, 124 Seat O (the audio stack's entry, the print-under-a-driver-lock entry, the shared-counter entry). CP-115 is free. CP-125 Seat J (serial B0: a non-owner CPU's one admitted UART section racing the panic owner's unlocked output). CP-126 Seat N (B-17 boot wait). CP-127 Seat L (a section guard that fails open when it cannot read its own identity; relay 1021's R3.1; Seat L first wrote it as CP-118, which is Seat R's). Next free: CP-128. **The PM reads this list before putting any pitfall entry on main, and adds the claim here in the same push.**
 
 **HMP test-key bytes are claimed here before use (2026-12-06).** Seats add new HMP bytes to `tools/xtask` on
 unlanded branches, so two can pick the same byte (Seat M chose 0xC0, already Seat D's). Claimed beyond main's
@@ -605,4 +605,59 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - 1025 byte tests (Seat O): one missing assertion; otherwise PASS. String offsets relative to the heap confirmed.
 - 1026 2b.3 stack swap (Seat Q): FAIL on the depth checker (F1 to F3) and validation; the swap code itself passes.
 
-Next relay number: **1027**.
+
+**Answers, 2026-12-24 (Seats L, J, O, Q woken by J.c. to answer their findings only):**
+- Seat O, 20:13 UTC: 1025 answered on a NEW branch `claude/neom-adr-oracle-test-2` `9e29531f6` (rebased; the old branch stays at `f14befa47`), re-check is relay 1027; 1023 note revised at `adb737f14`, re-check is relay 1028; 1024 plan at `claude/ot126-hda-rearm-race` `f7a2989ac`. **PM call on the plan: build it.** FAIL 4 (model) and FAIL 5 (scenario credit) are fixed in this change; FAIL 2 (exactly-once status delivery across CPUs, already so on the base) is split out as backlog **B-28**; the change claims the mask race only.
+- Backlog numbers: B-27 is PR #235's, B-28 the HDA status item, **B-29 Seat J's print-under-lock source scan; next free B-30.**
+
+- Seat J, 20:22 UTC: 1022 item 9c answered at `claude/print-sites-build` `c114d8d34` (rebased; range `6dbb0c88a..c114d8d34`), re-check is relay 1029. Its close-gate fails on one host test only: `shard_weights_are_measured_seconds` (558 of 622 scenarios measured; `tools/xtask/data/shard-timings.tsv` unrefreshed since 12-05, nothing regenerates it). Seat P woken (J.c. approved) to write a refresh script, refresh the table from ten green runs and open a tooling PR.
+
+- Seat Q, 20:43 UTC: 1026 answered at `claude/ot129-pq-2b-3a` `5beaa88e9` (range `2ad7d23ca..5beaa88e9`; 23 of 23 local scenarios), re-check is relay 1030. **Seat Q stopped on a design question, as told:** the honest depth checker exits 1 because five interrupt entries cannot be bounded (the timer, the reschedule IPI, AHCI MSI, and in product xHCI MSI and I2C HID): the timer's handler runs the scheduler, which reaps, frees and logs (recursion in the frame allocator, drop glue, serial print, BLAKE3; indirect calls). This is main's code and runs on every 32 KiB thread stack today; it is not introduced by 2b.3. Bounded: both signature-check chains (94,688 of 262,080 bytes), the hashing's caller chain (8,743 of 32,768 bytes, product), six interrupt entries. Four ways forward in section 9.3 of the seat's RETURN (bound the handlers; a separate interrupt stack; a run-time budget in the entry stub; accept the residual). **With J.c. for a decision; PM recommends a separate per-CPU interrupt stack as its own OT, and landing 2b.3 with the residual stated.** The write-guard build stays unstarted.
+
+- Seat O, 20:48 UTC: the 1024 plan is built at `claude/ot126-hda-rearm-race` `30361ad4e` (range `a96f0e50b..30361ad4e`, on #231's head; close-gated; three local scenarios 3 of 3 each at four CPUs; falsification tests shown failing in the broken form; B-28 cited, not built), re-check is relay 1031. O holds the codec build until relay 1028 returns.
+
+- Seat P, 20:53 UTC: **PR #261** `claude/shard-timings-refresh` `9bf65511a` (full-alone; PR run 51664577680): `scripts/refresh-shard-timings.py` and the table rebuilt from ten green runs, 601 of 601 scenarios measured (was 558); 515 scenarios move shard. Review is relay 1032; lands after it and the PR run. Standing gap (PM to decide later): apply the 90% threshold on main only. First retry-visibility output: 5 pass-retried rows in ten runs (`wait_any_core` twice, `user_copy_fault`, `accel_migration_reservation`, `accel_model_residency`).
+
+- Seat L, 21:27 UTC: 1021 answered at `claude/irq-window-primitive` `dd1d103a5` (7 commits from `af7849455`, the rebased round 3): R3.1 fixed in `kernel/src/log/stage_route.rs` with a host test that fails on the old expression; the comparator fixed, not narrowed (10 fixtures). 59 of 60 local scenarios at four CPUs; the one failure, `lapic_timer_tick_x2apic`, is put down to local QEMU 8.2.2 and the PM has asked for the same run on main. Its pitfall entry must be renumbered CP-118 to CP-127; the round-4 relay is queued when the renumbered head arrives.
+
+- Seat L, 21:37 UTC: renumbered to CP-127; head `6dd25c38c`, round-4 range `af7849455..6dd25c38c`, relay 1033. `lapic_timer_tick_x2apic` fails 4 of 4 on plain main in the seat's container too (`apic_mode_not_x2apic`; local QEMU 8.2.2 boots in xAPIC mode), so it is not a finding against the branch.
+
+### Re-checks returned, 2026-12-24 22:00 UTC (RETURN files banked in `Plans/`)
+
+| Relay | Work | Result | Next |
+|---|---|---|---|
+| 1027 | byte tests (`claude/neom-adr-oracle-test-2` `9e29531f6`) | all closed | Seat O opens the PR |
+| 1028 | codec-identity note `adb737f14` | clear to build at the narrower scope | Seat O builds it |
+| 1029 | print-sites `c114d8d34` | OPEN on 9c: an event outside the reported range is not compared | Seat J fixes the host oracle |
+| 1030 | 2b.3 depth checker `5beaa88e9` | F1, F2 and the scenarios closed; OPEN: F3 (AND/ADD/LEA on the stack pointer), the 832-byte cap in `fpu.rs`, machine-check depth, non-nesting is a premise | Seat Q; also bears on J.c.'s interrupt-stack decision |
+| 1031 | HDA re-arm `30361ad4e` | OPEN: (d) a schedule where the base delivers one FIFO error and the fix none; model coverage wording; one stale row | Seat O |
+| 1032 | PR #261 `9bf65511a` | passes except: logs not readable by the reviewer (PM verifies), `--logs` writes a cache (wording) | PM verifies, then lands |
+| 1033 | primitive round 4 `6dd25c38c` | R3.1 closed; OPEN on the comparator only (R4.1 trailing-immediate target, R4.2 exit code) | Seat L |
+
+### Second round of answers, 2026-12-24 23:15 UTC
+
+- **Landed: #261** (shard timing table and its refresh script), landing run 51674832072. The PM re-derived the table from the 80 shard logs of the ten runs with the script's `--check`: no change (closes relay 1032's item 3).
+- Seat J: `claude/print-sites-build` `a59a19aff`, relay 1034. Rebases onto #261 for its close-gate.
+- Seat Q: checker `0b36ad7f0`, relay 1035. Reported against itself: the F2 pointer scan read zero bytes (now reads relocations); bounded installed entries are 3 of 6 (dev) and 4 of 9 (product). **PR #262** `claude/xsave-area-cap` `ec1e9d765` (PM decision: build the cap; FXSAVE fallback, never clamp, kill switch `xsave-area-uncapped`), relay 1038; full-alone. A separate interrupt stack would not carry the machine check: it needs its own IST slot (passed to J.c. with the open decision).
+- Seat O: `claude/ot126-hda-rearm-race` `f4f4ec48a`, relay 1036: the fix now moves only the INTCTL enable and clears the shadow where the base did (status delivery equal to the base schedule for schedule; the PM's "clear only the bits read" was shown worse in 2,313 schedules). Opening the byte-tests PR, then the codec build.
+- Seat L: `claude/irq-window-primitive` `787c1e6a8`, relay 1037: the off-mode claim now rests on a whole-image comparison (`image-compare.py`); the per-symbol script is a diagnostic.
+- **Open with J.c.:** the unbounded interrupt entries (PM recommends a per-CPU interrupt stack plus a machine-check IST stack as one work item, residual stated meanwhile).
+
+- Seat O, 23:17 UTC: **PR #263** byte tests (`claude/neom-adr-oracle-test-2` `e59bab9c0`, code tree equal to the cleared `9e29531f6`; relays 1025 and 1027), landing run fired. Codec-identity build `claude/ot126-codec-identity-deterministic` `2171bb971` (range `adb737f14..2171bb971`; 3 of 3 on the check and on its control at four CPUs), relay 1039.
+
+### Third round, 2026-12-25 00:30 UTC (RETURN files banked)
+
+- **Landed: #263** (ADR-028 byte tests), run 51685031773.
+- 1034 (J): one input left; J fixes, opens the PR, PM verifies the line. 1037 (L): two small items; L fixes, opens the PR, PM verifies. **PM rule applied: a lane whose remaining finding is a one-line host-tool fix is verified by the PM against the reviewer's input, not sent round again.**
+- 1038 (#262, Q): FAIL, real defect (OSXSAVE differs between the boot CPU and the others on the refused path); Q fixes; the PR run is void for the new head; needs a re-check.
+- 1035 (Q): `leave` not checked; the machine check to be reported NOT BOUNDED on both kernels (no chasing the panic handler).
+- 1039 (O): fixed at `ded8a47f7`, PM verifies. 1036 (O): two gates was the wrong shape; **single-gate plan approved** (`Plans/PLAN-2026-12-25-ot126-hda-rearm-single-gate.md` on `claude/ot126-hda-rearm-race` `d76c8fec1`): the base's service pass unchanged, only the INTCTL write deferred until the mask count reaches the entry count the re-arm consumed. Conditions: every counted entry that never counts a mask is enumerated; no enable after stop or quarantine; the matched model at three or more interrupts first.
+
+- 00:30 UTC: **PR #264** print-sites (`claude/print-sites-build` `732ebf951`; the PM verified the post-1034 change, 19 lines in the host checker). Its first landing run 51694179271 was refused by the plan job: the PR's own run (51693612286) was not yet green. PM error (fired too early); re-fire when it is green. **PR #265** the interrupt-window primitive (`claude/irq-window-primitive` `1ad012c87`; R5.1 and R5.2 closed in a tool-and-report commit) conflicts with #264 in `kernel/src/log/block_sink.rs`: lands after #264, with Seat L's merge resolution given one narrow cross-family look first.
+- 00:52 UTC: #262 fixed at `9f18c3153` (boot CPU clears CR4.OSXSAVE on the refused path; per-CPU census asserted), relay 1040.
+
+- 01:27 UTC: relay 1040 CLOSED, **#262 clear to land at `9f18c3153`**; lands with #264 as a stack (#262 first; they merge cleanly) once each PR's own run is green.
+- Seat Q's checker at `9fda06e06` (`leave` read; a handler whose chain ends in a panic is NOT BOUNDED): no open review item; exits 1 with 4 (dev) and 6 (product) unbounded arrivals, the machine check on both. 2b.3 waits only on J.c.'s interrupt-stack decision.
+- #265 (Seat L) head `769fde1d1`: two real reds fixed: the `.text` size ceiling raised 1,633,221 to 1,709,957 bytes (the counted locks add about 48 KB after two cold paths were moved out of line; **PM accepted the raise, told J.c.**), and `obj_quota` check 6 corrected with a new check 7 (test only; the kernel keeps one table slot charged after a refused pair by design). Three conflicts with #264 prepared (`block_sink.rs`, `apic.rs`, the pitfall doc), 20 of 20 on the merged tree. Narrow cross-family look after the merge: the resolution, `fee1d7396`, `15ccaacf8`, the ceiling.
+
+Next relay number: **1041**.

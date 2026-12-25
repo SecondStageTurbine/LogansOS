@@ -35,8 +35,11 @@ no tensor-API change; the cascade/staleness machinery already exists
 ## Decision 1 — `.neom` v1 byte layout
 
 All multi-byte fields **little-endian** (matching x86_64 and the ELF precedent).
-**All offsets are absolute from the start of the file** — including `weight_off`
-in each TensorEntry and the value-ref/string offsets. There are **no
+**All table and data offsets are absolute from the start of the file**: the
+header's table offsets, `weight_off` in each TensorEntry, and the node table's
+`inputs_off`/`outputs_off`. The one exception is a string reference: `name_off`
+and `attr_off` are relative to the string heap (`string_off`), as the field
+tables say; `name_off = 0` is the heap's first byte (amendment 2026-12-23). There are **no
 blob-relative offsets** anywhere in the format: do not add `weight_blob_off` to
 `weight_off` when locating a weight; `weight_off` already points at the file
 byte. (See the §"Defect note" at the end — an earlier ambiguous wording of this
@@ -275,6 +278,74 @@ The decisive rule, stated three ways so it cannot be misread:
   weight_off ..]`.
 - The writer computes `weight_off = weight_blob_off + position_within_blob` and
   stores that absolute value.
+
+**IO entries (amendment 2026-12-23).** The text above doesn't give the two IoEntries' dtype, rank or dims. The
+host tests fix them as F32 (0), rank 1, dims `[1]`: IoEntry[0] at 0xC0 (value 1, input), IoEntry[1] at 0x110
+(value 1, output).
+
+## Second worked example: every field distinct (amendment 2026-12-23)
+
+**Why it exists.** In the example above several header fields share a value:
+- `node_table_off = io_table_off = 0xC0`;
+- `flags = node_count = string_len = 0`;
+- `version = tensor_count = input_count = output_count = 1`.
+
+A reader that swaps two of those fields, or reads one of them from the wrong offset, still decodes that example
+correctly. This example gives every header field a distinct, non-zero value, so any such swap changes the bytes.
+There are two exceptions:
+- `flags`, which v1 requires to be 0;
+- `tensor_table_off`, which equals `header_size` (0x60) because the first table starts right after the header.
+
+It is laid out by hand from the field tables above. The host tests carry it, and the first example, as literal bytes
+in `tools/model-logic-tests/src/adr028_examples.rs`.
+
+Contents:
+- three I32 weights: `wa = [1]`, `wbc = [2, 3]`, `wdefg = [4, 5, 6]`;
+- two nodes: `n0 = Add([0, 3, 4]) -> [7, 8]` with attr `k=7`, and `n1 = Mul([1, 2, 5, 6, 7]) -> [9, 10, 11]` with no
+  attr;
+- four inputs (values 3–6) and five outputs (values 7–11), all I32, rank 1, dims `[1]`.
+
+```
+file off  field
+0x0000    header (96 B): magic "NEOM", version=1, header_size=0x60, flags=0,
+          tensor_count=3, node_count=2, input_count=4, output_count=5,
+          tensor_table_off=0x60, node_table_off=0x180, io_table_off=0x218,
+          string_off=0x4E8, string_len=0x11, weight_blob_off=0x1000,
+          weight_blob_len=0x8C, total_size=0x108C
+0x0060    TensorEntry[0]: dtype=3(I32) rank=1 dims=[1] weight_off=0x1000 weight_len=4  name=(0,2)
+0x00C0    TensorEntry[1]: dtype=3 rank=1 dims=[2] weight_off=0x1040 weight_len=8  name=(2,3)
+0x0120    TensorEntry[2]: dtype=3 rank=1 dims=[3] weight_off=0x1080 weight_len=12 name=(5,5)
+0x0180    NodeEntry[0]: op=1(Add) in=3 out=2 inputs_off=0x1E0 outputs_off=0x200 attr=(12,3) name=(10,2)
+0x01B0    NodeEntry[1]: op=2(Mul) in=5 out=3 inputs_off=0x1EC outputs_off=0x208 attr=(17,0) name=(15,2)
+0x01E0    input refs  (u32): 0 3 4 | 1 2 5 6 7
+0x0200    output refs (u32): 7 8 | 9 10 11          (node table ends 0x214; next table 8-aligned)
+0x0218    IoEntry[0..4]: values 3,4,5,6, is_output=0; IoEntry[4..9]: values 7..11, is_output=1
+          (each 80 B: value, dtype=3, rank=1, is_output, dims=[1])
+0x04E8    string heap (17 B): "wawbcwdefgn0k=7n1"
+0x1000    i32 1          0x1040: i32 2, 3          0x1080: i32 4, 5, 6
+```
+
+How the offsets follow from the sizes:
+- the tensor table is 3 × 96 = 0x120 bytes, so the node table starts at 0x180;
+- the node table holds 2 × 48 node entries, then 13 value refs × 4 = 0x34 bytes, ending at 0x214. That aligns up to
+  0x218;
+- the IO table is 9 × 80 = 0x2D0 bytes, so the string heap starts at 0x4E8;
+- the weights are 64-aligned inside the page-aligned blob, at blob positions 0, 0x40 and 0x80. That gives a
+  `weight_blob_len` of 0x8C and a `total_size` of 0x108C.
+
+`inputs_off` and `outputs_off` are absolute file offsets into the node table's ref region, as the writer and reader
+both use them.
+
+**String offsets: settled (PM ruling, 2026-12-23, relay 1025).** Decision 1's global clause used to say "all
+offsets are absolute from the start of the file — including … the value-ref/string offsets", while the field tables
+said `name_off` and `attr_off` point "into string heap". The writer and the reader both treat them as heap-relative.
+The clause is now corrected to match the field tables and both programs: string references are relative to
+`string_off`, and every other offset is absolute.
+
+The evidence is this example's bytes. Its tensor names `(0,2)`, `(2,3)`, `(5,5)` and node strings `(10,2)`,
+`(12,3)`, `(15,2)` resolve inside the heap at 0x4E8 to `wawbcwdefgn0k=7n1` only when read relative to it. The first
+example does not discriminate: its heap is empty and every string reference has length 0, so it reads the same either
+way (the reviewer's qualification). Only this example's bytes support the heap-relative reading.
 
 ## Defect note (amendment 2026-06-01)
 
