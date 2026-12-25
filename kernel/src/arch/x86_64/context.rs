@@ -311,6 +311,9 @@ enter_userspace_trampoline:
     xor r9d, r9d
     xor r10d, r10d
     xor r11d, r11d
+"#,
+    user_return_rip_check!("rsp + 4", "user_return_rip_refused"),
+    r#"
     swapgs
     iretq
 .size enter_userspace_trampoline, . - enter_userspace_trampoline
@@ -466,6 +469,9 @@ enter_userspace_arg_trampoline:
     xor r9d, r9d
     xor r10d, r10d
     xor r11d, r11d
+"#,
+    user_return_rip_check!("rsp + 4", "user_return_rip_refused"),
+    r#"
     swapgs
     iretq
 .size enter_userspace_arg_trampoline, . - enter_userspace_arg_trampoline

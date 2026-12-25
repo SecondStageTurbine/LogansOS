@@ -16,6 +16,34 @@ use x86_64::VirtAddr;
 use x86_64::instructions::interrupts;
 use x86_64::registers::control::Cr3;
 
+/// The belt on a return to ring 3 (`mm::pmap::USER_SPACE_END` is the other
+/// half): a return address at or above 2^47 never reaches `iretq`. `$high`
+/// is the upper 32 bits of the saved RIP, as an operand; `$refused` is the
+/// label to leave by. Two instructions on the passing path, no register:
+/// the flags it changes are the kernel's, and `iretq` loads the user's.
+#[cfg(not(feature = "user-return-rip-unchecked"))]
+macro_rules! user_return_rip_check {
+    ($high:literal, $refused:literal) => {
+        concat!(
+            "    # user-top-page belt: bits 47..63 of the return address must be clear.\n",
+            "    test dword ptr [",
+            $high,
+            "], 0xFFFF8000\n",
+            "    jnz ",
+            $refused,
+            "\n"
+        )
+    };
+}
+
+/// Kill-switch: no check.
+#[cfg(feature = "user-return-rip-unchecked")]
+macro_rules! user_return_rip_check {
+    ($high:literal, $refused:literal) => {
+        ""
+    };
+}
+
 pub mod apic;
 pub mod apic_logic;
 pub mod context;

@@ -999,6 +999,9 @@ syscall_entry:
     # interrupt taken after the swapgs would arrive at CPL 0 on the user GS,
     # so its stub would not swap and its per-CPU reads would fault (CP-50).
     # iretq restores the user's IF from the frame.
+"#,
+    user_return_rip_check!("rsp + 4", "user_return_rip_refused"),
+    r#"
     cli
     # Labels only, no code: `syscall_exit_irq_window` locates the window.
 .global syscall_exit_swapgs
@@ -1102,6 +1105,9 @@ syscall_entry:
     # interrupt taken after the swapgs would arrive at CPL 0 on the user GS,
     # so its stub would not swap and its per-CPU reads would fault (CP-50).
     # iretq restores the user's IF from the frame.
+"#,
+    user_return_rip_check!("rsp + 4", "user_return_rip_refused"),
+    r#"
     cli
     # Labels only, no code: `syscall_exit_irq_window` locates the window.
 .global syscall_exit_swapgs
@@ -1762,7 +1768,63 @@ fn sys_exit_impl(code: i32) -> i64 {
     // sched::exit returns -> ! ; unreachable.
 }
 
+/// The canonical boundary: data pointers ring 3 passes are validated against
+/// it. Where user space *ends* for anything ring 3 can run is one page lower,
+/// `mm::pmap::USER_SPACE_END`.
 const USER_HALF_LIMIT: u64 = 0x0000_8000_0000_0000;
+
+/// Returns to ring 3 that the belt refused (`user_return_rip_check!`).
+#[cfg(not(feature = "user-return-rip-unchecked"))]
+pub static USER_RETURN_RIP_REFUSED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+// Where a refused return goes. Entered by a jump from a path that was about
+// to `swapgs` and `iretq` to ring 3: `rsp` is at the return frame (its RIP
+// word), the GS base is still the kernel's, the stack is this thread's
+// kernel stack, and every general register already holds ring 3's values.
+// `_skip8` is for the device stubs, whose frame is one word further up.
+#[cfg(not(feature = "user-return-rip-unchecked"))]
+global_asm!(
+    r#"
+.global user_return_rip_refused_skip8
+.type user_return_rip_refused_skip8, @function
+user_return_rip_refused_skip8:
+    add rsp, 8
+.global user_return_rip_refused
+.type user_return_rip_refused, @function
+user_return_rip_refused:
+    cli
+    mov rdi, [rsp]                  # the return address that was refused
+    and rsp, 0xFFFFFFFFFFFFFFF0     # SysV alignment for the call
+    call user_return_rip_refused_rust
+    ud2
+.size user_return_rip_refused, . - user_return_rip_refused
+"#
+);
+
+/// The process is killed as for a ring-3 fault; the frame is never
+/// returned to. Interrupts are off (the stub); the kernel GS is loaded.
+#[cfg(not(feature = "user-return-rip-unchecked"))]
+#[unsafe(no_mangle)]
+extern "C" fn user_return_rip_refused_rust(rip: u64) -> ! {
+    // Ring 3's MXCSR and x87 control word must not follow the kill path
+    // (CP-41), as on the ring-3 fault path.
+    super::load_kernel_fp_control();
+    USER_RETURN_RIP_REFUSED.fetch_add(1, Ordering::Relaxed);
+    // Interrupts are off: staged or dropped, never waited for (CP-71).
+    let stage_only = crate::log::enter_stage_only();
+    serial_println!(
+        "[ kernel ] proc: return to ring 3 refused: rip=0x{:016x} is not a user address; killing the process before iretq",
+        rip
+    );
+    crate::log::leave_stage_only(stage_only);
+    crate::sched::process::fault_kill_current_user_exception(
+        crate::user_fault_logic::Vector::GeneralProtection,
+        rip,
+        0,
+    )
+}
+
 /// Maximum process name length accepted by sys_spawn. Phase 1.5 cap;
 /// Phase 1.6 makes name handling more general.
 const MAX_SPAWN_NAME_LEN: usize = 64;
@@ -8854,7 +8916,8 @@ fn sys_thread_create_impl(entry: u64, arg: u64, stack_size: usize, guard: bool) 
     if let Err(e) = browser_runtime_thread_cap_check() {
         return e;
     }
-    if entry == 0 || entry >= USER_HALF_LIMIT {
+    // The entry is where ring 3 will first run: inside user space.
+    if entry == 0 || entry >= crate::mm::pmap::USER_SPACE_END {
         return EFAULT;
     }
     if stack_size == 0 || stack_size > MAX_MAP_REGION_SIZE {
@@ -8923,7 +8986,8 @@ fn sys_test_thread_create_on_impl(entry: u64, arg: u64, stack_size: usize, cpu: 
     if let Err(e) = browser_runtime_thread_cap_check() {
         return e;
     }
-    if entry == 0 || entry >= USER_HALF_LIMIT {
+    // The entry is where ring 3 will first run: inside user space.
+    if entry == 0 || entry >= crate::mm::pmap::USER_SPACE_END {
         return EFAULT;
     }
     if stack_size == 0 || stack_size > MAX_MAP_REGION_SIZE {
