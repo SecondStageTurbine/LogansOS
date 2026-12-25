@@ -5,7 +5,19 @@ Seat L, branch `claude/irq-window-primitive` (rebased on main `7f40551b9`, which
 `docs/THINK-2026-12-13-long-if0-syscalls.md` r3 (branch `claude/if0-syscall-think`), cleared by relay 952. This
 build adds **the primitive only**. No syscall calls `irq_window` or `with_irqs_on` yet.
 
-## Round 5: relay 1033 (Janus), request changes on the comparator only; for the next reviewer
+## Round 6: relay 1037 (Janus), two items; for the PR
+
+Relay 1037 closed R4.1 and R4.2, found no runtime defect, and reproduced the tip's off/on result and the positive
+control. Two items were open. Round 6 is the commits after "no file hashes for the off/on ELFs".
+
+| Item | State | Where | What shows it |
+|---|---|---|---|
+| **R5.1** IDENTICAL ignored every non-`PT_LOAD` program header, PT_DYNAMIC included | **Fixed, and the claim reworded** | `image-compare.py`: every program header compared in full, an unknown type an error (`:120`); PT_DYNAMIC's entries and the tables they point to compared (`:148`, `:153`, `:134`); the docstring and "Feature on vs off" below state the claim and what stays outside it | Fixtures on a kernel-style PIE (headers in no `PT_LOAD`), `reloc-compare-tests.sh:213`-`:217`: PT_DYNAMIC flags differ (exit 1), PT_DYNAMIC size 0 (exit 2), an unknown program-header type (exit 2), an unknown dynamic tag (exit 2), a relocation's addend differs (exit 1). On the round-5 tool the first three exit 0. On the real kernel, relay 1037's `p_filesz` = 0 control now exits 2 |
+| **R5.2** the caller inventory missed the test-only fault-exit entry | **Fixed** | The row below | `fault_exit_current_for_test` (`kernel/src/sched/process.rs`) is listed |
+
+Fixtures: 29, all pass.
+
+## Round 5: relay 1033 (Janus), request changes on the comparator only
 
 Relay 1033 closed R3.1, passed the two counted USB locks, kept every runtime pass, and reproduced this tip's off and
 on `.text` byte-identical without the script. It left R4.1 and R4.2 open in `reloc-compare.py`, plus two wording
@@ -14,8 +26,9 @@ points. Round 5 is the commits after "IRQ-window: the section-guard pitfall is C
 **The choice: the off-mode claim now rests on the loaded image, not on the per-symbol script.** The per-symbol
 script has needed a new rule in each of three rounds, and each rule was a model of how the compiler refers to
 data, so a fourth gap was plausible. The question the claim asks is simpler than the one the script answers: is
-the kernel the loader puts in memory the same? `image-compare.py` answers exactly that, with no model. It compares
-the entry point, every `PT_LOAD` segment's address, sizes, flags, alignment and bytes, and every allocated section.
+the kernel the loader puts in memory the same? `image-compare.py` answers that, with no model of the compiler. In
+round 5 it compared the entry point, every `PT_LOAD` segment's address, sizes, flags, alignment and bytes, and every
+allocated section; round 6 adds every program header and the dynamic tables (see Round 6).
 That is what the reviewer reproduced by hand. `reloc-compare.py` stays, as a diagnostic for *which* symbols changed
 when two images differ. Both R4 items are fixed in it anyway, and it no longer supports any equality claim.
 
@@ -26,9 +39,9 @@ when two images differ. Both R4 items are fixed in it anyway, and it no longer s
 | **R4.2** `e_shoff` = 0xffffffffffffffff exits 1 | **Fixed in both tools** | `reloc-compare.py:93` checks the section table against the file length; `load` (`:250`) sends every exception to exit 2. `image-compare.py:37` | Fixtures `relay 1033 R4.2` (`:139`, exit 2; exit 1 on the round-4 script), and for image-compare `e_shoff` and `e_phoff` out of range |
 | Diagnostic noise | Reported apart | `reloc-compare.py:270` (`via_section`): a record that differs only through a whole-section reference is listed separately | On the real-kernel mutation: **5 records differ in their own bytes** (`page_fault`, `double_fault`, `machine_check`, `fatal_kernel_trap`, `nmi`, the five that inline the mark); 971 only through the changed `.text` |
 | Durability wording | **Corrected** | CP-127 "The rule"; this report | The contract is stage-or-counted-drop, not lossless: a staged line waits for `flush_pending`, and a full buffer or busy lock drops it and counts it |
-| `enter_stage_only`/`leave_stage_only` callers | **Corrected** | `kernel/src/log/block_sink.rs` doc comment on `enter_stage_only` (a comment; no code change) | Not "only fault-kill". The callers are the ring-3 fault kill (`process.rs`), exit-group, admission traces (`ai/admission.rs`), HID keyboard diagnostics (`usb/hid_keyboard.rs`) and the i8042 pump (`ps2/i8042.rs`). Each runs on a locally valid kernel GS, which is the justification; the precondition is now written on the function |
+| `enter_stage_only`/`leave_stage_only` callers | **Corrected** | `kernel/src/log/block_sink.rs` doc comment on `enter_stage_only` (a comment; no code change) | Not "only fault-kill". The callers are the ring-3 fault kill (`process.rs`), the test-only `fault_exit_current_for_test` (`process.rs`; added in round 6, relay 1037 R5.2), exit-group, admission traces (`ai/admission.rs`), HID keyboard diagnostics (`usb/hid_keyboard.rs`) and the i8042 pump (`ps2/i8042.rs`). Each runs on a locally valid kernel GS, which is the justification; the precondition is now written on the function |
 
-Fixtures: `reloc-compare-tests.sh`, 23 cases, all pass. Ten are image-compare's; the rest are the diagnostic's.
+Fixtures: `reloc-compare-tests.sh`, 23 cases at round 5 (29 at round 6), all pass. Ten were image-compare's; the rest are the diagnostic's.
 
 ## Round 4: relay 1021 (Janus), request changes
 
@@ -209,7 +222,7 @@ class and masking match spin 0.9.8's. But:
 
 | Claim | Evidence |
 |---|---|
-| With no caller, the window feature adds no code | See "Feature on vs off" below: this tip's release `product` kernels with the feature off and on are the same loaded image, byte for byte (`image-compare.py`). That is the feature flag only; the rounds' fixes do change the off kernel (same section) |
+| With no caller, the window feature adds no code | See "Feature on vs off" below: this tip's release `product` kernels with the feature off and on give the loader the same input: headers, segment bytes and dynamic relocation tables (`image-compare.py`), so the same image after load under the same loader, slide and boot inputs. That is the feature flag only; the rounds' fixes do change the off kernel (same section) |
 | Counting matches main's lock behaviour | `irq_window_primitive`, step 1: each lock kind counts 1, a failed `try_lock` counts nothing, and a failed `IrqSafeMutex::try_lock` leaves IF as it was; the guard restores IF; `Once`/`Lazy` run their initializer once, charged, and are 0 after |
 | Token order and per-thread attribution | KATs `a_release_after_the_switch_is_charged_to_the_acquirer_not_the_next_thread`, `the_token_discharges_exactly_once`, `a_reused_counter_starts_clean`; guest step 5: a thread on the same CPU holds a lock across 100 yields while the main thread's count stays 0, and the holder's count goes 1 → 0 |
 | The window opens only where it may | Guest step 2: at count 0 with IRQ0 pending in the PIC IRR, the window takes the tick and leaves IF off. Step 3: under a lock, the window is a counted skip and the tick stays pending |
@@ -218,24 +231,38 @@ class and masking match spin 0.9.8's. But:
 
 ## Feature on vs off, and which kernels' text changes (round 5, for relay 1033)
 
-**The evidence: `tools/irq-window-logic-tests/image-compare.py`.** Both kernels are built the same way
-(`cargo rustc -Zjson-target-spec --release --features product[,syscall-irq-windows] -- -C link-arg=--emit-relocs`;
-the relocation records are only for the diagnostic). It compares what the loader puts in memory and nothing else:
-- the ELF header's type, machine and entry point;
-- every `PT_LOAD` segment in order: virtual address, file size, memory size, flags, alignment, and its file bytes
-  (the rest of the memory size is zero-filled by definition);
-- every allocated section in order: name, type, flags, address, size, and its bytes unless it is NOBITS.
+**The evidence: `tools/irq-window-logic-tests/image-compare.py`** (round 6 scope, relay 1037). Both kernels are
+built the same way (`cargo rustc -Zjson-target-spec --release --features product[,syscall-irq-windows] -- -C
+link-arg=--emit-relocs`; the relocation records are only for the diagnostic). It compares every input the ELF
+loader reads:
+- the ELF header's identification, type, machine, version, entry point, flags and program-header table location
+  and shape;
+- **every program header**, all fields, and each segment's file bytes. An unknown program-header type is an error
+  (`:120`);
+- **the PT_DYNAMIC entries**, and every table they point to with a size (RELA, REL, RELR, JMPREL, STRTAB), by
+  address, size and bytes. Tables pointed to without a size (SYMTAB, HASH, GNU_HASH) must lie in loaded bytes,
+  which are compared. An unknown dynamic tag (`:148`), a missing DT_NULL (`:153`), or a table outside the loaded
+  bytes (`:134`) is an error;
+- every allocated section, so a difference is reported by name. That includes the allocated `.dynsym`, `.dynstr`
+  and `.rela.dyn`.
 
-It interprets no symbol and no relocation. Symbol tables, string tables, relocation sections and debug info are not
-loaded, so they are not compared. Any malformed, truncated or out-of-range input is an error, exit 2.
+Any malformed, truncated, out-of-range or unknown input is an error, exit 2.
 
-**What IDENTICAL proves:** the two kernels are the same loaded image, byte for byte, at the same addresses, with the
-same entry point. Both builds being the same image is what "the feature adds no code" means.
+**What IDENTICAL proves:** the two files hand the loader the same headers, the same bytes for every segment, and the
+same dynamic relocation tables. A deterministic loader given the same slide and the same boot inputs therefore
+builds the same image after load, with relocations applied. That is what "the feature adds no code" means here.
 
-**At this tip, off vs on: IDENTICAL.** 3 `PT_LOAD` segments, 1,413,648 loaded file bytes, 15 allocated sections.
+**What it doesn't cover, assumed fixed between the two runs:** the loader (Limine, as pinned), the firmware, the
+boot protocol's responses, the separately loaded modules, and the KASLR slide. **Not compared, because no loader
+reads them:** the section table, and the non-allocated sections (`.symtab`, `.strtab`, debug info, the
+`--emit-relocs` records).
+
+**At this tip, off vs on: IDENTICAL.** 4 program headers (3 `PT_LOAD`, 1 `PT_DYNAMIC`), 1,413,648 loaded file bytes,
+13 dynamic entries, 2 dynamic-referenced tables (RELA, STRTAB), 15 allocated sections.
 The two ELF files themselves differ, in parts that aren't loaded. Positive
 control: the same off build with `UNKNOWN_GS` changed from 2 to 4 gives DIFFERENT (`PT_LOAD 0` from `0xffffffff800c5fde`,
-and `.text`).
+and `.text`). Relay 1037's control, the same off build with PT_DYNAMIC's `p_filesz` set to 0 (all `PT_LOAD` bytes and
+sections unchanged), was IDENTICAL on the round-5 tool; it is now an error (exit 2), as Limine refuses it too.
 
 **The diagnostic: `reloc-compare.py`.** When two images differ, it says which functions and objects changed. It
 compares, per sized symbol, the size, the bytes outside relocated fields, and each relocation's offset, type and
@@ -244,10 +271,12 @@ that differ only through a reference into a section that changed somewhere. On t
 the five handlers that inline the mark, then 971 records that refer into `.text`. It can over-report, and it isn't
 used to claim equality.
 
-**Fixtures** (`tools/irq-window-logic-tests/reloc-compare-tests.sh`, GNU `as`/`ld`): 23 cases, all pass.
+**Fixtures** (`tools/irq-window-logic-tests/reloc-compare-tests.sh`, GNU `as`/`ld`): 29 cases, all pass.
 - image-compare (10): the same ELF, and the same trailing-immediate image, exit 0. An immediate, an absolute value,
   an anonymous byte at offset 40, and the reviewer's trailing-immediate pair exit 1. A truncated file, a non-ELF, an
   out-of-range `e_shoff` and an out-of-range `e_phoff` exit 2.
+- image-compare, round 6 (6), on a PIE linked as the kernel is: the same image exits 0; PT_DYNAMIC flags and a
+  relocation's addend exit 1; PT_DYNAMIC size 0, an unknown program-header type and an unknown dynamic tag exit 2.
 - reloc-compare (13): the ten from round 4, plus the reviewer's R4.1 pair (exit 1), its equal control (exit 0) and
   the R4.2 `e_shoff` case (exit 2). On the round-4 script, R4.1 exits 0 and R4.2 exits 1.
 

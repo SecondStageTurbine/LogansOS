@@ -152,6 +152,71 @@ cp "$work/base.elf" "$work/bigphoff.elf"
 printf '\xff\xff\xff\xff\xff\xff\xff\x7f' | dd of="$work/bigphoff.elf" bs=1 seek=32 conv=notrunc status=none
 expect 2 "image: e_phoff out of range" base bigphoff "$img"
 
+# Relay 1037 R5.1: a position-independent image with PT_DYNAMIC and a
+# relocation table, as the product kernel is.
+printf '%s\n' "$fn" 'f: lea ptr(%rip), %rax' '   mov (%rax), %rax' '   ret' '.size f, .-f' \
+  '.data' '.globl ptr' '.type ptr,@object' 'ptr: .quad f' '.size ptr, .-ptr' > "$work/pie.s"
+as --64 -o "$work/pie.o" "$work/pie.s" || exit 2
+# Laid out as the kernel is (kernel/linker.ld): explicit PHDRS, so the ELF and
+# program headers are in no PT_LOAD and are seen only through the headers.
+cat > "$work/pie.ld" <<'LD'
+PHDRS { text PT_LOAD FLAGS(5); data PT_LOAD FLAGS(6); dynamic PT_DYNAMIC FLAGS(6); }
+SECTIONS {
+  . = 0x400000;
+  .text : { *(.text .text.*) } :text
+  .rela.dyn : { *(.rela.*) } :text
+  .dynsym : { *(.dynsym) } :text
+  .dynstr : { *(.dynstr) } :text
+  .hash : { *(.hash) } :text
+  .gnu.hash : { *(.gnu.hash) } :text
+  . = ALIGN(0x1000);
+  .data : { *(.data .data.*) } :data
+  .dynamic : { *(.dynamic) } :data :dynamic
+  .got : { *(.got .got.*) } :data
+}
+LD
+ld -m elf_x86_64 -pie --no-dynamic-linker -z norelro -z max-page-size=0x1000 -T "$work/pie.ld" -e f \
+  -o "$work/pie.elf" "$work/pie.o" || exit 2
+dynph=$(python3 -I -c '
+import struct,sys
+d=open(sys.argv[1],"rb").read()
+phoff,=struct.unpack_from("<Q",d,32); n,=struct.unpack_from("<H",d,56)
+for i in range(n):
+    if struct.unpack_from("<I",d,phoff+i*56)[0]==2: print(phoff+i*56)
+' "$work/pie.elf")
+reloff=$(python3 -I -c '
+import struct,sys
+d=open(sys.argv[1],"rb").read()
+shoff,=struct.unpack_from("<Q",d,40); n,=struct.unpack_from("<H",d,60)
+for i in range(n):
+    t,=struct.unpack_from("<I",d,shoff+i*64+4)
+    if t==4 and struct.unpack_from("<Q",d,shoff+i*64+8)[0]&2: print(struct.unpack_from("<Q",d,shoff+i*64+24)[0])
+' "$work/pie.elf" | head -1)
+patch() { # NAME OFFSET HEXBYTES
+  cp "$work/pie.elf" "$work/$1.elf"
+  printf "$3" | dd of="$work/$1.elf" bs=1 seek="$2" conv=notrunc status=none
+}
+if [ -z "$dynph" ] || [ -z "$reloff" ]; then
+  echo "FAIL pie fixture has no PT_DYNAMIC or no allocated RELA section"
+  fails=$((fails + 1))
+else
+  patch dynflags $((dynph + 4)) '\x07'
+  patch dynzero $((dynph + 32)) '\x00\x00\x00\x00\x00\x00\x00\x00'
+  patch phunknown "$dynph" '\x45\x23\x01\x00'
+  patch relaadd $((reloff + 16)) '\x55'
+  dynoff=$(python3 -I -c '
+import struct,sys
+d=open(sys.argv[1],"rb").read()
+print(struct.unpack_from("<Q",d,int(sys.argv[2])+8)[0])' "$work/pie.elf" "$dynph")
+  patch dtunknown "$dynoff" '\x42\x42\x42\x00'
+  expect 0 "image: PIE with PT_DYNAMIC, same" pie pie "$img"
+  expect 1 "relay 1037 R5.1: image: PT_DYNAMIC flags differ" pie dynflags "$img"
+  expect 2 "relay 1037 R5.1: image: PT_DYNAMIC file size 0 (the loader refuses it)" pie dynzero "$img"
+  expect 2 "relay 1037 R5.1: image: unknown program-header type" pie phunknown "$img"
+  expect 2 "relay 1037 R5.1: image: unknown dynamic tag" pie dtunknown "$img"
+  expect 1 "relay 1037 R5.1: image: a relocation's addend differs" pie relaadd "$img"
+fi
+
 if [ "$fails" -ne 0 ]; then
   echo "$fails fixture(s) failed"
   exit 1
