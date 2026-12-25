@@ -10270,6 +10270,8 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
     let mut strict = false;
     let mut why = None;
     let mut frames = 0usize;
+    let mut chains: Vec<String> = Vec::new();
+    let mut without: Vec<String> = Vec::new();
     let mut codes: Vec<&str> = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -10277,6 +10279,8 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
             "--elf" => elf = Some(iter.next().ok_or("--elf needs a path")?.clone()),
             "--strict" => strict = true,
             "--why" => why = Some(iter.next().ok_or("--why needs part of a name")?.clone()),
+            "--without" => without.push(iter.next().ok_or("--without needs a whole name")?.clone()),
+            "--chain" => chains.push(iter.next().ok_or("--chain needs a whole name")?.clone()),
             "--frames" => {
                 frames = iter
                     .next()
@@ -10308,6 +10312,47 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
             println!("stack-depth [{label}] --why {part}");
             for line in stack_depth::why_elf(elf, &part)? {
                 println!("  {line}");
+            }
+        }
+        return Ok(());
+    }
+    if !chains.is_empty() {
+        // A report: everything each named function reaches, panic paths
+        // included. It checks nothing.
+        for (label, elf) in &kernels {
+            for name in &chains {
+                for (addr, whole) in stack_depth::whole_chain_elf(elf, name, &without)? {
+                    let bounded = whole.indirect.is_empty()
+                        && whole.cycles.is_empty()
+                        && whole.no_frame.is_empty();
+                    println!(
+                        "stack-depth [{label}] --chain {name} ({addr:#x}): {} bytes over {} frames, {} functions reached: {}",
+                        whole.depth,
+                        whole.chain.len(),
+                        whole.reachable,
+                        if bounded {
+                            "an upper bound"
+                        } else {
+                            "NOT a bound (see below)"
+                        }
+                    );
+                    for (function, frame) in &whole.chain {
+                        println!("  {frame:>6} B  {function}");
+                    }
+                    if !without.is_empty() {
+                        println!("  left out, on the caller's word: {}", without.join(", "));
+                    }
+                    for (what, list) in [
+                        ("through a pointer", &whole.indirect),
+                        ("cycle", &whole.cycles),
+                        ("no frame", &whole.no_frame),
+                    ] {
+                        println!("  {what}: {}", list.len());
+                        for item in list {
+                            println!("    {item}");
+                        }
+                    }
+                }
             }
         }
         return Ok(());

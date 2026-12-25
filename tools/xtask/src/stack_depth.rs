@@ -1722,6 +1722,20 @@ pub struct Bound {
     pub reachable: usize,
 }
 
+/// Everything an entry reaches, panic paths included (`Graph::whole_chain`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Whole {
+    pub depth: u64,
+    pub chain: Vec<(String, u64)>,
+    pub reachable: usize,
+    /// Transfers through a pointer: their targets are not in the sum.
+    pub indirect: BTreeSet<String>,
+    /// Functions a chain reaches again while still inside them.
+    pub cycles: BTreeSet<String>,
+    /// Functions with no frame the check can state, and why.
+    pub no_frame: BTreeSet<String>,
+}
+
 /// Why an entry has no bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unbounded {
@@ -2264,6 +2278,105 @@ impl Graph {
             largest_frame: largest,
             reachable: state.len(),
         })
+    }
+
+    /// Everything `entry` can reach by a direct transfer, with nothing
+    /// left out: a panic path and a function that never returns are
+    /// followed like any other (`bound` stops at them, since a panic's
+    /// depth is not a check's). For the account of a fatal report, whose
+    /// whole chain is the panic.
+    ///
+    /// `depth` is an upper bound only when `indirect`, `cycles` and
+    /// `no_frame` are all empty. Otherwise it is the deepest chain of the
+    /// direct calls with a known frame, and no bound at all.
+    pub fn whole_chain(&self, entry: u64, sizes: &BTreeMap<u64, u64>, without: &[String]) -> Whole {
+        let mut done: BTreeMap<u64, (u64, Option<u64>)> = BTreeMap::new();
+        let mut open: BTreeSet<u64> = BTreeSet::new();
+        let mut frames: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut whole = Whole::default();
+        let mut work: Vec<(u64, Vec<u64>)> = Vec::new();
+        let enter = |addr: u64,
+                     work: &mut Vec<(u64, Vec<u64>)>,
+                     open: &mut BTreeSet<u64>,
+                     frames: &mut BTreeMap<u64, u64>,
+                     whole: &mut Whole| {
+            let Some(function) = self.functions.get(&addr) else {
+                whole
+                    .no_frame
+                    .insert(format!("a call to {addr:#x}, which is not a function"));
+                return false;
+            };
+            for site in &function.indirect {
+                whole.indirect.insert(format!("{}: {site}", function.name));
+            }
+            whole
+                .no_frame
+                .extend(self.stack_pointer_problems(addr, sizes));
+            match self.frame(addr, sizes) {
+                Ok(frame) => {
+                    frames.insert(addr, frame);
+                }
+                Err(why) => {
+                    whole.no_frame.insert(why);
+                }
+            }
+            open.insert(addr);
+            // `without`: callees left out by name, on the caller's word
+            // that they are not executed. The report says which.
+            let follow = function
+                .callees
+                .iter()
+                .copied()
+                .filter(|callee| !without.iter().any(|name| self.name(*callee) == *name))
+                .collect();
+            work.push((addr, follow));
+            true
+        };
+        if !enter(entry, &mut work, &mut open, &mut frames, &mut whole) {
+            return whole;
+        }
+        while let Some((addr, todo)) = work.last_mut() {
+            let addr = *addr;
+            if let Some(next) = todo.pop() {
+                if open.contains(&next) {
+                    whole.cycles.insert(self.name(next));
+                } else if !done.contains_key(&next)
+                    && !enter(next, &mut work, &mut open, &mut frames, &mut whole)
+                {
+                    done.insert(next, (0, None));
+                }
+                continue;
+            }
+            work.pop();
+            open.remove(&addr);
+            let own = frames.get(&addr).copied().unwrap_or(0);
+            let mut best = (own, None);
+            for callee in &self.functions[&addr].callees {
+                if without.iter().any(|name| self.name(*callee) == *name) {
+                    continue;
+                }
+                if let Some((depth, _)) = done.get(callee) {
+                    let through = own + 8 + depth;
+                    if through > best.0 {
+                        best = (through, Some(*callee));
+                    }
+                }
+            }
+            done.insert(addr, best);
+        }
+        let mut at = Some(entry);
+        while let Some(addr) = at {
+            let Some((_, next)) = done.get(&addr) else {
+                break;
+            };
+            whole
+                .chain
+                .push((self.name(addr), frames.get(&addr).copied().unwrap_or(0)));
+            at = *next;
+        }
+        whole.depth = done.get(&entry).map_or(0, |d| d.0);
+        whole.reachable = done.len();
+        whole
     }
 
     /// The deepest chain of callers above `target`, from a stack's base.
@@ -3220,6 +3333,27 @@ pub fn disassemble(elf: &Path) -> Result<String, String> {
 /// [`Graph::why`] on a built kernel.
 pub fn why_elf(elf: &Path, part: &str) -> Result<Vec<String>, String> {
     Ok(parse_disassembly(&disassemble(elf)?).why(part))
+}
+
+/// `Graph::whole_chain` for every function whose whole name is `name`.
+pub fn whole_chain_elf(
+    elf: &Path,
+    name: &str,
+    without: &[String],
+) -> Result<Vec<(u64, Whole)>, String> {
+    let bytes = std::fs::read(elf).map_err(|e| format!("read {}: {e}", elf.display()))?;
+    let sizes = parse_stack_sizes(elf_section(&bytes, ".stack_sizes")?)?;
+    let graph = parse_disassembly(&disassemble(elf)?);
+    let found: Vec<(u64, Whole)> = graph
+        .functions
+        .iter()
+        .filter(|(_, f)| f.name == name)
+        .map(|(addr, _)| (*addr, graph.whole_chain(*addr, &sizes, without)))
+        .collect();
+    if found.is_empty() {
+        return Err(format!("no function named `{name}`"));
+    }
+    Ok(found)
 }
 
 /// The check on a built kernel.
