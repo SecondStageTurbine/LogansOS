@@ -793,4 +793,6 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **#273 (F0a)**: CI went red on `927b791d0` (shard 6, `panic_serial_wedged_other`, the seat's own change); fixed in `373f762e1`; CI running. Needs main merged after #265 if it conflicts. Re-check `b80539a9f..<green head>` is relay 1064 when green.
 - **#222**: head `a051a4c84` predates #265; Seat O merges main again; lands when green.
 
-Next relay number: **1064**. Next backlog row: **B-41**. Next backlog row: **B-40**.
+- 15:35 UTC: checker's three fixed, `4ee8f88ea..b14ef8315`: relay 1064 (last round before the PR; any remaining hand-built-input finding becomes a printed limit and a backlog row). PR #274 (CP-128, docs) merged as `63d5ba87e`. #273's re-check is relay 1065 when its merged head is green.
+
+Next relay number: **1065**. Next backlog row: **B-41**. Next backlog row: **B-40**.
