@@ -389,6 +389,9 @@ struct Function {
     iret: bool,
     /// `sub <FPU_SAVE_AREA_SIZE>, %rsp`: an extended-state area.
     xsave_reserves: u32,
+    /// Jumps inside the function that are always taken (`jmp`), by where
+    /// they are. A conditional branch can fall through.
+    unconditional_jumps: BTreeSet<u64>,
     /// Where the `cli`s, the `hlt`s and the calls (of either kind) are.
     cli_at: Vec<u64>,
     hlt_at: Vec<u64>,
@@ -400,14 +403,22 @@ struct Function {
 }
 
 impl Function {
-    /// The function ends in a halt: its last instruction is a jump back
-    /// over a span that holds a `cli` and a `hlt` and nothing that calls or
-    /// grows the stack. A CPU that reaches it stays there.
+    /// The function ends in a halt: its last instruction is an
+    /// **unconditional** jump back over a span that holds a `cli` and a
+    /// `hlt` and nothing that calls or grows the stack, and no branch in
+    /// the function lands beyond that jump. A CPU that reaches the loop
+    /// stays in it: a conditional branch there could fall through into
+    /// whatever follows the function once an NMI has woken the `hlt`
+    /// (relay 1048).
     fn ends_in_a_halt_loop(&self) -> bool {
         self.jumps.iter().any(|(from, to)| {
             let inside = |at: &u64| (*to..=*from).contains(at);
             *from == self.last_instruction
                 && to <= from
+                && self.unconditional_jumps.contains(from)
+                // Nothing can be reached past the closing jump: it is the
+                // last instruction, and no other edge lands after it.
+                && !self.jumps.iter().any(|(_, lands)| lands > from)
                 && self.cli_at.iter().any(inside)
                 && self.hlt_at.iter().any(inside)
                 && !self.calls_at.iter().any(inside)
@@ -468,6 +479,7 @@ pub fn parse_disassembly(text: &str) -> Graph {
         function: u64,
         from: u64,
         to: u64,
+        unconditional: bool,
     }
     let mut graph = Graph::default();
     let mut current: Option<u64> = None;
@@ -580,6 +592,7 @@ pub fn parse_disassembly(text: &str) -> Graph {
                     function: at,
                     from: here,
                     to,
+                    unconditional: op == "jmp" || op == "jmpq",
                 });
             }
         } else if op.starts_with("push") {
@@ -695,6 +708,9 @@ pub fn parse_disassembly(text: &str) -> Graph {
             .expect("jump source");
         if owner == Some(jump.function) {
             function.jumps.push((jump.from, jump.to));
+            if jump.unconditional {
+                function.unconditional_jumps.insert(jump.from);
+            }
         } else {
             // A direct jump that lands in another function is a tail call.
             function.callees.insert(jump.to);
@@ -2217,6 +2233,81 @@ mod tests {
             &(HALT.replace("0x3000 <park>", "0x4000 <middle>")
                 + "\n0000000000004000 <middle>:\n    4000:\tcallq\t0x3000 <park>\n    4005:\tint3\n"),
         );
+    }
+
+    /// Relay 1048, the reviewer's input: the loop is closed by a
+    /// **conditional** branch. After an NMI wakes the `hlt`, `xor` sets the
+    /// zero flag, `jne` is not taken, and execution falls through into the
+    /// next symbol and returns. Not a halt.
+    #[test]
+    fn reviewer_1048_a_halt_loop_closed_by_a_conditional_branch_is_refused() {
+        let text = "\
+0000000000001000 <false_halt>:
+    1000:\tcli
+    1001:\thlt
+    1002:\txorl\t%eax, %eax
+    1004:\tjne\t0x1000 <false_halt>
+
+0000000000001006 <fallthrough_return>:
+    1006:\tretq
+";
+        let graph = parse_disassembly(text);
+        assert!(!graph.halts_for_good(0x1000));
+        let why = graph
+            .bound(0x1000, &sizes(&[(0x1000, 0), (0x1006, 0)]))
+            .unwrap_err()
+            .reasons;
+        assert_eq!(
+            why,
+            ["false_halt never returns and is not a known panic path"]
+        );
+        // The same body closed by `jmp` is the accepted shape.
+        let halts = text.replace("jne\t0x1000", "jmp\t0x1000");
+        assert!(parse_disassembly(&halts).halts_for_good(0x1000));
+        // A branch that lands past the closing jump: something can be
+        // reached after the loop.
+        let past = "\
+0000000000001000 <skips>:
+    1000:\tje\t0x1007 <skips+0x7>
+    1002:\tcli
+    1003:\thlt
+    1004:\tjmp\t0x1002 <skips+0x2>
+    1006:\tnop
+    1007:\tnop
+";
+        assert!(!parse_disassembly(past).halts_for_good(0x1000));
+    }
+
+    /// The same, in the whole report: installed as the stop IPI's handler
+    /// under its real name. It gets no bound, and the stop IPI is not on
+    /// the recorded list: a new gap.
+    #[test]
+    fn reviewer_1048_a_false_halt_as_the_stop_ipi_is_an_unrecorded_gap() {
+        let stop = "kernel::arch::x86_64::cpu_stop::stop_ipi";
+        let text = installing(&[(0x18000, SHIM)])
+            + &format!(
+                "
+0000000000018000 <{SHIM}>:
+   18000:\tcallq\t0x19000 <{stop}>
+   18005:\tiretq
+
+0000000000019000 <{stop}>:
+   19000:\tcli
+   19001:\thlt
+   19002:\txorl\t%eax, %eax
+   19004:\tjne\t0x19000 <{stop}>
+
+0000000000019006 <fallthrough_return>:
+   19006:\tretq
+"
+            );
+        let mut sizes = whole_sizes();
+        sizes.insert(0x18000, 8);
+        sizes.insert(0x19000, 0);
+        sizes.insert(0x19006, 0);
+        let report = check(&text, &sizes, &none());
+        assert_eq!(report.unbounded.len(), 1, "{:#?}", report.lines);
+        assert_eq!(report.unrecorded(), [stop]);
     }
 
     /// A `hlt` loop reached through an indirect call is refused: the call

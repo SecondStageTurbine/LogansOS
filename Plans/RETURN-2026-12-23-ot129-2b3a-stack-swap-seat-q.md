@@ -765,3 +765,29 @@ loop; the halting call not last; two levels down); `a_halt_loop_reached_through_
 Run: `cargo test -p xtask` 368 passed, 0 failed, 1 ignored (the depth check's own: 44); clippy on xtask and
 fmt clean; the command on both kernels' existing builds as above. No kernel code changed. **Loosened, by the
 PM's order:** one shape of non-returning function now gets a bound where before it was refused.
+
+### 12.2 Relay 1048: the halt's closing jump must be unconditional
+
+Relay 1048 (re-check of `71106d68d..61dfd7b51`): F1 to F3 closed; one finding on the halt rule of 12.1. It
+accepted a loop closed by a **conditional** branch. The reviewer's input: `cli; hlt; xor eax, eax; jne` back
+to the top, followed by another symbol that returns. After an NMI wakes the `hlt`, the `xor` sets the zero
+flag, the branch is not taken, and execution falls through and returns: not a halt, and the check gave it a
+depth.
+
+Fix: the jump that closes the loop must be an unconditional `jmp`, it must be the function's last
+instruction, and no other branch in the function may land beyond it, so nothing after the loop can be
+reached by any edge. The parser now keeps which jumps are unconditional (it had kept only source and
+destination).
+
+Tests: `reviewer_1048_a_halt_loop_closed_by_a_conditional_branch_is_refused` (the reviewer's input; the same
+body with `jmp` accepted; a branch that lands past the closing jump refused) and
+`reviewer_1048_a_false_halt_as_the_stop_ipi_is_an_unrecorded_gap` (the reviewer's whole-report form: under
+the stop IPI's real name it gets no bound and is an arrival that is not recorded).
+
+Not changed, and said: the general test for "never returns" (no return instruction, no jump out) still does
+not look for a fall-through off the end of a function. For a halt that is now closed by the rule above; for
+a panic path it does not matter to a bound, since a panic path is not followed and is given no depth.
+
+Real kernels, existing builds: unchanged from 12.1. Product: the stop IPI 495 B over 5 frames, 6 unbounded
+arrivals, all recorded, exit 0; dev exit 0. Run: `cargo test -p xtask` 370 passed, 0 failed, 1 ignored (the
+depth check's own: 46); clippy on xtask and fmt clean. Nothing loosened: this narrows 12.1's rule.
