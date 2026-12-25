@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MPL-2.0
-//! OT-129 rung 2b.3: `cargo xtask stack-depth`, the static half of the
-//! inference stack's depth bound for the signature checks
-//! (`docs/THINK-2026-12-13-ot129-2b3-install-admission.md`, 3.1 and 5).
+//! `cargo xtask stack-depth`: what a kernel stack is asked to hold, read from
+//! a built kernel. Written for OT-129 rung 2b.3 (the inference stack's depth
+//! bound for the signature checks: `docs/THINK-2026-12-13-ot129-2b3-install-admission.md`,
+//! 3.1 and 5) and used by OT-134 for the interrupt entries and for named
+//! chains (`--chain`). On a kernel without the signed installer, the
+//! sections about it say "not in this kernel".
 //!
 //! The kernel has no stack probes, so nothing at run time says how deep a
 //! call chain may go or whether one frame could step over the unmapped
