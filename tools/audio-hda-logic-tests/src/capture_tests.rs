@@ -465,7 +465,7 @@ fn no_capture_dma_before_the_indicator_and_no_indicator_off_before_stop() {
     assert!(stopped.find("staging.scrub()").unwrap() < ok);
     // The stop path and the START failure paths hide only through the check.
     let stop = body(&capture, "fn stop_and_hide(");
-    assert!(stop.find("hw_stop(ctrl, cap)").unwrap() < stop.find("hide_if_quiet()").unwrap());
+    assert!(stop.find("hw_stop(ctrl, cap, site)").unwrap() < stop.find("hide_if_quiet()").unwrap());
     // Depak relay 742, item 3: a refused START discards what an XRUN left
     // staged before the indicator can go off.
     let refused = locked
