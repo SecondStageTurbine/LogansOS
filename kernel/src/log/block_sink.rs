@@ -767,6 +767,25 @@ pub fn panic_flush() {
     #[cfg(not(feature = "fatal-report-flushes"))]
     if fatal_report_begun() {
         PANIC_FLUSHES_SKIPPED.fetch_add(1, Ordering::AcqRel);
+        // B-38's scenarios witness that the drain was skipped where its
+        // own rule (below) forbids it. This return is earlier and skips
+        // more; where that rule holds too, its witness is still given.
+        #[cfg(all(
+            not(feature = "sink-gate-stage-off"),
+            not(feature = "sink-gate-panic-by-id"),
+            any(
+                feature = "neo-test-sink-gate-panic",
+                feature = "neo-test-sink-gate-gs"
+            )
+        ))]
+        if crate::arch::x86_64::per_cpu::kernel_gs_slot().is_none()
+            || crate::drivers::block::virtio_blk::any_io_gate_held()
+        {
+            #[cfg(feature = "neo-test-sink-gate-panic")]
+            crate::test_harness::sink_gate_panic::note_drain_skipped();
+            #[cfg(feature = "neo-test-sink-gate-gs")]
+            crate::test_harness::sink_gate_gs::note_drain_skipped();
+        }
         return;
     }
     if IN_FLUSH.load(Ordering::Acquire) {

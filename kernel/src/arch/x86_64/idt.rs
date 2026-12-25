@@ -1511,10 +1511,13 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     // thread and the switch).
     #[cfg(not(feature = "sink-gate-stage-off"))]
     crate::log::enter_terminal_trap();
-    // OT-134 F0: this NMI is terminal (it halts below), and it may have
-    // interrupted the holder of the serial lock: a fatal report, whose
-    // line does not wait. Serial B0's window control keeps the old print,
-    // which is what that control is there to show hanging.
+    // OT-134 F0a: this NMI is terminal for this CPU (it halts below), and
+    // it may have interrupted the holder of the serial lock: its line does
+    // not wait for that lock. It is **not** marked a fatal report: the
+    // machine goes on, and B-38's mark above already keeps this CPU from
+    // block I/O and leaves the line staged for another CPU to write. Serial
+    // B0's window control keeps the old print, which is what that control
+    // is there to show hanging.
     #[cfg(any(
         feature = "fatal-report-flushes",
         feature = "neo-test-serial-b0-nmi-window-control"
@@ -1524,10 +1527,10 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
         feature = "fatal-report-flushes",
         feature = "neo-test-serial-b0-nmi-window-control"
     )))]
-    {
-        crate::log::fatal_report_begins();
-        crate::fatal_println!("[ trap  ] {} {:?}", "NMI", &sf);
-    }
+    crate::drivers::console::serial::print_terminal(format_args!(
+        "[ trap  ] {} {:?}\n",
+        "NMI", &sf
+    ));
     #[cfg(feature = "neo-test-fatal-report-nmi")]
     crate::test_harness::fatal_report_printed();
     // Serial B0's NMI legs: the dump reached here without deadlocking.

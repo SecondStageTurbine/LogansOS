@@ -552,6 +552,13 @@ pub fn enter_panic() {
 /// try-locks.
 #[cfg(any(feature = "fb-progress-console", serial_b0))]
 fn print_panicking(args: fmt::Arguments) {
+    print_unlocked(args);
+    crate::log::write_fmt_panicking(args);
+}
+
+/// [`print_panicking`]'s screen and UART halves, without the log sink.
+#[cfg(any(feature = "fb-progress-console", serial_b0))]
+fn print_unlocked(args: fmt::Arguments) {
     #[cfg(feature = "fb-progress-console")]
     crate::drivers::fb::progress::write_fmt(args);
     #[cfg(all(
@@ -587,7 +594,26 @@ fn print_panicking(args: fmt::Arguments) {
             None => {}
         }
     });
-    crate::log::write_fmt_panicking(args);
+}
+
+/// OT-134 F0a: the line of a **terminal NMI**. The NMI halts this CPU and
+/// the machine goes on, so this is not a fatal report for the machine: the
+/// log sink is not shut, and the line takes the ordinary log route, which on
+/// this CPU only stages (B-38's terminal mark, set before this), for another
+/// CPU to write out. What it shares with a fatal line: the screen and the
+/// UART never wait for `SERIAL`, which the interrupted code may hold, and a
+/// CPU that does not own a claimed panic halts at the gate.
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn print_terminal(args: fmt::Arguments) {
+    #[cfg(serial_b0)]
+    let _ = gate(Entry::Print);
+    #[cfg(any(feature = "fb-progress-console", serial_b0))]
+    {
+        print_unlocked(args);
+        crate::log::write_fmt(args);
+    }
+    #[cfg(not(any(feature = "fb-progress-console", serial_b0)))]
+    _print(args);
 }
 
 /// OT-134 F0: a line of a fatal trap's report, printed where the trap was
