@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::ptr::{copy_nonoverlapping, read_volatile, write_bytes, write_volatile};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
-use spin::Lazy;
+use crate::sync::spin::Lazy;
 use x86_64::VirtAddr;
 
 #[cfg(feature = "installer")]

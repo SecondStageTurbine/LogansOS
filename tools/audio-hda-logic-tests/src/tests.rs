@@ -748,6 +748,7 @@ fn every_stage_has_a_distinct_label() {
         Stage::Verb(VerbError::Unexpected),
         Stage::Verb(VerbError::Invalid),
         Stage::Verb(VerbError::BadField),
+        Stage::Verb(VerbError::Unfenced),
         Stage::MalformedCodec,
     ];
     let mut labels: Vec<&str> = stages.iter().map(|s| s.label()).collect();
@@ -1143,9 +1144,31 @@ fn ring_bases_reach_the_controller_only_as_fenced_addresses() {
     assert!(start_rings.contains("corb: FencedDmaAddr"));
     assert!(start_rings.contains("rirb: FencedDmaAddr"));
     assert!(start_rings.contains("logic::rings_start("));
-    // No stream is programmed or run by production code in this rung.
-    assert_eq!(production.matches("logic::stream_program(").count(), 0);
-    assert_eq!(production.matches("SD_CTL_RUN").count(), 0);
+    // Rung 1B programs and runs one stream. The stream's descriptor list
+    // reaches the controller only as the fenced `bdl_addr`, from exactly one
+    // production call; RUN is set in exactly one place; and the list's
+    // entries are written only from a `FencedDmaAddr` (the PCM span).
+    assert_eq!(production.matches("logic::stream_program(").count(), 1);
+    let program = fn_body("fn program_stream(");
+    assert!(program.contains("logic::stream_program("));
+    assert!(program.contains("bdl: FencedDmaAddr"));
+    assert!(program.contains("dma_arena::fence(bdl.phys(), list_bytes)"));
+    assert!(program.contains("bdl_base: whole.phys()"));
+    // Every caller passes the controller's fenced list.
+    assert_eq!(
+        HDA_RS.matches(".program_stream(").count(),
+        HDA_RS.matches("ctrl.bdl_addr)").count()
+    );
+    assert!(HDA_RS.contains("bdl_addr: FencedDmaAddr,"));
+    let start = fn_body("fn hw_start(");
+    assert!(start.contains("bit::SD_CTL_RUN"));
+    // SD_CTL_RUN is set (OR-ed into a write) only in `hw_start`; elsewhere it
+    // is only cleared or read.
+    assert_eq!(production.matches("bit::SD_CTL_RUN | ").count(), 1);
+    let bdl = fn_body("fn write_playback_bdl(");
+    assert!(bdl.contains("pcm: FencedDmaAddr"));
+    assert!(bdl.contains("logic::bdl_entry_bytes("));
+    assert_eq!(production.matches("logic::bdl_entry_bytes(").count(), 1);
     // The raw module exists only under the scenario's feature.
     let gate = production
         .rfind("#[cfg(feature = \"neo-test-audio-hda-dma-fault\")]")
@@ -1156,4 +1179,198 @@ fn ring_bases_reach_the_controller_only_as_fenced_addresses() {
             .ends_with("#[cfg(feature = \"neo-test-audio-hda-dma-fault\")]")
     );
     assert!(test_only.contains("logic::rings_start("));
+}
+
+#[test]
+fn a_fence_discards_late_answers_before_the_known_one() {
+    // Depak #157 note 2: after a ring restart, late answers to abandoned
+    // verbs arrive before the fence's own; they are discarded, counted, and
+    // the next real verb gets its own answer.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x0000_0001, 0x0000_0040];
+    hw.rint_cnt = 3;
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1af4_0022)]),
+        Ok(())
+    );
+    assert_eq!(t.stray, 2);
+    hw.rint_cnt = 1;
+    let word = verb12(0, 0, VERB_GET_PARAMETER, PARAM_REVISION_ID).unwrap();
+    assert_eq!(send_verb(&mut hw, &mut t, word), Ok(0x0010_0101));
+
+    // Without the fence, the first late answer would complete the verb.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x0000_0001];
+    hw.rint_cnt = 2;
+    assert_eq!(send_verb(&mut hw, &mut t, word), Ok(0x0000_0001));
+
+    // More late answers than the bound, or a codec that never gives the
+    // known one: the transport is invalid, never resynchronised by guess.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![1; FENCE_STALE_MAX as usize + 1];
+    hw.rint_cnt = 1;
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1af4_0022)]),
+        Err(VerbError::Unexpected)
+    );
+    assert_eq!(send_verb(&mut hw, &mut t, word), Err(VerbError::Invalid));
+    // The known answer never comes: the fence waits for it, times out, and
+    // the transport is invalid.
+    let (mut hw, mut t) = started();
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1234_5678)]),
+        Err(VerbError::Timeout)
+    );
+    assert_eq!(send_verb(&mut hw, &mut t, word), Err(VerbError::Invalid));
+}
+
+#[test]
+fn chads_ordered_sequence_during_first_identify_is_fenced() {
+    // Chad, relay 550 item 6: during codec 0's first identify the vendor
+    // query succeeds, the revision query is abandoned at a ring restart, and
+    // its late answer is waiting; the retry's own answer is slow.
+    let vendor_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_VENDOR_ID).unwrap();
+    let revision_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_REVISION_ID).unwrap();
+    let nodes_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_SUB_NODE_COUNT).unwrap();
+
+    // Unfenced (what R1B did before a codec was cached): the retry takes
+    // the late answer, its own answer completes the node-count query, and
+    // that is decoded as start=0x10, count=1. Every reply is solicited,
+    // from codec 0 and in order.
+    let (mut hw, mut t) = started();
+    assert_eq!(send_verb(&mut hw, &mut t, vendor_q), Ok(0x1af4_0022));
+    hw.stale_first = vec![0x0010_0101];
+    hw.defer_next = true;
+    hw.rint_cnt = 2;
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x0010_0101));
+    hw.rint_cnt = 2;
+    let wrong = send_verb(&mut hw, &mut t, nodes_q).unwrap();
+    assert_eq!(wrong, 0x0010_0101);
+    assert_eq!(sub_nodes(wrong), Some((0x10, 1)));
+
+    // Fenced with what identify has read (the vendor id): the late answer
+    // is discarded before the fence's own, and every later query gets its
+    // own answer.
+    let (mut hw, mut t) = started();
+    assert_eq!(send_verb(&mut hw, &mut t, vendor_q), Ok(0x1af4_0022));
+    hw.stale_first = vec![0x0010_0101];
+    hw.rint_cnt = 2;
+    let (known, n) = fence_known(Some(0x1af4_0022), None);
+    assert_eq!(n, 1);
+    assert_eq!(fence(&mut hw, &mut t, 0, &known[..n]), Ok(()));
+    assert_eq!(t.stray, 1);
+    hw.rint_cnt = 1;
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x0010_0101));
+    assert_eq!(send_verb(&mut hw, &mut t, nodes_q), Ok(0x0001_0001));
+}
+
+#[test]
+fn a_late_answer_equal_to_the_vendor_id_is_caught_by_the_second_step() {
+    // QEMU's codec answers its subsystem id with its vendor id. If that
+    // answer is the late one, the vendor step ends on it with its own
+    // answer still in line; the revision step discards that.
+    let nodes_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_SUB_NODE_COUNT).unwrap();
+    let (mut hw, mut t) = started();
+    // The late answer is waiting, and the fence's own vendor answer is
+    // slow: it arrives only once the next query is posted.
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 3; // the late answer, then both steps' own
+    let (known, n) = fence_known(Some(0x1af4_0022), Some(0x0010_0101));
+    assert_eq!(n, 2);
+    assert_eq!(fence(&mut hw, &mut t, 0, &known[..n]), Ok(()));
+    hw.rint_cnt = 1;
+    assert_eq!(send_verb(&mut hw, &mut t, nodes_q), Ok(0x0001_0001));
+    // With the vendor step alone, the next verb would get the vendor id.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 3;
+    assert_eq!(
+        fence(&mut hw, &mut t, 0, &[(PARAM_VENDOR_ID, 0x1af4_0022)]),
+        Ok(())
+    );
+    assert_eq!(send_verb(&mut hw, &mut t, nodes_q), Ok(0x1af4_0022));
+    // Nothing known: no steps. A revision equal to the vendor adds none.
+    assert_eq!(fence_known(None, Some(1)).1, 0);
+    assert_eq!(fence_known(Some(7), Some(7)).1, 1);
+}
+
+#[test]
+fn relay552_first_vendor_retry_leaks_into_revision() {
+    // Chad, relay 552: codec 0's first vendor query timed out and the rings
+    // restarted. The original query's late answer is waiting, and a retry's
+    // own answer would be slow.
+    let vendor_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_VENDOR_ID).unwrap();
+    let revision_q = verb12(0, 0, VERB_GET_PARAMETER, PARAM_REVISION_ID).unwrap();
+
+    // What an unfenced vendor retry did: it takes the late answer, and its
+    // own answer completes the revision query (0x1af40022, not 0x00100101).
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 2;
+    assert_eq!(send_verb(&mut hw, &mut t, vendor_q), Ok(0x1af4_0022));
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x1af4_0022));
+
+    // Now: nothing is known of codec 0, so the re-synchronisation refuses.
+    // No verb is resent; every later verb is refused, never answered with a
+    // wrong value (the driver quarantines on this error).
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.defer_next = true;
+    hw.rint_cnt = 2;
+    let (known, n) = fence_known(None, None);
+    assert_eq!(n, 0);
+    let sent_before = hw.commands.len();
+    assert_eq!(
+        resync(&mut hw, &mut t, 0, &known[..n]),
+        Err(VerbError::Unfenced)
+    );
+    assert_eq!(hw.commands.len(), sent_before);
+    assert_eq!(
+        send_verb(&mut hw, &mut t, vendor_q),
+        Err(VerbError::Invalid)
+    );
+    assert_eq!(
+        send_verb(&mut hw, &mut t, revision_q),
+        Err(VerbError::Invalid)
+    );
+
+    // With the vendor id known, the same restart re-synchronises through
+    // the fence and the revision query gets its own answer.
+    let (mut hw, mut t) = started();
+    hw.stale_first = vec![0x1af4_0022];
+    hw.rint_cnt = 2;
+    let (known, n) = fence_known(Some(0x1af4_0022), None);
+    assert_eq!(resync(&mut hw, &mut t, 0, &known[..n]), Ok(()));
+    hw.rint_cnt = 1;
+    assert_eq!(send_verb(&mut hw, &mut t, revision_q), Ok(0x0010_0101));
+}
+
+#[test]
+fn the_driver_recovers_only_through_resync() {
+    // The driver's verb path resends nothing until `resync` succeeded, and
+    // quarantines when it doesn't: no vendor-query exception remains.
+    let body = &HDA_RS[HDA_RS.find("    fn verb(&mut self, word: u32)").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let resync_at = body
+        .find("if let Err(e) = logic::resync(&mut bus, &mut self.transport, cad, &known[..n]) {")
+        .expect("resync");
+    let resend_at = body
+        .find("let second = logic::send_verb(&mut bus, &mut self.transport, word);")
+        .expect("resend");
+    assert!(resync_at < resend_at);
+    assert!(body[resync_at..resend_at].contains("self.quarantine(Stage::Verb(e).label());"));
+    assert!(!body.contains("vendor_query"));
+    assert!(!body.contains("logic::fence("));
+    assert!(body.contains("None => match self.identifying {"));
+    let identify = &HDA_RS[HDA_RS.find("    fn identify(&mut self, cad: u8)").unwrap()..];
+    let vendor_at = identify
+        .find("self.identifying = Some((cad, Some(vendor), None));")
+        .unwrap();
+    let revision_read = identify
+        .find("let revision = get(self, 0, logic::PARAM_REVISION_ID)?;")
+        .unwrap();
+    assert!(vendor_at < revision_read);
 }

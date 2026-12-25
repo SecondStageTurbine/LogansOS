@@ -6989,6 +6989,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // B-33: a USB-Ethernet (CDC-ECM) adapter hot-plugged behind a hub while
+    // the port service runs. Its bind runs on the usb-ports kthread's 32 KiB
+    // stack; a bind frame that doesn't fit overflows it (CP-128).
+    TestScenario {
+        name: "usb_net_hotplug",
+        feature: "neo-test-usb-net-hotplug",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // i8042 lane: HMP `sendkey` into QEMU's own PS/2 keyboard (q35's i8042;
     // no USB keyboard is attached, so the keys reach it) must decode to the
     // exact HID key events, through IRQ1 on the I/O APIC. Control:
@@ -7125,6 +7135,43 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         name: "iwl_be211_absent",
         feature: "neo-test-iwl-be211-absent",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 rung 1B: the playback fixture plays the 2.000 s program
+        // through the public syscalls; QEMU records it to a WAV that
+        // `host_check_audio_playback` checks with tools/audio-wav-oracle.
+        name: "audio_hda_playback",
+        feature: "neo-test-audio-hda-playback",
+        user_feature: Some("audio-playback-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 rung 1B, design §4.3: underflow, STOP/restart and exit with
+        // a stream running; `host_check_audio_recovery` matches the WAV.
+        name: "audio_hda_recovery",
+        feature: "neo-test-audio-hda-recovery",
+        user_feature: Some("audio-recovery-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 R1B, Dexter F4: the playback cell with no IOMMU (arena-only
+        // DMA, note 5); the same WAV oracle.
+        name: "audio_hda_playback_arena",
+        feature: "neo-test-audio-hda-playback-arena",
+        user_feature: Some("audio-playback-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-126 R1B, relays 550/551: the revoke bound, the two-CPU
+        // write/revoke race and START after a failed unmute (kernel-side).
+        name: "audio_hda_revoke",
+        feature: "neo-test-audio-hda-revoke",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -9482,6 +9529,59 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // THINK long-IF=0 §7: the interrupt-window primitive's acceptance (the
+    // held-spin count on every lock kind, a window taking a pending tick, a
+    // forced skip, per-thread attribution), and its count-off control, where
+    // the window under a lock opens.
+    TestScenario {
+        name: "irq_window_primitive",
+        feature: "neo-test-irq-window",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Relay 973 F6: an NMI on an AP whose GS base isn't the kernel's.
+        name: "irq_window_nmi_unknown_gs",
+        feature: "neo-test-irq-window-nmi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Its control: the NMI doesn't mark GS unknown, so the serial lock's
+        // GS read faults inside the NMI with the lock held. IGNORED in the
+        // gate: it must time out (run by hand with `--include-ignored`).
+        name: "irq_window_nmi_unknown_gs_control",
+        feature: "neo-test-irq-window-nmi-control",
+        user_feature: None,
+        ignored: true,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Relay 999 F6: a ring-0 #PF on an AP without the kernel's GS, traced.
+        name: "irq_window_pf_unknown_gs",
+        feature: "neo-test-irq-window-pf-unknown-gs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // Its control: the #PF doesn't mark GS unknown, so its trace reads the
+        // bad GS and faults again. IGNORED in the gate: it must not pass.
+        name: "irq_window_pf_unknown_gs_control",
+        feature: "neo-test-irq-window-pf-unknown-gs-control",
+        user_feature: None,
+        ignored: true,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        name: "irq_window_count_off_control",
+        feature: "neo-test-irq-window-count-off-control",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-123: the device-isolation state from the firmware tables, and the
     // no-IOMMU notice exactly once. `_none`: q35 with no IOMMU; `_dmar`: an
     // intel-iommu (a DMAR, not driven without `vtd`); `_ivrs`: an amd-iommu.
@@ -9512,6 +9612,28 @@ const TEST_SCENARIOS: &[TestScenario] = &[
     TestScenario {
         name: "usb_ehci_iommu",
         feature: "neo-test-usb-ehci-iommu",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // The top page of the user half (`mm::pmap::USER_SPACE_END`). A program
+    // whose last two bytes, at the canonical boundary, are `syscall` is
+    // refused by the loader, by name. Control:
+    // NEO_TEST_EXTRA_FEATURES=user-top-page-mappable (must FAIL).
+    TestScenario {
+        name: "user_top_page_refused",
+        feature: "neo-test-user-top-page-refused",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // ...and with the loader half off, the syscall's return path refuses
+    // the non-canonical return address and kills the process before `iretq`.
+    // Control: NEO_TEST_EXTRA_FEATURES=user-return-rip-unchecked (the
+    // emulator's own ring-3 fault kills it instead: must FAIL).
+    TestScenario {
+        name: "user_top_page_belt",
+        feature: "neo-test-user-top-page-belt",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -15321,6 +15443,12 @@ fn run_test_scenario_with_retries(
                         host_check_neofs_large_write()
                     } else if scenario.name == NEOFS_GROW_WRITE_SCENARIO {
                         host_check_neofs_grow_write()
+                    } else if scenario.name == "audio_hda_playback"
+                        || scenario.name == "audio_hda_playback_arena"
+                    {
+                        host_check_audio_playback(scenario.name)
+                    } else if scenario.name == "audio_hda_recovery" {
+                        host_check_audio_recovery(scenario.name)
                     } else {
                         Ok(())
                     }
@@ -19066,6 +19194,12 @@ fn scenario_qemu_icount(scenario_name: &str) -> Option<&'static str> {
         // CP-50: a LAPIC timer swept across the syscall exit, one count
         // (1 ns = one instruction) at a time.
         "syscall_exit_irq_window" => Some("shift=0,sleep=off"),
+        // OT-126 rung 1B (design §4.1): QEMU's HDA timers and WAV writer run
+        // on the virtual clock; with instruction counting the tone's rate
+        // and duration never depend on how fast the host is.
+        "audio_hda_playback" | "audio_hda_playback_arena" | "audio_hda_recovery" => {
+            Some("shift=0,align=off,sleep=off")
+        }
         _ => None,
     }
 }
@@ -19322,7 +19456,35 @@ fn run_qemu_test_invocation(
         ]);
     }
 
-    if scenario.name.starts_with("audio_hda_") {
+    if scenario.name == "audio_hda_playback"
+        || scenario.name == "audio_hda_playback_arena"
+        || scenario.name == "audio_hda_recovery"
+    {
+        // OT-126 rung 1B: the same controller and codec, recorded to a WAV
+        // in this cell's own output file (design §4.1). Fixed 48 kHz stereo
+        // S16 so the backend never converts. Hermetic: no host sound device.
+        //
+        // `use-timer=false` departs from the design's argument list, with
+        // evidence: in QEMU's timer mode the codec's own buffer replayed the
+        // first 40 ms lap into the WAV, while LPIB showed the controller
+        // consuming each ring period once and every refill landing within a
+        // tick. With the codec pulling on the backend's demand, the capture
+        // is the program bit-for-bit (95,472 of 96,000 frames before STOP;
+        // the rest is the final silence's last 11 ms).
+        let wav = audio_playback_wav_path(scenario.name);
+        let _ = fs::remove_file(&wav);
+        qemu.args([
+            "-audiodev",
+            &format!(
+                "wav,id=audio0,path={},timer-period=1000,out.fixed-settings=on,out.frequency=48000,out.channels=2,out.format=s16",
+                wav.display()
+            ),
+            "-device",
+            "intel-hda,id=hda0",
+            "-device",
+            "hda-duplex,bus=hda0.0,audiodev=audio0,use-timer=false",
+        ]);
+    } else if scenario.name.starts_with("audio_hda_") {
         // OT-126: the emulated HD Audio controller and a duplex codec on a
         // backend that discards audio. Hermetic: no host sound device.
         qemu.args([
@@ -19436,6 +19598,15 @@ fn run_qemu_test_invocation(
         // Endpoint (xHCI > 0.95) and its ports read after the power-good wait.
         qemu.arg("-device").arg("usb-hub,bus=south.0,port=2");
         qemu.arg("-device").arg("usb-mouse,bus=south.0,port=2.1");
+    }
+
+    if scenario.name == "usb_net_hotplug" {
+        // B-33: an empty hub on root port 1 and a user netdev (built into
+        // QEMU, nothing leaves the runner); the script plugs a usb-net behind
+        // the hub (port 1.1), the deepest enumeration.
+        qemu.arg("-device").arg("qemu-xhci,id=xhci0");
+        qemu.arg("-device").arg("usb-hub,bus=xhci0.0,port=1");
+        qemu.args(["-netdev", "user,id=usbnet0"]);
     }
 
     if scenario.name == "usb_hotplug" {
@@ -19877,6 +20048,12 @@ fn serial_script_for_scenario(scenario_name: &str) -> Option<ScenarioScript> {
         "neo_shell_builtins" => Some(ScenarioScript {
             steps: NEO_SHELL_BUILTINS_SERIAL_STEPS,
             transport: ScriptTransport::Serial,
+            screenshot_rel: None,
+            screenshot_after_command: None,
+        }),
+        "usb_net_hotplug" => Some(ScenarioScript {
+            steps: USB_NET_HOTPLUG_HMP_STEPS,
+            transport: ScriptTransport::HmpKeyboard,
             screenshot_rel: None,
             screenshot_after_command: None,
         }),
@@ -20402,6 +20579,23 @@ const HMP_PAUSE_1S: u8 = 0x80;
 const HMP_HOTPLUG_ADD_KBD: u8 = 0x86;
 const HMP_HOTPLUG_DEL_KBD: u8 = 0x87;
 const HMP_HOTPLUG_ADD_KBD_HUB: u8 = 0x88;
+/// B-33 `usb_net_hotplug`: a usb-net behind the hub.
+const HMP_HOTPLUG_ADD_NET_HUB: u8 = 0xAC;
+/// B-33 `usb_net_hotplug`: then a boot mouse behind the same hub.
+const HMP_HOTPLUG_ADD_MOUSE_HUB: u8 = 0xAD;
+
+/// B-33 `usb_net_hotplug`: plug the adapter behind the hub once the guest's
+/// port service runs.
+const USB_NET_HOTPLUG_HMP_STEPS: &[SerialScriptStep] = &[
+    SerialScriptStep {
+        prompt: b"net-hotplug=ready-for-plug",
+        command: &[HMP_HOTPLUG_ADD_NET_HUB],
+    },
+    SerialScriptStep {
+        prompt: b"mouse-hotplug=ready-for-plug",
+        command: &[HMP_HOTPLUG_ADD_MOUSE_HUB],
+    },
+];
 
 /// usb_storage_unplug (#30): plug and pull the stick.
 const HMP_HOTPLUG_ADD_STICK: u8 = 0xA0;
@@ -20617,6 +20811,12 @@ fn hmp_special_for_byte(byte: u8) -> Option<&'static str> {
             Some("device_add usb-storage,drive=usbstick,bus=xhci0.0,port=2,id=hotstick\n")
         }
         HMP_HOTPLUG_DEL_STICK => Some("device_del hotstick\n"),
+        HMP_HOTPLUG_ADD_NET_HUB => {
+            Some("device_add usb-net,netdev=usbnet0,bus=xhci0.0,port=1.1,id=hotnet\n")
+        }
+        HMP_HOTPLUG_ADD_MOUSE_HUB => {
+            Some("device_add usb-mouse,bus=xhci0.0,port=1.2,id=hotmouse\n")
+        }
         // i8042 lane (`ps2_keyboard`): a shifted letter, an `E0` key, a
         // right-hand modifier, and the `E1` Pause sequence.
         0x82 => Some("sendkey shift-b\n"),
@@ -21762,11 +21962,59 @@ fn prepare_log_sink_storage_disk(path: &Path) -> Result<PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
+/// Where the playback cell's WAV goes: its own file in the test output.
+fn audio_playback_wav_path(scenario_name: &str) -> PathBuf {
+    workspace_root()
+        .join(TEST_OUTPUT_REL)
+        .join(format!("{scenario_name}.wav"))
+}
+
+/// OT-126 rung 1B: check the WAV QEMU recorded with the design §4.2
+/// oracle. QEMU has exited (the guest passed), so the RIFF sizes are final.
+fn host_check_audio_playback(scenario_name: &str) -> Result<(), String> {
+    let path = audio_playback_wav_path(scenario_name);
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let report = audio_wav_oracle::check(&bytes)
+        .map_err(|e| format!("audio oracle on {}: {e}", path.display()))?;
+    eprintln!(
+        "[xtask] neo-test: audio oracle PASS wav={} frames={} onset_ms={} active_ms={} end_ms={} rms={:?} peaks_hz={:?} max_abs={}",
+        path.display(),
+        report.frames,
+        report.onset_frames / 48,
+        report.active_frames / 48,
+        report.end_after_onset_frames / 48,
+        report.rms,
+        report.peaks_hz,
+        report.max_abs
+    );
+    Ok(())
+}
+
+/// OT-126 rung 1B, design §4.3: the recovery cell's WAV is A, a prefix of
+/// B, C and a prefix of D, in order, with only silence between and after.
+fn host_check_audio_recovery(scenario_name: &str) -> Result<(), String> {
+    let path = audio_playback_wav_path(scenario_name);
+    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let report = audio_wav_oracle::check_recovery(&bytes)
+        .map_err(|e| format!("audio recovery oracle on {}: {e}", path.display()))?;
+    eprintln!(
+        "[xtask] neo-test: audio recovery oracle PASS wav={} frames={} b_frames={} d_frames={}",
+        path.display(),
+        report.frames,
+        report.b_frames,
+        report.d_frames
+    );
+    Ok(())
+}
+
 /// The audio scenarios that run under the emulated IOMMU.
 fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
     matches!(
         scenario_name,
         "audio_hda_codec_identity"
+            | "audio_hda_playback"
+            | "audio_hda_recovery"
+            | "audio_hda_revoke"
             | "audio_hda_no_vtd"
             | "audio_hda_admit_fail"
             | "audio_hda_dma_fault"
@@ -27471,6 +27719,54 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "an inference-stack overflow must reach #DF on the low guard, named, after both controls",
             )?;
         }
+    }
+    if scenario.name == "irq_window_primitive" {
+        for needle in [
+            "irq_window counts switch=1 ticket=1 irqsafe=1 once=1 lazy=1 failed_try=0 if_restored=true balanced=true",
+            "irq_window take opened=true tick_taken=true if_after=off",
+            "irq_window skip opened=false tick_pending=true skipped=1",
+            "irq_window stretch on=true under_lock=skipped runs=1 if_restored=off",
+            "irq_window switch holder=1 main=0 holder_after=0",
+            "irq_window stretch restored if1_closure_off=on if0_skip_closure_on=off",
+            "irq_window switch_in_window switched=true xmm8_15=kept",
+            "irq_window quarantine exited_holding=quarantined force_unlock=safe",
+            "irq_window poison drained=poisoned window=refused quarantined=true",
+            "irq_window cross_cpu ",
+            "irq_window_primitive=ok counts=balanced window=tick skip=forced stretch=checked switch=per_thread",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "every spin lock must count once per holder, and a window must open only at count 0",
+            )?;
+        }
+    }
+    if scenario.name == "irq_window_nmi_unknown_gs" {
+        for needle in ["[ trap  ] NMI ", "irq_window_nmi_unknown_gs=ok "] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "an NMI on a CPU without the kernel's GS must print and mark GS unknown, never read it",
+            )?;
+        }
+    }
+    if scenario.name == "irq_window_pf_unknown_gs" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "irq_window_pf_unknown_gs=ok trace=gated gs_marked_unknown=true",
+            "a ring-0 #PF without the kernel's GS must mark GS unknown before its trace",
+        )?;
+    }
+    if scenario.name == "irq_window_count_off_control" {
+        require_serial_contains(
+            scenario,
+            observed,
+            "irq_window_count_off_control=expected window_opened_under_lock tick_taken=true",
+            "with nothing counted, the window under a lock must open (the forced skip is what the count buys)",
+        )?;
     }
     if scenario.name == "inference_stack_shootdown" {
         for needle in [

@@ -86,6 +86,11 @@ default = ["kernel-diagnostic", "accel-sim", "inference-preemptible", "user-copy
 # fault halts the kernel, as before.
 user-copy-fixup = []
 kernel-diagnostic = []
+# Interrupt windows in syscall bodies (THINK-2026-12-13-long-if0-syscalls §5):
+# `arch::x86_64::irq_window` / `with_irqs_on` open interrupts only where the
+# thread holds no spin lock. Off, both are inert (a body runs as before). No
+# syscall uses them yet; the held-spin count (`sync::held`) is in both builds.
+syscall-irq-windows = []
 # `cargo xtask size-budget --stability` only: one behaviour-free call in
 # `_kernel_start` (a `black_box` of a 3-line function), the smallest change
 # the size budget must see as almost nothing. Never in an image.
@@ -491,6 +496,10 @@ audio-hda = ["tick-sleep", "dma-isolation"]
 # mastering, never writes an MMIO register, binds no driver. Its `iwl:` lines
 # are re-printed above the touchpad check for the photo. Off => not compiled.
 iwl-be211-probe = []
+# OT-126 rung 1B: install the playback root cap into neo-init. Only the
+# neo-test playback fixture pulls it (PM decision, 2026-12-05): no product
+# process gets audio authority in this rung.
+audio-playback-root = ["audio-hda"]
 # When enabled, kernel writes verbose diagnostics to serial.
 # Off in release builds.
 verbose-boot = []
@@ -833,6 +842,25 @@ neo-test-xsave-ebx-understated-control = ["neo-test-xsave-ebx-understated", "tes
 # `-trusted`: the area is sized from EBX alone, as before the fix (the
 # controls); it injects nothing, so it pairs with `-576` or with an emulator
 # that answers 576 (the `cpu-*` modes). Never in an image.
+# The top page of the user half (`mm::pmap::USER_SPACE_END`): two halves,
+# each with its kill-switch. With both on the kernel is byte for byte the one
+# before. Never in an image.
+# - `user-top-page-mappable`: the program loader and the thread-entry checks
+#   use the old limit (2^47), so a segment may end at the canonical boundary.
+# - `user-return-rip-unchecked`: no path back to ring 3 looks at the return
+#   address it is about to `iretq` to.
+user-top-page-mappable = []
+user-return-rip-unchecked = []
+# `user_top_page_refused`: a program whose only page is the last page of the
+# user half is refused by the loader, by name, and the machine goes on.
+# Control: NEO_TEST_EXTRA_FEATURES=user-top-page-mappable (must FAIL).
+neo-test-user-top-page-refused = ["neo-test"]
+# `user_top_page_belt`: the same program gets past the loader (this scenario
+# turns the loader half off), makes a syscall from the last two bytes of the
+# user half, and the return path must kill the process before `iretq`, with
+# the machine alive. Control: NEO_TEST_EXTRA_FEATURES=user-return-rip-unchecked
+# (QEMU's own ring-3 fault kills it instead: must FAIL).
+neo-test-user-top-page-belt = ["neo-test-user-top-page-refused", "user-top-page-mappable"]
 # The kernel thread stack canary's kill-switch (`sched::stack_canary`): with
 # it no canary is written and neither check exists, and the kernel is byte
 # for byte the one before the canary. Never in an image.
@@ -1145,6 +1173,24 @@ neo-test-audio-hda-storm = ["neo-test", "audio-hda", "vtd", "accel-sim"]
 # The kill-switch: an HDA function attached, `audio-hda` off. Nothing
 # touched it: MSI not enabled, rings not running, no DMA arena reserved.
 neo-test-audio-hda-off = ["neo-test"]
+# OT-126 rung 1B: the playback cell, under intel-iommu. neo-init (built with
+# `audio-playback-test`) holds only the playback cap; QEMU records the codec's
+# output to a WAV that xtask's oracle (tools/audio-wav-oracle) checks.
+neo-test-audio-hda-playback = ["neo-test", "audio-hda", "vtd", "audio-playback-root"]
+# OT-126 rung 1B, design §4.3 underflow and STOP/restart rows: neo-init
+# (`audio-recovery-test`) plays A (starved into XRUN), B (stopped mid-tone),
+# C (a different program, underruns) and leaves D running at exit; xtask
+# matches the WAV against them in order. Then the kernel injects a FIFO error
+# and a late service pass (a possible lap) on a stream of silence.
+neo-test-audio-hda-recovery = ["neo-test", "audio-hda", "vtd", "audio-playback-root"]
+# OT-126 R1B, Dexter F4: the playback cell's program and WAV oracle with no
+# IOMMU in the machine: DMA in the fenced arena alone (the note-5 ruling).
+neo-test-audio-hda-playback-arena = ["neo-test-audio-hda-playback"]
+# OT-126 R1B, relays 550/551: the revoke bound (DMA stops within 100 ms of
+# the service pass that sees a revoke; a starved service's residual is
+# recorded), the two-CPU write/revoke race, and START after a failed unmute.
+# Kernel-side, through the real cap graph; needs CPUs 1 and 2 (NEO_SMP>=3).
+neo-test-audio-hda-revoke = ["neo-test", "audio-hda", "vtd", "audio-playback-root"]
 # I2C-HID touchpad lane: the driver on QEMU (no matching firmware): no match,
 # nothing probed, plus the no-controller bounded-timeout proof and the I-14(a)
 # ISR-under-locks check. The control forces the match: the driver must fail
@@ -2663,6 +2709,10 @@ neo-test-usb-xhci-select-control = ["neo-test-usb-xhci-select"]
 # `hotplug_not_bound`.
 neo-test-usb-hotplug = ["neo-test", "usb-hid", "usb-hotplug", "tick-sleep"]
 neo-test-usb-hotplug-control = ["neo-test-usb-hotplug"]
+# B-33: a USB-Ethernet (CDC-ECM) adapter hot-plugged behind a hub while the
+# port service runs: its bind runs on the usb-ports kthread's 32 KiB stack.
+# Then a boot mouse behind the same hub, the same stack, for `hid_mouse`.
+neo-test-usb-net-hotplug = ["neo-test", "usb-host", "usb-hid-mouse", "usb-hotplug", "tick-sleep"]
 # CP-81 control: `tick_sleep` never parks (every sleep is the old yield
 # loop). `usb_hotplug` must FAIL `tick_sleep_not_parked`.
 neo-test-tick-sleep-control = ["neo-test-usb-hotplug"]
@@ -2763,6 +2813,27 @@ neo-test-log-sink-target-nvme = []
 # (ChaCha20 RFC 8439 + SHA-256 NIST + golden composition) at boot and emits
 # NEO_TEST/1 event=PASS when all three pass. Requires RDRAND passthrough in QEMU.
 neo-test-kernel-rng-selftest = ["neo-test", "kernel-rng"]
+# THINK long-IF=0 §7 (the primitive's acceptance): the held-spin count on
+# every lock kind, a window taking a pending tick, a forced skip, the IF-on
+# stretch, per-thread attribution across a switch. Needs NEO_SMP>=1.
+neo-test-irq-window = ["neo-test", "syscall-irq-windows"]
+# ...and its control: nothing is counted, so the window under a lock opens
+# (the scenario reports it; the forced skip can fail).
+neo-test-irq-window-count-off-control = ["neo-test-irq-window"]
+# Relay 973 F6: an NMI to an AP whose GS base is not the kernel's (a swapgs
+# transition, as from ring 3) completes its trap print: no lock reads GS once
+# the NMI has marked GS unknown. Needs NEO_SMP>=2. Its control skips that
+# mark; the lock's lookup then faults inside the NMI and the run hangs
+# (ignored in the gate; run by hand, it must time out).
+neo-test-irq-window-nmi = ["neo-test", "syscall-irq-windows"]
+neo-test-irq-window-nmi-control = ["neo-test-irq-window-nmi"]
+# Relay 999 F6: a ring-0 #PF on a CPU whose GS base isn't the kernel's, with
+# kernel-observability tracing on: the handler marks GS unknown before the
+# trace, so the trace doesn't read GS and the expected-fault hook is reached.
+# Its control skips that mark (the trace then faults on GS; ignored in the
+# gate, it must not pass).
+neo-test-irq-window-pf-unknown-gs = ["neo-test", "syscall-irq-windows", "kernel-observability"]
+neo-test-irq-window-pf-unknown-gs-control = ["neo-test-irq-window-pf-unknown-gs"]
 # OT-123: the device-isolation state from the firmware tables (no IOMMU, a DMAR,
 # an IVRS), and the notice exactly once wherever the arena alone is allowed
 # (no IOMMU, or one this kernel does not drive: J.c., 2026-12-05). All three

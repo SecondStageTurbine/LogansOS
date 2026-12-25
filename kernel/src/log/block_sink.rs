@@ -6,10 +6,10 @@
 
 extern crate alloc;
 
+use crate::sync::spin::Mutex;
 use alloc::sync::Arc;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use spin::Mutex;
 
 use crate::drivers::block::{BlockDevice, BlockError, BlockResult, DmaBuffer};
 use crate::serial_println;
@@ -636,7 +636,7 @@ const PANIC_LOCK_SPINS: u32 = 1_000_000;
 
 /// `try_lock`, retried for a bounded number of spins.
 #[cfg(any(feature = "fb-progress-console", serial_b0))]
-fn try_lock_bounded<T>(lock: &Mutex<T>) -> Option<spin::MutexGuard<'_, T>> {
+fn try_lock_bounded<T>(lock: &Mutex<T>) -> Option<crate::sync::spin::MutexGuard<'_, T>> {
     for _ in 0..PANIC_LOCK_SPINS {
         if let Some(guard) = lock.try_lock() {
             return Some(guard);
@@ -768,6 +768,12 @@ pub fn debug_staging_free() -> Option<usize> {
 /// at IF=0 where a `SINK` holder may be preempted on this same CPU (the ring-3
 /// exception kill). Call with interrupts disabled. Returns whether this CPU
 /// was already in a section.
+///
+/// Precondition (relay 1033): this CPU's own kernel GS is valid, because the
+/// bit is found from this CPU's id. The global readiness state is not
+/// consulted: a remote fatal mark doesn't invalidate this CPU's base, and the
+/// identity is needed to keep the mask right. A caller on an entry path that
+/// can run with an unknown local GS must establish kernel GS first.
 pub fn enter_stage_only() -> bool {
     let bit = cpu_bit();
     STAGE_ONLY_CPUS.fetch_or(bit, Ordering::AcqRel) & bit != 0
@@ -808,21 +814,31 @@ fn on_stage_only_cpu() -> bool {
     }
     // The mask is zero outside a kill, so early boot (GS not yet wired) never
     // reads the CPU id.
+    // Relay 999 F6: and never while GS can't be trusted (a fatal trap after
+    // the unknown-GS mark, or an AP bringup that never published READY).
+    // Relay 1021 R3.1: then the line is STAGED, not written: this CPU may be the
+    // one in the section, and only the stage path is safe there.
     let mask = STAGE_ONLY_CPUS.load(Ordering::Acquire);
     // B-38 (relay 1061 open 1, CP-44): another CPU's bit says nothing about
     // this CPU's GS (a ring-3 NMI arrives on the user's GS), so name this CPU
     // through the checked GS base, and stage when it can't be named.
+    // `must_stage` (#265, CP-127) reads the bit only with the mask non-zero
+    // and GS marked ready; the B-38 reader also checks the base itself, so a
+    // CPU on the user's GS that no one has marked (a ring-3 NMI before its
+    // mark, or this branch's GS-zero leg) stages instead of reading `gs:`.
     #[cfg(all(
         not(feature = "sink-gate-stage-off"),
         not(feature = "sink-gate-gs-unchecked")
     ))]
     {
-        mask != 0 && mask & checked_cpu_bit().unwrap_or(u64::MAX) != 0
+        super::stage_route::must_stage(mask, crate::sync::held::per_cpu_is_ready(), || {
+            checked_cpu_bit().unwrap_or(u64::MAX)
+        })
     }
-    // Main's test (and the test-only unchecked control).
+    // Main's route (and the test-only unchecked control).
     #[cfg(any(feature = "sink-gate-stage-off", feature = "sink-gate-gs-unchecked"))]
     {
-        mask != 0 && mask & cpu_bit() != 0
+        super::stage_route::must_stage(mask, crate::sync::held::per_cpu_is_ready(), cpu_bit)
     }
 }
 
@@ -960,7 +976,7 @@ pub fn flush_pending() {
 /// Test-only: hold `SINK` as a preempted logger would (the OT-83 F1
 /// discriminator).
 #[cfg(feature = "neo-test-admission-park-kill-sink-held")]
-pub fn hold_sink_for_test() -> spin::MutexGuard<'static, Option<BlockDeviceLogSink>> {
+pub fn hold_sink_for_test() -> crate::sync::spin::MutexGuard<'static, Option<BlockDeviceLogSink>> {
     SINK.lock()
 }
 

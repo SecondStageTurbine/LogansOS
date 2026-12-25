@@ -22,7 +22,7 @@ use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 
-use spin::{Lazy, Mutex};
+use crate::sync::spin::{Lazy, Mutex};
 use x86_64::VirtAddr;
 use x86_64::registers::control::Cr3Flags;
 use x86_64::structures::paging::PhysFrame;
@@ -1106,6 +1106,22 @@ pub enum Handle {
         cap_id: CapId,
         rights: CapRights,
     },
+    /// OT-126 rung 1B: the authority to open a playback stream. No object;
+    /// minted only by `root_audio_playback_cap()` into the neo-test fixture
+    /// process (the root goes nowhere else in rung 1B). Semantic rights are
+    /// `abi_logic::rights` (SUBMIT, CONTROL, QUERY).
+    #[cfg(feature = "audio-hda")]
+    AudioPlayback { cap_id: CapId, rights: CapRights },
+    /// OT-126 rung 1B: an open playback stream, a child of the playback cap
+    /// it was opened from. Counted per table entry (`retain_audio` /
+    /// `release_audio`): when the last entry goes, the stream's authority
+    /// ends at once and the driver stops it.
+    #[cfg(feature = "audio-hda")]
+    AudioStream {
+        stream: Arc<crate::drivers::audio::stream::AudioStream>,
+        cap_id: CapId,
+        rights: CapRights,
+    },
     /// GPU P1 Slice 6 — post-Slice-5 userland compute capabilities.  The
     /// nested kind realizes the concrete three-cap split without adding a
     /// second handle table: `Buffer` is a generation-tagged immutable range,
@@ -1169,6 +1185,8 @@ impl Handle {
             Handle::PowerControl { cap_id, .. } => *cap_id,
             #[cfg(feature = "pipe")]
             Handle::Pipe { cap_id, .. } => *cap_id,
+            #[cfg(feature = "audio-hda")]
+            Handle::AudioPlayback { cap_id, .. } | Handle::AudioStream { cap_id, .. } => *cap_id,
             #[cfg(feature = "atrium-compositor-g1")]
             Handle::Buffer { cap_id, .. }
             | Handle::InputFocus { cap_id, .. }
@@ -1202,6 +1220,8 @@ impl Handle {
             Handle::PowerControl { rights, .. } => *rights,
             #[cfg(feature = "pipe")]
             Handle::Pipe { rights, .. } => *rights,
+            #[cfg(feature = "audio-hda")]
+            Handle::AudioPlayback { rights, .. } | Handle::AudioStream { rights, .. } => *rights,
             #[cfg(feature = "atrium-compositor-g1")]
             Handle::Buffer { rights, .. }
             | Handle::InputFocus { rights, .. }
@@ -1255,6 +1275,10 @@ impl Handle {
             Handle::PowerControl { .. } => hi::KIND_POWER_CONTROL,
             #[cfg(feature = "pipe")]
             Handle::Pipe { .. } => hi::KIND_PIPE,
+            #[cfg(feature = "audio-hda")]
+            Handle::AudioPlayback { .. } => hi::KIND_AUDIO_PLAYBACK,
+            #[cfg(feature = "audio-hda")]
+            Handle::AudioStream { .. } => hi::KIND_AUDIO_STREAM,
             #[cfg(feature = "atrium-compositor-g1")]
             Handle::Buffer { .. } => hi::KIND_BUFFER,
             #[cfg(feature = "atrium-compositor-g1")]
@@ -1375,6 +1399,14 @@ impl Handle {
             Handle::Pipe { pipe, end, .. } => Handle::Pipe {
                 pipe,
                 end,
+                cap_id,
+                rights,
+            },
+            #[cfg(feature = "audio-hda")]
+            Handle::AudioPlayback { .. } => Handle::AudioPlayback { cap_id, rights },
+            #[cfg(feature = "audio-hda")]
+            Handle::AudioStream { stream, .. } => Handle::AudioStream {
+                stream,
                 cap_id,
                 rights,
             },
@@ -1568,6 +1600,21 @@ pub fn root_power_control_cap() -> Handle {
     Handle::PowerControl {
         cap_id: alloc_cap_id(),
         rights: power_control_cap_rights(),
+    }
+}
+
+/// OT-126 rung 1B: the playback root. Installed only into the neo-test audio
+/// fixture process (PM decision, 2026-12-05); no product process gets audio
+/// authority in this rung.
+#[cfg(feature = "audio-hda")]
+pub fn root_audio_playback_cap() -> Handle {
+    use crate::drivers::audio::abi_logic::rights;
+    Handle::AudioPlayback {
+        cap_id: alloc_cap_id(),
+        rights: CapRights::new(
+            meta_rights::USE | meta_rights::DERIVE | meta_rights::GRANT | meta_rights::REVOKE,
+            rights::ALL,
+        ),
     }
 }
 
@@ -1972,6 +2019,13 @@ pub mod obj_weights {
             Handle::Pipe { pipe, .. } => {
                 (ARC + size_of::<crate::ipc::pipe::PipeObject>() + pipe.capacity()) as u64
             }
+            // OT-126 rung 1B: the stream object and its staging (design
+            // §3.1: audio is not a hole in I-18).
+            #[cfg(feature = "audio-hda")]
+            Handle::AudioStream { .. } => {
+                (ARC + size_of::<crate::drivers::audio::stream::AudioStream>()
+                    + crate::drivers::audio::abi_logic::STAGING_BYTES) as u64
+            }
             _ => 0,
         }
     }
@@ -2044,6 +2098,8 @@ impl Detached {
             HandleTable::release_net(handle);
             HandleTable::release_process(handle);
             HandleTable::release_pipe(handle);
+            #[cfg(feature = "audio-hda")]
+            HandleTable::release_audio(handle);
         }
     }
 
@@ -2269,6 +2325,26 @@ impl HandleTable {
         }
     }
 
+    /// OT-126 rung 1B: a stream handle entered a table. (Compiled only with
+    /// `audio-hda`, with its calls, so the default kernel is unchanged.)
+    #[cfg(feature = "audio-hda")]
+    fn retain_audio(h: &Handle) {
+        if let Handle::AudioStream { stream, .. } = h {
+            stream.retain();
+        }
+    }
+
+    /// A stream handle left a table: the last one ends the stream's
+    /// authority before this returns (no lock, no hardware; the driver's
+    /// service stops the converter). Runs where `Detached` releases, after
+    /// the `CAP_GRAPH` section.
+    #[cfg(feature = "audio-hda")]
+    fn release_audio(h: &Handle) {
+        if let Handle::AudioStream { stream, .. } = h {
+            stream.release();
+        }
+    }
+
     /// OT-22 (Jarvis rung-1 F1): a channel handle leaving a table wakes any
     /// `SYS_WAIT_ANY` waiter watching what it named, so a wait on a closed,
     /// revoked or drained handle re-resolves it (EBADF) instead of sleeping
@@ -2294,6 +2370,8 @@ impl HandleTable {
         Self::retain_net(&h);
         Self::retain_process(&h);
         Self::retain_pipe(&h);
+        #[cfg(feature = "audio-hda")]
+        Self::retain_audio(&h);
         for (i, slot) in self.entries.iter_mut().enumerate() {
             if slot.is_none() {
                 *slot = Some(h);
@@ -2355,6 +2433,8 @@ impl HandleTable {
         Self::retain_net(&h);
         Self::retain_process(&h);
         Self::retain_pipe(&h);
+        #[cfg(feature = "audio-hda")]
+        Self::retain_audio(&h);
         for (i, slot) in self.entries.iter_mut().enumerate() {
             if slot.is_none() && !excluded.contains(&(i as u32)) {
                 *slot = Some(h);
@@ -4620,6 +4700,8 @@ pub fn debug_exit_state_for_test(pid: ProcessId) -> Option<u8> {
 /// Top of the user stack. Sits high in the canonical lower half so it
 /// doesn't collide with any reasonable ELF segment placement.
 const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
+// The stack lies below where user space ends, with either limit.
+const _: () = assert!(USER_STACK_TOP <= crate::mm::pmap::USER_SPACE_END);
 // Phase 4 rustls handshakes need more userspace call-stack headroom than the
 // original IPC/VFS smoke programs.
 const USER_STACK_SIZE: usize = 64 * 1024;
@@ -4852,7 +4934,8 @@ pub const OBJ_HEAP_RESERVE: usize = crate::mm::heap::HEAP_SIZE / 2;
 /// OT-61 C2.2: the unlimited root account (init's).
 #[cfg(feature = "mem-quota")]
 pub fn root_mem_account() -> Arc<crate::mm::mem_account_logic::MemAccount> {
-    static ROOT: spin::Once<Arc<crate::mm::mem_account_logic::MemAccount>> = spin::Once::new();
+    static ROOT: crate::sync::spin::Once<Arc<crate::mm::mem_account_logic::MemAccount>> =
+        crate::sync::spin::Once::new();
     #[cfg(not(feature = "obj-quota"))]
     let root = ROOT.call_once(crate::mm::mem_account_logic::MemAccount::root);
     // OT-61 C2.2b: every user object is charged under the root, whose limit

@@ -231,7 +231,8 @@ pub fn send_stop_ipi(target_cpu: u32) {
 #[cfg(any(
     feature = "power-stop-cpus",
     feature = "neo-test-serial-b0-nmi",
-    feature = "neo-test-sink-gate-nmi"
+    feature = "neo-test-sink-gate-nmi",
+    feature = "neo-test-irq-window-nmi"
 ))]
 pub fn send_nmi_ipi(target_cpu: u32) {
     const ICR_DELIVERY_NMI: u32 = 0b100 << 8;
@@ -308,7 +309,8 @@ fn send_fixed_ipi(target_cpu: u32, vector: u8) {
 #[cfg(any(
     feature = "power-stop-cpus",
     feature = "neo-test-serial-b0-nmi",
-    feature = "neo-test-sink-gate-nmi"
+    feature = "neo-test-sink-gate-nmi",
+    feature = "neo-test-irq-window-nmi"
 ))]
 fn send_ipi_low(target_cpu: u32, icr_low: u32) {
     let target = lapic_id_for_cpu(target_cpu);

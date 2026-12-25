@@ -142,6 +142,8 @@ const EXPECT_ATRIUM_RO_PF: u8 = 5;
 const EXPECT_ATRIUM_SLICE3_RO_PF: u8 = 6;
 #[cfg(feature = "neo-test-user-access-nesting")]
 const EXPECT_USER_ACCESS_NESTING_PF: u8 = 7;
+#[cfg(feature = "neo-test-irq-window-pf-unknown-gs")]
+const EXPECT_UNKNOWN_GS_PF: u8 = 8;
 
 static EXPECTED_PAGE_FAULT: AtomicU8 = AtomicU8::new(NO_EXPECTATION);
 static EXPECTED_CR2: AtomicU64 = AtomicU64::new(0);
@@ -297,6 +299,13 @@ const SCENARIO: &str = "xsave_ebx_understated";
 const SCENARIO: &str = "irq_xmm_preserve";
 #[cfg(feature = "neo-test-xsave-area-over-cap")]
 const SCENARIO: &str = "xsave_area_over_cap";
+#[cfg(all(
+    feature = "neo-test-user-top-page-refused",
+    not(feature = "neo-test-user-top-page-belt")
+))]
+const SCENARIO: &str = "user_top_page_refused";
+#[cfg(feature = "neo-test-user-top-page-belt")]
+const SCENARIO: &str = "user_top_page_belt";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
 #[cfg(all(
@@ -963,6 +972,8 @@ const SCENARIO: &str = "usb_hid_mouse";
 const SCENARIO: &str = "usb_xhci_select";
 #[cfg(feature = "neo-test-usb-hotplug")]
 const SCENARIO: &str = "usb_hotplug";
+#[cfg(feature = "neo-test-usb-net-hotplug")]
+const SCENARIO: &str = "usb_net_hotplug";
 #[cfg(feature = "neo-test-ps2-keyboard")]
 const SCENARIO: &str = "ps2_keyboard";
 #[cfg(feature = "neo-test-ps2-key-repeat")]
@@ -975,6 +986,17 @@ const SCENARIO: &str = "rtl8125_absent";
 const SCENARIO: &str = "rtl8125_vtd";
 #[cfg(feature = "neo-test-audio-hda-codec-identity")]
 const SCENARIO: &str = "audio_hda_codec_identity";
+#[cfg(all(
+    feature = "neo-test-audio-hda-playback",
+    not(feature = "neo-test-audio-hda-playback-arena")
+))]
+const SCENARIO: &str = "audio_hda_playback";
+#[cfg(feature = "neo-test-audio-hda-playback-arena")]
+const SCENARIO: &str = "audio_hda_playback_arena";
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+const SCENARIO: &str = "audio_hda_revoke";
+#[cfg(feature = "neo-test-audio-hda-recovery")]
+const SCENARIO: &str = "audio_hda_recovery";
 #[cfg(feature = "neo-test-audio-hda-no-iommu")]
 const SCENARIO: &str = "audio_hda_no_iommu";
 #[cfg(feature = "neo-test-audio-hda-no-vtd")]
@@ -1473,6 +1495,27 @@ const SCENARIO: &str = "accel_intel_blur_silicon";
 const SCENARIO: &str = "accel_intel_blur_silicon_narrowed";
 #[cfg(feature = "neo-test-kernel-rng-selftest")]
 const SCENARIO: &str = "kernel_rng_selftest";
+#[cfg(all(
+    feature = "neo-test-irq-window",
+    not(feature = "neo-test-irq-window-count-off-control")
+))]
+const SCENARIO: &str = "irq_window_primitive";
+#[cfg(all(
+    feature = "neo-test-irq-window-nmi",
+    not(feature = "neo-test-irq-window-nmi-control")
+))]
+const SCENARIO: &str = "irq_window_nmi_unknown_gs";
+#[cfg(all(
+    feature = "neo-test-irq-window-pf-unknown-gs",
+    not(feature = "neo-test-irq-window-pf-unknown-gs-control")
+))]
+const SCENARIO: &str = "irq_window_pf_unknown_gs";
+#[cfg(feature = "neo-test-irq-window-pf-unknown-gs-control")]
+const SCENARIO: &str = "irq_window_pf_unknown_gs_control";
+#[cfg(feature = "neo-test-irq-window-nmi-control")]
+const SCENARIO: &str = "irq_window_nmi_unknown_gs_control";
+#[cfg(feature = "neo-test-irq-window-count-off-control")]
+const SCENARIO: &str = "irq_window_count_off_control";
 #[cfg(feature = "neo-test-dma-isolation-none")]
 const SCENARIO: &str = "dma_isolation_none";
 #[cfg(feature = "neo-test-dma-isolation-dmar")]
@@ -1893,6 +1936,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-hid-mouse",
     feature = "neo-test-usb-xhci-select",
     feature = "neo-test-usb-hotplug",
+    feature = "neo-test-usb-net-hotplug",
     feature = "neo-test-usb-storage-unplug",
     feature = "neo-test-ps2-keyboard",
     feature = "neo-test-ps2-key-repeat",
@@ -1908,6 +1952,9 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-storm",
     feature = "neo-test-audio-hda-off",
     feature = "neo-test-iwl-be211-absent",
+    feature = "neo-test-audio-hda-playback",
+    feature = "neo-test-audio-hda-recovery",
+    feature = "neo-test-audio-hda-revoke",
     feature = "neo-test-i2c-hid-absent",
     feature = "neo-test-serial-probe-absent",
     feature = "neo-test-serial-probe-present",
@@ -2175,6 +2222,9 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-accel-intel-blur-silicon-narrowed",
     feature = "neo-test-ai-latency-oracle",
     feature = "neo-test-kernel-rng-selftest",
+    feature = "neo-test-irq-window",
+    feature = "neo-test-irq-window-nmi",
+    feature = "neo-test-irq-window-pf-unknown-gs",
     feature = "neo-test-ot90-s5-exits-qemu",
     feature = "neo-test-ot90-restart-second-boot",
     feature = "neo-test-ot90-restart-fallback-i8042",
@@ -2200,6 +2250,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-dmar",
     feature = "neo-test-dma-isolation-ivrs",
     feature = "neo-test-usb-ehci-iommu",
+    feature = "neo-test-user-top-page-refused",
     feature = "neo-test-kthread-stack-overflow"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
@@ -2339,6 +2390,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-usb-hid-mouse",
         feature = "neo-test-usb-xhci-select",
         feature = "neo-test-usb-hotplug",
+        feature = "neo-test-usb-net-hotplug",
         feature = "neo-test-usb-storage-unplug",
         feature = "neo-test-ps2-keyboard",
         feature = "neo-test-ps2-key-repeat",
@@ -4919,6 +4971,245 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         debug_exit(EXIT_FAILURE);
     }
 
+    // OT-126 rung 1B: neo-init holds only the playback cap. It proves the
+    // ABI's refusals, plays the 2.000 s program through the public calls
+    // (xtask's oracle checks the WAV QEMU captured), then revokes the stream
+    // and the cap. Afterwards the driver must hold no stream: both were
+    // torn down, the converter is stopped, and nothing was quarantined.
+    #[cfg(feature = "neo-test-audio-hda-playback")]
+    {
+        use crate::drivers::audio::{hda, stream};
+        let exit_code = _ipc_smoke();
+        // The service tears a dead stream down within a pass; give it a few.
+        let mut report = hda::playback_report();
+        for _ in 0..50 {
+            if !report.open {
+                break;
+            }
+            crate::sched::tick_sleep::sleep_ticks(1);
+            report = hda::playback_report();
+        }
+        serial_println!(
+            "[ kernel ] audio-playback: code={} route={:?} open={} starts={} stops={} teardowns={} periods={} laps_lost={} converter_running={} kills={} quarantined_pages={}",
+            exit_code,
+            report.route,
+            report.open,
+            report.starts,
+            report.stops,
+            report.teardowns,
+            report.periods,
+            report.laps_lost,
+            report.converter_running,
+            stream::kills(),
+            hda::quarantined_pages()
+        );
+        let fail = |why: &str| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason={} code={}",
+                SCENARIO,
+                why,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        if exit_code != 0 {
+            fail("audio_playback_fixture");
+        }
+        if report.route != Some((0x03, 0x02)) {
+            fail("audio_playback_route");
+        }
+        // Dexter F4: the same program, in arena-only mode (no IOMMU), plays
+        // the same WAV; the remapped run is remapped.
+        let mode = hda::report().map(|r| r.admitted.mode);
+        #[cfg(feature = "neo-test-audio-hda-playback-arena")]
+        let want = hda::DmaMode::ArenaOnlyNoIommu;
+        #[cfg(not(feature = "neo-test-audio-hda-playback-arena"))]
+        let want = hda::DmaMode::Iommu;
+        serial_println!("[ kernel ] audio-playback: dma_mode={:?}", mode);
+        if mode != Some(want) {
+            fail("audio_playback_dma_mode");
+        }
+        if report.open || report.converter_running {
+            fail("audio_playback_stream_left_open");
+        }
+        if report.teardowns < 2 || stream::kills() < 2 {
+            fail("audio_playback_teardowns");
+        }
+        if report.laps_lost != 0 {
+            fail("audio_playback_lap_lost");
+        }
+        if hda::quarantined_pages() != 0 {
+            fail("audio_playback_quarantined");
+        }
+        // 96,000 frames is 200 periods.
+        if report.periods < 200 {
+            fail("audio_playback_periods");
+        }
+        pass("audio_playback=ran refusals=ok program=96000 revoke=ok teardowns=2");
+    }
+
+    // OT-126 rung 1B, design §4.3: neo-init's recovery legs (xtask checks
+    // the WAV), then the exit with D running must have torn the stream down;
+    // then two injected faults on a kernel-held stream of silence.
+    #[cfg(feature = "neo-test-audio-hda-recovery")]
+    {
+        use crate::drivers::audio::abi_logic as abi;
+        use crate::drivers::audio::{hda, stream};
+        let exit_code = _ipc_smoke();
+        let fail = |why: &str| -> ! {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason={} code={}",
+                SCENARIO,
+                why,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        };
+        let settle = |pred: &dyn Fn(&hda::PlaybackReport) -> bool| {
+            let mut r = hda::playback_report();
+            for _ in 0..100 {
+                if pred(&r) {
+                    break;
+                }
+                crate::sched::tick_sleep::sleep_ticks(1);
+                r = hda::playback_report();
+            }
+            r
+        };
+        // The exit ended D's authority; the service stopped it.
+        let report = settle(&|r| !r.open);
+        serial_println!(
+            "[ kernel ] audio-recovery: code={} open={} starts={} stops={} teardowns={} kills={} converter_running={} laps_lost={}",
+            exit_code,
+            report.open,
+            report.starts,
+            report.stops,
+            report.teardowns,
+            stream::kills(),
+            report.converter_running,
+            report.laps_lost
+        );
+        if exit_code != 0 {
+            fail("audio_recovery_fixture");
+        }
+        if report.open || report.converter_running || report.teardowns != 1 || stream::kills() != 1
+        {
+            fail("audio_recovery_exit_teardown");
+        }
+        // A, B, C and D each started once.
+        if report.starts != 4 {
+            fail("audio_recovery_starts");
+        }
+
+        // Injected faults, on a stream of silence the kernel holds.
+        let cfg = abi::Config {
+            rate_hz: 48_000,
+            channels: 2,
+            period_frames: 480,
+            period_count: 4,
+        };
+        let obj = hda::open(cfg).unwrap_or_else(|_| fail("audio_recovery_kernel_open"));
+        let silence = [0u8; 1920];
+        for _ in 0..4 {
+            if hda::write(&obj, &silence) != Ok(480) {
+                fail("audio_recovery_kernel_write");
+            }
+        }
+        if hda::control(&obj, abi::ACTION_START).is_err() {
+            fail("audio_recovery_kernel_start");
+        }
+        // A FIFO error is counted, and nothing stops.
+        hda::debug_inject_fifo_error();
+        crate::sched::tick_sleep::sleep_ticks(3);
+        if hda::query(&obj, abi::QUERY_OVERRUNS) != Ok(1) {
+            fail("audio_recovery_fifo_error_not_counted");
+        }
+        // Keep it fed, then make one service pass come 6 ticks late: the
+        // ring could have lapped, so the stream stops as an underrun rather
+        // than refill a period the controller may be reading.
+        for _ in 0..4 {
+            let _ = hda::write(&obj, &silence);
+        }
+        let laps_before = hda::playback_report().laps_lost;
+        hda::debug_stall_service(6);
+        let after = settle(&|r| r.laps_lost > laps_before && !r.converter_running);
+        if after.laps_lost != laps_before + 1 || after.converter_running {
+            fail("audio_recovery_lap_not_caught");
+        }
+        if hda::query(&obj, abi::QUERY_STATE) != Ok(abi::State::Xrun as u64)
+            || hda::query(&obj, abi::QUERY_UNDERRUNS) != Ok(1)
+        {
+            fail("audio_recovery_lap_state");
+        }
+        if hda::quarantined_pages() != 0 {
+            fail("audio_recovery_quarantined");
+        }
+        hda::abandon(&obj);
+        let end = settle(&|r| !r.open);
+        if end.open || end.converter_running {
+            fail("audio_recovery_kernel_teardown");
+        }
+
+        // Last: a stream that won't stop, on the service's own stop path
+        // (Chad, relay 550 item 4): a late pass stops it as a lost lap, RUN
+        // doesn't read back clear, so the stream ends FAILED (not XRUN) and
+        // the controller is quarantined, keeping exactly its spans and
+        // allocating nothing. The service had the slot taken out when it
+        // quarantined, so this is also the detached-slot case.
+        let used = crate::drivers::dma_arena::used_pages();
+        let obj = hda::open(cfg).unwrap_or_else(|_| fail("audio_recovery_stuck_open"));
+        for _ in 0..4 {
+            let _ = hda::write(&obj, &silence);
+        }
+        if hda::control(&obj, abi::ACTION_START).is_err() {
+            fail("audio_recovery_stuck_start");
+        }
+        for _ in 0..4 {
+            let _ = hda::write(&obj, &silence);
+        }
+        hda::debug_stuck_stream(true);
+        hda::debug_stall_service(6);
+        for _ in 0..100 {
+            if hda::state() == hda::State::Quarantined {
+                break;
+            }
+            crate::sched::tick_sleep::sleep_ticks(1);
+        }
+        if hda::query(&obj, abi::QUERY_STATE) != Ok(abi::State::Failed as u64) {
+            fail("audio_recovery_stuck_not_failed");
+        }
+        if hda::state() != hda::State::Quarantined
+            || hda::quarantined_pages() != hda::DMA_PAGES
+            || crate::drivers::dma_arena::used_pages() != used
+        {
+            fail("audio_recovery_stuck_balance");
+        }
+        if hda::open(cfg).err() != Some(hda::CallError::NoDevice) {
+            fail("audio_recovery_open_after_quarantine");
+        }
+        pass(
+            "audio_recovery=ran a=underrun b=stopped c=underrun d=exit-teardown fifo=counted lap=caught stuck=quarantined",
+        );
+    }
+
+    // OT-126 R1B, relays 550/551: the revoke bound (Dexter F2), the
+    // two-CPU write/revoke race (F5) and START after a failed unmute (Chad
+    // item 4), all kernel-side through the real cap graph.
+    #[cfg(feature = "neo-test-audio-hda-revoke")]
+    match audio_revoke_legs() {
+        Ok(()) => pass(
+            "audio_revoke=ran bound=held stalled_service=recorded race=linearized start_fail=failed+quarantined",
+        ),
+        Err(why) => {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=audio_revoke_{}",
+                SCENARIO,
+                why
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+    }
+
     // Socket teardown: neo-init's legs (exit, kill, revoke) each retake the
     // addresses a dropped handle held. Then the net tables must be back to
     // their baseline, and a listener's last handle must also close the
@@ -6115,6 +6406,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-hotplug")]
     run_usb_hotplug();
+    #[cfg(feature = "neo-test-usb-net-hotplug")]
+    run_usb_net_hotplug();
     #[cfg(feature = "neo-test-ps2-keyboard")]
     run_ps2_keyboard();
     #[cfg(feature = "neo-test-ps2-key-repeat")]
@@ -6731,6 +7024,15 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         run_kernel_rng_selftest();
     }
 
+    #[cfg(feature = "neo-test-irq-window")]
+    run_irq_window_primitive();
+
+    #[cfg(feature = "neo-test-irq-window-nmi")]
+    run_irq_window_nmi_unknown_gs();
+
+    #[cfg(feature = "neo-test-irq-window-pf-unknown-gs")]
+    run_irq_window_pf_unknown_gs();
+
     #[cfg(any(
         feature = "neo-test-dma-isolation-none",
         feature = "neo-test-dma-isolation-dmar",
@@ -6740,6 +7042,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-ehci-iommu")]
     run_usb_ehci_iommu();
+
+    #[cfg(feature = "neo-test-user-top-page-refused")]
+    run_user_top_page();
 
     #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
     run_ot90_s5_exits_qemu();
@@ -7524,6 +7829,16 @@ pub fn handle_page_fault(_sf: &InterruptStackFrame, err: PageFaultErrorCode) {
         EXPECT_ATRIUM_SLICE3_RO_PF => atrium_slice3_ro_fault_asserts(err),
         // CP-49 control: the nested call's `clac` closed the outer window, so
         // the outer closure's next user read faulted under SMAP.
+        // Relay 999 F6: reached at all means the handler's trace didn't read the
+        // bad GS (it would fault again first).
+        #[cfg(feature = "neo-test-irq-window-pf-unknown-gs")]
+        EXPECT_UNKNOWN_GS_PF => {
+            let gs_unknown = !crate::sync::held::per_cpu_is_ready();
+            if gs_unknown {
+                pass("irq_window_pf_unknown_gs=ok trace=gated gs_marked_unknown=true");
+            }
+            fail("reason=pf_did_not_mark_gs_unknown");
+        }
         #[cfg(feature = "neo-test-user-access-nesting")]
         EXPECT_USER_ACCESS_NESTING_PF if smap_error_code_matches(err) => {
             fail("reason=outer_window_closed_by_nested_with_user_access")
@@ -7560,6 +7875,7 @@ pub fn panic_failed(_info: &PanicInfo) -> ! {
     {
         let timeouts = crate::mm::tlb_shootdown::test_counters(0).map_or(0, |c| c.timeouts);
         if INFERENCE_SHOOTDOWN_EXPECT_PANIC.swap(false, Ordering::AcqRel)
+            && crate::sync::held::per_cpu_is_ready()
             && crate::arch::x86_64::per_cpu::current_cpu_id() == 1
             && timeouts > 0
         {
@@ -7896,7 +8212,7 @@ static IRQSAFE_BENCH_MUTEX: crate::sync::IrqSafeMutex<u64> = crate::sync::IrqSaf
 #[cfg(feature = "neo-test-irqsafe-mutex-bench")]
 static SWITCH_BENCH_MUTEX: crate::sync::SwitchMutex<u64> = crate::sync::SwitchMutex::new(0);
 #[cfg(feature = "neo-test-irqsafe-mutex-bench")]
-static SPIN_BENCH_MUTEX: spin::Mutex<u64> = spin::Mutex::new(0);
+static SPIN_BENCH_MUTEX: crate::sync::spin::Mutex<u64> = crate::sync::spin::Mutex::new(0);
 
 #[cfg(feature = "neo-test-irqsafe-mutex-bench")]
 struct BenchStats {
@@ -15656,6 +15972,138 @@ pub fn ring0_fault_reached_halt(vector: crate::user_fault_logic::Vector) {
     debug_exit(EXIT_FAILURE);
 }
 
+/// A one-page program by hand: `code` is placed so that it ends at the end of
+/// the page at `page`, the rest of the page is `nop`, and the entry is the
+/// first byte of `code`. One `PT_LOAD`, read and execute.
+#[cfg(feature = "neo-test-user-top-page-refused")]
+fn one_page_program(page: u64, code: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut elf = alloc::vec![0u8; 0x2000];
+    let entry = page + 0x1000 - code.len() as u64;
+    elf[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&0x3eu16.to_le_bytes()); // x86-64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&entry.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    let ph = 64;
+    elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    elf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // R + X
+    elf[ph + 8..ph + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[ph + 16..ph + 24].copy_from_slice(&page.to_le_bytes());
+    elf[ph + 24..ph + 32].copy_from_slice(&page.to_le_bytes());
+    elf[ph + 32..ph + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[ph + 40..ph + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    for b in &mut elf[0x1000..0x2000] {
+        *b = 0x90;
+    }
+    elf[0x2000 - code.len()..].copy_from_slice(code);
+    elf
+}
+
+/// Spawn `elf`, run it to its end, and return its exit code.
+#[cfg(feature = "neo-test-user-top-page-refused")]
+fn user_top_page_run(name: &'static str, elf: &[u8]) -> i32 {
+    use crate::sched::{self, process};
+    let pid = process::spawn_user(name, elf, &[])
+        .unwrap_or_else(|e| panic!("spawn_user({name}) failed: {e:?}"));
+    while process::any_user_process() {
+        sched::yield_now();
+        sched::reap();
+    }
+    process::take_spawned_exit_code(pid).unwrap_or(255)
+}
+
+/// `user_top_page_refused` and `user_top_page_belt`.
+///
+/// The program: one page, the last page below the canonical boundary
+/// (`0x7fff_ffff_f000`), whose last seven bytes are `mov eax, 0xffff;
+/// syscall`. `SYSCALL` saves the address after itself as the return
+/// address: 2^47, which is not canonical.
+///
+/// - `refused`: the loader must refuse it, by name
+///   (`ElfError::SegmentAtUserTop`).
+/// - `belt` (the loader half is off in this build): it loads and runs; the
+///   syscall's return path must refuse the frame and kill the process, and
+///   the kill must be the belt's, not the emulator's ring-3 fault.
+///
+/// Both then run an ordinary one-page program that exits with 7: the
+/// machine is alive and still runs ring 3.
+#[cfg(feature = "neo-test-user-top-page-refused")]
+fn run_user_top_page() -> ! {
+    use crate::sched::process;
+    const TOP_PAGE: u64 = 0x0000_7fff_ffff_f000;
+    // mov eax, 0xffff (no such syscall) ; syscall
+    let at_the_top = one_page_program(TOP_PAGE, &[0xb8, 0xff, 0xff, 0x00, 0x00, 0x0f, 0x05]);
+    // mov edi, 7 ; mov eax, SYS_EXIT ; syscall
+    let exit = crate::arch::x86_64::syscall::SYS_EXIT as u32;
+    let mut code = alloc::vec![0xbf, 7, 0, 0, 0, 0xb8];
+    code.extend_from_slice(&exit.to_le_bytes());
+    code.extend_from_slice(&[0x0f, 0x05]);
+    let ordinary = one_page_program(0x40_0000, &code);
+
+    #[cfg(not(feature = "neo-test-user-top-page-belt"))]
+    {
+        let refused = process::spawn_user("top-page", &at_the_top, &[]);
+        serial_println!(
+            "user_top_page: spawn of the top-page program: {:?}",
+            refused.as_ref().map(|p| p.0)
+        );
+        // By name. With the loader's kill-switch the variant does not exist
+        // and the spawn succeeds: the control.
+        #[cfg(not(feature = "user-top-page-mappable"))]
+        let by_name = matches!(
+            refused,
+            Err(process::SpawnError::Elf(
+                crate::loader::elf::ElfError::SegmentAtUserTop
+            ))
+        );
+        #[cfg(feature = "user-top-page-mappable")]
+        let by_name = false;
+        if !by_name {
+            fail("reason=top_page_program_not_refused_by_the_loader");
+        }
+        let code = user_top_page_run("ordinary", &ordinary);
+        serial_println!("user_top_page: the ordinary program exited {}", code);
+        if code != 7 {
+            fail("reason=ordinary_program_did_not_run_after_the_refusal");
+        }
+        pass("refused=SegmentAtUserTop ordinary_exit=7");
+    }
+    #[cfg(feature = "neo-test-user-top-page-belt")]
+    {
+        #[cfg(not(feature = "user-return-rip-unchecked"))]
+        let refused_before =
+            crate::arch::x86_64::syscall::USER_RETURN_RIP_REFUSED.load(Ordering::Acquire);
+        let code = user_top_page_run("top-page", &at_the_top);
+        #[cfg(not(feature = "user-return-rip-unchecked"))]
+        let refused = crate::arch::x86_64::syscall::USER_RETURN_RIP_REFUSED.load(Ordering::Acquire)
+            - refused_before;
+        // The belt's kill-switch: nothing refuses; the emulator's ring-3
+        // fault at 2^47 kills the process instead. The control.
+        #[cfg(feature = "user-return-rip-unchecked")]
+        let refused = 0u64;
+        serial_println!(
+            "user_top_page: the top-page program exited {} returns_refused={}",
+            code,
+            refused
+        );
+        if refused != 1 {
+            fail("reason=the_return_to_a_non_canonical_address_was_not_refused");
+        }
+        let after = user_top_page_run("ordinary", &ordinary);
+        serial_println!("user_top_page: the ordinary program exited {}", after);
+        if after != 7 {
+            fail("reason=ordinary_program_did_not_run_after_the_kill");
+        }
+        pass("returns_refused=1 ordinary_exit=7");
+    }
+}
+
 fn pass(extra: &str) -> ! {
     crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     frame("PASS", extra);
@@ -19351,8 +19799,9 @@ fn run_usb_storage_read() -> ! {
 /// succeeded, and the error that ended it (0 = none yet; else 1 + the
 /// `BlockError` discriminant: NoDevice is 1).
 #[cfg(feature = "neo-test-usb-storage-unplug")]
-static UNPLUG_DEVICE: spin::Once<alloc::sync::Arc<dyn crate::drivers::block::BlockDevice>> =
-    spin::Once::new();
+static UNPLUG_DEVICE: crate::sync::spin::Once<
+    alloc::sync::Arc<dyn crate::drivers::block::BlockDevice>,
+> = crate::sync::spin::Once::new();
 #[cfg(feature = "neo-test-usb-storage-unplug")]
 static UNPLUG_READS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "neo-test-usb-storage-unplug")]
@@ -23366,7 +23815,8 @@ fn fb_console_lit(row: usize, rows: usize, scale: usize) -> usize {
 
 /// Where the panic text must land, and what was lit there before it.
 #[cfg(feature = "neo-test-fb-panic-holding-serial")]
-static FB_PANIC_AT: spin::Mutex<Option<(usize, usize, usize)>> = spin::Mutex::new(None);
+static FB_PANIC_AT: crate::sync::spin::Mutex<Option<(usize, usize, usize)>> =
+    crate::sync::spin::Mutex::new(None);
 
 /// Draws made by the CPU-1 drawer (R1-3).
 #[cfg(feature = "neo-test-fb-panic-holding-serial")]
@@ -31875,14 +32325,16 @@ extern "C" fn wa_sender() -> ! {
     use crate::ipc::EndpointSide;
     let race_pid = WA_RACE_PID.load(Ordering::Acquire);
     if race_pid != u32::MAX {
-        // Race leg: fire only once the waiter is in the table, i.e. inside
-        // the window the race hook holds open before the park.
+        // Race leg: fire only once the waiter is inside the window the race
+        // hook holds open before the park: in the table, and past its
+        // readiness scan (`RACE_IN_WINDOW`, set on entry to the hook; PR #265).
         // Back off between polls: a tight loop on the table lock from this
         // CPU starves the waiter's `register` on the BSP (an unfair spin,
         // IF=0, so the BSP takes no ticks while it waits).
         while crate::sched::wait_any::debug_entries(Some(crate::sched::process::ProcessId(
             race_pid,
         ))) == 0
+            || !crate::sched::wait_any::RACE_IN_WINDOW.load(Ordering::Acquire)
         {
             for _ in 0..2_000 {
                 core::hint::spin_loop();
@@ -32152,6 +32604,7 @@ fn run_wait_any_core() -> ! {
     let mut woken = 0;
     for _ in 0..RACE_ROUNDS {
         let pid = wa_arm("wa-race");
+        crate::sched::wait_any::RACE_IN_WINDOW.store(false, Ordering::Release);
         WA_RACE_PID.store(pid.0, Ordering::Release);
         WA_SENDER_DONE.store(false, Ordering::Release);
         let sender = crate::sched::thread::Thread::new("wa-race-sender", wa_sender);
@@ -32410,6 +32863,7 @@ fn run_wait_any_core() -> ! {
     const LAST_ROUNDS: usize = 8;
     for _ in 0..LAST_ROUNDS {
         let pid = wa_arm_multi("wa-race-16", wait_any::ITEMS_MAX);
+        crate::sched::wait_any::RACE_IN_WINDOW.store(false, Ordering::Release);
         WA_RACE_PID.store(pid.0, Ordering::Release);
         WA_SENDER_DONE.store(false, Ordering::Release);
         let sender = crate::sched::thread::Thread::new("wa-race-sender", wa_sender);
@@ -32868,18 +33322,20 @@ fn run_lock_route_races() -> ! {
 #[cfg(feature = "neo-test-ipc-try-send")]
 mod ipc_try_send {
     use super::*;
-    pub static FIXTURE: spin::Mutex<Option<SmpRendezvousFixture>> = spin::Mutex::new(None);
+    pub static FIXTURE: crate::sync::spin::Mutex<Option<SmpRendezvousFixture>> =
+        crate::sync::spin::Mutex::new(None);
     pub static ROUNDS_DONE: AtomicU64 = AtomicU64::new(0);
     pub static FAILED: AtomicU64 = AtomicU64::new(0);
     pub static SENT: AtomicU64 = AtomicU64::new(0);
-    pub static GRANT_CHANNEL: spin::Mutex<Option<alloc::sync::Arc<crate::ipc::Channel>>> =
-        spin::Mutex::new(None);
+    pub static GRANT_CHANNEL: crate::sync::spin::Mutex<
+        Option<alloc::sync::Arc<crate::ipc::Channel>>,
+    > = crate::sync::spin::Mutex::new(None);
     pub static GRANT_RECIPIENT: AtomicU64 = AtomicU64::new(0);
     pub static GRANT_RESULT: core::sync::atomic::AtomicI64 =
         core::sync::atomic::AtomicI64::new(i64::MIN);
     pub const ROUNDS: u64 = 201;
-    pub static GRANTOR_PAYLOAD: spin::Mutex<Option<crate::ipc::GrantPayload>> =
-        spin::Mutex::new(None);
+    pub static GRANTOR_PAYLOAD: crate::sync::spin::Mutex<Option<crate::ipc::GrantPayload>> =
+        crate::sync::spin::Mutex::new(None);
     pub static GRANTOR_RESULT: core::sync::atomic::AtomicI64 =
         core::sync::atomic::AtomicI64::new(i64::MIN);
 
@@ -33651,6 +34107,81 @@ fn run_usb_xhci_select() -> ! {
 /// enumerate both plugs, see the unplug, and the re-plugged keyboard must
 /// deliver. Its control never starts the service and FAILs
 /// `hotplug_not_bound`.
+/// B-33: a USB-Ethernet (CDC-ECM) adapter hot-plugged behind a hub while the
+/// port service runs. Its enumeration and `cdc_ecm::bind` run on the
+/// usb-ports kthread's stack (32 KiB, no guard page), the deepest place a
+/// class driver binds; a bind frame too big for it overflows into the heap
+/// beside it and the guest hangs or corrupts instead of reaching the PASS.
+/// Then a boot mouse is plugged behind the same hub, for `hid_mouse::bind`
+/// on the same stack. Hermetic: the adapter's netdev is QEMU's built-in user
+/// network; nothing is sent.
+#[cfg(feature = "neo-test-usb-net-hotplug")]
+fn run_usb_net_hotplug() -> ! {
+    use crate::drivers::usb::{self, cdc_ecm, hid_mouse, xhci};
+
+    fn wait_for(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
+        let start = crate::arch::x86_64::timer::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        loop {
+            if done() {
+                return true;
+            }
+            let now = crate::arch::x86_64::timer::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(start) >= ticks {
+                return false;
+            }
+            usb::nap_ticks(5);
+        }
+    }
+
+    if cdc_ecm::is_bound() {
+        fail("reason=net_bound_before_plug");
+    }
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} net-hotplug=ready-for-plug",
+        SCENARIO
+    );
+    if !wait_for(1500, cdc_ecm::is_bound) {
+        let (passes, enumerated, detached) = xhci::hotplug::counters();
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=net_not_bound passes={} enumerated={} detached={}",
+            SCENARIO,
+            passes,
+            enumerated,
+            detached
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    // Then a boot mouse behind the same hub (port 1.2): `hid_mouse::bind`
+    // on the same kthread stack.
+    if hid_mouse::is_bound() {
+        fail("reason=mouse_bound_before_plug");
+    }
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} mouse-hotplug=ready-for-plug",
+        SCENARIO
+    );
+    if !wait_for(1500, hid_mouse::is_bound) {
+        let (passes, enumerated, detached) = xhci::hotplug::counters();
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=mouse_not_bound passes={} enumerated={} detached={}",
+            SCENARIO,
+            passes,
+            enumerated,
+            detached
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    let (passes, enumerated, detached) = xhci::hotplug::counters();
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} usb_net_hotplug=ok bound=1 mouse=1 passes={} enumerated={} detached={}",
+        SCENARIO,
+        passes,
+        enumerated,
+        detached
+    );
+    debug_exit(EXIT_SUCCESS);
+}
+
 #[cfg(feature = "neo-test-usb-hotplug")]
 fn run_usb_hotplug() -> ! {
     use crate::drivers::usb::{self, hid_keyboard, xhci};
@@ -34298,11 +34829,42 @@ fn run_audio_hda_admit_fail() -> ! {
         }
     }
     iommu::AUDIO_ADMIT_INJECT.store(0, Ordering::Release);
+    // Depak #157 note 3: the machine-wide states QEMU can't produce. Each
+    // refuses by name before anything is allocated.
+    {
+        use crate::drivers::dma_isolation_logic::Isolation;
+        for (forced, want) in [
+            (Isolation::Unreadable, "firmware-tables-unreadable"),
+            (Isolation::Unknown, "isolation-unknown"),
+        ] {
+            hda::debug_force_isolation(Some(forced));
+            hda::init();
+            let label = hda::last_refusal().map(|r| r.label()).unwrap_or("none");
+            if hda::state() != State::Refused || label != want {
+                fail(&format!(
+                    "reason=audio_hda_forced_isolation_refusal state={:?} got={} want={}",
+                    hda::state(),
+                    label,
+                    want
+                ));
+            }
+            if hda::bus_master_set(dev) || hda::bus_master_grants() != 0 {
+                fail("reason=audio_hda_bus_master_after_isolation_refusal");
+            }
+            if hda::debug_rings_running(dev) != Some((false, false)) {
+                fail("reason=audio_hda_rings_running_after_isolation_refusal");
+            }
+            if crate::drivers::dma_arena::used_pages() != 0 {
+                fail("reason=audio_hda_allocated_after_isolation_refusal");
+            }
+        }
+        hda::debug_force_isolation(None);
+    }
     hda::init();
     hda::start_service();
     audio_hda_running();
     pass(
-        "audio_hda=admit_fail unit_not_translating=refused invalidation_timeout=refused bus_master=clear_on_each rings=never_started allocations=0 uninjected=admitted",
+        "audio_hda=admit_fail unit_not_translating=refused invalidation_timeout=refused tables_unreadable=refused isolation_unknown=refused bus_master=clear_on_each rings=never_started allocations=0 uninjected=admitted",
     );
 }
 
@@ -48454,6 +49016,666 @@ fn run_ot90_kill_switch_off() -> ! {
     pass("power_control=off");
 }
 
+#[cfg(feature = "neo-test-irq-window")]
+static IRQWIN_SWITCH_LOCK: crate::sync::SwitchMutex<u32> = crate::sync::SwitchMutex::new(0);
+#[cfg(feature = "neo-test-irq-window")]
+static IRQWIN_HOLDING: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test-irq-window")]
+static IRQWIN_RELEASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "neo-test-irq-window")]
+static IRQWIN_DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `irq_window_primitive`'s second thread, on the same CPU: it holds a lock
+/// across switches, so the main thread can check that the charge is this
+/// thread's, not whichever thread the CPU runs.
+#[cfg(feature = "neo-test-irq-window")]
+extern "C" fn irq_window_holder() -> ! {
+    let guard = IRQWIN_SWITCH_LOCK.lock();
+    IRQWIN_HOLDING.store(
+        crate::sync::held::thread_count().unwrap_or(u32::MAX),
+        Ordering::Release,
+    );
+    while !IRQWIN_RELEASE.load(Ordering::Acquire) {
+        crate::sched::yield_now();
+    }
+    drop(guard);
+    let after = crate::sync::held::thread_count().unwrap_or(u32::MAX);
+    IRQWIN_HOLDING.store(after, Ordering::Release);
+    IRQWIN_DONE.store(true, Ordering::Release);
+    crate::sched::exit();
+}
+
+#[cfg(feature = "neo-test-irq-window-nmi")]
+static NMI_TARGET_READY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// On CPU 1: make the GS base an unmapped address, as in a swapgs transition
+/// (or an NMI from ring 3), then wait at IF=0 for the NMI. Never returns.
+#[cfg(feature = "neo-test-irq-window-nmi")]
+extern "C" fn nmi_unknown_gs_target() -> ! {
+    crate::arch::x86_64::disable_interrupts();
+    NMI_TARGET_READY.store(true, Ordering::Release);
+    // SAFETY: interrupts stay off and this thread never returns, so nothing
+    // on this CPU reads per-CPU state through GS until the NMI arrives.
+    unsafe {
+        core::arch::asm!(
+            "mov ecx, 0xC0000102", // IA32_KERNEL_GS_BASE
+            "mov eax, 0xdead0000",
+            "xor edx, edx",
+            "wrmsr",
+            "swapgs",
+            "2:",
+            "hlt",
+            "jmp 2b",
+            options(noreturn),
+        );
+    }
+}
+
+/// Relay 973 F6: an NMI to a CPU whose GS base isn't the kernel's prints
+/// its trap line (taking the serial lock) without reading GS, and from then
+/// on every window refuses and no lock reads GS on any CPU.
+#[cfg(feature = "neo-test-irq-window-nmi")]
+fn run_irq_window_nmi_unknown_gs() -> ! {
+    use crate::arch::x86_64::timer::TICKS;
+    use crate::sync::held;
+    if crate::arch::x86_64::smp::online_cpu_count() < 2 {
+        fail("reason=needs_two_cpus");
+    }
+    let t = crate::sched::thread::Thread::new("nmi-unknown-gs", nmi_unknown_gs_target);
+    if crate::sched::scheduler::place_thread_on_cpu(t, 1).is_err() {
+        fail("reason=place_target_failed");
+    }
+    while !NMI_TARGET_READY.load(Ordering::Acquire) {
+        crate::sched::yield_now();
+    }
+    let ready_before = held::per_cpu_is_ready();
+    // Let the target reach its halt loop, then the NMI.
+    let t0 = TICKS.load(Ordering::Acquire);
+    while TICKS.load(Ordering::Acquire) < t0 + 5 {
+        core::hint::spin_loop();
+    }
+    crate::arch::x86_64::apic::send_nmi_ipi(1);
+    let t1 = TICKS.load(Ordering::Acquire);
+    while TICKS.load(Ordering::Acquire) < t1 + 50 {
+        core::hint::spin_loop();
+    }
+    let ready_after = held::per_cpu_is_ready();
+    let count_after = held::thread_count();
+    if !ready_before || ready_after || count_after.is_some() {
+        serial_println!(
+            "irq_window nmi ready_before={} ready_after={} count_after={:?}",
+            ready_before,
+            ready_after,
+            count_after
+        );
+        fail("reason=nmi_did_not_mark_gs_unknown");
+    }
+    pass("irq_window_nmi_unknown_gs=ok nmi_printed=true gs_marked_unknown=true windows=refused");
+}
+
+/// On CPU 1: an unmapped GS base and `swapgs` (a transition state), then a
+/// ring-0 load from an unmapped address. Never returns: the #PF handler ends
+/// the run through the expected-fault hook.
+#[cfg(feature = "neo-test-irq-window-pf-unknown-gs")]
+extern "C" fn pf_unknown_gs_target() -> ! {
+    const FAULT_VA: u64 = 0x0000_00be_ef00_0000;
+    crate::arch::x86_64::disable_interrupts();
+    EXPECTED_CR2.store(FAULT_VA, Ordering::Release);
+    EXPECTED_PAGE_FAULT.store(EXPECT_UNKNOWN_GS_PF, Ordering::Release);
+    // SAFETY: interrupts stay off and nothing returns from the fault.
+    unsafe {
+        core::arch::asm!(
+            "mov ecx, 0xC0000102", // IA32_KERNEL_GS_BASE
+            "mov eax, 0xdead0000",
+            "xor edx, edx",
+            "wrmsr",
+            "swapgs",
+            "mov rax, qword ptr [rsi]",
+            "2:",
+            "hlt",
+            "jmp 2b",
+            // Not eax/ecx/edx: the wrmsr above overwrites them.
+            in("rsi") FAULT_VA,
+            options(noreturn),
+        );
+    }
+}
+
+/// Relay 999 F6: a fatal ring-0 #PF on a CPU without the kernel's GS, with
+/// tracing on, marks GS unknown before its trace.
+#[cfg(feature = "neo-test-irq-window-pf-unknown-gs")]
+fn run_irq_window_pf_unknown_gs() -> ! {
+    if crate::arch::x86_64::smp::online_cpu_count() < 2 {
+        fail("reason=needs_two_cpus");
+    }
+    let t = crate::sched::thread::Thread::new("pf-unknown-gs", pf_unknown_gs_target);
+    if crate::sched::scheduler::place_thread_on_cpu(t, 1).is_err() {
+        fail("reason=place_target_failed");
+    }
+    // The target's fault ends the run; wait for it.
+    loop {
+        crate::sched::yield_now();
+    }
+}
+
+#[cfg(feature = "neo-test-irq-window")]
+mod irqwin_legs {
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+    use crate::sync::SwitchMutex;
+
+    pub static FORGOT: SwitchMutex<u32> = SwitchMutex::new(0);
+    pub static FORGOT_DONE: AtomicBool = AtomicBool::new(false);
+    pub static POISON_COUNT: AtomicU32 = AtomicU32::new(0);
+    pub static POISON_WINDOW: AtomicU32 = AtomicU32::new(0);
+    pub static POISON_DONE: AtomicBool = AtomicBool::new(false);
+    pub static CORUN_TICKS: AtomicU64 = AtomicU64::new(0);
+    pub static CORUN_STOP: AtomicBool = AtomicBool::new(false);
+    pub static CORUN_DONE: AtomicBool = AtomicBool::new(false);
+    pub static REMOTE: SwitchMutex<u32> = SwitchMutex::new(0);
+    pub static REMOTE_HELD: AtomicBool = AtomicBool::new(false);
+    pub static REMOTE_RELEASE: AtomicBool = AtomicBool::new(false);
+    pub static REMOTE_DONE: AtomicBool = AtomicBool::new(false);
+    pub static ONCE_RACE: crate::sync::spin::Once<u32> = crate::sync::spin::Once::new();
+    pub static ONCE_RUNS: AtomicU32 = AtomicU32::new(0);
+    pub static ONCE_GO: AtomicBool = AtomicBool::new(false);
+    pub static ONCE_DONE: AtomicU32 = AtomicU32::new(0);
+
+    /// Takes a counted lock, forgets the guard, and exits holding it (F2).
+    pub extern "C" fn forgetful() -> ! {
+        core::mem::forget(FORGOT.lock());
+        FORGOT_DONE.store(true, Ordering::Release);
+        crate::sched::exit();
+    }
+
+    /// Charges its own counter past the limit, so it is poisoned (F1), tries
+    /// a window, releases every charge, and exits still poisoned.
+    pub extern "C" fn poisoner() -> ! {
+        use crate::sync::held::{self, Charge, LIMIT};
+        let charges: alloc::vec::Vec<Charge> = (0..=LIMIT).map(|_| Charge::new()).collect();
+        for c in &charges {
+            // The pure rule, without `held::acquire`'s debug assertion.
+            let _ = c.take(held::current_counter());
+        }
+        for c in &charges {
+            let _ = c.release();
+        }
+        POISON_COUNT.store(held::thread_count().unwrap_or(0), Ordering::Release);
+        crate::arch::x86_64::disable_interrupts();
+        crate::arch::x86_64::irq_window::expect_skips_for_test(1);
+        let opened = crate::arch::x86_64::irq_window::irq_window();
+        crate::arch::x86_64::enable_interrupts();
+        POISON_WINDOW.store(if opened { 2 } else { 1 }, Ordering::Release);
+        POISON_DONE.store(true, Ordering::Release);
+        drop(charges);
+        crate::sched::exit();
+    }
+
+    /// The co-runner for the forced-switch leg: on the same CPU, it counts
+    /// and clobbers xmm8-15 while it runs, until told to stop.
+    pub extern "C" fn corunner() -> ! {
+        while !CORUN_STOP.load(Ordering::Acquire) {
+            CORUN_TICKS.fetch_add(1, Ordering::Release);
+            // SAFETY: writes only xmm8-15, declared clobbered.
+            unsafe {
+                core::arch::asm!(
+                    "pcmpeqd xmm8, xmm8", "pcmpeqd xmm9, xmm9", "pcmpeqd xmm10, xmm10",
+                    "pcmpeqd xmm11, xmm11", "pcmpeqd xmm12, xmm12", "pcmpeqd xmm13, xmm13",
+                    "pcmpeqd xmm14, xmm14", "pcmpeqd xmm15, xmm15",
+                    out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                    out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+                    options(nostack, nomem),
+                );
+            }
+            core::hint::spin_loop();
+        }
+        CORUN_DONE.store(true, Ordering::Release);
+        crate::sched::exit();
+    }
+
+    /// Holds `REMOTE` on another CPU until released.
+    pub extern "C" fn remote_holder() -> ! {
+        let g = REMOTE.lock();
+        REMOTE_HELD.store(true, Ordering::Release);
+        while !REMOTE_RELEASE.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        drop(g);
+        REMOTE_DONE.store(true, Ordering::Release);
+        crate::sched::exit();
+    }
+
+    /// Races `ONCE_RACE`'s initializer with the main thread.
+    pub extern "C" fn once_racer() -> ! {
+        while !ONCE_GO.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        let v = *ONCE_RACE.call_once(init_slowly);
+        ONCE_DONE.fetch_add(v, Ordering::AcqRel);
+        crate::sched::exit();
+    }
+
+    pub fn init_slowly() -> u32 {
+        ONCE_RUNS.fetch_add(1, Ordering::AcqRel);
+        for _ in 0..2_000_000 {
+            core::hint::spin_loop();
+        }
+        7
+    }
+}
+
+/// THINK long-IF=0 §7: the interrupt-window primitive's own acceptance,
+/// before any syscall uses it. Every step reports a line; the pass line
+/// sums them up.
+#[cfg(feature = "neo-test-irq-window")]
+fn run_irq_window_primitive() -> ! {
+    use crate::arch::x86_64 as arch;
+    use crate::arch::x86_64::irq_window as win;
+    use crate::arch::x86_64::timer::TICKS;
+    use crate::sync::held;
+    use crate::sync::spin::{Lazy, Once};
+    use crate::sync::ticket_mutex::TicketMutex;
+    use crate::sync::{IrqSafeMutex, SwitchMutex};
+
+    static SW: SwitchMutex<u32> = SwitchMutex::new(0);
+    static TK: TicketMutex<u32> = TicketMutex::new(0);
+    static IS: IrqSafeMutex<u32> = IrqSafeMutex::new(0);
+    static ONCE: Once<u32> = Once::new();
+    static LAZY: Lazy<u32> = Lazy::new(|| held::thread_count().unwrap_or(999));
+    let count = || held::thread_count().unwrap_or_else(|| fail("reason=count_not_per_thread"));
+    let want = |what: &str, got: u32, expected: u32| {
+        if got != expected {
+            serial_println!("irq_window {} count={} expected={}", what, got, expected);
+            fail("reason=count_wrong");
+        }
+    };
+
+    if arch::per_cpu::current_cpu_id() != 0 {
+        fail("reason=not_on_bsp");
+    }
+    #[cfg(not(feature = "neo-test-irq-window-count-off-control"))]
+    {
+        // 1. Every lock kind counts once, a failed try counts nothing, and
+        //    each release balances.
+        want("start", count(), 0);
+        {
+            let _a = SW.lock();
+            want("switch", count(), 1);
+            if SW.try_lock().is_some() {
+                fail("reason=switch_try_lock_succeeded_on_held");
+            }
+            want("switch_try_failed", count(), 1);
+            let _b = TK.lock();
+            want("switch+ticket", count(), 2);
+            if TK.try_lock().is_some() {
+                fail("reason=ticket_try_lock_succeeded_on_held");
+            }
+            want("ticket_try_failed", count(), 2);
+        }
+        want("released", count(), 0);
+        // A successful try counts once, like a lock (relay 973 F7).
+        {
+            let _t = SW
+                .try_lock()
+                .unwrap_or_else(|| fail("reason=switch_try_lock_failed_free"));
+            want("switch_try_ok", count(), 1);
+            let _u = TK
+                .try_lock()
+                .unwrap_or_else(|| fail("reason=ticket_try_lock_failed_free"));
+            want("ticket_try_ok", count(), 2);
+        }
+        want("try_released", count(), 0);
+        arch::enable_interrupts();
+        // A failed IRQ-safe try at IF=1 leaves IF on and charges nothing: the
+        // lock is held by a forgotten guard (its holder's IF went off with it).
+        {
+            static IS2: IrqSafeMutex<u32> = IrqSafeMutex::new(0);
+            core::mem::forget(IS2.lock());
+            want("irqsafe_forgotten", count(), 1);
+            arch::enable_interrupts();
+            if IS2.try_lock().is_some() {
+                fail("reason=irqsafe_try_lock_succeeded_on_held_if_on");
+            }
+            if !arch::interrupts_enabled() {
+                fail("reason=failed_try_lock_at_if1_left_if_off");
+            }
+            want("irqsafe_try_failed_if1", count(), 1);
+            // SAFETY: the forgotten guard is never used.
+            unsafe { IS2.force_unlock_for_test() };
+            want("irqsafe_forced", count(), 0);
+        }
+        {
+            let _g = IS.lock();
+            want("irqsafe", count(), 1);
+            let if_before = arch::interrupts_enabled();
+            if IS.try_lock().is_some() {
+                fail("reason=irqsafe_try_lock_succeeded_on_held");
+            }
+            if arch::interrupts_enabled() != if_before {
+                fail("reason=failed_try_lock_changed_if");
+            }
+            want("irqsafe_try_failed", count(), 1);
+        }
+        if !arch::interrupts_enabled() {
+            fail("reason=irqsafe_guard_did_not_restore_if");
+        }
+        want("irqsafe_released", count(), 0);
+        let in_once = *ONCE.call_once(|| held::thread_count().unwrap_or(999));
+        want("once_initializer", in_once, 1);
+        want("once_done", count(), 0);
+        want("lazy_initializer", *LAZY, 1);
+        want("lazy_done", count(), 0);
+        // A second call runs nothing (a wrapper that re-ran its initializer
+        // would see count 1 again, or run the failing closure).
+        let again = *ONCE.call_once(|| fail("reason=once_initializer_ran_twice"));
+        want("once_again", again, 1);
+        want("lazy_again", *LAZY, 1);
+        want("once_lazy_done", count(), 0);
+        serial_println!(
+            "irq_window counts switch=1 ticket=1 irqsafe=1 once=1 lazy=1 failed_try=0 if_restored=true balanced=true"
+        );
+
+        // 2. A window at count 0 takes the tick pending while IF was off.
+        arch::disable_interrupts();
+        let ticks0 = TICKS.load(Ordering::Acquire);
+        while !arch::pic::irq0_pending_for_test() {
+            core::hint::spin_loop();
+        }
+        if TICKS.load(Ordering::Acquire) != ticks0 {
+            fail("reason=tick_taken_with_if_off");
+        }
+        let opened = win::irq_window();
+        let ticks1 = TICKS.load(Ordering::Acquire);
+        if !opened || ticks1 == ticks0 {
+            serial_println!(
+                "irq_window take opened={} ticks={}",
+                opened,
+                ticks1 - ticks0
+            );
+            fail("reason=window_did_not_take_pending_tick");
+        }
+        if arch::interrupts_enabled() {
+            fail("reason=window_left_if_on");
+        }
+        serial_println!("irq_window take opened=true tick_taken=true if_after=off");
+    }
+
+    // 3. A window under a lock is skipped: counted, nothing opens, and the
+    //    pending tick stays pending. (The control counts nothing, so it opens.)
+    arch::disable_interrupts();
+    let skipped0 = win::skipped();
+    let guard = SW.lock();
+    while !arch::pic::irq0_pending_for_test() {
+        core::hint::spin_loop();
+    }
+    let ticks0 = TICKS.load(Ordering::Acquire);
+    win::expect_skips_for_test(1);
+    let opened = win::irq_window();
+    let ticks1 = TICKS.load(Ordering::Acquire);
+    drop(guard);
+    #[cfg(feature = "neo-test-irq-window-count-off-control")]
+    {
+        if opened && ticks1 != ticks0 {
+            pass("irq_window_count_off_control=expected window_opened_under_lock tick_taken=true");
+        }
+        fail("reason=control_did_not_open_under_lock");
+    }
+    #[cfg(not(feature = "neo-test-irq-window-count-off-control"))]
+    {
+        let still_pending = arch::pic::irq0_pending_for_test();
+        if opened || ticks1 != ticks0 || win::skipped() != skipped0 + 1 || !still_pending {
+            serial_println!(
+                "irq_window skip opened={} ticks={} skipped={}",
+                opened,
+                ticks1 - ticks0,
+                win::skipped() - skipped0
+            );
+            fail("reason=window_opened_under_lock");
+        }
+        serial_println!("irq_window skip opened=false tick_pending=true skipped=1");
+
+        // 4. The IF-on stretch: on at count 0; under a lock, skipped, and its
+        //    closure runs once at the caller's IF.
+        let on = win::with_irqs_on(arch::interrupts_enabled);
+        if !on || arch::interrupts_enabled() {
+            fail("reason=with_irqs_on_not_on_or_not_restored");
+        }
+        let guard = SW.lock();
+        win::expect_skips_for_test(1);
+        let mut runs = 0;
+        let on_under_lock = win::with_irqs_on(|| {
+            runs += 1;
+            arch::interrupts_enabled()
+        });
+        drop(guard);
+        if on_under_lock || runs != 1 || win::skipped() != skipped0 + 2 {
+            fail("reason=with_irqs_on_under_lock_not_skipped_once");
+        }
+        // F5: the caller's IF is restored whatever the closure does.
+        arch::enable_interrupts();
+        win::with_irqs_on(arch::disable_interrupts);
+        if !arch::interrupts_enabled() {
+            fail("reason=with_irqs_on_if1_not_restored");
+        }
+        arch::disable_interrupts();
+        let guard = SW.lock();
+        win::expect_skips_for_test(1);
+        win::with_irqs_on(arch::enable_interrupts);
+        let if_after_skip = arch::interrupts_enabled();
+        arch::disable_interrupts();
+        drop(guard);
+        if if_after_skip {
+            fail("reason=with_irqs_on_skip_not_restored");
+        }
+        serial_println!("irq_window stretch on=true under_lock=skipped runs=1 if_restored=off");
+        serial_println!("irq_window stretch restored if1_closure_off=on if0_skip_closure_on=off");
+
+        // 5. Per-thread attribution across switches: a thread on this CPU
+        //    holds a lock across yields; this thread's count stays 0.
+        arch::enable_interrupts();
+        let holder = crate::sched::thread::Thread::new("irq-window-holder", irq_window_holder);
+        if crate::sched::scheduler::place_thread_on_cpu(holder, 0).is_err() {
+            fail("reason=place_holder_failed");
+        }
+        while IRQWIN_HOLDING.load(Ordering::Acquire) == 0 {
+            crate::sched::yield_now();
+        }
+        let holder_count = IRQWIN_HOLDING.load(Ordering::Acquire);
+        for _ in 0..100 {
+            crate::sched::yield_now();
+        }
+        want("main_while_holder_holds", count(), 0);
+        IRQWIN_RELEASE.store(true, Ordering::Release);
+        while !IRQWIN_DONE.load(Ordering::Acquire) {
+            crate::sched::yield_now();
+        }
+        want(
+            "holder_after_release",
+            IRQWIN_HOLDING.load(Ordering::Acquire),
+            0,
+        );
+        want("main_after", count(), 0);
+        if holder_count != 1 {
+            fail_with_hex("reason=holder_count holder", u64::from(holder_count));
+        }
+        serial_println!("irq_window switch holder=1 main=0 holder_after=0");
+
+        // 6. A timer switch inside the window's instruction sequence, with
+        //    xmm8-15 live: a co-runner on this CPU clobbers them whenever it
+        //    runs. The sequence is irq_window's (`sti; nop; cli`), repeated
+        //    until the co-runner has run inside it.
+        {
+            use irqwin_legs as legs;
+            let co = crate::sched::thread::Thread::new("irq-window-corun", legs::corunner);
+            if crate::sched::scheduler::place_thread_on_cpu(co, 0).is_err() {
+                fail("reason=place_corunner_failed");
+            }
+            arch::disable_interrupts();
+            want("before_switch_window", count(), 0);
+            let start = legs::CORUN_TICKS.load(Ordering::Acquire);
+            let sentinel: u64 = 0x5a5a_1234_cafe_0042;
+            let mut out = [0u64; 8];
+            let mut iters: u64 = 400_000_000;
+            // SAFETY: the window sequence at count 0 with IF=0 on entry and
+            // exit; xmm8-15 are this block's own, read back at its end.
+            unsafe {
+                core::arch::asm!(
+                    "movq xmm8, {s}", "movq xmm9, {s}", "movq xmm10, {s}", "movq xmm11, {s}",
+                    "movq xmm12, {s}", "movq xmm13, {s}", "movq xmm14, {s}", "movq xmm15, {s}",
+                    "2:",
+                    "sti", "nop", "cli",
+                    "cmp qword ptr [{ctr}], {start}",
+                    "jne 3f",
+                    "dec {n}",
+                    "jnz 2b",
+                    "3:",
+                    "movq qword ptr [{o}], xmm8", "movq qword ptr [{o} + 8], xmm9",
+                    "movq qword ptr [{o} + 16], xmm10", "movq qword ptr [{o} + 24], xmm11",
+                    "movq qword ptr [{o} + 32], xmm12", "movq qword ptr [{o} + 40], xmm13",
+                    "movq qword ptr [{o} + 48], xmm14", "movq qword ptr [{o} + 56], xmm15",
+                    s = in(reg) sentinel,
+                    ctr = in(reg) legs::CORUN_TICKS.as_ptr(),
+                    start = in(reg) start,
+                    n = inout(reg) iters,
+                    o = in(reg) out.as_mut_ptr(),
+                    out("xmm8") _, out("xmm9") _, out("xmm10") _, out("xmm11") _,
+                    out("xmm12") _, out("xmm13") _, out("xmm14") _, out("xmm15") _,
+                );
+            }
+            let switched = legs::CORUN_TICKS.load(Ordering::Acquire) != start;
+            arch::enable_interrupts();
+            legs::CORUN_STOP.store(true, Ordering::Release);
+            while !legs::CORUN_DONE.load(Ordering::Acquire) {
+                crate::sched::yield_now();
+            }
+            if !switched || iters == 0 {
+                fail("reason=no_switch_inside_window");
+            }
+            if out.iter().any(|&v| v != sentinel) {
+                fail("reason=xmm_clobbered_across_window_switch");
+            }
+            want("after_switch_window", count(), 0);
+            serial_println!("irq_window switch_in_window switched=true xmm8_15=kept");
+        }
+
+        // 7. A thread that exits holding a lock (a forgotten guard) is
+        //    quarantined at reap; the lock's later force-unlock discharges
+        //    into storage that was never reused (F2).
+        {
+            use irqwin_legs as legs;
+            let q0 = held::quarantined();
+            let t = crate::sched::thread::Thread::new("irq-window-forget", legs::forgetful);
+            if crate::sched::scheduler::place_thread_on_cpu(t, 0).is_err() {
+                fail("reason=place_forgetful_failed");
+            }
+            while !legs::FORGOT_DONE.load(Ordering::Acquire) {
+                crate::sched::yield_now();
+            }
+            for _ in 0..1_000 {
+                crate::sched::yield_now();
+                crate::sched::reap();
+                if held::quarantined() > q0 {
+                    break;
+                }
+            }
+            if held::quarantined() != q0 + 1 {
+                fail("reason=charged_thread_not_quarantined");
+            }
+            // SAFETY: the forgotten guard's thread has exited.
+            unsafe { legs::FORGOT.force_unlock() };
+            {
+                let _g = legs::FORGOT.lock();
+                want("forgot_relocked", count(), 1);
+            }
+            want("forgot_done", count(), 0);
+            serial_println!("irq_window quarantine exited_holding=quarantined force_unlock=safe");
+        }
+
+        // 8. A poisoned counter (over the limit, then drained) refuses every
+        //    window for its thread, and the thread is quarantined (F1).
+        {
+            use irqwin_legs as legs;
+            let q0 = held::quarantined();
+            let t = crate::sched::thread::Thread::new("irq-window-poison", legs::poisoner);
+            if crate::sched::scheduler::place_thread_on_cpu(t, 0).is_err() {
+                fail("reason=place_poisoner_failed");
+            }
+            while !legs::POISON_DONE.load(Ordering::Acquire) {
+                crate::sched::yield_now();
+            }
+            for _ in 0..1_000 {
+                crate::sched::yield_now();
+                crate::sched::reap();
+                if held::quarantined() > q0 {
+                    break;
+                }
+            }
+            let c = legs::POISON_COUNT.load(Ordering::Acquire);
+            if c == 0 || !held::value_is_poisoned(c) {
+                fail("reason=drained_counter_not_poisoned");
+            }
+            if legs::POISON_WINDOW.load(Ordering::Acquire) != 1 {
+                fail("reason=poisoned_thread_got_a_window");
+            }
+            if held::quarantined() != q0 + 1 {
+                fail("reason=poisoned_thread_not_quarantined");
+            }
+            want("after_poison", count(), 0);
+            serial_println!("irq_window poison drained=poisoned window=refused quarantined=true");
+        }
+
+        // 9. Another CPU's held lock is that thread's, not this one's, and a
+        //    concurrent Once initializes exactly once (needs a second CPU).
+        if crate::arch::x86_64::smp::online_cpu_count() > 1 {
+            use irqwin_legs as legs;
+            let r = crate::sched::thread::Thread::new("irq-window-remote", legs::remote_holder);
+            if crate::sched::scheduler::place_thread_on_cpu(r, 1).is_err() {
+                fail("reason=place_remote_failed");
+            }
+            while !legs::REMOTE_HELD.load(Ordering::Acquire) {
+                crate::sched::yield_now();
+            }
+            arch::disable_interrupts();
+            let opened = win::irq_window();
+            arch::enable_interrupts();
+            if !opened {
+                fail("reason=window_refused_for_remote_lock");
+            }
+            legs::REMOTE_RELEASE.store(true, Ordering::Release);
+            while !legs::REMOTE_DONE.load(Ordering::Acquire) {
+                crate::sched::yield_now();
+            }
+            let o = crate::sched::thread::Thread::new("irq-window-once", legs::once_racer);
+            if crate::sched::scheduler::place_thread_on_cpu(o, 1).is_err() {
+                fail("reason=place_once_racer_failed");
+            }
+            legs::ONCE_GO.store(true, Ordering::Release);
+            let v = *legs::ONCE_RACE.call_once(legs::init_slowly);
+            while legs::ONCE_DONE.load(Ordering::Acquire) == 0 {
+                crate::sched::yield_now();
+            }
+            if v != 7
+                || legs::ONCE_DONE.load(Ordering::Acquire) != 7
+                || legs::ONCE_RUNS.load(Ordering::Acquire) != 1
+            {
+                fail("reason=once_race_ran_more_than_once");
+            }
+            want("after_cross_cpu", count(), 0);
+            serial_println!("irq_window cross_cpu remote_lock=not_ours once_race=runs1");
+        } else {
+            serial_println!("irq_window cross_cpu skipped=single_cpu");
+        }
+        for _ in 0..1_000 {
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        pass(
+            "irq_window_primitive=ok counts=balanced window=tick skip=forced stretch=checked switch=per_thread",
+        );
+    }
+}
+
 #[cfg(feature = "neo-test-kernel-rng-selftest")]
 fn run_kernel_rng_selftest() -> ! {
     use crate::rng::{KatResult, run_all_kats};
@@ -54940,4 +56162,314 @@ fn run_dma_isolation() -> ! {
     }
     serial_println!("NEO_TEST/1 event=PASS name={}", SCENARIO);
     debug_exit(EXIT_SUCCESS);
+}
+
+// --- OT-126 R1B: the revoke cell (relays 550/551) ------------------------------------------
+
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+mod audio_revoke {
+    use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize};
+
+    /// The stream the race's writer publishes into (an `Arc` leaked for
+    /// the leg; the stream outlives it).
+    pub static STREAM: AtomicUsize = AtomicUsize::new(0);
+    pub static WRITE_RESULT: AtomicI64 = AtomicI64::new(i64::MIN);
+    pub static WRITE_DONE: AtomicU32 = AtomicU32::new(0);
+    pub static VICTIM_PID: AtomicU64 = AtomicU64::new(0);
+    pub static VICTIM_IDX: AtomicU32 = AtomicU32::new(0);
+    pub static REVOKE_STARTED: AtomicU32 = AtomicU32::new(0);
+    pub static REVOKE_DONE: AtomicU32 = AtomicU32::new(0);
+}
+
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+extern "C" fn audio_race_writer() -> ! {
+    use crate::drivers::audio::{hda, stream::AudioStream};
+    use audio_revoke::*;
+    // SAFETY: the leg leaked one `Arc` into STREAM and keeps the stream
+    // alive (its table entry) until this thread reports done.
+    let obj = unsafe { &*(STREAM.load(Ordering::SeqCst) as *const AudioStream) };
+    let r = hda::write(obj, &[0u8; 1920]).map_or(-1, |n| n as i64);
+    WRITE_RESULT.store(r, Ordering::SeqCst);
+    WRITE_DONE.store(1, Ordering::SeqCst);
+    crate::sched::exit();
+}
+
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+extern "C" fn audio_race_revoker() -> ! {
+    use crate::sched::process::{self, ProcessId};
+    use audio_revoke::*;
+    REVOKE_STARTED.store(1, Ordering::SeqCst);
+    let _ = process::revoke_handle(
+        ProcessId(VICTIM_PID.load(Ordering::SeqCst) as u32),
+        VICTIM_IDX.load(Ordering::SeqCst),
+    );
+    REVOKE_DONE.store(1, Ordering::SeqCst);
+    crate::sched::exit();
+}
+
+/// A process holding the playback root, and a stream opened under it the
+/// way `audio_open` does: `(process, stream index, stream)`.
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+fn audio_revoke_open(
+    name: &'static str,
+) -> Result<
+    (
+        alloc::sync::Arc<crate::sched::process::Process>,
+        u32,
+        alloc::sync::Arc<crate::drivers::audio::stream::AudioStream>,
+    ),
+    &'static str,
+> {
+    use crate::drivers::audio::{abi_logic as abi, hda};
+    use crate::sched::process::{self, CapRights, Handle, Process};
+    let pmap = crate::mm::pmap::Pmap::new().map_err(|_| "pmap")?;
+    let proc = process::register(Process::new_user(name, pmap));
+    let root = process::root_audio_playback_cap();
+    let (cap_id, rights) = match &root {
+        Handle::AudioPlayback { cap_id, rights } => (*cap_id, *rights),
+        _ => return Err("root_kind"),
+    };
+    process::install_cap(&proc, root, None).map_err(|_| "root_install")?;
+    let cfg = abi::Config {
+        rate_hz: 48_000,
+        channels: 2,
+        period_frames: 480,
+        period_count: 4,
+    };
+    let obj = hda::open(cfg).map_err(|_| "open")?;
+    let handle = Handle::AudioStream {
+        stream: obj.clone(),
+        cap_id: process::alloc_cap_id(),
+        rights: CapRights::new(rights.meta, abi::stream_rights(rights.semantic)),
+    };
+    let idx = process::install_cap(&proc, handle, Some(cap_id)).map_err(|_| "stream_install")?;
+    Ok((proc, idx, obj))
+}
+
+#[cfg(feature = "neo-test-audio-hda-revoke")]
+fn audio_revoke_legs() -> Result<(), &'static str> {
+    use crate::drivers::audio::{abi_logic as abi, hda, stream};
+    use crate::sched::process;
+    let ticks = || crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+    let sleep = crate::sched::tick_sleep::sleep_ticks;
+    let silence = [0u8; 1920];
+    let running = || hda::playback_report().converter_running;
+    let start = |obj: &stream::AudioStream| -> Result<(), &'static str> {
+        for _ in 0..4 {
+            if hda::write(obj, &silence) != Ok(480) {
+                return Err("write");
+            }
+        }
+        hda::control(obj, abi::ACTION_START).map_err(|_| "start")?;
+        // Keep it fed for a few passes: it is really playing.
+        for _ in 0..6 {
+            let _ = hda::write(obj, &silence);
+            sleep(1);
+        }
+        if !running() {
+            return Err("not_running");
+        }
+        Ok(())
+    };
+    let wait_stopped = |limit: u64| -> bool {
+        for _ in 0..limit {
+            if !running() && !hda::playback_report().open {
+                return true;
+            }
+            sleep(1);
+        }
+        false
+    };
+
+    // 1. The bound (F2, option (i)): DMA stops (RUN reads back clear)
+    //    within 100 ms (10 ticks) of the service pass that sees the revoke.
+    //    Every mute verb after the stop stalls 300 ms: they aren't DMA and
+    //    sit outside the bound, so RUN must clear just as fast.
+    let (proc, idx, obj) = audio_revoke_open("audio-revoke-1")?;
+    start(&obj)?;
+    hda::debug_stall_mute(300);
+    process::revoke_handle(proc.pid, idx).map_err(|_| "revoke_1")?;
+    let killed = stream::race::last_kill_tick();
+    if obj.alive() {
+        return Err("alive_after_revoke");
+    }
+    if !wait_stopped(100) {
+        return Err("not_torn_down_1");
+    }
+    hda::debug_stall_mute(0);
+    let (seen, cleared) = hda::debug_revoke_ticks();
+    serial_println!(
+        "[ kernel ] audio-revoke: prompt killed={} seen={} run_clear={} kill_to_clear_ms={} seen_to_clear_ms={} mute_stall_ms=300",
+        killed,
+        seen,
+        cleared,
+        cleared.saturating_sub(killed) * 10,
+        cleared.saturating_sub(seen) * 10
+    );
+    if seen < killed || cleared < seen || cleared - seen > 10 {
+        return Err("bound_seen_to_clear");
+    }
+    // With the service running normally the whole residual is inside it.
+    if cleared - killed > 10 {
+        return Err("bound_kill_to_clear");
+    }
+    drop(obj);
+
+    // 2. A starved service (the I-14(b) class): 200 ms late. The residual
+    //    is recorded, not claimed to be 100 ms; RUN still clears on the
+    //    pass that sees the revoke.
+    let (proc, idx, obj) = audio_revoke_open("audio-revoke-2")?;
+    start(&obj)?;
+    // Arm the stall a pass ahead (Dexter N2): after two ticks the service
+    // has taken it and is inside its long nap when the revoke lands.
+    hda::debug_stall_service(20);
+    sleep(2);
+    process::revoke_handle(proc.pid, idx).map_err(|_| "revoke_2")?;
+    let killed = stream::race::last_kill_tick();
+    if !wait_stopped(200) {
+        return Err("not_torn_down_2");
+    }
+    let (seen, cleared) = hda::debug_revoke_ticks();
+    serial_println!(
+        "[ kernel ] audio-revoke: stalled-service killed={} seen={} run_clear={} kill_to_clear_ms={} (recorded, not bounded)",
+        killed,
+        seen,
+        cleared,
+        cleared.saturating_sub(killed) * 10
+    );
+    if cleared < seen || cleared - seen > 10 {
+        return Err("bound_seen_to_clear_stalled");
+    }
+    // It really was the stalled case: the residual is past the prompt bound.
+    if cleared.saturating_sub(killed) <= 10 {
+        return Err("stall_not_in_effect");
+    }
+    drop(obj);
+
+    // 3. The race (F5): a write on CPU 1 stops inside its publish window;
+    //    a revoke on CPU 2 must wait for it, then win: the in-window write
+    //    lands, the kill returns after it, and the next write is refused.
+    for cpu in [1, 2] {
+        let mut ready = false;
+        for _ in 0..100_000 {
+            if crate::sched::scheduler::cpu_scheduler_ready(cpu) {
+                ready = true;
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if !ready {
+            return Err("needs_cpus_1_and_2");
+        }
+    }
+    use audio_revoke::*;
+    let (proc, idx, obj) = audio_revoke_open("audio-revoke-3")?;
+    STREAM.store(
+        alloc::sync::Arc::into_raw(obj.clone()) as usize,
+        Ordering::SeqCst,
+    );
+    VICTIM_PID.store(proc.pid.0 as u64, Ordering::SeqCst);
+    VICTIM_IDX.store(idx, Ordering::SeqCst);
+    stream::race::arm();
+    let writer = crate::sched::thread::Thread::new("audio-race-w", audio_race_writer);
+    crate::sched::scheduler::place_thread_on_cpu(writer, 1).map_err(|_| "place_writer")?;
+    let mut reached = false;
+    for _ in 0..500 {
+        if stream::race::reached() {
+            reached = true;
+            break;
+        }
+        sleep(1);
+    }
+    if !reached {
+        return Err("writer_never_in_window");
+    }
+    let revoker = crate::sched::thread::Thread::new("audio-race-r", audio_race_revoker);
+    crate::sched::scheduler::place_thread_on_cpu(revoker, 2).map_err(|_| "place_revoker")?;
+    for _ in 0..500 {
+        if REVOKE_STARTED.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        sleep(1);
+    }
+    // The revoke must be held by the open window: the kill reports it saw
+    // a publish in progress and is waiting (structural, not a timing guess).
+    for _ in 0..500 {
+        if stream::race::kill_is_waiting() {
+            break;
+        }
+        sleep(1);
+    }
+    let held = stream::race::kill_is_waiting()
+        && REVOKE_DONE.load(Ordering::SeqCst) == 0
+        && stream::race::order().1 == 0;
+    stream::race::release();
+    for _ in 0..500 {
+        if WRITE_DONE.load(Ordering::SeqCst) == 1 && REVOKE_DONE.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        sleep(1);
+    }
+    let (published, killed) = stream::race::order();
+    let wrote = WRITE_RESULT.load(Ordering::SeqCst);
+    let after = hda::write(&obj, &silence);
+    serial_println!(
+        "[ kernel ] audio-revoke: race held={} write={} publish_seq={} kill_seq={} write_after={:?}",
+        held,
+        wrote,
+        published,
+        killed,
+        after
+    );
+    if !held {
+        return Err("revoke_not_held_by_window");
+    }
+    if wrote != 480 || published == 0 || killed == 0 || published >= killed {
+        return Err("race_order");
+    }
+    if after != Err(hda::CallError::Gone) {
+        return Err("write_after_revoke");
+    }
+    // SAFETY: the Arc leaked above; the writer has finished with it.
+    drop(unsafe {
+        alloc::sync::Arc::from_raw(STREAM.swap(0, Ordering::SeqCst) as *const stream::AudioStream)
+    });
+    if !wait_stopped(100) {
+        return Err("not_torn_down_3");
+    }
+    drop(obj);
+
+    // 4. Last (it quarantines): START whose unmute fails never writes RUN;
+    //    the stream reads FAILED and the controller is quarantined.
+    let starts = hda::playback_report().starts;
+    let (_proc, _idx, obj) = audio_revoke_open("audio-revoke-4")?;
+    for _ in 0..2 {
+        if hda::write(&obj, &silence) != Ok(480) {
+            return Err("write_4");
+        }
+    }
+    hda::debug_fail_unmute();
+    if hda::control(&obj, abi::ACTION_START) != Err(hda::CallError::NoDevice) {
+        return Err("start_should_fail");
+    }
+    let report = hda::playback_report();
+    serial_println!(
+        "[ kernel ] audio-revoke: start-fail state={:?} stream={:?} starts={} converter_running={}",
+        hda::state(),
+        hda::query(&obj, abi::QUERY_STATE),
+        report.starts,
+        report.converter_running
+    );
+    if hda::query(&obj, abi::QUERY_STATE) != Ok(abi::State::Failed as u64) {
+        return Err("start_fail_not_failed");
+    }
+    if hda::state() != hda::State::Quarantined
+        || report.starts != starts
+        || report.converter_running
+    {
+        return Err("start_fail_not_quarantined");
+    }
+    let _ = ticks;
+    Ok(())
 }
