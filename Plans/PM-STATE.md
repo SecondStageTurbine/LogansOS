@@ -699,6 +699,43 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 
 - Seat Q, SYSCALL-window note (`28f293595` on the design branch): **not** something ring 3 can trigger (needs a machine check inside three instructions of `syscall_entry`); closed by OT-134's machine-check IST slot plus a GS write first in the non-returning handlers. Open by measurement: CR4.MCE and CR4.FSGSBASE as found; whether ring 3 can get a non-canonical address to the exit `iretq`. B-34 (timer stub's global scratch), B-35 (IST stacks adjacent, no guard): rows to add from the note's section 8.
 - Seat O: `scrub_kill` option A built on `claude/ot126-r3-land` `65032969a` (9/20 to 20/20; new `audio_hda_capture_scrub_overrun`); merge-up held until #231's rebase. `audio_hda_capture` `code=24` about 1 in 8, predates the change: being measured on #231's head.
-- **#267 landing run dispatched after this push; main must not move until it lands.**
+- **#267 LANDED** `0f85e9153` (run 51726469255; batch-land-check exit 0, deletions 0, scan clean), 05:58 UTC.
 
-Next relay number: **1046**.
+### 2026-12-25 06:00 UTC
+
+- **Product image is not exposed to the USB bind overflows** (Seat L, computed from the optimised kernel's frames, not measured: deepest hot-plug chain about 10 KB of 32 KiB; binds 5.8, 3.1, 3.0 KB). Test kernels are opt-level 0 and 3 to 4 times larger per frame; that is where the overflows are.
+- **PR #269** (Seat L) CDC-ECM and HID mouse tables boxed; `usb_net_hotplug` fails on main (page fault), passes on the branch; full-alone. Relay 1047. Seat Q's canary did **not** catch that overflow (a 23 KB frame steps over the 64-byte canary): the case for OT-135.
+- **PR #268** canary: relay 1043's F1 fixed at `920f67128` (diagnostic in registers; new `kthread_stack_overflow_exhausted`). Relay 1046.
+- **2b.3 checker**: relay 1044's F1 to F3 fixed; the fix exposed that the product's shutdown stop IPI had been counted as a fault; PM chose to bound it (a narrow halt-loop rule), not record it: `61dfd7b51`. Relay 1048.
+- **OT-134 note** amended at `7c91b99aa` (section 17). Relay 1049. Its prerequisite P0 (interrupt context is a stage-only section of the log) is Seat J's B-37 / CP-129 work, sent 05:10: a print in a handler body can reach the log sink's flush, a block write, inside the handler (a context switch in interrupt context with a virtio-blk sink); read from code, not yet reproduced.
+- **PR #270** (Seat Q) `claude/user-top-page-guard`: the loader accepted a segment ending at 2^47, so a `syscall` in its last two bytes returns to a non-canonical address; emulator survives, real hardware believed to fault in ring 0 (not demonstrated; needs an installed program image, not web content). Fix: loader limit `0x7fff_ffff_f000` plus a two-instruction test on every return to ring 3. Full-alone. Relay 1051 (includes fetching the vendor manuals' IRET statements). J.c. told. B-36: the kernel owns CR4.MCE and CR4.FSGSBASE (after OT-134's note).
+- **OT-126 re-arm**: relay 1041's four items fixed, `42269a2ed..1193d0ab1`. Relay 1050.
+- **Largest frames on main** (Seat Q, `Plans/NOTE-2026-12-25-largest-frames-main.md` on the design branch; report code `claude/stack-depth-largest-frames`): target cap 4,096 B product, 8,192 B dev, report only until fixed. Product's largest frame is the write guard's arming initialiser, 10,552 B: size noted, nothing touched (guard changes are J.c.'s).
+- Backlog rows to add to `docs/BACKLOG.md` on main: B-34, B-35, B-36 (text in Seat Q's notes), B-37 (Seat J).
+
+- 06:15 UTC: **PR #265** pushed at `32f31a199` (merges of main incl. #267; hot-plug chain 24,984 of 32,768 B on the merged tree, 7,784 B left; the primitive adds about 3.3 KB to that chain in test kernels). Relay 1052. Seat J confirmed B-37 by scenario (`irq_sink_flush`: flush and a switch in interrupt context; no product image installs a block sink) and found B-38 (a sink flush re-entering its own device gate: self-deadlock, 5 of 5); building both, CP-129 and CP-130; next free CP-131, B-39.
+
+### Reviews returned, 2026-12-25 06:26 UTC
+
+| Relay | Subject | Result |
+|---|---|---|
+| 1046 | PR #268 canary re-check | **Clear to land.** Green on its head (run 51729024169). Landing run dispatched after this push. |
+| 1051 | PR #270 user top page | **Clear to land.** Intel and AMD manuals both give a ring-0 #GP(0) for a non-canonical IRET target: the hardware halt is as believed (still no hardware run). Waits on its own run. |
+| 1052 | PR #265 round 6 | PR body's ceiling figure is stale: body edit only, then clear. |
+| 1050 | OT-126 re-arm re-check | Product closed; comments and note wording only. |
+| 1047 | PR #269 CDC-ECM and mouse | Not clear: allocation failure at bind to be handled or documented; B-33's product figures to be labelled computed. |
+| 1048 | 2b.3 checker re-check | Not clear: the halt rule accepts a conditional backward branch. |
+| 1049 | OT-134 note re-review | Changes needed: P0 cannot assert at the switches before R1/R2 convert the timer and IPI bodies; fatal chain ordering; guard-fault reporting space. |
+
+### 2026-12-25 07:40 UTC
+
+- **PR #268 (kernel thread stack canary) LANDED** as `883f8424d` (run 51739515507, batch-land-check exit 0, deletions 0, scan clean). Six landed this session.
+- **#270** green on its head `c88943cd6` (run 51733767899) and review clear, but it now conflicts with main after #268 (`kernel/Cargo.toml`, `kernel/src/test_harness.rs`: adjacent additions). Seat Q merges main; then its own run again, then landing.
+- **#265**: PR body fixed (relay 1052's one item). Own run on `32f31a199` red on `v1_console_liveness` 4/4: a test-output race (neo-shell wrote its exit line in three writes; a kernel line from another CPU landed inside). Fix `d80fafad8` (one write) goes in with the merge of main as one push. B-39 records two more split lines.
+- **#269**: relay 1047's two items answered in `4ecc042a9..ecd1fb060` (tables allocated before endpoint activation, a pure move, PM-verified; figures labelled). Own run in flight.
+- **OT-126 re-arm fix**: relay 1050's comment items fixed `1193d0ab1..0e30be27f`, PM-verified comments and note only; product text byte-identical (seat's measure). Clear for its PR after the merge-up.
+- **Audio stack merge-up** (Seat O): approved plan: merge main into each branch (no rebase), one pass after #268: #221, #222, #223, #224, #231, re-arm, #266. One real conflict (xtask retry loop). B-31 tests: closure search on #223 `e7eaebac2`; real-control replay local, first commit on #231 after its merge. One relay for the resolutions when the table arrives.
+- **B-37/B-38** (Seat J, `claude/irq-entry-stage-only`): depth count carried across the switch wrappers (Seat Q's trap), no switch assertion (relay 1049); B-38 by gate-holder record; PM ruling: widen to any block gate held (two-device lock-order panic), or the seat says why not. PR after merging main; core-SMP review.
+- Relays 1053 (checker halt rule) and 1054 (OT-134 note, third read) queued. Backlog rows B-34 to B-39 added.
+
+Next relay number: **1055**. Next backlog row: **B-40**.
