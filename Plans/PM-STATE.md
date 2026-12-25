@@ -233,7 +233,7 @@ files fall under the existing vendoring rule, so that needed no decision.
 
 **Backlog row numbers are claimed here too (2026-12-13).** `docs/BACKLOG.md` on main ends at B-16. Claimed: B-17 #249 (Seat N, boot thread yield-spin); B-18, B-19, B-20 the T0c branch (Seat N; it wrote them as 17-19); B-21 the revoke build (Seat L; it wrote B-17); B-22 the ELF loader accepting a segment inside the heap window (Seat L); B-23 USB HID and CDC-ECM have no endpoint-halt recovery (Seat K, design note first); B-24 a stat-only split for an Arthur that reads his model from the installed volume (Seat K, row rides with the pinned-size PR); B-25 send on a dead TCP handle answers no-such-syscall on kernels without the dial-capability arm where it should answer bad-handle (Seat D, after K1 lands). B-26 `sys_wait` returns before the child's memory is uncharged, so a parent that allocates at once can be refused for a short window (Seat D; found from the mem_quota retries; a THINK first). B-27 a reset for a loopback connection reaches the peer only at the next dial, send or the once-a-second net tick (Seat D; found when K1's lineage scenarios first ran past T9). Next free: B-28. Ask the PM before using a number.
 
-number. **Updated 2026-12-13:** main's highest is CP-117, which the PM gave to Seat J's park entry on main without reading this list (it had been claimed by Seat K); that is the PM's error, and it cost the audio stack a second renumbering. Claimed now: CP-114 Seat Q (#115); CP-118, 119, 120 Seat R (OT-132, PR #245); CP-121 Seat K (x87 pointer scrub, moved from 117); CP-122, 123, 124 Seat O (the audio stack's entry, the print-under-a-driver-lock entry, the shared-counter entry). CP-115 is free. CP-125 Seat J (serial B0: a non-owner CPU's one admitted UART section racing the panic owner's unlocked output). CP-126 Seat N (B-17 boot wait). CP-127 Seat L (a section guard that fails open when it cannot read its own identity; relay 1021's R3.1; Seat L first wrote it as CP-118, which is Seat R's). Next free: CP-128. **The PM reads this list before putting any pitfall entry on main, and adds the claim here in the same push.**
+number. **Updated 2026-12-13:** main's highest is CP-117, which the PM gave to Seat J's park entry on main without reading this list (it had been claimed by Seat K); that is the PM's error, and it cost the audio stack a second renumbering. Claimed now: CP-114 Seat Q (#115); CP-118, 119, 120 Seat R (OT-132, PR #245); CP-121 Seat K (x87 pointer scrub, moved from 117); CP-122, 123, 124 Seat O (the audio stack's entry, the print-under-a-driver-lock entry, the shared-counter entry). CP-115 is free. CP-125 Seat J (serial B0: a non-owner CPU's one admitted UART section racing the panic owner's unlocked output). CP-126 Seat N (B-17 boot wait). CP-127 Seat L (a section guard that fails open when it cannot read its own identity; relay 1021's R3.1; Seat L first wrote it as CP-118, which is Seat R's). CP-128 Seat L (a kernel thread stack overflowing into neighbouring heap objects with no guard page; PR #267 or its follow-up). Next free: CP-129. **The PM reads this list before putting any pitfall entry on main, and adds the claim here in the same push.**
 
 **HMP test-key bytes are claimed here before use (2026-12-06).** Seats add new HMP bytes to `tools/xtask` on
 unlanded branches, so two can pick the same byte (Seat M chose 0xC0, already Seat D's). Claimed beyond main's
@@ -660,4 +660,73 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - Seat Q's checker at `9fda06e06` (`leave` read; a handler whose chain ends in a panic is NOT BOUNDED): no open review item; exits 1 with 4 (dev) and 6 (product) unbounded arrivals, the machine check on both. 2b.3 waits only on J.c.'s interrupt-stack decision.
 - #265 (Seat L) head `769fde1d1`: two real reds fixed: the `.text` size ceiling raised 1,633,221 to 1,709,957 bytes (the counted locks add about 48 KB after two cold paths were moved out of line; **PM accepted the raise, told J.c.**), and `obj_quota` check 6 corrected with a new check 7 (test only; the kernel keeps one table slot charged after a refused pair by design). Three conflicts with #264 prepared (`block_sink.rs`, `apic.rs`, the pitfall doc), 20 of 20 on the merged tree. Narrow cross-family look after the merge: the resolution, `fee1d7396`, `15ccaacf8`, the ceiling.
 
-Next relay number: **1041**.
+- **Landed 2026-12-25: #262** (XSAVE area cap) `6e7aac8d8`, run 51702308753; **#264** (serial B0 and print sites), run 51705098430, stacked on #262. Four landings since the review box was fixed: #261, #263, #262, #264.
+- Seat Q's 2b.3 branch `fc7845246`: the checker now takes the 832-byte figure from the kernel's `XSAVE_AREA_CAP`; still exits 1 (4 dev, 6 product). Waits on J.c.
+- Seat O: single-gate re-arm fix built at `claude/ot126-hda-rearm-race` `42269a2ed` (range `d76c8fec1..42269a2ed`; matched model at three handlers: zero differences from the base; exactly three product functions differ). **Review held** until one unattributed kernel panic (1 of 19 runs of `audio_hda_bringup_capture_lose` on the head, log lost) is counted on head and base, 60 runs each. Codec PR **#266** is a draft on #231 (`5fe025fb4`). `audio_hda_capture_scrub_kill` fails on #231's head too: its own lane, diagnosis first.
+- Next: Seat L merges main into #265 with the prepared resolution; then one narrow cross-family look (the resolution, `fee1d7396`, `15ccaacf8`, the size ceiling).
+
+### J.c.'s decision, 2026-12-25: interrupt stack, guard pages as follow-on
+
+**J.c.: "yes, go with the interrupt stack and guard pages as follow-on."** Context: the honest stack-depth checker cannot bound the timer, reschedule, AHCI, machine-check (and in product xHCI and I2C-HID) arrivals on a 32 KiB thread stack; and Seat L then observed a real overflow (`usb_hotplug` on #265's branch: 33,440 B used, the scheduler struct overwritten, one CPU spinning; main runs that path a few hundred bytes under the limit).
+
+- **OT-134 (new): per-CPU interrupt stack plus a dedicated machine-check IST stack.** Design note first (Seat Q, after the canary PR), cross-family review of the note, then the build. Core SMP: pitfall-bank consult, kill switch (old behaviour bit for bit), cross-family lens before landing.
+- **OT-135 (new, after OT-134): guard pages under kernel thread stacks** (they are heap Vecs today; needs the allocation changed). Design note first.
+- **Meanwhile:** 2b.3 (OT-129) lands with the residual stated in its design note and the checker's failing list recorded, not hidden: the checker runs as a report until OT-134 makes it pass, then becomes a gate. Seat L's `hid_keyboard` frame fix lands before #265. Seat Q's stack canary PR is the cheap detection backstop. B-30 records the missing guard.
+
+- 03:36 UTC, Seat O: the panic is the base's: `audio_hda_bringup_capture_lose`, 60 alternated runs each: head 60 pass; base 59 pass, one panic at `capture.rs:600` (`stage_period`: the queue staged a period the ring had no room for). **B-31** (Seat O writes the row). The single-gate range `d76c8fec1..42269a2ed` is relay 1041. Codec PR #266 is ready again (`5fe025fb4`); the PM verified the post-1039 change (`2171bb971..ded8a47f7`: the post-check wait now needs one pass, four lines in the harness). `audio_hda_capture_scrub_kill`: hypothesis (an overrun takes the injected stop failure and quarantines before the kill, so the dead slot is never torn down); falsification test named; no fix before the PM decides.
+- Backlog numbers: B-30 Seat L (kernel thread stacks have no guard page), B-31 Seat O (capture staging assertion). Next free B-32.
+
+- 03:57 UTC: **PR #267** (Seat L) `claude/hid-keyboard-inner-on-heap` `527f3b732`, quick tier: `Inner.report_table` boxed; `bind_inner`'s frame 14,312 to 6,200 B; the hot-plug chain's deepest measured point on main is 29,768 of 32,768 B (3,000 B left), on the branch 21,656 B. Relay 1042. Lands before #265. #265's merge with main is done locally (`13df25b5b`, 24 of 24 scenarios) and held until then.
+- Seat O: `scrub_kill` is the test seam (the injected stop failure is consumed by an overrun in all 7 failing runs, by teardown in all 3 passing); option A (test-only) is being built. **B-32**: a dead capture slot on a quarantined or stopped controller stays allocated until reboot (no recovery from quarantine; staging scrubbed); fix later with its own review. B-31 written at `5f1ee1229` on `claude/ot126-r3-land`. Next free backlog row B-33.
+
+- 04:06 UTC: **PR #268** (Seat Q) `claude/kthread-stack-canary` `88d94aaa3`, full-alone: a 64-byte canary at each kernel thread stack's floor, checked at the five context-switch sites and first in the timer handler; the panic runs on the CPU's timer interrupt stack; kill switch `kthread-stack-unchecked`; timer path +29 instructions. Relay 1043. Guard pages need each stack as its own mapping (OT-135).
+- **Seat L's survey of main, 32 KiB kthread stacks:** keyboard replug through a hub 29,768 B (measured), first plug 27,768 B (measured); **a hot-plugged USB-Ethernet (CDC-ECM) adapter is computed to overflow on main today**: `cdc_ecm::bind_inner` has a 23,048 B frame under the same chain (about 34,300 to 36,300 B), not measured, and no scenario hot-plugs one (the gate's adapter is present at boot). Seat L takes it: the same fix as #267 for `cdc_ecm`, a hot-plug scenario, and the boot path's stack measured. **B-33.**
+
+- 04:13 UTC, Seat Q: the stack-depth check is a report (`claude/ot129-pq-2b-3a` `71106d68d`): exit 0 = every bound made holds and each unbounded arrival is on the recorded list; 1 = a bound fails or input wrong; 2 = an unrecorded gap (`--strict`: any). `--strict` passing with the list empty is OT-134's close condition. Relay 1044 (re-check of `0b36ad7f0..71106d68d`). Then: merge main, the PR (full-alone; its own run covers the scenarios), the design note rides in the PR. #267's own run 51720550256 is green.
+
+- 04:23 UTC, Seat Q: **OT-134 design note** pushed, no code: `claude/ot134-interrupt-stack-design` `a01992cb8`, `Plans/NOTE-2026-12-25-ot134-interrupt-stack.md`. Relay 1045 (design review; Q holds on OT-134 until it returns). Side findings the note states, each to be ruled real or not by the reviewer, then given its own row: the timer stub's scratch slot is a global (safe only while one CPU ticks); the machine check and the NMI can run with a stack or GS chosen by ring 3 in the SYSCALL window; the four IST stacks are adjacent with no guard.
+- PR #268's first run failed only the size budget (`.text` 1,638,005 against 1,633,221; the canary adds 6,512 B and main had 1,728 B of margin left). Q raised the ceiling to measured + 32 KiB at `696f6b47f` (budget file only; PM checked the diff). **Accepted.** #265 raises the same ceiling: whichever lands second re-measures on the merged tree and sets measured + 32 KiB.
+
+### Reviews returned, 2026-12-25 04:42 UTC (all five within the hour)
+
+| Relay | Subject | Result |
+|---|---|---|
+| 1041 jarvis | OT-126 single-gate re-arm | **Open, narrowly**: counter sentinel and wrap boundaries; the per-entry ordering statement is false as worded; one model metric; wording. Decisions, stop paths, product text close. |
+| 1042 atlas | PR #267 HID keyboard frame | **Clear to land.** The HID mouse has the same table: follow-up. |
+| 1043 janus | PR #268 stack canary | **Fail, one finding**: the failure record is built on, and read from, the damaged stack. |
+| 1044 chad | 2b.3 checker report mode | **Not clear**: three ways the report mode returns 0 where 1 is right (F1 to F3). |
+| 1045 janus | OT-134 design note | **Changes needed first**: handler bodies can reach yielding block I/O through logging; a nested preemption action must not be dropped. |
+
+- Seat Q, SYSCALL-window note (`28f293595` on the design branch): **not** something ring 3 can trigger (needs a machine check inside three instructions of `syscall_entry`); closed by OT-134's machine-check IST slot plus a GS write first in the non-returning handlers. Open by measurement: CR4.MCE and CR4.FSGSBASE as found; whether ring 3 can get a non-canonical address to the exit `iretq`. B-34 (timer stub's global scratch), B-35 (IST stacks adjacent, no guard): rows to add from the note's section 8.
+- Seat O: `scrub_kill` option A built on `claude/ot126-r3-land` `65032969a` (9/20 to 20/20; new `audio_hda_capture_scrub_overrun`); merge-up held until #231's rebase. `audio_hda_capture` `code=24` about 1 in 8, predates the change: being measured on #231's head.
+- **#267 LANDED** `0f85e9153` (run 51726469255; batch-land-check exit 0, deletions 0, scan clean), 05:58 UTC.
+
+### 2026-12-25 06:00 UTC
+
+- **Product image is not exposed to the USB bind overflows** (Seat L, computed from the optimised kernel's frames, not measured: deepest hot-plug chain about 10 KB of 32 KiB; binds 5.8, 3.1, 3.0 KB). Test kernels are opt-level 0 and 3 to 4 times larger per frame; that is where the overflows are.
+- **PR #269** (Seat L) CDC-ECM and HID mouse tables boxed; `usb_net_hotplug` fails on main (page fault), passes on the branch; full-alone. Relay 1047. Seat Q's canary did **not** catch that overflow (a 23 KB frame steps over the 64-byte canary): the case for OT-135.
+- **PR #268** canary: relay 1043's F1 fixed at `920f67128` (diagnostic in registers; new `kthread_stack_overflow_exhausted`). Relay 1046.
+- **2b.3 checker**: relay 1044's F1 to F3 fixed; the fix exposed that the product's shutdown stop IPI had been counted as a fault; PM chose to bound it (a narrow halt-loop rule), not record it: `61dfd7b51`. Relay 1048.
+- **OT-134 note** amended at `7c91b99aa` (section 17). Relay 1049. Its prerequisite P0 (interrupt context is a stage-only section of the log) is Seat J's B-37 / CP-129 work, sent 05:10: a print in a handler body can reach the log sink's flush, a block write, inside the handler (a context switch in interrupt context with a virtio-blk sink); read from code, not yet reproduced.
+- **PR #270** (Seat Q) `claude/user-top-page-guard`: the loader accepted a segment ending at 2^47, so a `syscall` in its last two bytes returns to a non-canonical address; emulator survives, real hardware believed to fault in ring 0 (not demonstrated; needs an installed program image, not web content). Fix: loader limit `0x7fff_ffff_f000` plus a two-instruction test on every return to ring 3. Full-alone. Relay 1051 (includes fetching the vendor manuals' IRET statements). J.c. told. B-36: the kernel owns CR4.MCE and CR4.FSGSBASE (after OT-134's note).
+- **OT-126 re-arm**: relay 1041's four items fixed, `42269a2ed..1193d0ab1`. Relay 1050.
+- **Largest frames on main** (Seat Q, `Plans/NOTE-2026-12-25-largest-frames-main.md` on the design branch; report code `claude/stack-depth-largest-frames`): target cap 4,096 B product, 8,192 B dev, report only until fixed. Product's largest frame is the write guard's arming initialiser, 10,552 B: size noted, nothing touched (guard changes are J.c.'s).
+- Backlog rows to add to `docs/BACKLOG.md` on main: B-34, B-35, B-36 (text in Seat Q's notes), B-37 (Seat J).
+
+- 06:15 UTC: **PR #265** pushed at `32f31a199` (merges of main incl. #267; hot-plug chain 24,984 of 32,768 B on the merged tree, 7,784 B left; the primitive adds about 3.3 KB to that chain in test kernels). Relay 1052. Seat J confirmed B-37 by scenario (`irq_sink_flush`: flush and a switch in interrupt context; no product image installs a block sink) and found B-38 (a sink flush re-entering its own device gate: self-deadlock, 5 of 5); building both, CP-129 and CP-130; next free CP-131, B-39.
+
+### Reviews returned, 2026-12-25 06:26 UTC
+
+| Relay | Subject | Result |
+|---|---|---|
+| 1046 | PR #268 canary re-check | **Clear to land.** Green on its head (run 51729024169). Landing run dispatched after this push. |
+| 1051 | PR #270 user top page | **Clear to land.** Intel and AMD manuals both give a ring-0 #GP(0) for a non-canonical IRET target: the hardware halt is as believed (still no hardware run). Waits on its own run. |
+| 1052 | PR #265 round 6 | PR body's ceiling figure is stale: body edit only, then clear. |
+| 1050 | OT-126 re-arm re-check | Product closed; comments and note wording only. |
+| 1047 | PR #269 CDC-ECM and mouse | Not clear: allocation failure at bind to be handled or documented; B-33's product figures to be labelled computed. |
+| 1048 | 2b.3 checker re-check | Not clear: the halt rule accepts a conditional backward branch. |
+| 1049 | OT-134 note re-review | Changes needed: P0 cannot assert at the switches before R1/R2 convert the timer and IPI bodies; fatal chain ordering; guard-fault reporting space. |
+
+**Main must not move until #268 lands.**
+
+Next relay number: **1053**.

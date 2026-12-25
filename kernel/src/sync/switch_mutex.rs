@@ -325,3 +325,15 @@ fn current_thread_id_u32() -> u32 {
         .try_into()
         .unwrap_or(lock_owner::UNOWNED)
 }
+
+/// `admission_traces_after_lock` (print sites follow-up A.3). At the end of the
+/// file so no earlier line moves: the debug lockdep hashes source locations
+/// here into its keys, and a moved line changes the kernel's bytes.
+#[cfg(feature = "neo-test-admission-traces-hooks")]
+impl<T> SwitchMutex<T> {
+    /// The raw lock bit, not the optional owner record. Only meaningful in a
+    /// quiescent fixture, where a set bit can only be the caller's own hold.
+    pub fn locked_for_test(&self) -> bool {
+        self.lock.load(Ordering::Acquire)
+    }
+}

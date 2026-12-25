@@ -65,6 +65,15 @@ pub const STACK_SIZE: usize = 32 * 1024;
 pub const STACK_SIZE: usize = 256 * 1024;
 const STACK_WORDS: usize = STACK_SIZE / 16; // u128 = 16 bytes
 
+/// A new kernel stack with the canary in its lowest words
+/// (`stack_canary_logic`). Not a wrapper around the allocation: with
+/// `kthread-stack-unchecked` each constructor is the text it was.
+#[cfg(not(feature = "kthread-stack-unchecked"))]
+fn with_canary(mut stack: Box<[u128]>) -> Box<[u128]> {
+    super::stack_canary_logic::write(&mut stack);
+    stack
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ThreadId(pub u64);
 
@@ -348,6 +357,8 @@ impl Thread {
     /// frame that will `ret` into `entry` on first switch-in.
     pub fn new(name: &'static str, entry: extern "C" fn() -> !) -> Box<Self> {
         let stack = vec![0u128; STACK_WORDS].into_boxed_slice();
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        let stack = with_canary(stack);
         let stack_base = stack.as_ptr() as u64;
         let stack_top = stack_base + STACK_SIZE as u64;
 
@@ -484,6 +495,16 @@ impl Thread {
         self.pid
     }
 
+    /// The lowest address of this thread's own kernel stack, where its
+    /// canary is; `None` for the adopted boot thread, which owns none.
+    #[cfg(any(
+        not(feature = "kthread-stack-unchecked"),
+        feature = "neo-test-kthread-stack-overflow"
+    ))]
+    pub(super) fn stack_floor(&self) -> Option<u64> {
+        self.stack.as_ref().map(|stack| stack.as_ptr() as u64)
+    }
+
     /// Returns the top-of-kernel-stack address, suitable for TSS.rsp0 and
     /// PER_CPU.kernel_rsp updates. Returns None for the bootstrap "main"
     /// thread (which owns no Box stack — uses Limine's stack). Callers
@@ -536,6 +557,8 @@ impl Thread {
         pmap: Arc<Pmap>,
     ) -> Box<Self> {
         let stack = vec![0u128; STACK_WORDS].into_boxed_slice();
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        let stack = with_canary(stack);
         let stack_base = stack.as_ptr() as u64;
         let stack_top = stack_base + STACK_SIZE as u64;
 
@@ -632,6 +655,8 @@ impl Thread {
         pmap: Arc<Pmap>,
     ) -> Box<Self> {
         let stack = vec![0u128; STACK_WORDS].into_boxed_slice();
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        let stack = with_canary(stack);
         let stack_base = stack.as_ptr() as u64;
         let stack_top = stack_base + STACK_SIZE as u64;
 
