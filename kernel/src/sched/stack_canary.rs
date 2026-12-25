@@ -39,8 +39,10 @@ pub enum Site {
 /// one coming in for [`in_timer`].
 #[inline]
 pub fn at_switch(prev: &Thread, next: &Thread) {
-    if let Some(floor) = prev.stack_floor() {
-        check(Site::Switch, floor, prev.id.0, prev.name);
+    if let Some(floor) = prev.stack_floor()
+        && let Some((index, value)) = damaged(floor)
+    {
+        overflowed(Site::Switch, floor, prev.id.0, prev.name, index, value);
     }
     per_cpu::set_current_stack(next.stack_floor().unwrap_or(0), next.name);
 }
@@ -50,28 +52,34 @@ pub fn at_switch(prev: &Thread, next: &Thread) {
 /// adopted boot thread) and before the first switch.
 #[inline]
 pub fn in_timer() {
-    let (floor, name) = per_cpu::current_stack();
-    if floor != 0 {
-        check(
+    let floor = per_cpu::current_stack_floor();
+    if floor != 0
+        && let Some((index, value)) = damaged(floor)
+    {
+        // Only now the thread's id and name: the passing path reads one
+        // per-CPU word and the canary.
+        let id = per_cpu::current_thread_id_relaxed();
+        overflowed(
             Site::Timer,
             floor,
-            per_cpu::current_thread_id_relaxed(),
-            name,
+            id,
+            per_cpu::current_name(),
+            index,
+            value,
         );
     }
 }
 
+/// The canary's highest damaged word, if any, for the stack at `floor`.
 #[inline]
-fn check(site: Site, floor: u64, id: u64, name: &'static str) {
+fn damaged(floor: u64) -> Option<(usize, u128)> {
     // SAFETY: `floor` is the base of a live kernel thread stack: the
     // outgoing thread's at a switch (the scheduler owns it), or the one
     // this CPU published at its last switch, which stays allocated while
     // it is current here. The canary words are only ever read after
     // creation (or damaged by an overflow, which is what this looks for).
     let low = unsafe { core::slice::from_raw_parts(floor as *const u128, logic::WORDS) };
-    if let Some((index, value)) = logic::first_damaged(low) {
-        overflowed(site, floor, id, name, index, value);
-    }
+    logic::first_damaged(low)
 }
 
 /// What [`report`] needs, passed through the stack switch by address: it

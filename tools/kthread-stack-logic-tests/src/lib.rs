@@ -2,6 +2,7 @@
 //! Host tests for `kernel/src/sched/stack_canary_logic.rs`: the canary at
 //! the low end of a kernel thread's stack.
 
+#[allow(dead_code)] // only the tests below use it
 #[path = "../../../kernel/src/sched/stack_canary_logic.rs"]
 mod stack_canary_logic;
 

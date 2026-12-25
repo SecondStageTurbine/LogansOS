@@ -219,23 +219,29 @@ pub fn set_current_stack(floor: u64, name: &'static str) {
     pc.current_stack_floor.store(floor, Ordering::Relaxed);
 }
 
-/// The running CPU's published stack floor (0: none) and thread name.
+/// The running CPU's published stack floor (0: none).
 #[cfg(not(feature = "kthread-stack-unchecked"))]
 #[inline]
-pub fn current_stack() -> (u64, &'static str) {
+pub fn current_stack_floor() -> u64 {
+    current_per_cpu()
+        .current_stack_floor
+        .load(Ordering::Relaxed)
+}
+
+/// The name published with [`current_stack_floor`].
+#[cfg(not(feature = "kthread-stack-unchecked"))]
+pub fn current_name() -> &'static str {
     let pc = current_per_cpu();
-    let floor = pc.current_stack_floor.load(Ordering::Relaxed);
     let ptr = pc.current_name_ptr.load(Ordering::Relaxed);
     let len = pc.current_name_len.load(Ordering::Relaxed) as usize;
-    if floor == 0 || ptr.is_null() {
-        return (0, "");
+    if ptr.is_null() {
+        return "";
     }
     // SAFETY: the pair was stored from one `&'static str`. This CPU's own
     // interrupt handler reads it, and the only writer is this CPU's
     // scheduler with interrupts off, so the two words are never read
     // between two stores of a different name.
-    let name = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) };
-    (floor, name)
+    unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
 }
 
 /// The id of the thread this CPU last switched in.
