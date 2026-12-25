@@ -306,9 +306,20 @@ const SCENARIO: &str = "xsave_area_over_cap";
     not(feature = "neo-test-fatal-report-holding-fb")
 ))]
 const SCENARIO: &str = "fatal_report_holding_serial";
-#[cfg(feature = "neo-test-fatal-report-nmi")]
+#[cfg(all(
+    feature = "neo-test-fatal-report-nmi",
+    not(feature = "neo-test-fatal-report-nmi-sink"),
+    not(feature = "neo-test-fatal-report-nmi-holding-fb")
+))]
 const SCENARIO: &str = "fatal_report_nmi";
-#[cfg(feature = "neo-test-fatal-report-holding-fb")]
+#[cfg(feature = "neo-test-fatal-report-nmi-sink")]
+const SCENARIO: &str = "fatal_report_nmi_sink";
+#[cfg(feature = "neo-test-fatal-report-nmi-holding-fb")]
+const SCENARIO: &str = "fatal_report_nmi_holding_fb";
+#[cfg(all(
+    feature = "neo-test-fatal-report-holding-fb",
+    not(feature = "neo-test-fatal-report-nmi-holding-fb")
+))]
 const SCENARIO: &str = "fatal_report_holding_fb";
 #[cfg(all(
     feature = "neo-test-fatal-report-no-flush",
@@ -16057,7 +16068,10 @@ static FATAL_REPORT_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 /// `fatal_report_no_flush`: flushes that had reached the device before the
 /// fault.
-#[cfg(feature = "neo-test-fatal-report-no-flush")]
+#[cfg(any(
+    feature = "neo-test-fatal-report-no-flush",
+    feature = "neo-test-fatal-report-nmi-sink"
+))]
 static FATAL_REPORT_FLUSHES_BEFORE: AtomicU64 = AtomicU64::new(0);
 
 /// OT-134 F0. Ring 0 takes an invalid-opcode fault while it holds the
@@ -16072,7 +16086,10 @@ static FATAL_REPORT_FLUSHES_BEFORE: AtomicU64 = AtomicU64::new(0);
 ///   ([`fatal_report_no_flush_verdict`]).
 #[cfg(feature = "neo-test-fatal-report-holding-serial")]
 fn run_fatal_report() -> ! {
-    #[cfg(feature = "neo-test-fatal-report-no-flush")]
+    #[cfg(any(
+        feature = "neo-test-fatal-report-no-flush",
+        feature = "neo-test-fatal-report-nmi-sink"
+    ))]
     {
         use crate::log::block_sink::{
             BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE,
@@ -16217,6 +16234,31 @@ pub fn fatal_report_printed() {
         debug_exit(EXIT_FAILURE);
     }
     crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
+    // `fatal_report_nmi_sink` (relay 1069 item 1): the sink is installed
+    // and holds staged lines, the NMI's own among them. The phase hook
+    // above flushes; so do these, the test exit's call and the deferred
+    // one. None may reach the device from this CPU.
+    #[cfg(feature = "neo-test-fatal-report-nmi-sink")]
+    {
+        crate::log::flush();
+        crate::log::flush_pending();
+        let (_, flushes) = crate::log::block_sink::fatal_report_counts_for_test();
+        let before = FATAL_REPORT_FLUSHES_BEFORE.load(Ordering::Acquire);
+        if flushes != before {
+            crate::fatal_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=nmi_tail_flushed device_flushes_before={} after={}",
+                SCENARIO,
+                before,
+                flushes
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+        crate::fatal_println!(
+            "fatal_report: device_flushes_before={} after={}",
+            before,
+            flushes
+        );
+    }
     crate::fatal_println!(
         "NEO_TEST/1 event=PASS name={} trap_lines=printed lock=held stack_written={} of={}",
         SCENARIO,

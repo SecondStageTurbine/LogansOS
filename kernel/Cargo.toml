@@ -912,6 +912,21 @@ neo-test-fatal-report-nmi = ["neo-test", "neo-test-fatal-report-holding-serial",
 # same kill-switch (the phase indicator waits for the lock: must FAIL by
 # timeout).
 neo-test-fatal-report-holding-fb = ["neo-test", "neo-test-fatal-report-holding-serial"]
+# Relay 1069 item 1, the control for the two scenarios below: a CPU in a
+# terminal trap may start a flush and draw the phase indicator again, as
+# before the rule. Never in an image.
+fatal-report-terminal-flushes = []
+# `fatal_report_nmi_sink`: the terminal NMI with a log sink installed on the
+# virtio-blk disk and lines staged in it. The NMI sets no machine-wide flag,
+# so only its CPU's terminal mark stops the test tail's flushes (the phase
+# hook, an explicit flush, a deferred one). No flush may reach the device.
+# Control: NEO_TEST_EXTRA_FEATURES=fatal-report-terminal-flushes (the tail
+# flushes: must FAIL with reason=nmi_tail_flushed).
+neo-test-fatal-report-nmi-sink = ["neo-test", "neo-test-fatal-report-nmi"]
+# `fatal_report_nmi_holding_fb`: the terminal NMI arrives with the
+# framebuffer lock held; its test tail must not wait for it. Control: the
+# same (the phase indicator waits for the lock: must FAIL by timeout).
+neo-test-fatal-report-nmi-holding-fb = ["neo-test", "neo-test-fatal-report-nmi", "neo-test-fatal-report-holding-fb"]
 test-xsave-ebx-576 = ["xsave-fpu"]
 test-xsave-ebx-trusted = ["xsave-fpu"]
 # The XSAVE area cap's kill-switch: with it, an area larger than

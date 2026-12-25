@@ -1509,6 +1509,12 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     // B-38: from here this CPU's log lines only stage (it never returns, and
     // it may have arrived between the scheduler's publication of the next
     // thread and the switch).
+    // Order (relay 1069 item 4): the mark is before any print, and after
+    // the unknown-GS mark and the shutdown park above, neither of which
+    // prints or does block I/O. It is not first on purpose: a shutdown
+    // parks through here each CPU that missed its stop IPI, and marking
+    // them could fill the terminal table, past which every CPU, the one
+    // shutting down included, only stages and never flushes.
     #[cfg(not(feature = "sink-gate-stage-off"))]
     crate::log::enter_terminal_trap();
     // OT-134 F0a: this NMI is terminal for this CPU (it halts below), and

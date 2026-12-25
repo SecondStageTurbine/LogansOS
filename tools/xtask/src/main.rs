@@ -9665,6 +9665,26 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 1069 item 1: the terminal NMI with a log sink installed and
+    // lines staged. Its test tail's flushes must not reach the device.
+    // Control: NEO_TEST_EXTRA_FEATURES=fatal-report-terminal-flushes (must
+    // FAIL with reason=nmi_tail_flushed).
+    TestScenario {
+        name: "fatal_report_nmi_sink",
+        feature: "neo-test-fatal-report-nmi-sink",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // The terminal NMI with the framebuffer lock held: its test tail must
+    // not wait for it. Control: the same (timeout at the indicator).
+    TestScenario {
+        name: "fatal_report_nmi_holding_fb",
+        feature: "neo-test-fatal-report-nmi-holding-fb",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // The fault with the framebuffer lock held: the verdict must not wait
     // for it. Control: the same kill-switch (timeout at the indicator).
     TestScenario {
@@ -21147,6 +21167,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "panic_serial_absent"
         || scenario.name == "fatal_report_no_flush"
         || scenario.name == "fatal_report_holding_sink"
+        || scenario.name == "fatal_report_nmi_sink"
         || scenario.name == "irq_sink_flush"
         || scenario.name == "sink_gate_flush"
         || scenario.name == "sink_gate_flush_two"
@@ -21411,6 +21432,7 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "panic_serial_absent"
         || scenario_name == "fatal_report_no_flush"
         || scenario_name == "fatal_report_holding_sink"
+        || scenario_name == "fatal_report_nmi_sink"
         || scenario_name == "irq_sink_flush"
         || scenario_name == "sink_gate_flush"
         || scenario_name == "sink_gate_gs_unknown"
@@ -24756,7 +24778,7 @@ fn check_fatal_report_transcript(scenario: &str, serial: &str) -> Result<(), Str
                 return Err(format!("{traps} trap lines before the verdict (want 2)"));
             }
         }
-        "fatal_report_nmi" => {
+        "fatal_report_nmi" | "fatal_report_nmi_sink" | "fatal_report_nmi_holding_fb" => {
             if count("[ trap  ] NMI") != 1 {
                 return Err("the NMI's trap line is not before the verdict".to_string());
             }
@@ -34330,12 +34352,17 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
             assert!(check_fatal_report_transcript(name, trap).is_err());
         }
         let nmi = "[ trap  ] NMI InterruptStackFrame {}\n";
-        let name = "fatal_report_nmi";
-        assert_eq!(
-            check_fatal_report_transcript(name, &format!("{nmi}{}", pass(name))),
-            Ok(())
-        );
-        assert!(check_fatal_report_transcript(name, &pass(name)).is_err());
+        for name in [
+            "fatal_report_nmi",
+            "fatal_report_nmi_sink",
+            "fatal_report_nmi_holding_fb",
+        ] {
+            assert_eq!(
+                check_fatal_report_transcript(name, &format!("{nmi}{}", pass(name))),
+                Ok(())
+            );
+            assert!(check_fatal_report_transcript(name, &pass(name)).is_err());
+        }
         let panic = format!(
             "{SERIAL_B0_BANNER}\nfatal CPU exception in kernel mode: INVALID_OPCODE (#UD) rip=0x1\n"
         );

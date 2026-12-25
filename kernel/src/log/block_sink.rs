@@ -284,7 +284,16 @@ impl BlockDeviceLogSink {
             inner.staged = 0;
             return None;
         }
-        #[cfg(feature = "neo-test-fatal-report-no-flush")]
+        // Relay 1069 item 1: nor from a CPU in a terminal trap, whoever
+        // called. The lines stay staged for another CPU to write out.
+        #[cfg(not(feature = "fatal-report-flushes"))]
+        if terminal_cpu_never_flushes() {
+            return None;
+        }
+        #[cfg(any(
+            feature = "neo-test-fatal-report-no-flush",
+            feature = "neo-test-fatal-report-nmi-sink"
+        ))]
         FLUSHES.fetch_add(1, Ordering::AcqRel);
 
         let cursor = self.write_cursor.load(Ordering::Acquire);
@@ -410,7 +419,7 @@ impl BlockDeviceLogSink {
         // OT-134 F0: a caller that left `flush_locked` with a marker to
         // write and then saw a fatal report begin writes nothing.
         #[cfg(not(feature = "fatal-report-flushes"))]
-        if fatal_report_begun() {
+        if fatal_report_begun() || terminal_cpu_never_flushes() {
             return Ok(());
         }
         let block_size = self.device.geometry().logical_block_size as usize;
@@ -720,8 +729,11 @@ static FATAL_REPORT: AtomicBool = AtomicBool::new(false);
 #[cfg(not(feature = "fatal-report-flushes"))]
 static PANIC_FLUSHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// Flushes that reached the device ([`BlockDeviceLogSink::flush_locked`]),
-/// for `fatal_report_no_flush`.
-#[cfg(feature = "neo-test-fatal-report-no-flush")]
+/// for `fatal_report_no_flush` and `fatal_report_nmi_sink`.
+#[cfg(any(
+    feature = "neo-test-fatal-report-no-flush",
+    feature = "neo-test-fatal-report-nmi-sink"
+))]
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 
 /// A fatal report begins on this machine. One store; no lock, no per-CPU
@@ -744,9 +756,43 @@ pub fn fatal_report_begun() -> bool {
     FATAL_REPORT.load(Ordering::Acquire)
 }
 
-/// `fatal_report_no_flush`: (panic flushes skipped, flushes that reached the
-/// device).
-#[cfg(feature = "neo-test-fatal-report-no-flush")]
+/// OT-134 F0a (relay 1069 item 1): this CPU is in a terminal trap (an NMI,
+/// a fatal kernel trap), so no flush may start from it: not an explicit
+/// one (a test kernel's exit, a scenario's phase), not the panic's, not a
+/// deferred one. #271 made such a CPU's prints stage; this is the same rule
+/// for the calls that are not prints. The terminal NMI no longer sets the
+/// machine-wide flag, so without this its CPU could still flush. Atomics
+/// and CPUID only: no lock, no GS.
+///
+/// Off with #271's own switches, which make a terminal CPU unremarkable
+/// (`sink-gate-stage-off`, `sink-gate-nmi-unstaged`), and with this rule's
+/// control, `fatal-report-terminal-flushes`.
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn terminal_cpu_never_flushes() -> bool {
+    #[cfg(all(
+        not(feature = "sink-gate-stage-off"),
+        not(feature = "sink-gate-nmi-unstaged"),
+        not(feature = "fatal-report-terminal-flushes")
+    ))]
+    {
+        in_terminal_trap()
+    }
+    #[cfg(not(all(
+        not(feature = "sink-gate-stage-off"),
+        not(feature = "sink-gate-nmi-unstaged"),
+        not(feature = "fatal-report-terminal-flushes")
+    )))]
+    {
+        false
+    }
+}
+
+/// `fatal_report_no_flush`, `fatal_report_nmi_sink`: (panic flushes skipped,
+/// flushes that reached the device).
+#[cfg(any(
+    feature = "neo-test-fatal-report-no-flush",
+    feature = "neo-test-fatal-report-nmi-sink"
+))]
 pub fn fatal_report_counts_for_test() -> (u64, u64) {
     #[cfg(not(feature = "fatal-report-flushes"))]
     let skipped = PANIC_FLUSHES_SKIPPED.load(Ordering::Acquire);
@@ -786,6 +832,12 @@ pub fn panic_flush() {
             #[cfg(feature = "neo-test-sink-gate-gs")]
             crate::test_harness::sink_gate_gs::note_drain_skipped();
         }
+        return;
+    }
+    // Relay 1069 item 1: a panic on a CPU in a terminal trap that did not
+    // set the flag (the NMI) does not drain either.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if terminal_cpu_never_flushes() {
         return;
     }
     if IN_FLUSH.load(Ordering::Acquire) {
@@ -1007,6 +1059,12 @@ pub fn flush_pending() {
     if !FLUSH_PENDING.load(Ordering::Acquire) || IN_FLUSH.load(Ordering::Acquire) {
         return;
     }
+    // Relay 1069 item 1: not from a CPU in a terminal trap; the flag stays
+    // set for a CPU that may.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if terminal_cpu_never_flushes() {
+        return;
+    }
     let Some(guard) = SINK.try_lock() else {
         return;
     };
@@ -1047,6 +1105,13 @@ pub fn flush() {
     // report has begun (a test kernel's exit flushes; so may another CPU).
     #[cfg(not(feature = "fatal-report-flushes"))]
     if fatal_report_begun() {
+        return;
+    }
+    // Relay 1069 item 1: nor from a CPU in a terminal trap (the NMI sets no
+    // flag; its test tail and the test exit call this). Before the waiting
+    // locks: the interrupted code may hold either.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if terminal_cpu_never_flushes() {
         return;
     }
     if IN_FLUSH.load(Ordering::Acquire) {
