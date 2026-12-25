@@ -801,4 +801,12 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **Seat O finishes the audio stack** (#222, #223, #224, #231, #266, #272), **then stops.** No new work for Seat O after that without his word.
 - Seat L stays idle. No other seat is woken. No other lane is started (B-36, B-39, the older audit backlog, OT-135 all wait).
 
-Next relay number: **1065**. Next backlog row: **B-41**. Next backlog row: **B-40**.
+### 2026-12-25 18:30 UTC
+
+- **PR #222 (audio, second of the stack) LANDED** (run 51817399006). Eleven code PRs landed this session. Seat O merges main into #223 next.
+- **Checker**: relay 1064 CLEAR as a report-only tool. It is **PR #275** (`claude/stack-depth-checker`, `7078eac7e`), checker only, onto main, nothing from the parked PQ install stack; tier full-alone (xtask is gate machinery). About 400 lines unreviewed (conditional reporting, `--chain`, an `xchg` fix, the recorded list): relay 1067. Running it on main found that PR #270 left four interrupt entries without a bound: recorded with a printed reason, B-42, OT-134 note section 21 (`10dce2249`).
+- **#273 (F0a)** green on `3b81f3f8e`: relay 1065.
+- **#271** green on `5dc1e2e7f` after merging #265; the seat dropped its own checked bit reader as redundant with #265's route, so it gets a cross-family check, not a PM-only one: relay 1066.
+- Backlog rows B-41, B-42.
+
+Next relay number: **1068**. Next backlog row: **B-43**. Next backlog row: **B-40**.
