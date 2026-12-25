@@ -393,6 +393,12 @@ impl BlockDeviceLogSink {
     }
 
     fn write_degradation_marker(&self, marker: DegradationMarker) -> BlockResult<()> {
+        // OT-134 F0: a caller that left `flush_locked` with a marker to
+        // write and then saw a fatal report begin writes nothing.
+        #[cfg(not(feature = "fatal-report-flushes"))]
+        if fatal_report_begun() {
+            return Ok(());
+        }
         let block_size = self.device.geometry().logical_block_size as usize;
         if block_size == 0
             || !HEADER_SIZE.is_multiple_of(block_size)

@@ -299,9 +299,15 @@ const SCENARIO: &str = "irq_xmm_preserve";
 const SCENARIO: &str = "xsave_area_over_cap";
 #[cfg(all(
     feature = "neo-test-fatal-report-holding-serial",
-    not(feature = "neo-test-fatal-report-no-flush")
+    not(feature = "neo-test-fatal-report-no-flush"),
+    not(feature = "neo-test-fatal-report-nmi"),
+    not(feature = "neo-test-fatal-report-holding-fb")
 ))]
 const SCENARIO: &str = "fatal_report_holding_serial";
+#[cfg(feature = "neo-test-fatal-report-nmi")]
+const SCENARIO: &str = "fatal_report_nmi";
+#[cfg(feature = "neo-test-fatal-report-holding-fb")]
+const SCENARIO: &str = "fatal_report_holding_fb";
 #[cfg(all(
     feature = "neo-test-fatal-report-no-flush",
     not(feature = "neo-test-fatal-report-holding-sink")
@@ -15693,7 +15699,10 @@ extern "C" fn fatal_report_thread() -> ! {
         fail("reason=the_faulting_thread_owns_no_stack");
     }
     crate::arch::x86_64::disable_interrupts();
+    #[cfg(not(feature = "neo-test-fatal-report-holding-fb"))]
     crate::drivers::console::serial::hold_lock_for_test();
+    #[cfg(feature = "neo-test-fatal-report-holding-fb")]
+    crate::drivers::fb::hold_lock_for_test();
     #[cfg(feature = "neo-test-fatal-report-holding-sink")]
     crate::log::block_sink::hold_sink_lock_for_test();
     FATAL_REPORT_ARMED.store(true, Ordering::Release);
@@ -15712,8 +15721,26 @@ extern "C" fn fatal_report_thread() -> ! {
         FATAL_REPORT_FILLED.store(low, Ordering::Release);
         FATAL_REPORT_FAULT_RSP.store(rsp, Ordering::Release);
     }
+    #[cfg(feature = "neo-test-fatal-report-nmi")]
+    {
+        // The NMI is taken on its own stack (IST 1): nothing of it is on
+        // this one.
+        crate::arch::x86_64::apic::send_nmi_ipi(crate::arch::x86_64::per_cpu::current_cpu_id());
+        for _ in 0..200_000_000u64 {
+            core::hint::spin_loop();
+        }
+        // The serial lock is held: only the non-waiting route can say so.
+        crate::fatal_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=nmi_not_delivered",
+            SCENARIO
+        );
+        debug_exit(EXIT_FAILURE);
+    }
     // SAFETY: the fault is the scenario; nothing after it runs.
-    unsafe { core::arch::asm!("ud2", options(noreturn)) }
+    #[cfg(not(feature = "neo-test-fatal-report-nmi"))]
+    unsafe {
+        core::arch::asm!("ud2", options(noreturn))
+    }
 }
 
 #[cfg(feature = "neo-test-fatal-report-holding-serial")]
@@ -15761,7 +15788,9 @@ pub fn fatal_report_printed() {
         return;
     }
     let written = fatal_report_stack_written();
-    if written == 0 || written >= FATAL_REPORT_STACK {
+    // The NMI's report is on the NMI's stack, not the filled one.
+    let measured = cfg!(not(feature = "neo-test-fatal-report-nmi"));
+    if measured && (written == 0 || written >= FATAL_REPORT_STACK) {
         crate::fatal_println!(
             "NEO_TEST/1 event=FAIL name={} reason=report_stack_written written={} limit={}",
             SCENARIO,
@@ -15772,7 +15801,7 @@ pub fn fatal_report_printed() {
     }
     crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     crate::fatal_println!(
-        "NEO_TEST/1 event=PASS name={} trap_lines=printed serial_lock=held stack_written={} of={}",
+        "NEO_TEST/1 event=PASS name={} trap_lines=printed lock=held stack_written={} of={}",
         SCENARIO,
         written,
         FATAL_REPORT_STACK

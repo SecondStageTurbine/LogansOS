@@ -9472,6 +9472,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // A terminal NMI on the CPU that holds the serial lock: its line must
+    // come out. Control: the same kill-switch (timeout).
+    TestScenario {
+        name: "fatal_report_nmi",
+        feature: "neo-test-fatal-report-nmi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // The fault with the framebuffer lock held: the verdict must not wait
+    // for it. Control: the same kill-switch (timeout at the indicator).
+    TestScenario {
+        name: "fatal_report_holding_fb",
+        feature: "neo-test-fatal-report-holding-fb",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-90 P2: power-off and restart. Judged by QMP (`qmp::judge`), not by
     // debug-exit; see `run_ot90_power_scenario`.
     TestScenario {
@@ -24358,6 +24376,47 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// OT-134 F0: what a fatal report must have put on the transcript before
+/// the scenario's PASS line. The guest's verdict only says its print calls
+/// returned; this says the lines arrived.
+///
+/// - the trap-first scenarios: both `[ trap  ] INVALID_OPCODE` lines;
+/// - `fatal_report_nmi`: the NMI's trap line;
+/// - the panic-first scenarios: the panic's message, under exactly one
+///   banner.
+fn check_fatal_report_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    let lines: Vec<&str> = serial.lines().collect();
+    let pass = lines
+        .iter()
+        .position(|l| l.contains("event=PASS") && l.contains(scenario))
+        .ok_or("no PASS line")?;
+    let before = &lines[..pass];
+    let count = |needle: &str| before.iter().filter(|l| l.contains(needle)).count();
+    match scenario {
+        "fatal_report_holding_serial" | "fatal_report_holding_fb" => {
+            let traps = count("[ trap  ] INVALID_OPCODE");
+            if traps != 2 {
+                return Err(format!("{traps} trap lines before the verdict (want 2)"));
+            }
+        }
+        "fatal_report_nmi" => {
+            if count("[ trap  ] NMI") != 1 {
+                return Err("the NMI's trap line is not before the verdict".to_string());
+            }
+        }
+        "fatal_report_no_flush" | "fatal_report_holding_sink" => {
+            if count(SERIAL_B0_BANNER) != 1 {
+                return Err("not exactly one panic banner before the verdict".to_string());
+            }
+            if count("fatal CPU exception in kernel mode: INVALID_OPCODE") != 1 {
+                return Err("the panic's message is not before the verdict".to_string());
+            }
+        }
+        other => return Err(format!("`{other}` is not a fatal-report scenario")),
+    }
+    Ok(())
+}
+
 /// Serial phase B0's scenarios.
 fn serial_b0_scenario(name: &str) -> bool {
     matches!(
@@ -24725,6 +24784,20 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 observed.serial_log.display()
             )
         })?;
+    }
+    // OT-134 F0: what the fatal report put on the transcript.
+    if scenario.name.starts_with("fatal_report_") {
+        let bytes = fs::read(&observed.serial_log)
+            .map_err(|e| format!("read {}: {e}", observed.serial_log.display()))?;
+        check_fatal_report_transcript(scenario.name, &String::from_utf8_lossy(&bytes)).map_err(
+            |e| {
+                format!(
+                    "`{}`: {e}; serial={}",
+                    scenario.name,
+                    observed.serial_log.display()
+                )
+            },
+        )?;
     }
     // Serial phase B0: what the panic put on the transcript.
     if serial_b0_scenario(scenario.name) {
@@ -33834,6 +33907,50 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
 
     /// F7: xtask's module ceiling is the kernel's early-boot extent capacity.
     /// R1-4: the provisioning header goes only to a regular file.
+    #[test]
+    fn a_fatal_report_scenario_needs_its_lines_before_its_verdict() {
+        let trap = "[ trap  ] INVALID_OPCODE (#UD) rip=0x1\n[ trap  ] INVALID_OPCODE (#UD) InterruptStackFrame {}\n";
+        let pass = |name: &str| format!("NEO_TEST/1 event=PASS name={name} x=1\n");
+        for name in ["fatal_report_holding_serial", "fatal_report_holding_fb"] {
+            assert_eq!(
+                check_fatal_report_transcript(name, &format!("{trap}{}", pass(name))),
+                Ok(())
+            );
+            // One line only; the lines after the verdict; no verdict.
+            let one = trap.lines().next().unwrap();
+            assert!(
+                check_fatal_report_transcript(name, &format!("{one}\n{}", pass(name))).is_err()
+            );
+            assert!(check_fatal_report_transcript(name, &format!("{}{trap}", pass(name))).is_err());
+            assert!(check_fatal_report_transcript(name, trap).is_err());
+        }
+        let nmi = "[ trap  ] NMI InterruptStackFrame {}\n";
+        let name = "fatal_report_nmi";
+        assert_eq!(
+            check_fatal_report_transcript(name, &format!("{nmi}{}", pass(name))),
+            Ok(())
+        );
+        assert!(check_fatal_report_transcript(name, &pass(name)).is_err());
+        let panic = format!(
+            "{SERIAL_B0_BANNER}\nfatal CPU exception in kernel mode: INVALID_OPCODE (#UD) rip=0x1\n"
+        );
+        for name in ["fatal_report_no_flush", "fatal_report_holding_sink"] {
+            assert_eq!(
+                check_fatal_report_transcript(name, &format!("{panic}{}", pass(name))),
+                Ok(())
+            );
+            assert!(
+                check_fatal_report_transcript(name, &format!("{panic}{panic}{}", pass(name)))
+                    .is_err()
+            );
+            assert!(
+                check_fatal_report_transcript(name, &format!("{SERIAL_B0_BANNER}\n{}", pass(name)))
+                    .is_err()
+            );
+        }
+        assert!(check_fatal_report_transcript("something_else", "").is_err());
+    }
+
     #[test]
     fn serial_b0_transcripts() {
         let held = format!(

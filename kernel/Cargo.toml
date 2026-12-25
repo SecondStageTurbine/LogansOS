@@ -845,6 +845,15 @@ neo-test-fatal-report-no-flush = ["neo-test", "neo-test-fatal-report-holding-ser
 # test kernel's exit does not wait for the lock. Control: the same
 # kill-switch (the exit's flush waits for the lock for ever: must FAIL).
 neo-test-fatal-report-holding-sink = ["neo-test", "neo-test-fatal-report-no-flush"]
+# `fatal_report_nmi`: a terminal NMI arrives while this CPU holds the serial
+# lock; its line must come out. Control: the same kill-switch (the NMI's
+# print waits for the lock for ever: must FAIL by timeout).
+neo-test-fatal-report-nmi = ["neo-test", "neo-test-fatal-report-holding-serial", "neo-test-serial-b0-nmi"]
+# `fatal_report_holding_fb`: the fault is taken with the framebuffer lock
+# held (not the serial lock); the verdict must not wait for it. Control: the
+# same kill-switch (the phase indicator waits for the lock: must FAIL by
+# timeout).
+neo-test-fatal-report-holding-fb = ["neo-test", "neo-test-fatal-report-holding-serial"]
 test-xsave-ebx-576 = ["xsave-fpu"]
 test-xsave-ebx-trusted = ["xsave-fpu"]
 # The XSAVE area cap's kill-switch: with it, an area larger than

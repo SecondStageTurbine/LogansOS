@@ -807,6 +807,12 @@ fn fatal_kernel_trap(
     trap: FatalTrap<'_>,
     test_trap: Option<&'static str>,
 ) -> ! {
+    // OT-134 F0: from here this is a fatal report, before anything else
+    // (a test hook below prints and exits). The code that faulted may hold
+    // any lock: no block I/O (the panic's flush is skipped), and no print
+    // below waits for the serial lock.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    crate::log::fatal_report_begins();
     #[cfg(feature = "neo-test-ring0-fault-halts")]
     if let Some(vector) = vector {
         crate::test_harness::ring0_fault_reached_halt(vector);
@@ -816,11 +822,6 @@ fn fatal_kernel_trap(
         FATAL_GP_SEEN.store(true, Ordering::Release);
     }
     let _ = vector;
-    // OT-134 F0: from here this is a fatal report. The code that faulted
-    // may hold any lock: no block I/O (the panic's flush is skipped), and
-    // no print below waits for the serial lock.
-    #[cfg(not(feature = "fatal-report-flushes"))]
-    crate::log::fatal_report_begins();
     if FATAL_TRAP_PANICS_FIRST {
         // Ends in the panic screen (KERNEL PANIC bar; with the progress
         // console the message is on screen too), not a log that just stops
@@ -1138,6 +1139,10 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
         let hit = crate::mm::inference_stack::guard_hit(cr2)
             .or_else(|| crate::mm::inference_stack::guard_hit(rsp));
         if let Some(hit) = hit {
+            // OT-134 F0: this leg reports and stops without the shared
+            // helper; it is a fatal report all the same.
+            #[cfg(not(feature = "fatal-report-flushes"))]
+            crate::log::fatal_report_begins();
             if FATAL_TRAP_PANICS_FIRST {
                 panic!(
                     "fatal CPU exception in kernel mode: DOUBLE_FAULT (#DF) inference stack overflow guard={:?} cr2={:#x} rsp={:#x} rip={:#x}",
@@ -1431,7 +1436,25 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     // parked here, quietly (no dump: it would take the serial lock).
     #[cfg(feature = "power-stop-cpus")]
     crate::arch::x86_64::cpu_stop::park_from_nmi();
+    // OT-134 F0: this NMI is terminal (it halts below), and it may have
+    // interrupted the holder of the serial lock: a fatal report, whose
+    // line does not wait. Serial B0's window control keeps the old print,
+    // which is what that control is there to show hanging.
+    #[cfg(any(
+        feature = "fatal-report-flushes",
+        feature = "neo-test-serial-b0-nmi-window-control"
+    ))]
     dump("NMI", &sf);
+    #[cfg(not(any(
+        feature = "fatal-report-flushes",
+        feature = "neo-test-serial-b0-nmi-window-control"
+    )))]
+    {
+        crate::log::fatal_report_begins();
+        crate::fatal_println!("[ trap  ] {} {:?}", "NMI", &sf);
+    }
+    #[cfg(feature = "neo-test-fatal-report-nmi")]
+    crate::test_harness::fatal_report_printed();
     // Serial B0's NMI legs: the dump reached here without deadlocking.
     #[cfg(feature = "neo-test-serial-b0-nmi-window")]
     crate::test_harness::serial_b0_nmi_verdict();
