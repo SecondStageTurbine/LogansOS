@@ -7,7 +7,7 @@
 //!   ([`at_switch`]), under the scheduler lock the switch already holds.
 //! - At the top of the timer interrupt's handler, for the thread this CPU
 //!   is running ([`in_timer`]). That one runs in interrupt context: it
-//!   takes no lock, reads three per-CPU words and the canary, and prints
+//!   takes no lock, reads one per-CPU word and the canary, and prints
 //!   nothing unless the canary is damaged.
 //!
 //! **What a damaged canary does.** The machine stops: a panic that names
