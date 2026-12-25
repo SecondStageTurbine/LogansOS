@@ -5173,6 +5173,7 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   by polling every tick, but without interrupts until something else re-arms it. Reported for its own change.
 - **Source.** Ours. The retired handshake was Dekker's two-flag mutual exclusion, read for the principle; Linux's seqlock
   readers retry rather than classify (`include/linux/seqlock.h`, principle only).
+
 ### CP-125 — A non-owner CPU's one admitted UART section racing the panic owner's unlocked output
 
 - **Shape.** Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`) gives non-console builds a panic
