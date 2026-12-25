@@ -941,7 +941,7 @@ tables in the source (`stack_depth.rs`, `Kind`, `PREFIXES`, `TRANSFERS`, `PLAIN`
 
 How the tables were derived:
 
-- The spellings of the transfers are the pinned `llvm-objdump`'s own: a file with one of each (55 forms,
+- The spellings of the transfers are the pinned `llvm-objdump`'s own: a file with one of each (93 instructions,
   including the aliases `jc`, `jz`, `loopz` and so on) was assembled with GNU as 2.42 and disassembled with
   the toolchain's `llvm-objdump`. It prints the aliases under 16 canonical `j..` names; `int1`, `ud0` and a
   stray byte as `<unknown>` (in no table, so refused); `into` does not assemble in 64-bit mode. A test holds
