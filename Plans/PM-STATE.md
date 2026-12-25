@@ -836,3 +836,20 @@ Next relay number: **1070**. Next backlog row: **B-43**. Next backlog row: **B-4
   If it clears, the note's F0a list gets "machine-fatal entries" for the flag.
 - **PR #223 (audio)**: landing run dispatched after this push; then Seat O merges main into #224.
 - Scope unchanged: interrupt stack (Seats J, Q) and Seat O finishing audio, nothing else.
+
+## 2026-12-25 23:15 UTC
+
+- **PR #223 (audio) LANDED** as `04d762bb2` (run 51852263069, check exit 0, deletions 0, scan clean). Seat O told to
+  merge main into #224. Remaining audio: #224, #231, #266, #272; then Seat O stops.
+- **Relay 1069 (F0a after merge with #271) RETURNED: FAIL items 1, 3, 4.** PM rulings sent to Seat Q:
+  1. Real, fix it: every explicit flush (`flush`, `flush_locked`) skips on a terminal-marked CPU, with a scenario that
+     has a sink installed and takes the NMI test tail, and a control.
+  2. Item 3 is inherited, not new in this PR: record it as a stated limit in the PR and CP-125; F0b's shared claim owns it.
+  3. Item 4: do NOT move the mark above the shutdown park (parking every CPU would overflow the terminal table and stage
+     the shutting-down CPU's own log). Correct the PR wording instead: the NMI marks before any print.
+  Also open: `pipe_stdio` failed 4 of 4 on shard 5 at `b4d081180`; Seat Q's one-write fix `9500cb6a4` rests on an
+  unproven explanation. The re-check asks whether the merged tree changed when kernel log lines reach the UART.
+  Next review of #273 is its fourth round: GPT-6-Astra per the routing table.
+- **Relay 1068 (F0b design) RETURNED: NOT READY.** Seven things to change in note section 22 (see the queue line). The
+  four open questions are ruled yes, as the reviewer recommends. Seat Q revises section 22 after the F0a fix; then a
+  re-review; no F0b code before that.
