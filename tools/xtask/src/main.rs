@@ -8080,6 +8080,24 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // B-38 (relay 1061 open 1): the same with another CPU's stage-only
+        // bit set.
+        name: "sink_gate_gs_mask",
+        feature: "neo-test-sink-gate-gs-mask",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1061 open 2): an NMI's print stages, never flushes.
+        // Needs NEO_SMP>=2.
+        name: "sink_gate_nmi_stage",
+        feature: "neo-test-sink-gate-nmi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // B-38 (relay 1057 F2): a gate holder stopped by its stack canary at
         // the switch: the panic doesn't drain to the disk whose gate it holds.
         name: "sink_gate_canary_panic",
@@ -20871,6 +20889,8 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "sink_gate_flush"
         || scenario.name == "sink_gate_flush_two"
         || scenario.name == "sink_gate_gs_unknown"
+        || scenario.name == "sink_gate_gs_mask"
+        || scenario.name == "sink_gate_nmi_stage"
         || scenario.name == "sink_gate_canary_panic"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
@@ -21130,6 +21150,8 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "irq_sink_flush"
         || scenario_name == "sink_gate_flush"
         || scenario_name == "sink_gate_gs_unknown"
+        || scenario_name == "sink_gate_gs_mask"
+        || scenario_name == "sink_gate_nmi_stage"
         || scenario_name == "sink_gate_canary_panic"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);

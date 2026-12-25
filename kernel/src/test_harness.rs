@@ -1012,8 +1012,15 @@ const SCENARIO: &str = "irq_depth_carry";
 const SCENARIO: &str = "sink_gate_flush";
 #[cfg(feature = "neo-test-sink-gate-flush-two")]
 const SCENARIO: &str = "sink_gate_flush_two";
-#[cfg(feature = "neo-test-sink-gate-gs")]
+#[cfg(all(
+    feature = "neo-test-sink-gate-gs",
+    not(feature = "neo-test-sink-gate-gs-mask")
+))]
 const SCENARIO: &str = "sink_gate_gs_unknown";
+#[cfg(feature = "neo-test-sink-gate-gs-mask")]
+const SCENARIO: &str = "sink_gate_gs_mask";
+#[cfg(feature = "neo-test-sink-gate-nmi")]
+const SCENARIO: &str = "sink_gate_nmi_stage";
 #[cfg(feature = "neo-test-sink-gate-panic")]
 const SCENARIO: &str = "sink_gate_canary_panic";
 #[cfg(feature = "neo-test-admission-traces-seq")]
@@ -1910,6 +1917,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-irq-sink-flush",
     feature = "neo-test-irq-depth-carry",
     feature = "neo-test-sink-gate-gs",
+    feature = "neo-test-sink-gate-nmi",
     feature = "neo-test-sink-gate-panic",
     feature = "neo-test-sink-gate-flush",
     feature = "neo-test-completion-errors-kbd",
@@ -2355,6 +2363,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-irq-sink-flush",
         feature = "neo-test-irq-depth-carry",
         feature = "neo-test-sink-gate-gs",
+        feature = "neo-test-sink-gate-nmi",
         feature = "neo-test-sink-gate-panic",
         feature = "neo-test-sink-gate-flush",
         feature = "neo-test-completion-errors-kbd",
@@ -6152,6 +6161,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_irq_depth_carry();
     #[cfg(feature = "neo-test-sink-gate-gs")]
     run_sink_gate_gs_unknown();
+    #[cfg(feature = "neo-test-sink-gate-nmi")]
+    run_sink_gate_nmi_stage();
     #[cfg(feature = "neo-test-sink-gate-panic")]
     run_sink_gate_canary_panic();
     #[cfg(feature = "neo-test-sink-gate-flush")]
@@ -24450,6 +24461,15 @@ pub mod sink_gate_gs {
     use core::sync::atomic::{AtomicU64, Ordering};
     pub static GATE_STAGED: AtomicU64 = AtomicU64::new(0);
     pub static DRAIN_SKIPPED: AtomicU64 = AtomicU64::new(0);
+    /// Lines staged by the stage-only route (`sink_gate_gs_mask`).
+    pub static STAGE_ONLY_STAGED: AtomicU64 = AtomicU64::new(0);
+    /// Counts only lines staged on a zero GS base (the leg's own print;
+    /// interrupt bodies on other CPUs stage through the same route).
+    pub fn note_stage_only_staged() {
+        if x86_64::registers::model_specific::GsBase::read().as_u64() == 0 {
+            STAGE_ONLY_STAGED.fetch_add(1, Ordering::AcqRel);
+        }
+    }
     pub fn note_gate_staged() {
         GATE_STAGED.fetch_add(1, Ordering::AcqRel);
     }
@@ -24479,31 +24499,142 @@ fn run_sink_gate_gs_unknown() -> ! {
         fail("reason=sink_install");
     }
     let before = crate::log::block_sink::debug_staging_free().unwrap_or(0);
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        let kernel_gs = GsBase::read();
-        GsBase::write(x86_64::VirtAddr::new(0));
-        crate::log::write_fmt(format_args!("sink_gate_gs: a line on user GS\n"));
-        crate::log::panic_flush();
-        GsBase::write(kernel_gs);
-    });
-    let after = crate::log::block_sink::debug_staging_free().unwrap_or(0);
-    let staged = GATE_STAGED.load(Ordering::Acquire);
-    let skipped = DRAIN_SKIPPED.load(Ordering::Acquire);
+    // `sink_gate_gs_mask` (relay 1061 open 1): another CPU is in a stage-only
+    // section, so the mask is non-zero; this CPU, on the user's GS, prints.
+    #[cfg(feature = "neo-test-sink-gate-gs-mask")]
+    {
+        // Bit 63: a CPU that doesn't exist, so the mask is non-zero and names
+        // only someone else (no other CPU's lines stage and count here).
+        crate::log::block_sink::debug_set_stage_only_mask(1u64 << 63);
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let kernel_gs = GsBase::read();
+            GsBase::write(x86_64::VirtAddr::new(0));
+            crate::log::write_fmt(format_args!("sink_gate_gs: a line on user GS, mask set\n"));
+            GsBase::write(kernel_gs);
+        });
+        crate::log::block_sink::debug_set_stage_only_mask(0);
+        let after = crate::log::block_sink::debug_staging_free().unwrap_or(0);
+        let staged = STAGE_ONLY_STAGED.load(Ordering::Acquire);
+        serial_println!(
+            "sink_gate_gs_mask: stage_only_staged={} free_before={} free_after={}",
+            staged,
+            before,
+            after
+        );
+        if staged != 1 || after >= before {
+            fail("reason=line_not_staged_with_mask_on_unknown_gs");
+        }
+        pass("");
+    }
+    #[cfg(not(feature = "neo-test-sink-gate-gs-mask"))]
+    {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let kernel_gs = GsBase::read();
+            GsBase::write(x86_64::VirtAddr::new(0));
+            crate::log::write_fmt(format_args!("sink_gate_gs: a line on user GS\n"));
+            crate::log::panic_flush();
+            GsBase::write(kernel_gs);
+        });
+        let after = crate::log::block_sink::debug_staging_free().unwrap_or(0);
+        let staged = GATE_STAGED.load(Ordering::Acquire);
+        let skipped = DRAIN_SKIPPED.load(Ordering::Acquire);
+        serial_println!(
+            "sink_gate_gs: gate_staged={} drain_skipped={} free_before={} free_after={}",
+            staged,
+            skipped,
+            before,
+            after
+        );
+        if staged != 1 {
+            fail("reason=line_not_staged_on_unknown_gs");
+        }
+        if skipped != 1 {
+            fail("reason=panic_drain_not_skipped_on_unknown_gs");
+        }
+        if after >= before {
+            fail("reason=staged_line_missing");
+        }
+        pass("");
+    }
+}
+
+/// B-38 (relay 1061 open 2): `sink_gate_nmi_stage`'s counters.
+#[cfg(feature = "neo-test-sink-gate-nmi")]
+pub mod sink_gate_nmi {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    /// Armed: the NMI has been sent.
+    pub static ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    pub static STAGED: AtomicU64 = AtomicU64::new(0);
+    pub static FLUSHES: AtomicU64 = AtomicU64::new(0);
+    pub fn note_staged() {
+        if ARMED.load(Ordering::Acquire) {
+            STAGED.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    pub fn note_flush() {
+        if ARMED.load(Ordering::Acquire) {
+            FLUSHES.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// B-38 (relay 1061 open 2): a virtio-blk sink one line short of full, then a
+/// real NMI to CPU 1. The NMI handler prints its frame and halts; that print
+/// may land between the scheduler's publication of the next thread and the
+/// switch, so it must never start block I/O, whatever thread is published.
+/// Pass: CPU 1's line staged and nothing flushed while the NMI ran; CPU 0 then
+/// writes it out. Control `sink-gate-nmi-unstaged`: the NMI's print fills the
+/// buffer and flushes on CPU 1.
+#[cfg(feature = "neo-test-sink-gate-nmi")]
+fn run_sink_gate_nmi_stage() -> ! {
+    use crate::arch::x86_64::timer::TICKS;
+    use crate::log::block_sink::{BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE};
+    use sink_gate_nmi::*;
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+    if !crate::sched::scheduler::cpu_scheduler_ready(1) {
+        fail("reason=cpu1_scheduler_not_ready (needs NEO_SMP>=2)");
+    }
+    let free = crate::log::block_sink::debug_staging_free().unwrap_or(0);
+    // Less room than the NMI's frame line: that line fills the buffer.
+    if free > 40 {
+        serial_println!("sink_gate_nmi fill {:x<1$}", "", free - 40);
+    }
+    ARMED.store(true, Ordering::Release);
+    crate::arch::x86_64::apic::send_nmi_ipi(1);
+    let start = TICKS.load(Ordering::Acquire);
+    while STAGED.load(Ordering::Acquire) == 0 && FLUSHES.load(Ordering::Acquire) == 0 {
+        if TICKS.load(Ordering::Acquire).wrapping_sub(start) > 300 {
+            ARMED.store(false, Ordering::Release);
+            fail("reason=nmi_print_never_reached_the_sink");
+        }
+        crate::sched::yield_now();
+    }
+    // Let the NMI's print finish (it may be more than one write).
+    for _ in 0..50_000_000u64 {
+        core::hint::spin_loop();
+    }
+    ARMED.store(false, Ordering::Release);
+    let staged = STAGED.load(Ordering::Acquire);
+    let flushes = FLUSHES.load(Ordering::Acquire);
     serial_println!(
-        "sink_gate_gs: gate_staged={} drain_skipped={} free_before={} free_after={}",
+        "sink_gate_nmi: staged={} flushes_during_nmi={}",
         staged,
-        skipped,
-        before,
-        after
+        flushes
     );
-    if staged != 1 {
-        fail("reason=line_not_staged_on_unknown_gs");
+    if flushes != 0 {
+        fail("reason=nmi_print_flushed");
     }
-    if skipped != 1 {
-        fail("reason=panic_drain_not_skipped_on_unknown_gs");
-    }
-    if after >= before {
-        fail("reason=staged_line_missing");
+    crate::log::flush_pending();
+    let after = crate::log::block_sink::debug_staging_free().unwrap_or(0);
+    if after < 4096 - 64 {
+        fail("reason=staged_nmi_line_not_flushed_after");
     }
     pass("");
 }

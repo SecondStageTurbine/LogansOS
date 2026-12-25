@@ -31,10 +31,16 @@ pub const IRQ_DEPTH_OFFSET: usize = 28;
 
 // B-38: the relay 1057 controls bring back the reviewed defects.
 #[cfg(all(
-    any(feature = "sink-gate-gs-unchecked", feature = "sink-gate-panic-by-id"),
+    any(
+        feature = "sink-gate-gs-unchecked",
+        feature = "sink-gate-panic-by-id",
+        feature = "sink-gate-nmi-unstaged"
+    ),
     not(feature = "neo-test")
 ))]
-compile_error!("sink-gate-gs-unchecked and sink-gate-panic-by-id are test-only controls");
+compile_error!(
+    "sink-gate-gs-unchecked, sink-gate-panic-by-id and sink-gate-nmi-unstaged are test-only controls"
+);
 
 // B-37: the carry-off control leaves stale counts behind by design.
 #[cfg(all(feature = "irq-depth-carry-off", not(feature = "neo-test")))]

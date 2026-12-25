@@ -71,6 +71,12 @@ static DROPPED_CONTENDED_LOGS: AtomicU64 = AtomicU64::new(0);
 /// CPUs (bit = `current_cpu_id`) inside a stage-only section (OT-83 F1,
 /// CP-71): their lines are staged or dropped, never waited for or flushed.
 static STAGE_ONLY_CPUS: AtomicU64 = AtomicU64::new(0);
+
+/// `sink_gate_gs_mask`: set the stage-only mask directly (another CPU's bit).
+#[cfg(feature = "neo-test-sink-gate-gs-mask")]
+pub fn debug_set_stage_only_mask(mask: u64) {
+    STAGE_ONLY_CPUS.store(mask, Ordering::Release);
+}
 /// Lines were staged without a flush; the next `flush_pending` writes them.
 static FLUSH_PENDING: AtomicBool = AtomicBool::new(false);
 
@@ -256,6 +262,8 @@ impl BlockDeviceLogSink {
     }
 
     fn flush_locked(&self, inner: &mut SinkInner) -> Option<DegradationMarker> {
+        #[cfg(feature = "neo-test-sink-gate-nmi")]
+        crate::test_harness::sink_gate_nmi::note_flush();
         #[cfg(feature = "neo-test-irq-sink-flush")]
         crate::test_harness::irq_sink_flush::note_flush();
         #[cfg(feature = "neo-test-irq-sink-flush")]
@@ -743,6 +751,7 @@ pub fn panic_flush() {
     feature = "neo-test-irq-sink-flush",
     feature = "neo-test-sink-gate-flush",
     feature = "neo-test-sink-gate-gs",
+    feature = "neo-test-sink-gate-nmi",
     feature = "neo-test-sink-gate-panic"
 ))]
 pub fn debug_staging_free() -> Option<usize> {
@@ -786,10 +795,106 @@ fn on_stage_only_cpu() -> bool {
     if crate::arch::x86_64::per_cpu::in_interrupt() {
         return true;
     }
+    // B-38 (relay 1061 open 2): a CPU in a terminal trap (an NMI, a fatal
+    // kernel trap) only stages. Those prints can land between the
+    // scheduler's publication of the next thread and the switch, where the
+    // gate query would name the wrong thread; they never return to retry.
+    #[cfg(all(
+        not(feature = "sink-gate-stage-off"),
+        not(feature = "sink-gate-nmi-unstaged")
+    ))]
+    if in_terminal_trap() {
+        return true;
+    }
     // The mask is zero outside a kill, so early boot (GS not yet wired) never
     // reads the CPU id.
     let mask = STAGE_ONLY_CPUS.load(Ordering::Acquire);
-    mask != 0 && mask & cpu_bit() != 0
+    // B-38 (relay 1061 open 1, CP-44): another CPU's bit says nothing about
+    // this CPU's GS (a ring-3 NMI arrives on the user's GS), so name this CPU
+    // through the checked GS base, and stage when it can't be named.
+    #[cfg(all(
+        not(feature = "sink-gate-stage-off"),
+        not(feature = "sink-gate-gs-unchecked")
+    ))]
+    {
+        mask != 0 && mask & checked_cpu_bit().unwrap_or(u64::MAX) != 0
+    }
+    // Main's test (and the test-only unchecked control).
+    #[cfg(any(feature = "sink-gate-stage-off", feature = "sink-gate-gs-unchecked"))]
+    {
+        mask != 0 && mask & cpu_bit() != 0
+    }
+}
+
+/// B-38 (relay 1061 open 1): this CPU's stage-only bit, through the checked GS
+/// base; `None` when GS names no per-CPU slot.
+#[cfg(all(
+    not(feature = "sink-gate-stage-off"),
+    not(feature = "sink-gate-gs-unchecked")
+))]
+fn checked_cpu_bit() -> Option<u64> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        crate::arch::x86_64::per_cpu::kernel_gs_slot()
+            // SAFETY: the slot's `cpu_id`, written once at its CPU's init.
+            .map(|slot| 1u64 << (unsafe { *slot.cpu_id.get() } as u64 % 64))
+    })
+}
+
+/// B-38 (relay 1061 open 2): CPUs in a terminal trap, by APIC id plus one,
+/// read through CPUID (no GS: an NMI or a fatal trap may run on the user's
+/// GS). Set once on entry; the trap never returns. Past the table's end every
+/// CPU stages (`TERMINAL_TRAPS > TERMINAL_SLOTS`).
+#[cfg(not(feature = "sink-gate-stage-off"))]
+static TERMINAL_TRAP_CPUS: [core::sync::atomic::AtomicU32; TERMINAL_SLOTS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; TERMINAL_SLOTS];
+#[cfg(not(feature = "sink-gate-stage-off"))]
+const TERMINAL_SLOTS: usize = 8;
+#[cfg(not(feature = "sink-gate-stage-off"))]
+static TERMINAL_TRAPS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// This CPU's APIC id, without GS (serial B0's derivation).
+#[cfg(not(feature = "sink-gate-stage-off"))]
+fn apic_id_by_cpuid() -> u32 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let max_leaf = __cpuid(0).eax;
+    let (leaf_b_ebx, leaf_b_edx) = if max_leaf >= 0xb {
+        let leaf_b = __cpuid_count(0xb, 0);
+        (leaf_b.ebx, leaf_b.edx)
+    } else {
+        (0, 0)
+    };
+    crate::drivers::fb::progress_logic::panic_cpu_id(
+        max_leaf,
+        leaf_b_ebx,
+        leaf_b_edx,
+        __cpuid(1).ebx,
+    )
+}
+
+/// B-38 (relay 1061 open 2): an NMI or a fatal kernel trap, first thing:
+/// every line this CPU logs from here is staged, never flushed. Lock-free, no
+/// GS.
+#[cfg(not(feature = "sink-gate-stage-off"))]
+pub fn enter_terminal_trap() {
+    let n = TERMINAL_TRAPS.fetch_add(1, Ordering::AcqRel);
+    if n < TERMINAL_SLOTS {
+        TERMINAL_TRAP_CPUS[n].store(apic_id_by_cpuid().wrapping_add(1), Ordering::Release);
+    }
+}
+
+#[cfg(not(feature = "sink-gate-stage-off"))]
+fn in_terminal_trap() -> bool {
+    let n = TERMINAL_TRAPS.load(Ordering::Acquire);
+    if n == 0 {
+        return false;
+    }
+    if n > TERMINAL_SLOTS {
+        return true;
+    }
+    let me = apic_id_by_cpuid().wrapping_add(1);
+    TERMINAL_TRAP_CPUS[..n]
+        .iter()
+        .any(|slot| slot.load(Ordering::Acquire) == me)
 }
 
 /// Stage a line without waiting or flushing: both locks are tried once, and a
@@ -799,6 +904,10 @@ fn write_fmt_staged(args: fmt::Arguments<'_>) {
         DROPPED_CONTENDED_LOGS.fetch_add(1, Ordering::AcqRel);
         return;
     };
+    #[cfg(feature = "neo-test-sink-gate-gs")]
+    crate::test_harness::sink_gate_gs::note_stage_only_staged();
+    #[cfg(feature = "neo-test-sink-gate-nmi")]
+    crate::test_harness::sink_gate_nmi::note_staged();
     let Some(sink) = guard.as_ref() else {
         return;
     };

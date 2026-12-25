@@ -266,6 +266,8 @@ sink-gate-stage-off = []
 # the published current id (F2).
 sink-gate-gs-unchecked = []
 sink-gate-panic-by-id = []
+# B-38 test-only control (relay 1061 open 2): an NMI's print is not staged.
+sink-gate-nmi-unstaged = []
 # Print sites follow-up (`docs/THINK-2026-12-13-print-sites-followup.md`).
 # A: the admission traces of `complete` and `cancel_pid` print after `QUEUES`
 # drops, each with a trace number taken under it. Off: today's code.
@@ -1191,6 +1193,10 @@ neo-test-sink-gate-flush-two = ["neo-test-sink-gate-flush"]
 # B-38 (relay 1057 F1): a print and the panic drain on a GS that names no
 # per-CPU slot (as an NMI or #MC from ring 3 has) stage and don't drain.
 neo-test-sink-gate-gs = ["neo-test", "virtio-blk-irq"]
+# B-38 (relay 1061 open 1): the same with another CPU's stage-only bit set.
+neo-test-sink-gate-gs-mask = ["neo-test-sink-gate-gs"]
+# B-38 (relay 1061 open 2): an NMI's print on a CPU stages, never flushes.
+neo-test-sink-gate-nmi = ["neo-test", "virtio-blk-irq"]
 # B-38 (relay 1057 F2): a gate holder stopped by its stack canary at the
 # switch (after the next thread's id is published): the panic doesn't drain.
 neo-test-sink-gate-panic = ["neo-test", "virtio-blk-irq"]

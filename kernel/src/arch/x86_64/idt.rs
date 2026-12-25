@@ -849,6 +849,9 @@ fn fatal_kernel_trap(
         FATAL_GP_SEEN.store(true, Ordering::Release);
     }
     let _ = vector;
+    // B-38: from here this CPU's log lines only stage (it never returns).
+    #[cfg(not(feature = "sink-gate-stage-off"))]
+    crate::log::enter_terminal_trap();
     if FATAL_TRAP_PANICS_FIRST {
         // Ends in the panic screen (KERNEL PANIC bar; with the progress
         // console the message is on screen too), not a log that just stops
@@ -1461,6 +1464,11 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     // parked here, quietly (no dump: it would take the serial lock).
     #[cfg(feature = "power-stop-cpus")]
     crate::arch::x86_64::cpu_stop::park_from_nmi();
+    // B-38: from here this CPU's log lines only stage (it never returns, and
+    // it may have arrived between the scheduler's publication of the next
+    // thread and the switch).
+    #[cfg(not(feature = "sink-gate-stage-off"))]
+    crate::log::enter_terminal_trap();
     dump("NMI", &sf);
     // Serial B0's NMI legs: the dump reached here without deadlocking.
     #[cfg(feature = "neo-test-serial-b0-nmi-window")]

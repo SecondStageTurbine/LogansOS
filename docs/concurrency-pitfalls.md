@@ -5176,8 +5176,19 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     all five switch sites). A gate holder whose canary is damaged stops there, gate held, while the published id
     names the next thread; a check by identity then drains and waits for that gate for good. So `panic_flush`
     skips its drain when GS is unknown or when any holder word is non-zero (`virtio_blk::any_io_gate_held`): a
-    panic can't know it isn't the holder. Ordinary prints still ask by identity: no print runs in that window
-    today (the windows between publication and the switch hold no print; the canary's own stop is a panic).
+    panic can't know it isn't the holder.
+  - **Prints that can land in that window (relay 1061 open 2).** The scheduler's own code between publication and
+    the switch holds no print, and IF=0 keeps maskable interrupts out, but an NMI is not masked: its handler prints
+    its frame (`dump`) before it halts, on whatever thread id is published. A fatal kernel trap is the same shape.
+    Both now call `log::enter_terminal_trap` first: the CPU, named by its APIC id through CPUID (no GS), goes into
+    a table the sink's stage-only check reads, and every line it logs from then on stages and never flushes. Neither
+    path returns, so nothing has to leave the table. Panic prints already only stage (`print_panicking`). So no
+    print can start block I/O with the published id ahead of the running thread; ordinary prints, which can't run
+    in that window, still ask by identity.
+  - **The stage-only mask names the CPU through the checked GS too (relay 1061 open 1, CP-44).** With another
+    CPU's stage-only bit set (a ring-3 fault kill in progress there), `on_stage_only_cpu` used to read this CPU's id
+    through `gs:` to test its own bit. It now reads the id from `kernel_gs_slot`, and an unknown GS counts as
+    stage-only.
 - **Where the lines go.** They stay in the one staging buffer with every other line (it is not per thread) and go
   out at the next flush after the gate is released: a print that fills the buffer, `flush_pending` (the admission
   path, the reaper), `log::flush`, or the panic path's drain. A thread that exits loses nothing. A panic while no
@@ -5196,7 +5207,12 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   `cr2=0x18`. `sink_gate_canary_panic`: a kernel thread takes the sink disk's gate, damages its own canary and
   parks for a held completion; the switch publishes the next thread, then the canary stops the holder. Pass: the
   named canary panic reaches the harness with its drain skipped. Control `sink-gate-panic-by-id` (the drain gated by
-  the published id): the drain waits for the stopped holder's gate and the run times out.
+  the published id): the drain waits for the stopped holder's gate and the run times out. `sink_gate_gs_mask`: as
+  `sink_gate_gs_unknown`, with another CPU's stage-only bit set. Pass: staged through the stage-only route, no
+  fault. Control `sink-gate-gs-unchecked`: `#PF` in the mask test's `gs:` read. `sink_gate_nmi_stage`: a sink one
+  frame line short of full, then a real NMI to CPU 1, whose handler prints and halts. Pass: its line staged, no
+  flush while the NMI ran, then written out from CPU 0. Control `sink-gate-nmi-unstaged`: the NMI's print flushes
+  on CPU 1.
 - **Not covered.** An explicit `log::flush()` from inside a submit, or while a stopped holder's gate is held (no
   product caller; the test harness's `debug_exit` calls it, so the canary verdict exits without it). More than 32 virtio-blk
   devices. The AHCI and NVMe drivers have no gate at this level.
