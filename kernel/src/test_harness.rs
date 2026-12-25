@@ -297,6 +297,13 @@ const SCENARIO: &str = "xsave_ebx_understated";
 const SCENARIO: &str = "irq_xmm_preserve";
 #[cfg(feature = "neo-test-xsave-area-over-cap")]
 const SCENARIO: &str = "xsave_area_over_cap";
+#[cfg(all(
+    feature = "neo-test-user-top-page-refused",
+    not(feature = "neo-test-user-top-page-belt")
+))]
+const SCENARIO: &str = "user_top_page_refused";
+#[cfg(feature = "neo-test-user-top-page-belt")]
+const SCENARIO: &str = "user_top_page_belt";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
 #[cfg(all(
@@ -963,6 +970,8 @@ const SCENARIO: &str = "usb_hid_mouse";
 const SCENARIO: &str = "usb_xhci_select";
 #[cfg(feature = "neo-test-usb-hotplug")]
 const SCENARIO: &str = "usb_hotplug";
+#[cfg(feature = "neo-test-usb-net-hotplug")]
+const SCENARIO: &str = "usb_net_hotplug";
 #[cfg(feature = "neo-test-ps2-keyboard")]
 const SCENARIO: &str = "ps2_keyboard";
 #[cfg(feature = "neo-test-ps2-key-repeat")]
@@ -1884,6 +1893,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-hid-mouse",
     feature = "neo-test-usb-xhci-select",
     feature = "neo-test-usb-hotplug",
+    feature = "neo-test-usb-net-hotplug",
     feature = "neo-test-usb-storage-unplug",
     feature = "neo-test-ps2-keyboard",
     feature = "neo-test-ps2-key-repeat",
@@ -2189,6 +2199,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-dmar",
     feature = "neo-test-dma-isolation-ivrs",
     feature = "neo-test-usb-ehci-iommu",
+    feature = "neo-test-user-top-page-refused",
     feature = "neo-test-kthread-stack-overflow"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
@@ -2328,6 +2339,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-usb-hid-mouse",
         feature = "neo-test-usb-xhci-select",
         feature = "neo-test-usb-hotplug",
+        feature = "neo-test-usb-net-hotplug",
         feature = "neo-test-usb-storage-unplug",
         feature = "neo-test-ps2-keyboard",
         feature = "neo-test-ps2-key-repeat",
@@ -6388,6 +6400,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-hotplug")]
     run_usb_hotplug();
+    #[cfg(feature = "neo-test-usb-net-hotplug")]
+    run_usb_net_hotplug();
     #[cfg(feature = "neo-test-ps2-keyboard")]
     run_ps2_keyboard();
     #[cfg(feature = "neo-test-ps2-key-repeat")]
@@ -7001,6 +7015,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-usb-ehci-iommu")]
     run_usb_ehci_iommu();
+
+    #[cfg(feature = "neo-test-user-top-page-refused")]
+    run_user_top_page();
 
     #[cfg(feature = "neo-test-ot90-s5-exits-qemu")]
     run_ot90_s5_exits_qemu();
@@ -15913,6 +15930,138 @@ pub fn ring0_fault_reached_halt(vector: crate::user_fault_logic::Vector) {
         RING0_FAULT_ARMED.load(Ordering::Acquire)
     );
     debug_exit(EXIT_FAILURE);
+}
+
+/// A one-page program by hand: `code` is placed so that it ends at the end of
+/// the page at `page`, the rest of the page is `nop`, and the entry is the
+/// first byte of `code`. One `PT_LOAD`, read and execute.
+#[cfg(feature = "neo-test-user-top-page-refused")]
+fn one_page_program(page: u64, code: &[u8]) -> alloc::vec::Vec<u8> {
+    let mut elf = alloc::vec![0u8; 0x2000];
+    let entry = page + 0x1000 - code.len() as u64;
+    elf[..8].copy_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    elf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    elf[18..20].copy_from_slice(&0x3eu16.to_le_bytes()); // x86-64
+    elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    elf[24..32].copy_from_slice(&entry.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    let ph = 64;
+    elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    elf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes()); // R + X
+    elf[ph + 8..ph + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[ph + 16..ph + 24].copy_from_slice(&page.to_le_bytes());
+    elf[ph + 24..ph + 32].copy_from_slice(&page.to_le_bytes());
+    elf[ph + 32..ph + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[ph + 40..ph + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    for b in &mut elf[0x1000..0x2000] {
+        *b = 0x90;
+    }
+    elf[0x2000 - code.len()..].copy_from_slice(code);
+    elf
+}
+
+/// Spawn `elf`, run it to its end, and return its exit code.
+#[cfg(feature = "neo-test-user-top-page-refused")]
+fn user_top_page_run(name: &'static str, elf: &[u8]) -> i32 {
+    use crate::sched::{self, process};
+    let pid = process::spawn_user(name, elf, &[])
+        .unwrap_or_else(|e| panic!("spawn_user({name}) failed: {e:?}"));
+    while process::any_user_process() {
+        sched::yield_now();
+        sched::reap();
+    }
+    process::take_spawned_exit_code(pid).unwrap_or(255)
+}
+
+/// `user_top_page_refused` and `user_top_page_belt`.
+///
+/// The program: one page, the last page below the canonical boundary
+/// (`0x7fff_ffff_f000`), whose last seven bytes are `mov eax, 0xffff;
+/// syscall`. `SYSCALL` saves the address after itself as the return
+/// address: 2^47, which is not canonical.
+///
+/// - `refused`: the loader must refuse it, by name
+///   (`ElfError::SegmentAtUserTop`).
+/// - `belt` (the loader half is off in this build): it loads and runs; the
+///   syscall's return path must refuse the frame and kill the process, and
+///   the kill must be the belt's, not the emulator's ring-3 fault.
+///
+/// Both then run an ordinary one-page program that exits with 7: the
+/// machine is alive and still runs ring 3.
+#[cfg(feature = "neo-test-user-top-page-refused")]
+fn run_user_top_page() -> ! {
+    use crate::sched::process;
+    const TOP_PAGE: u64 = 0x0000_7fff_ffff_f000;
+    // mov eax, 0xffff (no such syscall) ; syscall
+    let at_the_top = one_page_program(TOP_PAGE, &[0xb8, 0xff, 0xff, 0x00, 0x00, 0x0f, 0x05]);
+    // mov edi, 7 ; mov eax, SYS_EXIT ; syscall
+    let exit = crate::arch::x86_64::syscall::SYS_EXIT as u32;
+    let mut code = alloc::vec![0xbf, 7, 0, 0, 0, 0xb8];
+    code.extend_from_slice(&exit.to_le_bytes());
+    code.extend_from_slice(&[0x0f, 0x05]);
+    let ordinary = one_page_program(0x40_0000, &code);
+
+    #[cfg(not(feature = "neo-test-user-top-page-belt"))]
+    {
+        let refused = process::spawn_user("top-page", &at_the_top, &[]);
+        serial_println!(
+            "user_top_page: spawn of the top-page program: {:?}",
+            refused.as_ref().map(|p| p.0)
+        );
+        // By name. With the loader's kill-switch the variant does not exist
+        // and the spawn succeeds: the control.
+        #[cfg(not(feature = "user-top-page-mappable"))]
+        let by_name = matches!(
+            refused,
+            Err(process::SpawnError::Elf(
+                crate::loader::elf::ElfError::SegmentAtUserTop
+            ))
+        );
+        #[cfg(feature = "user-top-page-mappable")]
+        let by_name = false;
+        if !by_name {
+            fail("reason=top_page_program_not_refused_by_the_loader");
+        }
+        let code = user_top_page_run("ordinary", &ordinary);
+        serial_println!("user_top_page: the ordinary program exited {}", code);
+        if code != 7 {
+            fail("reason=ordinary_program_did_not_run_after_the_refusal");
+        }
+        pass("refused=SegmentAtUserTop ordinary_exit=7");
+    }
+    #[cfg(feature = "neo-test-user-top-page-belt")]
+    {
+        #[cfg(not(feature = "user-return-rip-unchecked"))]
+        let refused_before =
+            crate::arch::x86_64::syscall::USER_RETURN_RIP_REFUSED.load(Ordering::Acquire);
+        let code = user_top_page_run("top-page", &at_the_top);
+        #[cfg(not(feature = "user-return-rip-unchecked"))]
+        let refused = crate::arch::x86_64::syscall::USER_RETURN_RIP_REFUSED.load(Ordering::Acquire)
+            - refused_before;
+        // The belt's kill-switch: nothing refuses; the emulator's ring-3
+        // fault at 2^47 kills the process instead. The control.
+        #[cfg(feature = "user-return-rip-unchecked")]
+        let refused = 0u64;
+        serial_println!(
+            "user_top_page: the top-page program exited {} returns_refused={}",
+            code,
+            refused
+        );
+        if refused != 1 {
+            fail("reason=the_return_to_a_non_canonical_address_was_not_refused");
+        }
+        let after = user_top_page_run("ordinary", &ordinary);
+        serial_println!("user_top_page: the ordinary program exited {}", after);
+        if after != 7 {
+            fail("reason=ordinary_program_did_not_run_after_the_kill");
+        }
+        pass("returns_refused=1 ordinary_exit=7");
+    }
 }
 
 fn pass(extra: &str) -> ! {
@@ -33019,6 +33168,81 @@ fn run_usb_xhci_select() -> ! {
 /// enumerate both plugs, see the unplug, and the re-plugged keyboard must
 /// deliver. Its control never starts the service and FAILs
 /// `hotplug_not_bound`.
+/// B-33: a USB-Ethernet (CDC-ECM) adapter hot-plugged behind a hub while the
+/// port service runs. Its enumeration and `cdc_ecm::bind` run on the
+/// usb-ports kthread's stack (32 KiB, no guard page), the deepest place a
+/// class driver binds; a bind frame too big for it overflows into the heap
+/// beside it and the guest hangs or corrupts instead of reaching the PASS.
+/// Then a boot mouse is plugged behind the same hub, for `hid_mouse::bind`
+/// on the same stack. Hermetic: the adapter's netdev is QEMU's built-in user
+/// network; nothing is sent.
+#[cfg(feature = "neo-test-usb-net-hotplug")]
+fn run_usb_net_hotplug() -> ! {
+    use crate::drivers::usb::{self, cdc_ecm, hid_mouse, xhci};
+
+    fn wait_for(ticks: u64, mut done: impl FnMut() -> bool) -> bool {
+        let start = crate::arch::x86_64::timer::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+        loop {
+            if done() {
+                return true;
+            }
+            let now = crate::arch::x86_64::timer::TICKS.load(core::sync::atomic::Ordering::Relaxed);
+            if now.saturating_sub(start) >= ticks {
+                return false;
+            }
+            usb::nap_ticks(5);
+        }
+    }
+
+    if cdc_ecm::is_bound() {
+        fail("reason=net_bound_before_plug");
+    }
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} net-hotplug=ready-for-plug",
+        SCENARIO
+    );
+    if !wait_for(1500, cdc_ecm::is_bound) {
+        let (passes, enumerated, detached) = xhci::hotplug::counters();
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=net_not_bound passes={} enumerated={} detached={}",
+            SCENARIO,
+            passes,
+            enumerated,
+            detached
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    // Then a boot mouse behind the same hub (port 1.2): `hid_mouse::bind`
+    // on the same kthread stack.
+    if hid_mouse::is_bound() {
+        fail("reason=mouse_bound_before_plug");
+    }
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} mouse-hotplug=ready-for-plug",
+        SCENARIO
+    );
+    if !wait_for(1500, hid_mouse::is_bound) {
+        let (passes, enumerated, detached) = xhci::hotplug::counters();
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=mouse_not_bound passes={} enumerated={} detached={}",
+            SCENARIO,
+            passes,
+            enumerated,
+            detached
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    let (passes, enumerated, detached) = xhci::hotplug::counters();
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} usb_net_hotplug=ok bound=1 mouse=1 passes={} enumerated={} detached={}",
+        SCENARIO,
+        passes,
+        enumerated,
+        detached
+    );
+    debug_exit(EXIT_SUCCESS);
+}
+
 #[cfg(feature = "neo-test-usb-hotplug")]
 fn run_usb_hotplug() -> ! {
     use crate::drivers::usb::{self, hid_keyboard, xhci};
