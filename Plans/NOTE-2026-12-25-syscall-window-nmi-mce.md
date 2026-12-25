@@ -219,7 +219,7 @@ program (the browser was not built here); the source scan covers them.
 | A signal-style or upcall return | None in the tree. The `iretq` sites are the timer's and the device stubs' (frames the CPU pushed), the syscall exit, and the two first-entry trampolines (frames built from the validated entries above) | `timer.rs:198`, `:329`; `idt.rs:206`, `:610`; `syscall.rs:1009`, `:1112`; `context.rs:315`, `:470` |
 | SYSRET | Not used: every return to ring 3 is `iretq`, so the classic SYSRET fault on the user stack does not exist here | |
 | The FS base (`SYS_THREAD_SET_TLS`) | Refused at or above 2^47, so the MSR write cannot fault | `syscall.rs:9111` |
-| **A `syscall` instruction in the last two bytes of the user half** | **Not refused.** SYSCALL saves the address of the next instruction, which is 2^47 itself: non-canonical. The entry pushes it as the return address and the exit `iretq`s to it | `syscall.rs:932` (the push), `:1009` |
+| **A `syscall` instruction in the last two bytes of the user half** | **Not refused.** SYSCALL saves the address of the next instruction, which is 2^47 itself: non-canonical. The entry pushes it as the return address and the exit `iretq`s to it | `syscall.rs:931` (the push), `:1009` |
 
 **The last row, run:** a program with one segment, the page `0x7fff_ffff_f000` to 2^47, executable, its last
 two bytes `syscall`. The loader accepted it (its check allows a segment that ends exactly at 2^47); the
