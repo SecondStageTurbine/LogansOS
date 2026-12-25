@@ -5180,11 +5180,15 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   - **Prints that can land in that window (relay 1061 open 2).** The scheduler's own code between publication and
     the switch holds no print, and IF=0 keeps maskable interrupts out, but an NMI is not masked: its handler prints
     its frame (`dump`) before it halts, on whatever thread id is published. A fatal kernel trap is the same shape.
-    Both now call `log::enter_terminal_trap` first: the CPU, named by its APIC id through CPUID (no GS), goes into
-    a table the sink's stage-only check reads, and every line it logs from then on stages and never flushes. Neither
-    path returns, so nothing has to leave the table. Panic prints already only stage (`print_panicking`). So no
-    print can start block I/O with the published id ahead of the running thread; ordinary prints, which can't run
-    in that window, still ask by identity.
+    Both now call `log::enter_terminal_trap` before any print: in `fatal_kernel_trap` it is the first statement,
+    ahead of the test-build hook `ring0_fault_reached_halt` (which prints and exits), and the double fault's
+    inference-guard branch, which prints and halts without that helper, records first too (relay 1063). The CPU,
+    named by its APIC id through CPUID (no GS), goes into a table the sink's stage-only check reads, and every line
+    it logs from then on stages and never flushes. These paths never return, so nothing has to leave the table.
+    Panic prints already only stage (`print_panicking`). So no NMI, fatal-trap or panic print starts block I/O
+    with the published id ahead of the running thread; ordinary prints, which the scheduler's code there doesn't
+    make, still ask by identity. Not covered: `#BP` (`dump`, then it returns) is an ordinary print; no `int3` sits
+    in that window.
   - **The stage-only mask names the CPU through the checked GS too (relay 1061 open 1, CP-44).** With another
     CPU's stage-only bit set (a ring-3 fault kill in progress there), `on_stage_only_cpu` used to read this CPU's id
     through `gs:` to test its own bit. It now reads the id from `kernel_gs_slot`, and an unknown GS counts as

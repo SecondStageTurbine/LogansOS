@@ -840,6 +840,10 @@ fn fatal_kernel_trap(
     trap: FatalTrap<'_>,
     test_trap: Option<&'static str>,
 ) -> ! {
+    // B-38: first thing, before any print (the test hook below prints too):
+    // from here this CPU's log lines only stage (it never returns).
+    #[cfg(not(feature = "sink-gate-stage-off"))]
+    crate::log::enter_terminal_trap();
     #[cfg(feature = "neo-test-ring0-fault-halts")]
     if let Some(vector) = vector {
         crate::test_harness::ring0_fault_reached_halt(vector);
@@ -849,9 +853,6 @@ fn fatal_kernel_trap(
         FATAL_GP_SEEN.store(true, Ordering::Release);
     }
     let _ = vector;
-    // B-38: from here this CPU's log lines only stage (it never returns).
-    #[cfg(not(feature = "sink-gate-stage-off"))]
-    crate::log::enter_terminal_trap();
     if FATAL_TRAP_PANICS_FIRST {
         // Ends in the panic screen (KERNEL PANIC bar; with the progress
         // console the message is on screen too), not a log that just stops
@@ -1167,6 +1168,9 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
         let hit = crate::mm::inference_stack::guard_hit(cr2)
             .or_else(|| crate::mm::inference_stack::guard_hit(rsp));
         if let Some(hit) = hit {
+            // B-38: before the print below (this branch never returns).
+            #[cfg(not(feature = "sink-gate-stage-off"))]
+            crate::log::enter_terminal_trap();
             if FATAL_TRAP_PANICS_FIRST {
                 panic!(
                     "fatal CPU exception in kernel mode: DOUBLE_FAULT (#DF) inference stack overflow guard={:?} cr2={:#x} rsp={:#x} rip={:#x}",
