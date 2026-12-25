@@ -5,6 +5,12 @@ Seat Q, 2026-12-25. Ordered by the PM after J.c.'s decision: "yes, go with the i
 as follow-on." OT-135 (guard pages under kernel thread stacks) follows this and is not designed here.
 Every line number is on `main` at `a3c84cb64`.
 
+**Amended after relay 1045** (the design review of this note at `a01992cb8`): the stack hop and the separation
+of deciding from switching stand; **section 17 supersedes** what sections 3.2, 4, 5, 7, 8, 11, 13 and 14 say
+about nested arrivals, what handler bodies may do, the assertion, the entry census, the guard report, the
+machine check's entry, bring-up, the residual bound and the rung order. Where an earlier section and section
+17 disagree, section 17 is the design. Plain errors of fact are corrected in place and marked.
+
 ## 1. What is wrong today, in three facts
 
 1. **A maskable interrupt runs its whole handler on whatever kernel stack it interrupted.** A device or IPI
@@ -110,7 +116,7 @@ log; in the product build `rotate` is bounded (312 B) and the tick's expiry hand
   does: the two counters and `switch_context(params)`.
 
 **Which stack a preempted thread's saved state lives on: its own**, always. From the top of the interrupted
-stack downward it is: the interrupt frame (40 B, or the CPU's 48), fifteen registers and the anchor, the
+stack downward it is: the interrupt frame (40 B: the CPU pushes five words for a vector with no error code; corrected, relay 1045), fifteen registers and the anchor, the
 extended-state area, the return address into the stub, `switch_context`'s frame, and the six callee-saved
 registers `context_switch` pushes. `Thread::rsp` points at the last of those, inside the thread's own stack.
 That is the same picture as today, less the handler's frames that used to sit between the stub and the
@@ -240,7 +246,7 @@ waiting; and halt. It must **not**:
   reads it from there (section 9, trap 6). The non-maskable interrupt's handler has the same exposure today
   and should take the same fix; that is noted, not designed here.
 
-**What is not fixed in this rung:** the four IST stacks are static arrays next to each other with nothing
+**What is not fixed in this rung:** the IST stacks (three per CPU today; the machine check's makes four) are static arrays next to each other with nothing
 unmapped between them. An overflow of one writes into its neighbour. They are short, fatal paths, and it has
 not been seen; it is recorded here, and its natural home is OT-135, which builds the allocator for guarded
 kernel stacks.
@@ -271,7 +277,7 @@ that cannot hold, the stub's "no stack yet" path (3.2) is today's behaviour.
 
 ## 9. Prior art, read for the principle; the traps
 
-Nothing is copied. Linux is GPL-2.0 and FreeBSD BSD-2-Clause; both were read at raw source on 2026-12-25
+Nothing is copied. The Linux files are GPL-2.0 by their SPDX lines; FreeBSD's `machdep.c` is BSD-4-Clause by its SPDX line and `exception.S` carries a three-clause BSD notice (corrected, relay 1045: not BSD-2-Clause); both were read at raw source on 2026-12-25
 (`curl` of the files below from `raw.githubusercontent.com`; repository heads `a79543c10b20` for
 `torvalds/linux` and `0878c90ddbf8` for `freebsd/freebsd-src` by `git ls-remote`; the files' own last-commit
 dates were not obtained, the API being unreachable from this session). The Intel SDM was **not** re-fetched;
@@ -294,7 +300,7 @@ check the two IST statements below against the current edition.
    stack. (3.2; the timer's use of IST 2 is safe only because it leaves that stack within a few instructions,
    with interrupts off.)
 2. **Without an IST slot or a privilege change the CPU does not switch stacks at all.** A ring-0 arrival is
-   pushed on the current stack, whatever it is. The 48 bytes the CPU pushes cannot be moved elsewhere by
+   pushed on the current stack, whatever it is. The 40 bytes the CPU pushes (48 on an error-code vector, and up to 15 more lost to alignment; corrected, relay 1045) cannot be moved elsewhere by
    software; only what follows can. (That is why the interrupted stack always carries the fixed frame.)
 3. **Mark the stack in use before switching to it and unmark after switching back**, with interrupts off at
    both ends. In the other order there is an instant with the stack in use and unmarked. (3.1)
@@ -420,7 +426,7 @@ thread stack likewise.
 | **Non-nesting** | | still a premise: a body that enables interrupts nests (legally, by 3.2), and the check counts one arrival | An audit that no body enables, kept as a test; or a depth counter with a cap |
 
 So after OT-134 nothing unbounded is charged to a stack that has no guard **by an interrupt**. What remains
-unbounded runs on a guarded stack and stops the machine by name if it overflows, except the four IST stacks,
+unbounded runs on a guarded stack and stops the machine by name if it overflows, except the IST stacks,
 which have no guard until OT-135. A thread's own call chain on its own 32 KiB stack is not touched by this
 work at all: Seat L's 14,352-byte frame would overflow exactly as it did, less the timer's frames. Section 16 says what
 that leaves and what the checker could report about it.
@@ -522,3 +528,325 @@ bodies in section 13's table.
 **Where it would land.** All of `tools/xtask/` is machinery that judges a run, so any of these is a
 full-alone PR. Addition 1 is small enough to ride in the 2b.3 PR with the checker itself; 2 and 3 are one
 further PR, host tests only, no kernel change.
+
+## 17. Amendments after relay 1045 (this section is the design where it differs from the above)
+
+Relay 1045 (cross-family, at `a01992cb8`): changes needed first; four fails (F1 to F4), three more in the
+text (F5 to F7), and a list. Its RETURN is `Plans/RETURN-2026-12-25-ot134-interrupt-stack-design-janus.md`
+on `main`. Each item below says what it replaces.
+
+### 17.1 F1: a nested arrival decides nothing (replaces 3.2's and 4.2's treatment, and 11.4)
+
+The earlier text let a nested arrival's body run `rotate` and then discarded its result. That is wrong:
+`rotate` has already made the next thread current (`scheduler.rs:933`, `:936`) and may have changed the TSS
+and CR3 (`:950`) when it returns, so discarding the switch leaves the scheduler describing a thread that is
+not running.
+
+**The rule: the decision is made once, by the outermost entry, as the last thing on the interrupt stack, with
+interrupts off, and nothing enables interrupts between the decision and the switch.**
+
+- **A count, not a flag.** The per-CPU word is `irq_depth`: 0 in thread context; raised by each entry before
+  its body, lowered after. (The same word serves 17.2.)
+- **Bodies do not decide.** A body returns a **request**, not a switch: none; "the quantum is up"; "check for
+  a forced exit". The timer's body does its EOI, its accounting and its expiry work; it does not call
+  `rotate`. All of `on_tick`'s early returns, its preemption-disable and defer checks and its counters move,
+  unchanged, into the decision function below.
+- **A nested arrival** (its entry found `irq_depth` already non-zero): its body runs, without a hop, below the
+  outer frames. Its request is not acted on: it is OR-ed into a per-CPU `resched_pending` word and the inner
+  stub returns to the outer body. It calls no decision function and no exit query. The inner stub does `cli`
+  before its epilogue, whatever its body left the interrupt flag as.
+- **The outermost entry**, after its body returns: `cli`; fold its own request with `resched_pending` (and
+  clear that word); then, still on the interrupt stack with interrupts off, call the decision function once.
+  That is where `rotate` runs. Its result (`SwitchParams`, or "exit") is returned in registers and held in
+  the stub's callee-saved registers across the hop back; it is never stored where a later arrival could
+  overwrite it, and no arrival can occur: interrupts are off from the `cli` to the switch.
+- **Which outer entry consumes a deferred request:** the outermost one that is unwinding. `resched_pending`
+  is read only there and only with interrupts off.
+
+**Per-entry ownership.** "I hopped" is a fact about one entry, not about the CPU: the stub keeps it in a
+callee-saved register (saved in the frame it already pushed). Only an entry that hopped pops the saved stack
+pointer, checks the stack's canary and acts on a decision. A nested entry and a no-stack-yet entry do none of
+those. "Marked" means the interrupt stack is **reserved**, not that `rsp` is already on it: between raising
+the count and loading `rsp`, and between restoring `rsp` and lowering the count, the stack is reserved and
+unused; no maskable arrival can fall in either interval (interrupts are off).
+
+**The exact layout**, for a mapped end `E` (16-aligned; the page above is unmapped): the interrupted `rsp` is
+stored at `E-8`, a padding word at `E-16`, the body is called with `rsp = E-16` (so the callee sees the SysV
+alignment), and on return the stub adds 8 and executes `pop rsp`. Storing at `E` itself would touch the upper
+guard. The stack accounts the checker holds the stubs to (section 13) include: the hopped flag, the request
+and decision ABI, this padding, the call's return address, the canary check and the extended-state helper
+calls.
+
+### 17.2 F2: no handler body may reach a context switch or enable interrupts; today one can
+
+**On `main` today a handler body's print can reach a block-device write, and with a virtio-blk log sink that
+write yields or parks inside the interrupt** (`virtio_blk.rs:1096` prints; `serial.rs:735` fans out to the
+log; `log/block_sink.rs:515`, `:552`, `:560`, `:214`, `:243` stage and flush; the write reaches
+`virtio_blk.rs:810` to `:815`, interrupts re-enabled and `yield_now`, and `:921`, a park). Nothing on that
+path asks whether it is in interrupt context. With NVMe or AHCI the write polls (no switch), but it is still
+a disk write, and the log's hashing, inside the handler. The depth check's graph of the product kernel shows
+the timer's and the I2C-HID entry reaching `BlockDeviceLogSink::flush_locked` too. This is a defect
+independent of OT-134 (reported to the PM, 2026-12-25) and it is why "device bodies return 'none' only" was
+not true.
+
+**A prerequisite rung, P0, ahead of R0** (it needs its own row):
+
+1. **Interrupt context is a stage-only section of the log.** `irq_depth` non-zero makes
+   `on_stage_only_cpu()` true: a handler's line is staged or dropped and counted, as the three existing
+   stage-only sections already are (`ai/admission.rs:667`, `sched/process.rs:5741`, `:5761`), and
+   `flush_pending` writes it later from thread context. The count is raised and lowered by the existing
+   stubs; no hop is needed for it.
+2. **The switch wrappers refuse interrupt context** (17.3), in every build.
+3. **A report from the depth check**, per installed entry: whether its call graph reaches any of a named
+   forbidden set: the three switch wrappers, `yield_now`, the `block_current*` family, `sched::exit`,
+   `with_interrupts_enabled` and the other functions that set the interrupt flag. Direct calls are followed;
+   every indirect call on the way is listed as "not followed". The checker already has the graph (it is how
+   the two reachabilities above were found). A reachable forbidden function is a failure; the list of
+   not-followed calls is the audit that remains by hand (lazy initialisers, drops, driver tables).
+
+A scheduling request at the top of a handler cannot rescue a continuation that is parked halfway down
+synchronous I/O, so this has to be true before any body runs on the interrupt stack.
+
+**The panic and fatal paths are the same question** and are in 17.6 and 17.7.
+
+### 17.3 F3: the assertion is in all three switch wrappers (replaces 4.2's "asserted in `switch_context`")
+
+`main` has three wrappers, each with its own assembly primitive: `switch_context` (`scheduler.rs:1266`),
+`switch_context_with_release1` (`:1291`, used by exit, `:2607`) and `switch_context_with_release2` (`:1331`,
+used by the blocking paths, `:2881`, `:2942`, `:3021`). The release wrappers do not go through
+`switch_context`. The invariant, **`irq_depth` is 0 at every context switch**, is asserted at the top of each
+of the three, in every build with the interrupt stack on. Each gets a control (17.9).
+
+**Exit is not converted into a preemption.** The "exit" decision means: hop back, then call the existing
+exit function on the thread's stack. Its protocol is unchanged: the scheduler lock is held across the switch
+and released on the new stack, and the zombie is published under it.
+
+### 17.4 F4: each rung keeps the invariant by itself (replaces section 14's table)
+
+| Rung | What | Depends on | Gate |
+|---|---|---|---|
+| P0 | 17.2: `irq_depth` raised and lowered by today's stubs (no hop); interrupt context is stage-only for the log; the assertion in the three wrappers; the checker's forbidden-callee report | none | 17.9 items 3, 4, 5; kill-switch text equality |
+| R0 | The per-CPU range, the mapping with its guards, the per-CPU words, the `#PF` and `#DF` classification, the layout's host tests. Nothing uses the stack | P0 | host tests; a boot scenario that reads the words; kill-switch text equality |
+| R1 | The macro's entries hop. **The reschedule IPI's two exit producers** (the dying process's thread, `idt.rs:1199`; the force-killed thread, `:1205`) become requests in the same rung | R0 | 11.1, 11.2, 11.6, 11.8; 17.9 items 1, 2, 6, 9 for the IPI |
+| R2 | The timer hops, its decision moves to the stub's tail (17.1), **and its two exit producers** (`timer.rs:409`, `:413`) become requests in the same rung; the per-CPU scratch repaired | R1 | 11.3; 17.9 items 1, 2, 9 for the timer, 10, 11 |
+| R4 | The machine check on its own stack with the entry of 17.7; the fatal chain of 17.6 | P0 (independent of R0 to R2) | 11.7; 17.9 items 7, 8 |
+| R5 | The checker's two accounts (17.10); high-water marks measured, against the acceptance rule in 17.8 | R2, R4 | the checker's tests; both code generations |
+
+There is no R3: an entry is not enabled before its exits are requests. An entry that is not yet converted
+stays on today's stub.
+
+### 17.5 The entry census (replaces section 5's table as the list; the dispositions there stand)
+
+By installation in `idt.rs`, including what the first table missed:
+
+| Entry | Installed | Build | Disposition |
+|---|---|---|---|
+| `timer_isr_entry` | `:314` | all | hops; requests: none, quantum, exit check |
+| `tlb_shootdown_ipi_entry`, `reschedule_ipi_entry` | `:317`, `:319` | all | hop; the reschedule IPI can request an exit check (two producers) |
+| `ahci_`, `nvme_`, `virtio_blk_`, `virtio_accel_`, `xhci_msi_interrupt_entry` | `:321` to `:332` | by driver feature | hop; none |
+| `i8042_interrupt_entry`, `i2c_hid_interrupt_entry` | `:337`, `:340` | by feature | hop; none |
+| **`audio_hda_interrupt_entry`** | `:343` | `audio-hda` | **missed before.** Same macro; hop; none. Its driver's handler takes no lock (I-14(a)) |
+| `spurious_interrupt_entry` | `:345` | all | hop; none |
+| `irq_xmm_test_entry` | `:348` | its scenario | hop; none |
+| **`syscall_exit_irq_test_entry`** | `:350` | `neo-test-syscall-exit-irq-window` | **missed before.** Same macro. Its body takes the frame through `rbp` (`test_harness.rs:12454`), which the hop must keep. Its control deliberately arrives on the user GS; the new stub reads per-CPU words before the body, so that control would fault earlier than it does today. Disposition: with the control's feature the entry is built from today's stub (the kill-switch's), and the scenario says so |
+| **The stop IPI** | `:304`, through an **exception shim**, not the macro | `power-stop-cpus` (the product image) | **missed before**, and the depth check had been counting it as a synchronous fault (found 2026-12-25 when its handler names were made exact; its handler is `cpu_stop::stop_ipi`). It is maskable, arrives on the interrupted stack, sends its EOI and parks for ever (`cpu_stop.rs:131`, `:170`). Disposition: **exempt from the hop**: a terminal park, small, on the interrupted stack; the checker must bound it (an EOI and a `cli; hlt` loop) or record it. Its test-only returning legs stay on today's path. A CPU parked this way never lowers `irq_depth`, which is correct for a CPU that is stopped for good and is excluded from every "count is zero" claim |
+
+The gate's inventory of what is actually installed in a given kernel is the checker's (it reads the table's
+builder): 24 entries in the dev build and 28 in the product build measured, of which 15 are synchronous
+faults in each.
+
+### 17.6 F5: what an overflow of the interrupt stack reports, and the fatal chain
+
+"The double fault names it" was true for one case only. The cases:
+
+| Case | What happens | What must name it |
+|---|---|---|
+| `rsp` already in the low guard at the faulting push | The `#PF` frame cannot be pushed; `#DF` on IST 0 (`idt.rs:297`) | `#DF`, by `rsp` and `cr2`, as it does for the inference stack |
+| `rsp` still mapped; the access is to a large local or a far negative offset that lands in the guard | An ordinary `#PF`: its frame fits on what is left of the interrupt stack and `page_fault` runs (`idt.rs:1000`) | **`page_fault`'s ring-0 path**, by `cr2` in an interrupt stack's guard range: the same name |
+| An access above the mapped end | An ordinary `#PF` | the same classification, `guard=high` |
+| The timer's frame copy faults while still on IST 2 (`timer.rs:239`) because the interrupted `rsp` is in a guard | `#PF` with `rsp` on IST 2 | the same classification by `cr2` |
+
+So `cr2` is classified against every CPU's guard ranges in both handlers. The canary under the stack catches
+only an overwrite that stops short of the guard, and only when the stack is left; it does not bound damage.
+The extent below (1 MiB) exceeds the largest frame in the image, which is a property of the image the
+checker reports, not protection against a corrupted `rsp`.
+
+**The fatal chain must be small and must not wait.** Today it is neither, in two ways: the panic handler
+calls `log::panic_flush` (`panic.rs:72`), which reaches normal block writes, DMA allocation and driver locks;
+and in test kernels `fatal_kernel_trap` prints before it panics (`idt.rs:824`) and can wait for the serial
+lock the interrupted handler holds. The requirement, for every fatal path that can start in interrupt
+context or on an IST stack: the report goes to the serial port and the screen through the non-waiting path
+only; **no block I/O, no allocation, no lock wait, no scheduling**; `panic_flush` is skipped there (the
+durable copy of that one panic is lost; the screen and the serial port have it). A `#DF` stack is 20 KiB and
+a second fault while reporting is a triple fault: nothing here claims otherwise. Tests in 17.9.
+
+### 17.7 F6: the machine check's entry (replaces 7.3; folds in the SYSCALL-window note's correction)
+
+- **Its stack** is IST slot 3 in this code's numbering, which is hardware IST 4.
+- **A cookie above the stack pointer the TSS holds.** The array's top 16 bytes are reserved: the TSS pointer
+  is `end - 16`, and `[end-16, end)` holds this CPU's per-CPU block address and a check word, written when
+  the stack is set up. The hardware frame is pushed below the TSS pointer and cannot overwrite them.
+- **Found without GS and without guessing an alignment.** The TSS pointer is 16-aligned and the vector has no
+  error code, so on entry `rsp` is exactly 40 bytes below it: the cookie is at `[rsp+40]` and `[rsp+48]`.
+- **First instructions, in an entry of its own:** read the cookie, verify the check word, and **write the GS
+  base to this CPU's per-CPU block, unconditionally** (the handler never returns, so there is nothing to
+  restore). Only then any Rust.
+- **Then the fatal chain of 17.6**, and nothing else: it may read its own frame, the cookie, and static
+  kernel state; the interrupted `rsp` is a number to print, never a pointer to follow; no allocator, no block
+  I/O, no lock wait. Knowing the CPU and having GS right does not make the generic panic path safe: with a
+  log sink installed, today's `panic_flush` enters block I/O, whose allocation path reads per-CPU state and
+  takes locks the interrupted code may hold. That is why 17.6's rule is part of this rung.
+- **The double fault and the non-maskable interrupt** have the same exposure to a wrong GS and never return
+  either; they should take the same first instructions. The non-maskable interrupt's repair stays its own
+  tracked item (decision 5), and the common fatal chain must not add GS reads to it.
+- An IST stack isolates the handler from the interrupted stack. It does not recover a machine whose memory
+  the error has already damaged.
+- **Where a machine check is taken at all** depends on `CR4.MCE`, which the kernel does not set today; see
+  `Plans/NOTE-2026-12-25-syscall-window-nmi-mce.md`, sections 9 and 10.
+
+### 17.8 F7, bring-up and resume (replaces the absolute statements in section 8), and the size
+
+- **Publication.** A CPU's `irq_stack_top` is written only after the stack is mapped, its canary and its
+  reserved top words are written, and `irq_depth` is 0; with interrupts off.
+- **Before publication is an exception, not a guarantee.** An entry that finds no stack runs as it does
+  today and does not look at any decision data. For the boot CPU that phase is real (`main.rs:776` to the
+  mapping after `:824`). It is tested by injecting an entry in that phase (17.9), and it is excluded from
+  the "fixed arrival" claim and from the "no fallback after boot" count.
+- **Application processors.** All APs' stacks are mapped by the boot CPU before the first AP is released
+  (`smp.rs:241`). The new words must survive `per_cpu::init_ap` and the second GS setup
+  (`arch/x86_64/mod.rs:453`). The assertion (non-zero top, zero depth) is after GS setup and before that
+  CPU's first `sti` (`scheduler.rs:497`). A failure uses the existing AP rejection signal, so the boot CPU's
+  accounting sees it. "An AP allocates nothing" meant: **no new allocation for the interrupt stack**. An AP
+  still initialises its slab and its scheduler; serialized bring-up and the shootdown-ready mask stay, and
+  this design does not replace them (CP-29).
+- **Resume** (no S3 path exists): a suspend must quiesce at a normal-context boundary and **assert
+  `irq_depth` is 0**. That does not follow from the interrupt flag being set, since a nested-tolerant body
+  can run with interrupts on. A CPU parked by the stop IPI is classified, not counted.
+- **Size.** 64 KiB per CPU is provisional. Usable space is less the saved pointer and padding (16 B), the
+  canary (64 B) and, per nested level, a fixed save (about 1.1 KiB). It is 4 MiB for 64 CPUs, mapped only for
+  CPUs that are admitted. **Acceptance:** high-water marks by fill scan in both code generations, taken
+  after R1 and again after R2 (the timer does not use the stack before R2), over the gate's full tier; if any
+  entry's mark exceeds half the usable space the size is revisited before R5. That is evidence, not a bound.
+- **A cap on nesting.** `irq_depth` above a small number (4) is a named halt. Without a cap, "nested entries
+  are allowed" has no bound on the interrupt stack at all.
+
+### 17.9 Discriminators added (section 11's eleven stand as positive witnesses; these are what they lacked)
+
+1. **Nested identity.** Across a nested arrival: the scheduler's current thread, CR3, the TSS's ring-0 stack
+   and `resched_pending`'s consumption are checked: nothing changes during the inner arrival, the deferred
+   request is acted on exactly once by the outer entry, and the interrupt flag is off at the hop back.
+2. **Ownership.** A nested entry and a no-stack entry do not pop, do not clear and do not act (a counter per
+   stub path; the wrong path executed once fails).
+3. **The three wrappers.** Three controls, each a test body that, in interrupt context, yields
+   (`switch_context`), exits (`release1`) and parks (`release2`): each stops by the assertion's name. These
+   controls are separate scenarios, never part of an ordinary passing boot.
+4. **Handler-driven log I/O.** A virtio-blk-backed sink, its staging buffer one line short of full, then a
+   request whose completion interrupt prints: the line is staged, no device write starts in the handler, no
+   switch occurs, and the interrupt flag is never set inside it. With P0's kill-switch: today's behaviour,
+   shown.
+5. **The forbidden-callee report** (17.2) on both code generations: no entry reaches the set; the
+   not-followed calls are listed.
+6. **Guards.** The `#DF` case by a non-tail recursion; the `#PF` case by one frame larger than a page and
+   smaller than the extent, with `rsp` still mapped; the upper guard; the timer's frame copy into a guard;
+   and each again **while the console, the log sink and a driver lock are held** by the interrupted code.
+7. **The machine check's cookie.** `int 18` at depth: the cookie words are unchanged afterwards and the
+   frame sits directly below them.
+8. **The machine check on a wrong GS, whole chain.** With a deliberately wrong GS base, **the product's log
+   sink installed with staged bytes, and its locks free and then held**: the report completes and names the
+   right CPU; no block write is attempted.
+9. **Exits, one witness each:** timer × dying process, timer × force-kill, IPI × dying process, IPI ×
+   force-kill: the request is observed, `irq_depth` is 0 at the switch, and the exit's frames are on the
+   thread's stack. A later exit by a service thread that an interrupt merely woke is not one of these.
+10. **Migration, the continuation itself.** The preempted thread resumes on CPU B through the stub's
+    epilogue: registers and extended state as saved; CPU A's count and pending word untouched by B; B's own
+    correct.
+11. **The active stack, not the thread's box.** A thread preempted while on the **inference stack** has its
+    saved `rsp` there, legitimately: "on its own stack" means the stack it is actively running on and owns.
+    The check in 11.3 is against that, and an inference-stack preemption is one of its cases. No saved
+    continuation may point into an interrupt stack.
+12. **The canary with no guard access:** a test body writes the stack's lowest words; the hop back stops by
+    name.
+13. **The early phase:** an entry injected before publication runs on the interrupted stack and reads no
+    decision data.
+14. **Force-kill of a preempted syscall** (CP-30, CP-65): a timer interrupts a syscall that owns a reference
+    or a guard; another CPU force-kills the process; the thread must run to its syscall boundary and release
+    before it exits. Being merely Ready is not a licence to free it raw.
+15. **Kill-switch text equality at every rung, from P0**: product `.text` bytes against `main` plus the
+    feature's declaration; both extended-state variants; the timer's scratch repair is absent with the
+    switch on, as are the three assertions, the per-CPU words, the cookie and the fatal-chain changes.
+
+Not testable yet and listed as an obligation, not a property: resume.
+
+### 17.10 What still has no bound (replaces section 13's conclusions)
+
+The earlier text said every entry would be bounded on the interrupted stack and that the recorded list would
+become empty. Neither is right as stated. Two accounts, and neither is the other:
+
+**The interrupted stack's account** (a thread's stack, or the inference stack): what an arrival adds to it.
+
+| Arrival | Adds | Bounded? |
+|---|---|---|
+| Any hopping entry that requests nothing | the stub's fixed frame (1,071 B or 1,095 B with the 832-byte area), to be re-measured with 17.1's additions | yes, by the stub's account |
+| The same, with a preemption | plus the switch wrapper and the assembly switch (about 150 B) | yes |
+| **A ring-3 arrival that ends in an exit** | the exit chain, started below the saved entry frame on the thread's kernel stack | **no.** It is added by an interrupt to a stack with no guard. It starts from a nearly empty stack, which makes it less likely to overflow, not bounded |
+| The boot CPU before publication | the whole body, as today | no; that phase is exempt by statement |
+| The stop IPI (not hopped) | an EOI and a park | bounded in fact; the checker has to learn it or record it |
+| A fatal exception raised by a handler | its report | governed by 17.6, not by this account |
+
+The interrupted stack must also still have room for the fixed frame **before** the hop: a thread already at
+the end of its box overflows on the save, interrupt stack or not. Ordinary thread chains are untouched
+(section 16).
+
+**The interrupt stack's account**: placement on a guarded stack, **not a number**.
+
+| What | Why no number |
+|---|---|
+| The timer's body and the decision | the tick's expiry work; in the dev build the checker reports reachability from the scheduling decision to the reaper, the allocator and the log. `rotate_compute` (`scheduler.rs:884`) does not call the reaper on a successful rotation; the reported edges go through its error branches and drops, and **I have not named the exact edge**: it is the checker's reachability in that build, to be named in R5 |
+| AHCI, xHCI bodies | an indirect call in a lazily initialised registry |
+| I2C-HID's body | its handler (`touchpad.rs:1086`) does not print itself; the reported chain to the log goes through what it calls (the wake), and **the exact edge is not named yet**. After P0 the log part of every such chain ends at "staged" |
+| virtio-blk's completion | the print of 17.2; after P0, staged |
+| Nesting | capped at 4 by 17.8; each level adds a fixed save and a whole body |
+
+So the recorded list does not empty by moving its entries here. The checker gets the two accounts
+separately: `--strict` on the **interrupted-stack** account can pass after R5 with the exit row and the
+early phase as named, stated exceptions; the interrupt-stack account reports guarded placement and measured
+high-water marks, and says in words that it is not a depth bound. A guard also says nothing about time: lock
+spins, device waits and long interrupts-off stretches remain (CP-21, CP-115).
+
+### 17.11 Pitfall rows corrected (section 12)
+
+- **CP-30, CP-65: "guard preserved; seam touched", not "not applicable".** The design moves when a kill or
+  exit takes effect, changes what a suspended continuation contains and widens the time between publication
+  and the switch. The `in_syscall`, inference and park markers stay; a decision carries no ownership; the
+  exit keeps its release-on-the-new-stack protocol. Discriminator: 17.9 item 14.
+- **CP-63** needs the active-stack audit (17.9 item 11) and the test shims that read `rsp` or `rbp`.
+- **CP-109** is 17.6 and 17.7's whole chain, not the handler's first call.
+- **CP-19, 20, 24, 25, 26**: no new algorithm, but the timer hand-off and the shared wrappers change under
+  them, so their existing scenarios are part of every rung's gate, not an afterthought.
+- **New traps for the bank** (in addition to section 12's three): a handler that sleeps or yields through
+  logging or I/O; a switch variant the assertion does not cover; a nested decision published and then
+  dropped; a per-CPU reservation mistaken for per-entry ownership; a guard whose own report needs the stack
+  that just ran out; an intermediate rung that enables an entry before its exits are converted.
+
+### 17.12 Prior art, as corrected
+
+- Linux's `irq_64.c` has both a mapping with guard pages and a configuration that uses backing storage
+  without them; the earlier "is a separate mapping with guard pages" was too broad.
+- FreeBSD keeps a 16-byte per-CPU cookie **above** the TSS stack pointer of its NMI stack and loads the
+  kernel GS base before generic machine-check handling: 17.7 is that, read for the principle.
+- The Intel statements were checked by the reviewer against the SDM's Volume 3A (order number 253668-093US,
+  sections 7.14.2, 7.14.4, 7.14.5): without a privilege change or an IST slot the frame goes on the current
+  stack; an IST slot loads the TSS's pointer whatever the privilege level and does not move that pointer, so
+  a second use overwrites the first unless software changes it; the frame is 40 bytes, 48 with an error
+  code, plus alignment. I still have not fetched the SDM myself. These are statements about the legacy IDT,
+  not FRED.
+
+### 17.13 The decisions, as reviewed
+
+| Decision | Review | Now |
+|---|---|---|
+| 64 KiB per CPU | approved provisionally | with 17.8's accounting and acceptance rule |
+| Hop from ring 3 as well | approved | exit requests from ring 3 tested separately (17.9 item 9) |
+| The machine-check stack static and unguarded for now | accepted as a documented interim limit | with 17.7's cookie and fatal chain specified now; it does not close fatal-stack overflow |
+| The reschedule IPI stays EOI-only for ring 0 | approved | CP-21 stays open |
+| The non-maskable interrupt's GS repair deferred | accepted as tracked debt | the common fatal chain must add no GS reads to it |
