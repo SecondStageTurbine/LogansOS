@@ -793,4 +793,12 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **#273 (F0a)**: CI went red on `927b791d0` (shard 6, `panic_serial_wedged_other`, the seat's own change); fixed in `373f762e1`; CI running. Needs main merged after #265 if it conflicts. Re-check `b80539a9f..<green head>` is relay 1064 when green.
 - **#222**: head `a051a4c84` predates #265; Seat O merges main again; lands when green.
 
-Next relay number: **1064**. Next backlog row: **B-41**. Next backlog row: **B-40**.
+- 15:35 UTC: checker's three fixed, `4ee8f88ea..b14ef8315`: relay 1064 (last round before the PR; any remaining hand-built-input finding becomes a printed limit and a backlog row). PR #274 (CP-128, docs) merged as `63d5ba87e`. #273's re-check is relay 1065 when its merged head is green.
+
+### PL scope, 2026-12-25 (in force until he changes it)
+
+- **Keep going on the interrupt stack (OT-134) only.** That covers #271, #273 (F0a), F0b, the later rungs, and the stack-depth checker they depend on (Seats J and Q).
+- **Seat O finishes the audio stack** (#222, #223, #224, #231, #266, #272), **then stops.** No new work for Seat O after that without his word.
+- Seat L stays idle. No other seat is woken. No other lane is started (B-36, B-39, the older audit backlog, OT-135 all wait).
+
+Next relay number: **1065**. Next backlog row: **B-41**. Next backlog row: **B-40**.
