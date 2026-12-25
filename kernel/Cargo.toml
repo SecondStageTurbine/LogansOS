@@ -244,6 +244,16 @@ serial-timing = []
 # holds it). Off (the default): the panic path never waits
 # (`docs/THINK-2026-12-13-serial-phase-b0.md`).
 serial-panic-blocking = []
+# B-37 (CP-129) kill switch: no `irq_depth`. Maskable-interrupt bodies are
+# then not a stage-only section of the log (a handler's print can flush the
+# block sink inside the handler, main's behaviour), the switch wrappers don't
+# check the depth, and the timer's and reschedule IPI's designed switch points
+# don't step out of it. Product `.text` equals main's.
+irq-depth-off = []
+# B-38 (CP-130) kill switch: a sink write while this thread holds the sink
+# device's submit gate flushes as on main (and self-deadlocks on a full
+# staging buffer) instead of staging.
+sink-gate-stage-off = []
 # Print sites follow-up (`docs/THINK-2026-12-13-print-sites-followup.md`).
 # A: the admission traces of `complete` and `cancel_pid` print after `QUEUES`
 # drops, each with a trace number taken under it. Off: today's code.
@@ -1146,6 +1156,12 @@ neo-test-admission-traces = ["neo-test-admission-traces-hooks"]
 # fills the sink staging buffer; does the flush (a block write) run in the
 # interrupt? A test-only per-CPU interrupt depth is the witness.
 neo-test-irq-sink-flush = ["neo-test", "virtio-blk-irq"]
+# B-37 / OT-134 P0 (17.9 item 3): a body that yields, exits or parks inside an
+# interrupt must stop at the switch wrappers' assertion, by that wrapper's name.
+neo-test-irq-switch-assert = ["neo-test", "virtio-blk-irq"]
+neo-test-irq-switch-assert-yield = ["neo-test-irq-switch-assert"]
+neo-test-irq-switch-assert-exit = ["neo-test-irq-switch-assert"]
+neo-test-irq-switch-assert-park = ["neo-test-irq-switch-assert"]
 # Control: print each event when it is recorded, under `QUEUES`: must FAIL.
 neo-test-admission-traces-control = ["neo-test-admission-traces"]
 # Two threads chaining admissions on one device; the trace numbers' order.

@@ -993,6 +993,12 @@ const SCENARIO: &str = "serial_probe_sink_failed";
 const SCENARIO: &str = "admission_traces_after_lock";
 #[cfg(feature = "neo-test-irq-sink-flush")]
 const SCENARIO: &str = "irq_sink_flush";
+#[cfg(feature = "neo-test-irq-switch-assert-yield")]
+const SCENARIO: &str = "irq_switch_assert_yield";
+#[cfg(feature = "neo-test-irq-switch-assert-exit")]
+const SCENARIO: &str = "irq_switch_assert_exit";
+#[cfg(feature = "neo-test-irq-switch-assert-park")]
+const SCENARIO: &str = "irq_switch_assert_park";
 #[cfg(feature = "neo-test-admission-traces-seq")]
 const SCENARIO: &str = "admission_traces_seq";
 #[cfg(feature = "neo-test-completion-errors-kbd")]
@@ -1885,6 +1891,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-admission-traces",
     feature = "neo-test-admission-traces-seq",
     feature = "neo-test-irq-sink-flush",
+    feature = "neo-test-irq-switch-assert",
     feature = "neo-test-completion-errors-kbd",
     feature = "neo-test-completion-errors-mouse",
     feature = "neo-test-completion-errors-rx",
@@ -2325,6 +2332,7 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-admission-traces",
         feature = "neo-test-admission-traces-seq",
         feature = "neo-test-irq-sink-flush",
+        feature = "neo-test-irq-switch-assert",
         feature = "neo-test-completion-errors-kbd",
         feature = "neo-test-completion-errors-mouse",
         feature = "neo-test-completion-errors-rx",
@@ -6116,6 +6124,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_admission_traces();
     #[cfg(feature = "neo-test-irq-sink-flush")]
     run_irq_sink_flush();
+    #[cfg(feature = "neo-test-irq-switch-assert")]
+    run_irq_switch_assert();
     #[cfg(feature = "neo-test-admission-traces-seq")]
     run_admission_traces_seq();
     #[cfg(any(
@@ -23953,6 +23963,8 @@ pub mod irq_sink_flush {
     pub static FLUSH_IN_IRQ_CPU: AtomicU64 = AtomicU64::new(u64::MAX);
     pub static SWITCH_IN_IRQ: AtomicU64 = AtomicU64::new(0);
     pub static REPORTED: AtomicBool = AtomicBool::new(false);
+    /// Thread context wrote the staged bytes out after the read.
+    pub static FLUSHED_AFTER: AtomicBool = AtomicBool::new(false);
     pub static WATCHER_READY: AtomicBool = AtomicBool::new(false);
     /// The scenario is about to read with completions held.
     pub static READ_STARTED: AtomicBool = AtomicBool::new(false);
@@ -24027,6 +24039,13 @@ pub mod irq_sink_flush {
     pub fn note_completion_print() {
         note_step(9);
     }
+    /// A line staged by `write_fmt_staged` inside the interrupt.
+    pub static STAGED_IN_IRQ: AtomicU64 = AtomicU64::new(0);
+    pub fn note_staged() {
+        if ARMED.load(Ordering::Acquire) && in_irq() {
+            STAGED_IN_IRQ.fetch_add(1, Ordering::AcqRel);
+        }
+    }
     /// At the top of each switch wrapper.
     pub fn note_switch() {
         if ARMED.load(Ordering::Acquire) && in_irq() {
@@ -24044,27 +24063,50 @@ fn irq_sink_flush_report(by: &str) -> ! {
         }
     }
     let flush_in_irq = FLUSH_IN_IRQ.load(Ordering::Acquire);
-    // COM1 only, and a direct exit: the CPU that flushed inside the interrupt
-    // may hold the sink's lock, which `pass` (it flushes the log) would wait
-    // on for good.
+    let switch_in_irq = SWITCH_IN_IRQ.load(Ordering::Acquire);
+    let staged_in_irq = STAGED_IN_IRQ.load(Ordering::Acquire);
+    let flushed_after = FLUSHED_AFTER.load(Ordering::Acquire);
+    // COM1 only, and a direct exit: on a kernel without the fix the CPU that
+    // flushed inside the interrupt may hold the sink's lock, which `pass` (it
+    // flushes the log) would wait on for good.
     crate::serial_println_isr!(
-        "irq_sink_flush: by={} flushes={} flush_in_irq={} flush_cpu={} switch_in_irq={} virtio_blk_irqs={}",
+        "irq_sink_flush: by={} flushes={} flush_in_irq={} flush_cpu={} switch_in_irq={} staged_in_irq={} flushed_after={} virtio_blk_irqs={}",
         by,
         FLUSHES.load(Ordering::Acquire),
         flush_in_irq,
         FLUSH_IN_IRQ_CPU.load(Ordering::Acquire) as i64,
-        SWITCH_IN_IRQ.load(Ordering::Acquire),
+        switch_in_irq,
+        staged_in_irq,
+        flushed_after,
         crate::drivers::block::virtio_blk::debug_interrupt_count()
     );
-    if flush_in_irq > 0 {
-        crate::serial_println_isr!("NEO_TEST/1 event=PASS name={} defect=reproduced", SCENARIO);
-        write_debug_exit_port(EXIT_SUCCESS);
+    // Pass: the interrupt's line was staged (or dropped, counted), no flush
+    // and no switch happened inside the interrupt, and thread context wrote
+    // the staged bytes out afterwards.
+    let reason = if flush_in_irq > 0 {
+        Some("flush_in_interrupt")
+    } else if switch_in_irq > 0 {
+        Some("switch_in_interrupt")
+    } else if staged_in_irq == 0 {
+        Some("interrupt_line_not_staged")
+    } else if !flushed_after {
+        Some("staged_line_not_flushed_after")
     } else {
-        crate::serial_println_isr!(
-            "NEO_TEST/1 event=FAIL name={} reason=no_flush_in_interrupt",
-            SCENARIO
-        );
-        write_debug_exit_port(EXIT_FAILURE);
+        None
+    };
+    match reason {
+        None => {
+            crate::serial_println_isr!(
+                "NEO_TEST/1 event=PASS name={} staged_in_irq={}",
+                SCENARIO,
+                staged_in_irq
+            );
+            write_debug_exit_port(EXIT_SUCCESS);
+        }
+        Some(reason) => {
+            crate::serial_println_isr!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
+            write_debug_exit_port(EXIT_FAILURE);
+        }
     }
     crate::arch::halt_forever();
 }
@@ -24194,6 +24236,15 @@ fn run_irq_sink_flush() -> ! {
         if FLUSH_IN_IRQ.load(Ordering::Acquire) > 0 {
             irq_sink_flush_report("cpu0-scenario");
         }
+        if STAGED_IN_IRQ.load(Ordering::Acquire) > 0 {
+            // Thread context: the staged line goes out now.
+            let before = FLUSHES.load(Ordering::Acquire);
+            ARMED.store(true, Ordering::Release);
+            crate::log::flush_pending();
+            ARMED.store(false, Ordering::Release);
+            FLUSHED_AFTER.store(FLUSHES.load(Ordering::Acquire) > before, Ordering::Release);
+            irq_sink_flush_report("cpu0-scenario");
+        }
         serial_println!(
             "irq_sink_flush: attempt={} free_before={} flushes={}",
             attempt,
@@ -24202,6 +24253,102 @@ fn run_irq_sink_flush() -> ! {
         );
     }
     irq_sink_flush_report("cpu0-scenario");
+}
+
+/// B-37 / OT-134 P0 (17.9 item 3): the switch wrappers refuse interrupt
+/// context. Each leg sends the virtio-blk vector to this CPU; a hook at the
+/// top of that interrupt's body yields (`switch_context`), exits
+/// (`switch_context_with_release1`) or parks (`switch_context_with_release2`).
+/// The leg passes only if the assertion stops it, naming that wrapper.
+#[cfg(all(feature = "neo-test-irq-switch-assert", feature = "irq-depth-off"))]
+compile_error!("neo-test-irq-switch-assert needs the depth assertion; drop irq-depth-off");
+
+#[cfg(feature = "neo-test-irq-switch-assert")]
+pub mod irq_switch_assert {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    pub static ARMED: AtomicBool = AtomicBool::new(false);
+    static PARK: crate::sync::SwitchMutex<()> = crate::sync::SwitchMutex::new(());
+
+    fn expected() -> &'static str {
+        if cfg!(feature = "neo-test-irq-switch-assert-yield") {
+            "switch_context"
+        } else if cfg!(feature = "neo-test-irq-switch-assert-exit") {
+            "switch_context_with_release1"
+        } else {
+            "switch_context_with_release2"
+        }
+    }
+
+    /// At the top of the virtio-blk interrupt body.
+    pub fn in_body() {
+        if !ARMED.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if cfg!(feature = "neo-test-irq-switch-assert-yield") {
+            crate::sched::yield_now();
+        } else if cfg!(feature = "neo-test-irq-switch-assert-exit") {
+            crate::sched::scheduler::exit();
+        } else {
+            let guard = PARK.lock();
+            let _ = crate::sched::scheduler::block_current_with_token_and_guard(guard, |_, _| {});
+        }
+        // Reached only if no wrapper ran (nothing to switch to).
+        crate::serial_println_isr!(
+            "NEO_TEST/1 event=FAIL name={} reason=no_switch_reached",
+            super::SCENARIO
+        );
+        super::write_debug_exit_port(super::EXIT_FAILURE);
+        crate::arch::halt_forever();
+    }
+
+    /// The assertion's stop (`scheduler::assert_no_irq_depth`), before its
+    /// panic: lock-free report and exit.
+    pub fn tripped(wrapper: &'static str, depth: u32) {
+        if wrapper == expected() {
+            crate::serial_println_isr!(
+                "NEO_TEST/1 event=PASS name={} tripped={} irq_depth={}",
+                super::SCENARIO,
+                wrapper,
+                depth
+            );
+            super::write_debug_exit_port(super::EXIT_SUCCESS);
+        } else {
+            crate::serial_println_isr!(
+                "NEO_TEST/1 event=FAIL name={} reason=wrong_wrapper tripped={} want={}",
+                super::SCENARIO,
+                wrapper,
+                expected()
+            );
+            super::write_debug_exit_port(super::EXIT_FAILURE);
+        }
+        crate::arch::halt_forever();
+    }
+}
+
+#[cfg(feature = "neo-test-irq-switch-assert")]
+extern "C" fn irq_switch_assert_peer() -> ! {
+    loop {
+        crate::sched::yield_now();
+    }
+}
+
+#[cfg(feature = "neo-test-irq-switch-assert")]
+fn run_irq_switch_assert() -> ! {
+    // A runnable peer, so the yield leg has a thread to switch to.
+    let peer = crate::sched::thread::Thread::new("irq-assert-peer", irq_switch_assert_peer);
+    if crate::sched::scheduler::place_thread_on_cpu(peer, 0).is_err() {
+        fail("reason=peer_not_placed");
+    }
+    irq_switch_assert::ARMED.store(true, Ordering::Release);
+    crate::arch::x86_64::apic::send_test_vector_ipi(
+        0,
+        crate::drivers::block::virtio_blk::VIRTIO_BLK_MSI_VECTOR,
+    );
+    for _ in 0..1_000_000u64 {
+        crate::sched::yield_now();
+    }
+    fail("reason=interrupt_never_ran");
 }
 
 /// B0: put `serial_b0_ap` on CPU 1 and wait until it is in place.

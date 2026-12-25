@@ -43,6 +43,20 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::arch::x86_64::pic;
 use crate::sched;
 
+/// B-37: run one of the timer's designed switch points (an exit, or the
+/// preemption) with this CPU's `irq_depth` stepped out of, so the switch
+/// wrappers' check (depth 0 at every switch) holds for them and still catches
+/// any other switch inside a handler. With the kill switch, `f()`.
+macro_rules! designed_switch {
+    ($call:expr) => {{
+        #[cfg(not(feature = "irq-depth-off"))]
+        let suspended = crate::arch::x86_64::per_cpu::irq_depth_suspend();
+        $call;
+        #[cfg(not(feature = "irq-depth-off"))]
+        crate::arch::x86_64::per_cpu::irq_depth_resume(suspended);
+    }};
+}
+
 /// Tick counter, incremented once per timer interrupt. 100 Hz nominal.
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -57,6 +71,35 @@ static mut TIMER_SCRATCH: [u64; 2] = [0; 2];
 /// the anchor slot, 15 saved registers, then RIP), so it can retire a thread of
 /// a process being retired only when it interrupted ring 3. OT-93 reads it in
 /// every build (a thread of a force-killed process ends there too).
+/// B-37 / OT-134 P0: the timer body runs inside this CPU's `irq_depth`
+/// (`gs:[28]`), like the entry macro's bodies (`idt.rs`). Its designed switch
+/// points step out of it (`per_cpu::irq_depth_suspend`). Empty with the kill
+/// switch.
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! timer_irq_depth_raise {
+    () => {
+        "    inc dword ptr gs:[28]\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! timer_irq_depth_raise {
+    () => {
+        ""
+    };
+}
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! timer_irq_depth_lower {
+    () => {
+        "    dec dword ptr gs:[28]\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! timer_irq_depth_lower {
+    () => {
+        ""
+    };
+}
+
 macro_rules! timer_ring3_arg {
     () => {
         "    mov rdi, [rbp + 136]\n"
@@ -158,9 +201,12 @@ timer_isr_entry:
 
 "#,
     timer_ring3_arg!(),
+    timer_irq_depth_raise!(),
     r#"
     call timer_rust_handler
-
+"#,
+    timer_irq_depth_lower!(),
+    r#"
     fxrstor [rsp]
 
     # Unwind: restore RSP from rbp anchor, pop the anchor, pop the 15 GP regs.
@@ -292,9 +338,12 @@ timer_isr_entry:
 
 "#,
     timer_ring3_arg!(),
+    timer_irq_depth_raise!(),
     r#"
     call timer_rust_handler
-
+"#,
+    timer_irq_depth_lower!(),
+    r#"
     mov rdi, rsp
     call fpu_restore_area_asm
 
@@ -406,11 +455,11 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
     // switch away.
     #[cfg(feature = "browser-runtime")]
     if interrupted_cs & 3 == 3 {
-        crate::sched::process::retire_current_if_dying();
+        designed_switch!(crate::sched::process::retire_current_if_dying());
     }
     // OT-93: likewise for a thread of a force-killed process.
     if interrupted_cs & 3 == 3 {
-        crate::sched::exit_current_if_force_killed();
+        designed_switch!(crate::sched::exit_current_if_force_killed());
     }
-    sched::on_tick();
+    designed_switch!(sched::on_tick());
 }

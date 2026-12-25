@@ -1263,7 +1263,24 @@ struct SwitchParams {
     next_fpu: *mut u8,
 }
 
+/// B-37 / OT-134 P0: no context switch from inside a maskable interrupt's
+/// body. The timer's and the reschedule IPI's designed switch points step out
+/// of `irq_depth` first (`per_cpu::irq_depth_suspend`), so a non-zero depth
+/// here is a body (or a nested entry) that reached a switch: a stop by name.
+#[cfg(not(feature = "irq-depth-off"))]
+#[inline(always)]
+fn assert_no_irq_depth(wrapper: &'static str) {
+    let depth = crate::arch::x86_64::per_cpu::irq_depth();
+    if depth != 0 {
+        #[cfg(feature = "neo-test-irq-switch-assert")]
+        crate::test_harness::irq_switch_assert::tripped(wrapper, depth);
+        panic!("irq_depth: {wrapper} inside an interrupt (irq_depth={depth})");
+    }
+}
+
 unsafe fn switch_context(params: SwitchParams) {
+    #[cfg(not(feature = "irq-depth-off"))]
+    assert_no_irq_depth("switch_context");
     #[cfg(feature = "neo-test-irq-sink-flush")]
     crate::test_harness::irq_sink_flush::note_switch();
     #[cfg(not(feature = "xsave-fpu"))]
@@ -1295,6 +1312,8 @@ unsafe fn switch_context_with_release2(
     channel_lock: *const AtomicBool,
     sched_lock: *const AtomicBool,
 ) {
+    #[cfg(not(feature = "irq-depth-off"))]
+    assert_no_irq_depth("switch_context_with_release2");
     #[cfg(feature = "neo-test-irq-sink-flush")]
     crate::test_harness::irq_sink_flush::note_switch();
     #[cfg(not(feature = "xsave-fpu"))]
@@ -1333,6 +1352,8 @@ unsafe fn switch_context_with_release2(
 /// pop and `Thread::free` the zombie) cannot free a stack this CPU is still
 /// executing on. See OT-31.
 unsafe fn switch_context_with_release1(params: SwitchParams, sched_lock: *const AtomicBool) {
+    #[cfg(not(feature = "irq-depth-off"))]
+    assert_no_irq_depth("switch_context_with_release1");
     #[cfg(feature = "neo-test-irq-sink-flush")]
     crate::test_harness::irq_sink_flush::note_switch();
     #[cfg(not(feature = "xsave-fpu"))]

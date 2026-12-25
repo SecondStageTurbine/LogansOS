@@ -38,6 +38,19 @@ use crate::user_fault_logic::{self, Route, Vector};
 
 use super::gdt::{DOUBLE_FAULT_IST_INDEX, NMI_IST_INDEX, TIMER_IST_INDEX};
 
+/// B-37: the reschedule IPI's two exits are designed switch points: they step
+/// out of this CPU's `irq_depth` (`per_cpu::irq_depth_suspend`) while they may
+/// switch. With the kill switch, `f()`.
+macro_rules! designed_exit {
+    ($call:expr) => {{
+        #[cfg(not(feature = "irq-depth-off"))]
+        let suspended = crate::arch::x86_64::per_cpu::irq_depth_suspend();
+        $call;
+        #[cfg(not(feature = "irq-depth-off"))]
+        crate::arch::x86_64::per_cpu::irq_depth_resume(suspended);
+    }};
+}
+
 // === exception entry ===
 
 // Exception delivery clears neither RFLAGS.AC nor DF, and ring 3 can set both
@@ -512,7 +525,7 @@ pub const SYSCALL_EXIT_IRQ_TEST_VECTOR: u8 = 0xe1;
 #[cfg(feature = "neo-test-syscall-exit-irq-window")]
 macro_rules! syscall_exit_irq_test_instance {
     () => {
-        "swapgs_irq_entry syscall_exit_irq_test_entry, syscall_exit_irq_test_shim\n"
+        "swapgs_irq_entry syscall_exit_irq_test_entry, syscall_exit_irq_test_shim, 0\n"
     };
 }
 
@@ -523,9 +536,39 @@ macro_rules! syscall_exit_irq_test_instance {
     };
 }
 
+/// B-37 / OT-134 P0: raise and lower this CPU's `irq_depth` (`gs:[28]`,
+/// `per_cpu::IRQ_DEPTH_OFFSET`) around a handler body, on kernel GS. The
+/// entry macro's `count` argument (default 1) leaves one entry out: the
+/// syscall-exit window test, whose vector lands on the user's GS exactly when
+/// the defect it looks for is back. Empty with the kill switch.
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! irq_depth_raise {
+    () => {
+        "    .if \\count\n    inc dword ptr gs:[28]\n    .endif\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! irq_depth_raise {
+    () => {
+        ""
+    };
+}
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! irq_depth_lower {
+    () => {
+        "    .if \\count\n    dec dword ptr gs:[28]\n    .endif\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! irq_depth_lower {
+    () => {
+        ""
+    };
+}
+
 global_asm!(concat!(
     r#"
-.macro swapgs_irq_entry entry, body
+.macro swapgs_irq_entry entry, body, count=1
 .global \entry
 .type \entry, @function
 \entry:
@@ -577,8 +620,12 @@ global_asm!(concat!(
     # ALIGNMENT INVARIANT (do not insert any push between here and `call`):
     # the save area leaves RSP 16-aligned, so the body enters at RSP = 8 mod 16.
     mov rdi, [rbp + 128]
+"#,
+    irq_depth_raise!(),
+    r#"
     call \body
 "#,
+    irq_depth_lower!(),
     irq_fpu_restore!(),
     r#"
     mov rsp, rbp
@@ -1196,13 +1243,13 @@ extern "C" fn reschedule_ipi_body(from_ring3: u64) {
     // inside a syscall, whose return path checks.
     #[cfg(feature = "browser-runtime")]
     if from_ring3 != 0 {
-        crate::sched::process::retire_current_if_dying();
+        designed_exit!(crate::sched::process::retire_current_if_dying());
     }
     // OT-93: `terminate` sends this IPI to the CPUs running a thread of the
     // process it killed. From ring 3 that thread ends here; from ring 0 its
     // syscall return checks.
     if from_ring3 != 0 {
-        crate::sched::exit_current_if_force_killed();
+        designed_exit!(crate::sched::exit_current_if_force_killed());
     }
 }
 
@@ -1232,6 +1279,8 @@ extern "C" fn virtio_blk_msi_interrupt_body(from_ring3: u64) {
     #[cfg(feature = "virtio-blk-irq")]
     {
         record_irq_entry(IRQ_RING3_VIRTIO_BLK, from_ring3);
+        #[cfg(feature = "neo-test-irq-switch-assert")]
+        crate::test_harness::irq_switch_assert::in_body();
         #[cfg(feature = "neo-test-irq-sink-flush")]
         crate::test_harness::irq_sink_flush::enter();
         crate::drivers::block::virtio_blk::handle_interrupt();

@@ -161,6 +161,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-116 | **A driver that starts its service thread from its boot probe, before the scheduler exists** (OT-126 rung 1A, 2026-12-04). Device probes run before `sched::init_bsp()`; a `sched::spawn` from one panics (`current_scheduler: cpu_id=0 not initialized`). The interrupt side has the mirror trap: the device can interrupt from the moment the probe enables it, long before any thread exists to service it | Any driver with a service thread and a boot-time probe | **Guarded (HD Audio):** the probe only publishes state; `start_service()` runs after `init_bsp`, once; the handler masks the controller on entry, so interrupts taken before the service exists leave it masked, not storming | **Yes (every `audio_hda_*` scenario boots through the probe; `audio_hda_codec_identity` requires the service's first re-enable, `rearms > 0`)** |
 | CP-117 | **A park that sleeps on work it already read** (park audit, 2026-12-07; #197's batch red). An event loop reads its input (consuming it), notes work for its next turn instead of doing it now, then parks on a wait set that no longer has anything ready: the work waits for an unrelated wake (a key, a client message, the idle deadline). On an idle desktop that is never | Any level-triggered event loop that consumes its wake source before it acts: the WM's session loop (`apps::turns` → pointer tick → park), Home's loops, the lock | **Guarded (WM, the one park rule):** every kind of read-but-not-done work is one `neo_atrium::park::PendingWork` variant; the loop's park deadline is 0 while any is pending; work that can't run in the next turn (the screen changed hands) is dropped or answered at that exit, never carried. Events with no wake source at all get a bounded watch, scoped to while they can happen, not a global tick (CP-58) | **Yes: `desktop_park_latch_boot` (H1), `login_windows_open_with_yield` (relay 739), `login_lock_no_pointer` (H6), `desktop_lens_exit_boot` (H3); each fails without its fix; host tests walk `PendingWork::ALL`** |
 | CP-125 | **A non-owner CPU's one admitted UART section racing the panic owner's unlocked output** (serial phase B0, 2026-12-13). In a build without `fb-progress-console`, the panic owner never waits for `SERIAL`: one try, then a lock-free COM1 handle. Another CPU whose gate read "no panic" just before the claim can still be writing its one admitted UART section, so the two writers' bytes interleave on the wire | Serial / panic path (`serial::gate`, `uart_panicking`) | **Accepted, bounded:** every UART writer's gate is the first statement inside its IF-off section, so at most one residual section per non-owner CPU after the claim; its next section halts at the gate; the forced write is marked once (`[serial] panic: SERIAL held, unlocked writes (forced=1)`); text may garble, no software ownership cycle forms (transmit is one `outb` after an LSR read; nothing reprograms the UART). Kill-switch `serial-panic-blocking` | **Yes (`panic_serial_nested_admission`: exactly one post-claim section, then a halt at the outer print's gate; control with the gate at entry writes two; `panic_serial_other_cpu_halts`, `_isr`, `_bytes`: a live writer halts per entry point; `panic_serial_wedged_other`: a silent holder, intact text)** |
+| CP-129 | **A print inside a maskable interrupt's body flushing the log sink there** (B-37, 2026-12-25). A handler's line reached `block_sink::write_fmt` with nothing asking whether it ran in an interrupt; a full staging buffer then flushed: a block write, the log's hashing, and with a virtio-blk sink a yield or a park, inside the handler. Guard: a per-CPU `irq_depth` (`gs:[28]`) raised around every maskable body (the entry macro and the timer stub) makes the body a stage-only section; the three switch wrappers stop on a non-zero depth, by name. | `irq_sink_flush` (control: `irq-depth-off`); `irq_switch_assert_yield`, `_exit`, `_park` |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. CP-114 was added by #115 (OT-101).
 
@@ -5098,3 +5099,36 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   holder halts at the gate. Kill-switch `serial-panic-blocking`: the holding and wedged legs time out.
 - **Source.** Ours (B0's relays 970, 976, 982, 994). Linux's 8250 console takes the same trade on oops: with
   `oops_in_progress` it only tries the port lock and writes either way. Read for the principle only.
+
+### CP-129 — A print inside a maskable interrupt's body flushing the log sink there
+
+- **Shape.** Every `serial_println!` also goes to the durable log (`serial.rs` → `log::write_fmt` →
+  `block_sink::write_fmt`). The sink stages bytes and flushes when its 4 KiB buffer fills. Nothing on that path
+  asked whether it ran in an interrupt, so a handler's line could be the one that filled the buffer and the flush
+  ran in the handler: a block write and the log's hashing. With a virtio-blk sink the write's submit path enables
+  interrupts, yields on the device's I/O gate and parks for the completion: a context switch inside an interrupt
+  (B-37; Seat Q and relay 1045 found it from the source, `irq_sink_flush` reproduced it on `main` 6d7fd9f91:
+  one flush and one switch inside the virtio-blk interrupt). With the AHCI or NVMe sinks of the bare-metal
+  evidence images the write polls: no switch, but a synchronous disk write and the hashing inside the handler.
+- **Guard.** `irq_depth`, a per-CPU count at `gs:[28]` (`per_cpu::IRQ_DEPTH_OFFSET`), raised and lowered around
+  the body call by the `swapgs_irq_entry` macro (every device and IPI vector) and by the timer's stub. A non-zero
+  count makes the CPU a stage-only section of the log (`on_stage_only_cpu`), so a handler's line is staged, or
+  dropped and counted when the buffer is full, and never flushed there; thread context writes it out later
+  (`flush_pending`, a later print that fills the buffer, `flush`). The three switch wrappers stop on a non-zero
+  count, naming themselves. The timer's preemption and exits and the reschedule IPI's exits are today's designed
+  switch points inside a handler: they step out of the count (from the outermost entry only) while they may
+  switch, so the check holds for them and still catches any other switch. Read from a print, the count is taken
+  only with interrupts off, after the boot CPU's GS is set, and through `IA32_GS_BASE` checked against the
+  per-CPU array, never by a `gs:` read (CP-44: a fatal trap may run on the user's GS).
+- **Kill switch.** `irq-depth-off`: none of it is built; the product kernel's `.text` equals `main`'s.
+- **Discriminator.** `irq_sink_flush`: a virtio-blk sink one line short of full; the request's submitter parked
+  with its waiter; the device's real interrupt entry run on that CPU (an IPI of its vector). Pass: the line staged
+  inside the interrupt, no flush and no switch there, written out from thread context after. Control
+  `irq-depth-off`: FAIL `flush_in_interrupt`. `irq_switch_assert_yield`, `_exit`, `_park`: a body that yields,
+  exits or parks stops at `switch_context`, `switch_context_with_release1`, `switch_context_with_release2`.
+- **Not covered.** A print made while interrupts are off in thread context is unaffected (it is not in an
+  interrupt). The stop IPI (`cpu_stop`, through an exception shim, not the macro) doesn't raise the count: it
+  parks for good. The syscall-exit window test's vector is built without the count (its defect lands it on the
+  user's GS). NMI, `#MC` and the faults are not maskable entries and don't raise it.
+- **Source.** Ours (B-37). Linux keeps the same rule as `in_interrupt()` (a preempt-count with hard-IRQ bits) and
+  its printk defers console and log work out of that context; read for the principle only.
