@@ -199,9 +199,9 @@ const _: () = assert!(core::mem::offset_of!(PerCpu, irq_depth) == IRQ_DEPTH_OFFS
 #[cfg(not(feature = "irq-depth-off"))]
 static BSP_GS_READY: AtomicBool = AtomicBool::new(false);
 
-/// B-37: this CPU's `irq_depth`, read through `gs:` (kernel GS only: the
-/// entry stubs, the switch wrappers and the designed switch points).
-#[cfg(not(feature = "irq-depth-off"))]
+/// B-37: this CPU's `irq_depth`, read through `gs:` (kernel GS only). Test
+/// builds only: the syscall-entry check and the scenarios.
+#[cfg(all(feature = "neo-test", not(feature = "irq-depth-off")))]
 #[inline(always)]
 pub fn irq_depth() -> u32 {
     let depth: u32;
