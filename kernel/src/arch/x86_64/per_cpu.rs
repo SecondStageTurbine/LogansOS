@@ -29,6 +29,13 @@ pub const CPU_ID_OFFSET: usize = 24;
 #[allow(dead_code)]
 pub const IRQ_DEPTH_OFFSET: usize = 28;
 
+// B-38: the relay 1057 controls bring back the reviewed defects.
+#[cfg(all(
+    any(feature = "sink-gate-gs-unchecked", feature = "sink-gate-panic-by-id"),
+    not(feature = "neo-test")
+))]
+compile_error!("sink-gate-gs-unchecked and sink-gate-panic-by-id are test-only controls");
+
 // B-37: the carry-off control leaves stale counts behind by design.
 #[cfg(all(feature = "irq-depth-carry-off", not(feature = "neo-test")))]
 compile_error!("irq-depth-carry-off is a test-only control");
@@ -194,10 +201,32 @@ pub fn current_cpu_id() -> u32 {
 
 const _: () = assert!(core::mem::offset_of!(PerCpu, irq_depth) == IRQ_DEPTH_OFFSET);
 
-/// B-37: set once the boot CPU's GS base names its slot. Before that no
-/// interrupt is enabled, so nothing reads `irq_depth`.
-#[cfg(not(feature = "irq-depth-off"))]
+/// B-37 / B-38: set once the boot CPU's GS base names its slot. Before that no
+/// interrupt is enabled, so nothing reads `irq_depth`, and [`kernel_gs_slot`]
+/// answers `None`.
+#[cfg(not(all(feature = "irq-depth-off", feature = "sink-gate-stage-off")))]
 static BSP_GS_READY: AtomicBool = AtomicBool::new(false);
+
+/// B-37 / B-38 (CP-44): this CPU's slot, if `IA32_GS_BASE` names one, read
+/// without any `gs:` access. `None` before the boot CPU's GS is set, and on
+/// any other base: a fatal trap or an NMI that arrived on the user's GS. Call
+/// with interrupts off, so the slot stays this CPU's while it is used.
+#[cfg(not(all(feature = "irq-depth-off", feature = "sink-gate-stage-off")))]
+pub fn kernel_gs_slot() -> Option<&'static PerCpu> {
+    if !BSP_GS_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let base = GsBase::read().as_u64();
+    let first = PER_CPU.as_ptr() as u64;
+    let size = core::mem::size_of::<PerCpu>() as u64;
+    if base < first
+        || base >= first + size * MAX_CPUS as u64
+        || !(base - first).is_multiple_of(size)
+    {
+        return None;
+    }
+    Some(&PER_CPU[((base - first) / size) as usize])
+}
 
 /// B-37: this CPU's `irq_depth`, read through `gs:` (kernel GS only). Test
 /// builds only: the syscall-entry check and the scenarios.
@@ -233,19 +262,12 @@ pub fn irq_depth_check_small(depth: u32, at: &str) {
 /// names a slot in `PER_CPU` (no `gs:` access).
 #[cfg(not(feature = "irq-depth-off"))]
 pub fn in_interrupt() -> bool {
-    if !BSP_GS_READY.load(Ordering::Acquire) || x86_64::instructions::interrupts::are_enabled() {
+    if x86_64::instructions::interrupts::are_enabled() {
         return false;
     }
-    let base = GsBase::read().as_u64();
-    let first = PER_CPU.as_ptr() as u64;
-    let size = core::mem::size_of::<PerCpu>() as u64;
-    if base < first
-        || base >= first + size * MAX_CPUS as u64
-        || !(base - first).is_multiple_of(size)
-    {
+    let Some(slot) = kernel_gs_slot() else {
         return false;
-    }
-    let slot = &PER_CPU[((base - first) / size) as usize];
+    };
     // SAFETY: this CPU's own slot; the word is only written by this CPU.
     unsafe { core::ptr::read_volatile(slot.irq_depth.get()) != 0 }
 }
@@ -415,7 +437,7 @@ fn init_cpu(cpu_id: u32, role: &str) {
 
     GsBase::write(VirtAddr::new(per_cpu_addr));
     KernelGsBase::write(VirtAddr::new(0));
-    #[cfg(not(feature = "irq-depth-off"))]
+    #[cfg(not(all(feature = "irq-depth-off", feature = "sink-gate-stage-off")))]
     if cpu_id == 0 {
         BSP_GS_READY.store(true, Ordering::Release);
     }

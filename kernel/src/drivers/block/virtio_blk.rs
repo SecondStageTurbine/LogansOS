@@ -469,7 +469,8 @@ pub fn last_probe_snapshot() -> ProbeSnapshot {
 /// B-37 confirmation: let the next completions print their trace line again.
 #[cfg(any(
     feature = "neo-test-irq-sink-flush",
-    feature = "neo-test-sink-gate-flush"
+    feature = "neo-test-sink-gate-flush",
+    feature = "neo-test-sink-gate-panic"
 ))]
 pub fn debug_reset_completion_trace() {
     COMPLETION_TRACE_EMITTED.store(0, Ordering::Relaxed);
@@ -708,21 +709,71 @@ fn claim_io_gate_slot() -> Option<&'static AtomicU64> {
     Some(&IO_GATE_HOLDERS[slot])
 }
 
+/// B-38 (CP-130): what [`gate_state`] knows about the current thread.
+#[cfg(not(feature = "sink-gate-stage-off"))]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum GateState {
+    /// It holds no virtio-blk `io_gate`.
+    NotHeld,
+    /// It holds one.
+    Held,
+    /// It can't be told: the CPU isn't on a kernel GS this code can name (a
+    /// fatal trap or an NMI from ring 3, or before the boot CPU's GS is set).
+    /// Treated as held: never start block I/O for the log then.
+    Unknown,
+}
+
 /// B-38 (CP-130): whether the current thread holds any virtio-blk `io_gate`
 /// (the only lock at the block-gate level). The log sink stages instead of
-/// flushing then. A scan of the used slots, no lock.
+/// flushing unless the answer is `NotHeld`. A scan of the used slots, no lock.
+/// The thread is named through [`per_cpu::kernel_gs_slot`], never by a `gs:`
+/// read (CP-44, relay 1057 F1).
 #[cfg(not(feature = "sink-gate-stage-off"))]
-pub fn current_thread_holds_io_gate() -> bool {
+pub fn gate_state() -> GateState {
     let used = IO_GATE_SLOTS_USED
         .load(Ordering::Acquire)
         .min(IO_GATE_SLOTS);
     if used == 0 {
-        return false;
+        return GateState::NotHeld;
     }
-    let me = current_thread_mark();
-    IO_GATE_HOLDERS[..used]
+    // Test-only control: the reviewed commit's unchecked `gs:` read.
+    #[cfg(feature = "sink-gate-gs-unchecked")]
+    let me = Some(current_thread_mark());
+    #[cfg(not(feature = "sink-gate-gs-unchecked"))]
+    let me = x86_64::instructions::interrupts::without_interrupts(|| {
+        crate::arch::x86_64::per_cpu::kernel_gs_slot().map(|slot| {
+            slot.current_thread_id
+                .load(Ordering::Relaxed)
+                .wrapping_add(1)
+        })
+    });
+    let Some(me) = me else {
+        return GateState::Unknown;
+    };
+    if IO_GATE_HOLDERS[..used]
         .iter()
         .any(|slot| slot.load(Ordering::Acquire) == me)
+    {
+        GateState::Held
+    } else {
+        GateState::NotHeld
+    }
+}
+
+/// B-38 (CP-130, relay 1057 F2): whether any thread holds a virtio-blk
+/// `io_gate`, by any id. The panic drain asks this, not [`gate_state`]: the
+/// scheduler publishes the incoming thread's id before the stack canary checks
+/// the outgoing one, so a gate holder that panics there is not the published
+/// current thread. A panic can't know it isn't the holder, so any held gate
+/// means no block drain.
+#[cfg(not(feature = "sink-gate-stage-off"))]
+pub fn any_io_gate_held() -> bool {
+    let used = IO_GATE_SLOTS_USED
+        .load(Ordering::Acquire)
+        .min(IO_GATE_SLOTS);
+    IO_GATE_HOLDERS[..used]
+        .iter()
+        .any(|slot| slot.load(Ordering::Acquire) != 0)
 }
 
 /// B-38 (CP-130): records the current thread as `io_gate`'s holder for the
@@ -746,7 +797,9 @@ impl Drop for GateHolder {
 }
 
 /// The current thread's id plus one, read with interrupts off so a migration
-/// can't pair one CPU's block with another CPU's thread.
+/// can't pair one CPU's block with another CPU's thread. Through `gs:`: only
+/// the submitter calls it (thread context, kernel GS), and the test-only
+/// `sink-gate-gs-unchecked` control.
 #[cfg(not(feature = "sink-gate-stage-off"))]
 fn current_thread_mark() -> u64 {
     x86_64::instructions::interrupts::without_interrupts(
@@ -908,6 +961,8 @@ impl VirtioBlkDevice {
         // gate is released.
         #[cfg(not(any(feature = "virtio-blk-io-gate-off", feature = "sink-gate-stage-off")))]
         let _gate_holder = self.io_gate_holder.map(GateHolder::mark);
+        #[cfg(feature = "neo-test-sink-gate-panic")]
+        crate::test_harness::sink_gate_panic::after_gate_taken();
         #[cfg(any(
             not(feature = "virtio-blk-irq"),
             feature = "neo-test-phase3-storage-completion-cross-cpu-wake"

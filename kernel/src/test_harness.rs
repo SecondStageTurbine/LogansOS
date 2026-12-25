@@ -1012,6 +1012,10 @@ const SCENARIO: &str = "irq_depth_carry";
 const SCENARIO: &str = "sink_gate_flush";
 #[cfg(feature = "neo-test-sink-gate-flush-two")]
 const SCENARIO: &str = "sink_gate_flush_two";
+#[cfg(feature = "neo-test-sink-gate-gs")]
+const SCENARIO: &str = "sink_gate_gs_unknown";
+#[cfg(feature = "neo-test-sink-gate-panic")]
+const SCENARIO: &str = "sink_gate_canary_panic";
 #[cfg(feature = "neo-test-admission-traces-seq")]
 const SCENARIO: &str = "admission_traces_seq";
 #[cfg(feature = "neo-test-completion-errors-kbd")]
@@ -1905,6 +1909,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-admission-traces-seq",
     feature = "neo-test-irq-sink-flush",
     feature = "neo-test-irq-depth-carry",
+    feature = "neo-test-sink-gate-gs",
+    feature = "neo-test-sink-gate-panic",
     feature = "neo-test-sink-gate-flush",
     feature = "neo-test-completion-errors-kbd",
     feature = "neo-test-completion-errors-mouse",
@@ -2348,6 +2354,8 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-admission-traces-seq",
         feature = "neo-test-irq-sink-flush",
         feature = "neo-test-irq-depth-carry",
+        feature = "neo-test-sink-gate-gs",
+        feature = "neo-test-sink-gate-panic",
         feature = "neo-test-sink-gate-flush",
         feature = "neo-test-completion-errors-kbd",
         feature = "neo-test-completion-errors-mouse",
@@ -6142,6 +6150,10 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_irq_sink_flush();
     #[cfg(feature = "neo-test-irq-depth-carry")]
     run_irq_depth_carry();
+    #[cfg(feature = "neo-test-sink-gate-gs")]
+    run_sink_gate_gs_unknown();
+    #[cfg(feature = "neo-test-sink-gate-panic")]
+    run_sink_gate_canary_panic();
     #[cfg(feature = "neo-test-sink-gate-flush")]
     run_sink_gate_flush();
     #[cfg(feature = "neo-test-admission-traces-seq")]
@@ -7560,6 +7572,8 @@ pub fn panic_failed(_info: &PanicInfo) -> ! {
     }
     #[cfg(feature = "neo-test-kthread-stack-overflow")]
     kthread_stack_overflow_panic(_info);
+    #[cfg(feature = "neo-test-sink-gate-panic")]
+    sink_gate_canary_panic_verdict(_info);
     #[cfg(feature = "neo-test-user-access-nesting")]
     user_access_nesting_panic(_info);
     // CP-60 (Jarvis F1): a panic raised inside `with_frame_alloc` holds the
@@ -24428,6 +24442,183 @@ fn run_irq_depth_carry() -> ! {
         fail("reason=cpu_count_not_zero_in_thread_context");
     }
     pass("");
+}
+
+/// B-38 (relay 1057 F1): counters for `sink_gate_gs_unknown`.
+#[cfg(feature = "neo-test-sink-gate-gs")]
+pub mod sink_gate_gs {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    pub static GATE_STAGED: AtomicU64 = AtomicU64::new(0);
+    pub static DRAIN_SKIPPED: AtomicU64 = AtomicU64::new(0);
+    pub fn note_gate_staged() {
+        GATE_STAGED.fetch_add(1, Ordering::AcqRel);
+    }
+    pub fn note_drain_skipped() {
+        DRAIN_SKIPPED.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// B-38 (relay 1057 F1): a sink on disk 0 (virtio-blk, so a gate slot is
+/// claimed), then, with interrupts off, `IA32_GS_BASE` set to 0 as an NMI or
+/// a machine check from ring 3 finds it (the exception shim doesn't swap GS):
+/// a print reaches the sink and the panic drain runs. Pass: the print staged
+/// (the thread can't be named, so the gate state is unknown), the drain was
+/// skipped, and nothing faulted. Control `sink-gate-gs-unchecked` (the
+/// reviewed commit's `gs:[24]` read): the print faults on the low page.
+#[cfg(feature = "neo-test-sink-gate-gs")]
+fn run_sink_gate_gs_unknown() -> ! {
+    use crate::log::block_sink::{BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE};
+    use sink_gate_gs::*;
+    use x86_64::registers::model_specific::GsBase;
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+    let before = crate::log::block_sink::debug_staging_free().unwrap_or(0);
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let kernel_gs = GsBase::read();
+        GsBase::write(x86_64::VirtAddr::new(0));
+        crate::log::write_fmt(format_args!("sink_gate_gs: a line on user GS\n"));
+        crate::log::panic_flush();
+        GsBase::write(kernel_gs);
+    });
+    let after = crate::log::block_sink::debug_staging_free().unwrap_or(0);
+    let staged = GATE_STAGED.load(Ordering::Acquire);
+    let skipped = DRAIN_SKIPPED.load(Ordering::Acquire);
+    serial_println!(
+        "sink_gate_gs: gate_staged={} drain_skipped={} free_before={} free_after={}",
+        staged,
+        skipped,
+        before,
+        after
+    );
+    if staged != 1 {
+        fail("reason=line_not_staged_on_unknown_gs");
+    }
+    if skipped != 1 {
+        fail("reason=panic_drain_not_skipped_on_unknown_gs");
+    }
+    if after >= before {
+        fail("reason=staged_line_missing");
+    }
+    pass("");
+}
+
+/// B-38 (relay 1057 F2): `sink_gate_canary_panic`'s state.
+#[cfg(feature = "neo-test-sink-gate-panic")]
+pub mod sink_gate_panic {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    /// The holder thread's id plus one (0: not armed).
+    pub static HOLDER: AtomicU64 = AtomicU64::new(0);
+    pub static DAMAGED: AtomicBool = AtomicBool::new(false);
+    pub static DRAIN_SKIPPED: AtomicU64 = AtomicU64::new(0);
+    pub fn note_drain_skipped() {
+        DRAIN_SKIPPED.fetch_add(1, Ordering::AcqRel);
+    }
+    /// In the virtio-blk submit, right after the gate and its holder word:
+    /// the armed holder damages its own stack canary, so the switch of its
+    /// coming park stops it there, gate held.
+    pub fn after_gate_taken() {
+        let me = crate::arch::x86_64::per_cpu::current_thread_id().wrapping_add(1);
+        if HOLDER.load(Ordering::Acquire) != me || DAMAGED.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let floor = crate::sched::current_stack_floor_for_test();
+        if floor == 0 {
+            return;
+        }
+        // Canary word 1 (16 bytes each), as an overflow would leave it.
+        let word = (floor + 16) as *mut u128;
+        // SAFETY: the running thread's own stack, inside its canary; nothing
+        // else reads it before the next switch's check.
+        unsafe { core::ptr::write_volatile(word, !core::ptr::read_volatile(word)) };
+    }
+}
+
+#[cfg(feature = "neo-test-sink-gate-panic")]
+const SINK_GATE_HOLDER: &str = "sink-gate-holder";
+
+/// The holder: interrupts off (so only the switch sees the canary), then a
+/// read on the sink's disk with completions held, so it parks with the gate.
+#[cfg(feature = "neo-test-sink-gate-panic")]
+extern "C" fn sink_gate_holder() -> ! {
+    use sink_gate_panic::*;
+    crate::arch::x86_64::disable_interrupts();
+    HOLDER.store(
+        crate::arch::x86_64::per_cpu::current_thread_id().wrapping_add(1),
+        Ordering::Release,
+    );
+    let device =
+        crate::drivers::block::get_device(0).unwrap_or_else(|| fail("reason=no_sink_disk"));
+    let buffer = crate::drivers::block::DmaBuffer::alloc_zeroed(512)
+        .unwrap_or_else(|_| fail("reason=dma_alloc"));
+    crate::drivers::block::virtio_blk::debug_set_completion_hold(true);
+    let _ = device.read_block(0, core::slice::from_ref(&buffer));
+    fail("reason=holder_survived_its_damaged_canary");
+}
+
+/// B-38 (relay 1057 F2): a virtio-blk sink on disk 0 with lines staged; a
+/// kernel thread takes disk 0's gate, damages its canary, and parks for a
+/// held completion. The switch publishes the next thread's id, then the
+/// canary stops the holder, gate still held. Pass (verdict in the panic
+/// path): the named canary panic reaches the harness, its drain skipped.
+/// Control `sink-gate-panic-by-id` (the reviewed commit's check, by the
+/// published id): the drain submits to disk 0 and waits for the gate the
+/// stopped holder still holds, and the scenario times out.
+#[cfg(feature = "neo-test-sink-gate-panic")]
+fn run_sink_gate_canary_panic() -> ! {
+    use crate::log::block_sink::{BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE};
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+    serial_println!("sink_gate_canary_panic: staged before the holder runs");
+    crate::sched::spawn(SINK_GATE_HOLDER, sink_gate_holder);
+    let start = crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    while crate::arch::x86_64::timer::TICKS
+        .load(Ordering::Acquire)
+        .wrapping_sub(start)
+        < 500
+    {
+        crate::sched::yield_now();
+    }
+    fail("reason=holder_never_stopped");
+}
+
+/// The panic path, after its drain: the canary stop of the holder, and the
+/// drain skipped (on the control, the drain never returns).
+#[cfg(feature = "neo-test-sink-gate-panic")]
+fn sink_gate_canary_panic_verdict(info: &PanicInfo) {
+    use sink_gate_panic::*;
+    let mut message = alloc::string::String::new();
+    let _ = core::fmt::Write::write_fmt(&mut message, format_args!("{}", info.message()));
+    let named = message.starts_with("kernel thread stack overflow: thread ")
+        && message.contains("'sink-gate-holder'")
+        && message.ends_with("(seen at a context switch)");
+    let skipped = DRAIN_SKIPPED.load(Ordering::Acquire);
+    serial_println!(
+        "sink_gate_canary_panic: panic named={} drain_skipped={}",
+        named,
+        skipped
+    );
+    if named && skipped == 1 {
+        serial_println!(
+            "NEO_TEST/1 event=PASS name={} expected_panic=kernel_thread_stack_overflow drain_skipped=1",
+            SCENARIO
+        );
+        // Not `debug_exit`: its `log::flush` would wait for the gate the
+        // stopped holder still holds.
+        write_debug_exit_port(EXIT_SUCCESS);
+        crate::arch::halt_forever();
+    }
 }
 
 /// B-38 (CP-130): a print from inside the sink device's own submit path.

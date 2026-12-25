@@ -574,7 +574,9 @@ pub fn write_fmt(args: fmt::Arguments<'_>) {
     // with every other line and goes out at the next flush (a print that
     // fills the buffer, `flush_pending`, `flush`, or the panic path's drain).
     #[cfg(not(feature = "sink-gate-stage-off"))]
-    if crate::drivers::block::virtio_blk::current_thread_holds_io_gate() {
+    if crate::drivers::block::virtio_blk::gate_state()
+        != crate::drivers::block::virtio_blk::GateState::NotHeld
+    {
         let Some(mut inner) = sink.inner.try_lock() else {
             DROPPED_CONTENDED_LOGS.fetch_add(1, Ordering::AcqRel);
             return;
@@ -584,6 +586,8 @@ pub fn write_fmt(args: fmt::Arguments<'_>) {
         FLUSH_PENDING.store(true, Ordering::Release);
         #[cfg(feature = "neo-test-sink-gate-flush")]
         crate::test_harness::sink_gate_flush::note_gate_staged();
+        #[cfg(feature = "neo-test-sink-gate-gs")]
+        crate::test_harness::sink_gate_gs::note_gate_staged();
         return;
     }
 
@@ -701,11 +705,33 @@ pub fn panic_flush() {
     let Some(mut inner) = try_lock_bounded(&sink.inner) else {
         return;
     };
-    // B-38 (CP-130): a panic inside a block submit can't drain through a
-    // block device (its own gate, or a second gate at the same level). The
-    // lines stay staged; the panic's serial copy is the record.
-    #[cfg(not(feature = "sink-gate-stage-off"))]
-    if crate::drivers::block::virtio_blk::current_thread_holds_io_gate() {
+    // B-38 (CP-130): no block drain unless it is known safe. The lines stay
+    // staged and the panic's serial copy is the record:
+    // - (relay 1057 F1) the CPU isn't on a kernel GS this code can name (a
+    //   fatal trap from ring 3): no block I/O at all from there;
+    // - (relay 1057 F2) any virtio-blk `io_gate` is held, by any thread: the
+    //   panicking thread may be its holder even when the published current
+    //   id says otherwise (a stack canary stop sits between the scheduler's
+    //   publication of the next thread and the switch), and its own gate, or
+    //   a second gate at the same level, would stop the drain for good.
+    #[cfg(all(
+        not(feature = "sink-gate-stage-off"),
+        not(feature = "sink-gate-panic-by-id")
+    ))]
+    if crate::arch::x86_64::per_cpu::kernel_gs_slot().is_none()
+        || crate::drivers::block::virtio_blk::any_io_gate_held()
+    {
+        #[cfg(feature = "neo-test-sink-gate-panic")]
+        crate::test_harness::sink_gate_panic::note_drain_skipped();
+        #[cfg(feature = "neo-test-sink-gate-gs")]
+        crate::test_harness::sink_gate_gs::note_drain_skipped();
+        return;
+    }
+    // Test-only control: the reviewed commit's check, by the published id.
+    #[cfg(feature = "sink-gate-panic-by-id")]
+    if crate::drivers::block::virtio_blk::gate_state()
+        == crate::drivers::block::virtio_blk::GateState::Held
+    {
         return;
     }
     let _ = sink.flush_locked(&mut inner);
@@ -715,7 +741,9 @@ pub fn panic_flush() {
 /// installed and both locks are free.
 #[cfg(any(
     feature = "neo-test-irq-sink-flush",
-    feature = "neo-test-sink-gate-flush"
+    feature = "neo-test-sink-gate-flush",
+    feature = "neo-test-sink-gate-gs",
+    feature = "neo-test-sink-gate-panic"
 ))]
 pub fn debug_staging_free() -> Option<usize> {
     let guard = SINK.try_lock()?;
@@ -802,7 +830,9 @@ pub fn flush_pending() {
         // B-38 (CP-130): no flush while this thread holds a block gate; the
         // flag stays set for the next call.
         #[cfg(not(feature = "sink-gate-stage-off"))]
-        if crate::drivers::block::virtio_blk::current_thread_holds_io_gate() {
+        if crate::drivers::block::virtio_blk::gate_state()
+            != crate::drivers::block::virtio_blk::GateState::NotHeld
+        {
             return;
         }
         // Try-lock too: a held `inner` leaves the flag set for the next call.

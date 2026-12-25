@@ -162,7 +162,7 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-117 | **A park that sleeps on work it already read** (park audit, 2026-12-07; #197's batch red). An event loop reads its input (consuming it), notes work for its next turn instead of doing it now, then parks on a wait set that no longer has anything ready: the work waits for an unrelated wake (a key, a client message, the idle deadline). On an idle desktop that is never | Any level-triggered event loop that consumes its wake source before it acts: the WM's session loop (`apps::turns` → pointer tick → park), Home's loops, the lock | **Guarded (WM, the one park rule):** every kind of read-but-not-done work is one `neo_atrium::park::PendingWork` variant; the loop's park deadline is 0 while any is pending; work that can't run in the next turn (the screen changed hands) is dropped or answered at that exit, never carried. Events with no wake source at all get a bounded watch, scoped to while they can happen, not a global tick (CP-58) | **Yes: `desktop_park_latch_boot` (H1), `login_windows_open_with_yield` (relay 739), `login_lock_no_pointer` (H6), `desktop_lens_exit_boot` (H3); each fails without its fix; host tests walk `PendingWork::ALL`** |
 | CP-125 | **A non-owner CPU's one admitted UART section racing the panic owner's unlocked output** (serial phase B0, 2026-12-13). In a build without `fb-progress-console`, the panic owner never waits for `SERIAL`: one try, then a lock-free COM1 handle. Another CPU whose gate read "no panic" just before the claim can still be writing its one admitted UART section, so the two writers' bytes interleave on the wire | Serial / panic path (`serial::gate`, `uart_panicking`) | **Accepted, bounded:** every UART writer's gate is the first statement inside its IF-off section, so at most one residual section per non-owner CPU after the claim; its next section halts at the gate; the forced write is marked once (`[serial] panic: SERIAL held, unlocked writes (forced=1)`); text may garble, no software ownership cycle forms (transmit is one `outb` after an LSR read; nothing reprograms the UART). Kill-switch `serial-panic-blocking` | **Yes (`panic_serial_nested_admission`: exactly one post-claim section, then a halt at the outer print's gate; control with the gate at entry writes two; `panic_serial_other_cpu_halts`, `_isr`, `_bytes`: a live writer halts per entry point; `panic_serial_wedged_other`: a silent holder, intact text)** |
 | CP-129 | **A print inside a maskable interrupt's body flushing the log sink there** (B-37, 2026-12-25). A handler's line reached `block_sink::write_fmt` with nothing asking whether it ran in an interrupt; a full staging buffer then flushed: a block write, the log's hashing, and with a virtio-blk sink a yield or a park, inside the handler. Guard: a per-CPU `irq_depth` (`gs:[28]`) raised around every maskable body (the entry macro and the timer stub) makes the body a stage-only section; the three switch wrappers carry the count with the thread. | `irq_sink_flush` (control: `irq-depth-off`); `irq_depth_carry` (control: `irq-depth-carry-off`) |
-| CP-130 | **Block I/O for the log started while holding a block gate** (B-38, 2026-12-25). A print made while this thread held a virtio-blk `io_gate` filled the staging buffer and flushed: on the sink's own disk the flush yielded for the gate its own thread held, for good; on another disk it took a second gate at the same lock level and the lock-order check panicked. Rule: never start block I/O for the log while holding a block gate. Guard: a lock-free table of gate holders; such a print stages, `flush_pending` and the panic drain wait. | `sink_gate_flush`, `sink_gate_flush_two` (control: `sink-gate-stage-off`) |
+| CP-130 | **Block I/O for the log started while holding a block gate** (B-38, 2026-12-25). A print made while this thread held a virtio-blk `io_gate` filled the staging buffer and flushed: on the sink's own disk the flush yielded for the gate its own thread held, for good; on another disk it took a second gate at the same lock level and the lock-order check panicked. Rule: never start block I/O for the log while holding a block gate. Guard: a lock-free table of gate holders, asked without a `gs:` read; a print stages when its thread holds a gate or can't be named, `flush_pending` waits, and the panic drain skips while any gate is held or GS is unknown. | `sink_gate_flush`, `sink_gate_flush_two` (control: `sink-gate-stage-off`); `sink_gate_gs_unknown` (control: `sink-gate-gs-unchecked`); `sink_gate_canary_panic` (control: `sink-gate-panic-by-id`) |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. CP-114 was added by #115 (OT-101).
 
@@ -5162,24 +5162,42 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   writes its word and a reader only compares words with its own id, so no lock and no read of anyone else's state.
   It isn't the lockdep's held-level record: that exists only with debug assertions and degrades to untracked when
   its 64-slot table fills, which would leave the same-disk deadlock open. Cost on the block I/O path: two stores per
-  request (and the interrupts-off thread-id read). `virtio_blk::current_thread_holds_io_gate` scans the used slots;
-  the sink asks it only when a sink is installed. While it is true:
-  - `write_fmt` stages the line (or drops it, counted, when the buffer is full);
-  - `flush_pending` returns with its flag still set;
-  - `panic_flush` skips its drain.
+  request (and the interrupts-off thread-id read). `virtio_blk::gate_state` scans the used slots and answers
+  `NotHeld`, `Held` or `Unknown`; the sink asks it only when a sink is installed.
+  - **Naming the thread without `gs:` (relay 1057 F1, CP-44).** The query reads the current thread's id through
+    `per_cpu::kernel_gs_slot`: `IA32_GS_BASE` checked against the per-CPU array (the same check B-37's reader
+    uses), never a `gs:` read. On any other base (an NMI or a machine check from ring 3: the exception shim doesn't
+    swap GS; or before the boot CPU's GS is set) the answer is `Unknown`, and `Unknown` is treated as held: never
+    start block I/O for the log then. The first version read `gs:[24]` unchecked and faulted on the low page.
+  - While the answer is not `NotHeld`, `write_fmt` stages the line (or drops it, counted, when the buffer is full),
+    and `flush_pending` returns with its flag still set.
+  - **The panic drain asks a different question (relay 1057 F2).** The scheduler publishes the incoming thread's id
+    before the stack canary checks the outgoing one (`set_current_thread_id`, then `stack_canary::at_switch`, at
+    all five switch sites). A gate holder whose canary is damaged stops there, gate held, while the published id
+    names the next thread; a check by identity then drains and waits for that gate for good. So `panic_flush`
+    skips its drain when GS is unknown or when any holder word is non-zero (`virtio_blk::any_io_gate_held`): a
+    panic can't know it isn't the holder. Ordinary prints still ask by identity: no print runs in that window
+    today (the windows between publication and the switch hold no print; the canary's own stop is a panic).
 - **Where the lines go.** They stay in the one staging buffer with every other line (it is not per thread) and go
   out at the next flush after the gate is released: a print that fills the buffer, `flush_pending` (the admission
-  path, the reaper), `log::flush`, or the panic path's drain. A thread that exits loses nothing. A panic by another
-  thread drains them. A panic by the gate's holder can't write through a block device (its own gate, or a second
-  gate at the same level): the lines stay staged in memory and the panic's serial copy is the record; on `main` that
-  drain would have hung or panicked again instead.
+  path, the reaper), `log::flush`, or the panic path's drain. A thread that exits loses nothing. A panic while no
+  gate is held, on a kernel GS, drains them. A panic while any gate is held, or on an unknown GS, doesn't: the lines
+  stay staged in memory and the panic's serial copy is the record; on `main` that drain would have hung, panicked
+  again, or (on the user's GS) faulted.
 - **Kill switch.** `sink-gate-stage-off`: none of it is built; the product kernel's `.text` equals `main`'s.
 - **Discriminator.** `sink_gate_flush`: a virtio-blk sink on disk 0 one completion line short of full, then a read
   on disk 0 with the completion trace re-armed. Pass: the completion's line staged under the gate, the read
   returned, `flush_pending` wrote it out. Control `sink-gate-stage-off`: FAIL `read_wedged_at_own_gate`, reported
   by a CPU-1 watcher 300 ticks into the read. `sink_gate_flush_two`: the same with the read on a second virtio-blk
   disk. Pass: staged, no lock-order panic, written out after. Control: panics "lock-order inversion: acquiring
-  level 5 while holding level 5".
-- **Not covered.** An explicit `log::flush()` from inside a submit (no caller today). More than 32 virtio-blk
+  level 5 while holding level 5". `sink_gate_gs_unknown`: with a sink and a claimed slot, `IA32_GS_BASE` set to 0
+  (interrupts off) as a ring-3 NMI or machine check finds it; a print and the panic drain run. Pass: the line
+  staged, the drain skipped, no fault. Control `sink-gate-gs-unchecked` (the unchecked `gs:[24]` read): `#PF` at
+  `cr2=0x18`. `sink_gate_canary_panic`: a kernel thread takes the sink disk's gate, damages its own canary and
+  parks for a held completion; the switch publishes the next thread, then the canary stops the holder. Pass: the
+  named canary panic reaches the harness with its drain skipped. Control `sink-gate-panic-by-id` (the drain gated by
+  the published id): the drain waits for the stopped holder's gate and the run times out.
+- **Not covered.** An explicit `log::flush()` from inside a submit, or while a stopped holder's gate is held (no
+  product caller; the test harness's `debug_exit` calls it, so the canary verdict exits without it). More than 32 virtio-blk
   devices. The AHCI and NVMe drivers have no gate at this level.
 - **Source.** Ours (B-38; the wide rule is the PM's call, relay of 2026-12-25 07:13).
