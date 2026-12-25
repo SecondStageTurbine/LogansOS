@@ -820,6 +820,11 @@ kthread-stack-unchecked = []
 # NEO_TEST_EXTRA_FEATURES=kthread-stack-unchecked (nothing looks: must FAIL).
 neo-test-kthread-stack-overflow = ["neo-test"]
 neo-test-kthread-stack-overflow-switch = ["neo-test-kthread-stack-overflow"]
+# `-exhausted` (relay 1043): the stack pointer is at the stack's lowest byte
+# when the timer arrives, every canary word already written through, so the
+# interrupt's own frames land below the stack (in memory the scenario owns).
+# The hand-over to the timer stack must still work and name the thread.
+neo-test-kthread-stack-overflow-exhausted = ["neo-test-kthread-stack-overflow"]
 test-xsave-ebx-576 = ["xsave-fpu"]
 test-xsave-ebx-trusted = ["xsave-fpu"]
 # The XSAVE area cap's kill-switch: with it, an area larger than

@@ -301,9 +301,12 @@ const SCENARIO: &str = "xsave_area_over_cap";
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
 #[cfg(all(
     feature = "neo-test-kthread-stack-overflow",
-    not(feature = "neo-test-kthread-stack-overflow-switch")
+    not(feature = "neo-test-kthread-stack-overflow-switch"),
+    not(feature = "neo-test-kthread-stack-overflow-exhausted")
 ))]
 const SCENARIO: &str = "kthread_stack_overflow";
+#[cfg(feature = "neo-test-kthread-stack-overflow-exhausted")]
+const SCENARIO: &str = "kthread_stack_overflow_exhausted";
 #[cfg(feature = "neo-test-kthread-stack-overflow-switch")]
 const SCENARIO: &str = "kthread_stack_overflow_switch";
 #[cfg(feature = "neo-test-exception-entry-flags")]
@@ -49226,6 +49229,18 @@ extern "C" fn kthread_stack_eater() -> ! {
     }
     // The timer must not see a half-eaten canary before the flag is up.
     crate::arch::x86_64::disable_interrupts();
+    #[cfg(feature = "neo-test-kthread-stack-overflow-exhausted")]
+    kthread_stack_exhaust();
+    #[cfg(not(feature = "neo-test-kthread-stack-overflow-exhausted"))]
+    kthread_stack_eat(floor);
+}
+
+/// Eat the thread's real stack down into its canary, then wait to be seen.
+#[cfg(all(
+    feature = "neo-test-kthread-stack-overflow",
+    not(feature = "neo-test-kthread-stack-overflow-exhausted")
+))]
+fn kthread_stack_eat(floor: u64) -> ! {
     kthread_stack_descend(floor, 0);
     KTHREAD_STACK_EATEN.store(true, Ordering::Release);
     #[cfg(feature = "neo-test-kthread-stack-overflow-switch")]
@@ -49240,10 +49255,67 @@ extern "C" fn kthread_stack_eater() -> ! {
     }
 }
 
+/// `-exhausted`: a stack with nothing left. The thread moves to a stack the
+/// scenario owns: the upper half of a 64 KiB block, with a canary at its
+/// floor and the lower half as the memory an overflow would land in. It
+/// publishes that floor as this CPU's running stack, pushes through all
+/// four canary words so that the stack pointer IS the floor, and waits for
+/// the timer with interrupts on. The timer's frames, the check and the
+/// failure path's own frame then all sit below the stack.
+#[cfg(feature = "neo-test-kthread-stack-overflow-exhausted")]
+fn kthread_stack_exhaust() -> ! {
+    // With the kill-switch there is no canary and nothing is published:
+    // the control. The stack pointer still goes to the floor.
+    const CANARY_BYTES: u64 = 64;
+    const HALF: usize = crate::sched::thread::STACK_SIZE;
+    let layout = core::alloc::Layout::from_size_align(2 * HALF, 16).expect("layout");
+    // SAFETY: a non-zero size; the block is never freed (the machine stops).
+    let block = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if block.is_null() {
+        fail("reason=stack_exhaust_no_memory");
+    }
+    let floor = block as u64 + HALF as u64;
+    // SAFETY: `floor` is 16-aligned inside the block, with `HALF` bytes
+    // above it; nothing else holds the block.
+    #[cfg(not(feature = "kthread-stack-unchecked"))]
+    {
+        use crate::sched::stack_canary_logic as canary;
+        const _: () = assert!(canary::WORDS as u64 * 16 == CANARY_BYTES);
+        canary::write(unsafe {
+            core::slice::from_raw_parts_mut(floor as *mut u128, canary::WORDS)
+        });
+        // Interrupts are off (the caller).
+        crate::arch::x86_64::per_cpu::set_current_stack(floor, KTHREAD_STACK_EATER);
+    }
+    KTHREAD_STACK_REACHED[0].store(0, Ordering::Release);
+    KTHREAD_STACK_REACHED[1].store(floor, Ordering::Release);
+    KTHREAD_STACK_EATEN.store(true, Ordering::Release);
+    // SAFETY: the new stack is this thread's alone; eight pushes from the
+    // canary's top end exactly at the floor; the loop never returns, and
+    // what an interrupt then pushes lands in the block's lower half.
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {top}",
+            "push {value}", "push {value}", "push {value}", "push {value}",
+            "push {value}", "push {value}", "push {value}", "push {value}",
+            "sti",
+            "2:",
+            "hlt",
+            "jmp 2b",
+            top = in(reg) floor + CANARY_BYTES,
+            value = in(reg) 0x5354_4143_4b45_4154_u64,
+            options(noreturn),
+        );
+    }
+}
+
 /// Recurse until the stack pointer is within 1 KiB of the canary's top,
 /// then lower it to 32 bytes above the floor and push two words (they land
 /// at floor+16..floor+32, canary word 1) and come back.
-#[cfg(feature = "neo-test-kthread-stack-overflow")]
+#[cfg(all(
+    feature = "neo-test-kthread-stack-overflow",
+    not(feature = "neo-test-kthread-stack-overflow-exhausted")
+))]
 #[inline(never)]
 fn kthread_stack_descend(floor: u64, depth: u64) {
     let mut pad = [0u8; 128];
@@ -49309,9 +49381,15 @@ fn kthread_stack_overflow_panic(info: &PanicInfo) {
     } else {
         "(seen in the timer interrupt)"
     };
+    // `-exhausted` wrote through every word; the highest is reported.
+    let word = if cfg!(feature = "neo-test-kthread-stack-overflow-exhausted") {
+        ": canary word 3 at "
+    } else {
+        ": canary word 1 at "
+    };
     let named = message.starts_with("kernel thread stack overflow: thread ")
         && message.contains("'stack-eater'")
-        && message.contains(": canary word 1 at ")
+        && message.contains(word)
         && message.ends_with(site);
     // The panic must be running on this CPU's timer stack, not on the
     // stack that overflowed.
@@ -49328,9 +49406,11 @@ fn kthread_stack_overflow_panic(info: &PanicInfo) {
     );
     if named && on_timer_stack {
         serial_println!(
-            "NEO_TEST/1 event=PASS name={} expected_panic=kernel_thread_stack_overflow thread={} canary_word=1",
+            "NEO_TEST/1 event=PASS name={} expected_panic=kernel_thread_stack_overflow thread={} canary_word={}",
             SCENARIO,
-            KTHREAD_STACK_EATER
+            KTHREAD_STACK_EATER,
+            word.trim_start_matches(": canary word ")
+                .trim_end_matches(" at ")
         );
         debug_exit(EXIT_SUCCESS);
     }

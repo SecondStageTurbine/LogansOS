@@ -4715,6 +4715,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // ...and with the stack pointer at the stack's lowest byte when the
+    // timer arrives (relay 1043): the hand-over to the timer stack still
+    // works with nothing left of the stack that overflowed.
+    TestScenario {
+        name: "kthread_stack_overflow_exhausted",
+        feature: "neo-test-kthread-stack-overflow-exhausted",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "irq_xmm_preserve_fxsave",
         feature: "neo-test-irq-xmm-preserve-fxsave",
@@ -27305,17 +27315,24 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "the admitted zone must supply the order its span guarantees",
         )?;
     }
-    if scenario.name == "kthread_stack_overflow" || scenario.name == "kthread_stack_overflow_switch"
+    if scenario.name == "kthread_stack_overflow"
+        || scenario.name == "kthread_stack_overflow_switch"
+        || scenario.name == "kthread_stack_overflow_exhausted"
     {
-        let site = if scenario.name == "kthread_stack_overflow" {
-            "(seen in the timer interrupt)"
-        } else {
+        let site = if scenario.name == "kthread_stack_overflow_switch" {
             "(seen at a context switch)"
+        } else {
+            "(seen in the timer interrupt)"
+        };
+        let word = if scenario.name == "kthread_stack_overflow_exhausted" {
+            ": canary word 3 at 0x"
+        } else {
+            ": canary word 1 at 0x"
         };
         for needle in [
             "kernel thread stack overflow: thread ",
             " 'stack-eater' stack 0x",
-            ": canary word 1 at 0x",
+            word,
             site,
             "kthread_stack_overflow: panic named=true on_timer_stack=true",
         ] {

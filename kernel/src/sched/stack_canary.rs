@@ -14,7 +14,9 @@
 //! the thread, its stack's bounds and the damaged word. The stack that
 //! overflowed is the one the check is running on, so the panic does not
 //! run there: [`overflowed`] first moves to this CPU's timer interrupt
-//! stack (`gdt.rs`, 20 KiB, static). That stack is free at both sites:
+//! stack (`gdt.rs`, 20 KiB, static), carrying what the panic prints in
+//! registers, so that nothing is read from the overflowed stack once it is
+//! left (relay 1043 F1). That stack is free at both sites:
 //! the timer's entry stub left it for the interrupted stack before the
 //! handler ran, and no second timer interrupt can arrive with interrupts
 //! off, which the failure path makes sure of first.
@@ -42,7 +44,14 @@ pub fn at_switch(prev: &Thread, next: &Thread) {
     if let Some(floor) = prev.stack_floor()
         && let Some((index, value)) = damaged(floor)
     {
-        overflowed(Site::Switch, floor, prev.id.0, prev.name, index, value);
+        overflowed(
+            pack(Site::Switch, index, prev.name),
+            floor,
+            prev.id.0,
+            prev.name.as_ptr(),
+            value as u64,
+            (value >> 64) as u64,
+        );
     }
     per_cpu::set_current_stack(next.stack_floor().unwrap_or(0), next.name);
 }
@@ -59,13 +68,14 @@ pub fn in_timer() {
         // Only now the thread's id and name: the passing path reads one
         // per-CPU word and the canary.
         let id = per_cpu::current_thread_id_relaxed();
+        let name = per_cpu::current_name();
         overflowed(
-            Site::Timer,
+            pack(Site::Timer, index, name),
             floor,
             id,
-            per_cpu::current_name(),
-            index,
-            value,
+            name.as_ptr(),
+            value as u64,
+            (value >> 64) as u64,
         );
     }
 }
@@ -82,38 +92,38 @@ fn damaged(floor: u64) -> Option<(usize, u128)> {
     logic::first_damaged(low)
 }
 
-/// What [`report`] needs, passed through the stack switch by address: it
-/// lives on the overflowed stack, above the frames that got there, and is
-/// only read.
-struct Found {
-    site: Site,
-    floor: u64,
-    id: u64,
-    name: &'static str,
-    index: usize,
-    value: u128,
+/// The site, the damaged word's index and the name's length in one word,
+/// so that everything [`report`] prints fits the six argument registers.
+#[inline]
+fn pack(site: Site, index: usize, name: &'static str) -> u64 {
+    site as u64 | (index as u64) << 8 | (name.len() as u64) << 16
 }
 
 /// The canary is damaged: leave this stack, then panic.
+///
+/// Six words, all in registers: nothing is passed on the stack that
+/// overflowed, and [`report`] is handed values, not an address in it. The
+/// name is `'static` data. This function's own frame is the last thing the
+/// failure path puts on that stack.
 #[cold]
 #[inline(never)]
-fn overflowed(site: Site, floor: u64, id: u64, name: &'static str, index: usize, value: u128) -> ! {
-    let found = Found {
-        site,
-        floor,
-        id,
-        name,
-        index,
-        value,
-    };
+fn overflowed(
+    packed: u64,
+    floor: u64,
+    id: u64,
+    name: *const u8,
+    value_low: u64,
+    value_high: u64,
+) -> ! {
     let top = per_cpu::timer_stack_top();
     if top == 0 {
         // No per-CPU stack to go to (before trap init): report from here.
-        report(&found);
+        report(packed, floor, id, name, value_low, value_high);
     }
     // SAFETY: interrupts go off first, so nothing can enter on the timer
     // stack while this uses it; `top` is that stack's 16-aligned top, and
-    // `report` never returns, so nothing is ever popped from it.
+    // `report` never returns, so nothing is ever popped from it. The six
+    // values are in the SysV argument registers when the stack changes.
     unsafe {
         core::arch::asm!(
             "cli",
@@ -122,25 +132,46 @@ fn overflowed(site: Site, floor: u64, id: u64, name: &'static str, index: usize,
             "ud2",
             top = in(reg) top,
             report = sym report,
-            in("rdi") &raw const found,
+            in("rdi") packed,
+            in("rsi") floor,
+            in("rdx") id,
+            in("rcx") name,
+            in("r8") value_low,
+            in("r9") value_high,
             options(noreturn),
         );
     }
 }
 
-extern "C" fn report(found: &Found) -> ! {
+/// Runs on the timer stack (or, before trap init, where the check ran).
+/// Its arguments are values: it reads no memory of the overflowed stack.
+extern "C" fn report(
+    packed: u64,
+    floor: u64,
+    id: u64,
+    name: *const u8,
+    value_low: u64,
+    value_high: u64,
+) -> ! {
+    let index = (packed >> 8) & 0xff;
+    let len = (packed >> 16) as usize;
+    // SAFETY: `name` and `len` are one `&'static str`, taken apart by
+    // `pack` and its caller.
+    let name = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(name, len)) };
+    let value = (value_high as u128) << 64 | value_low as u128;
     panic!(
         "kernel thread stack overflow: thread {} '{}' stack {:#x}..{:#x}: canary word {} at {:#x} holds {:#034x} (seen {})",
-        found.id,
-        found.name,
-        found.floor,
-        found.floor + STACK_SIZE as u64,
-        found.index,
-        found.floor + (found.index as u64) * 16,
-        found.value,
-        match found.site {
-            Site::Switch => "at a context switch",
-            Site::Timer => "in the timer interrupt",
+        id,
+        name,
+        floor,
+        floor + STACK_SIZE as u64,
+        index,
+        floor + index * 16,
+        value,
+        if packed & 0xff == Site::Switch as u64 {
+            "at a context switch"
+        } else {
+            "in the timer interrupt"
         }
     );
 }
