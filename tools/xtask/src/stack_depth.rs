@@ -22,7 +22,9 @@
 //! Not bounded means: a cycle, an indirect call, an indirect jump that is
 //! not a jump table, a function with no recorded frame and no reviewed
 //! account, a call into nowhere, a stack pointer moved by a run-time
-//! amount, a function that never returns and is not a known panic path, or
+//! amount, a function that never returns and is neither a known panic path
+//! nor a halt of the one accepted shape (direct calls only, ending in a
+//! `cli; hlt` loop), or
 //! a caller chain that reaches the hashing through a pointer. None of these is given a stand-in
 //! number (relay 1026, F1 to F3).
 //!
@@ -387,9 +389,32 @@ struct Function {
     iret: bool,
     /// `sub <FPU_SAVE_AREA_SIZE>, %rsp`: an extended-state area.
     xsave_reserves: u32,
+    /// Where the `cli`s, the `hlt`s and the calls (of either kind) are.
+    cli_at: Vec<u64>,
+    hlt_at: Vec<u64>,
+    calls_at: Vec<u64>,
+    /// The last instruction that is not padding (`int3`, `nop`, `ud2`),
+    /// and, if that is a direct call, its target.
+    last_instruction: u64,
+    last_is_call_to: Option<u64>,
 }
 
 impl Function {
+    /// The function ends in a halt: its last instruction is a jump back
+    /// over a span that holds a `cli` and a `hlt` and nothing that calls or
+    /// grows the stack. A CPU that reaches it stays there.
+    fn ends_in_a_halt_loop(&self) -> bool {
+        self.jumps.iter().any(|(from, to)| {
+            let inside = |at: &u64| (*to..=*from).contains(at);
+            *from == self.last_instruction
+                && to <= from
+                && self.cli_at.iter().any(inside)
+                && self.hlt_at.iter().any(inside)
+                && !self.calls_at.iter().any(inside)
+                && !self.grows_at.iter().any(inside)
+        })
+    }
+
     /// A backward jump with a push or a subtraction inside its span: the
     /// stack can grow once per turn of the loop, which no sum over the
     /// body bounds.
@@ -504,6 +529,15 @@ pub fn parse_disassembly(text: &str) -> Graph {
             graph.constants.extend(seen.iter().copied());
             function.loads_code.extend(seen);
         }
+        if !(op.starts_with("int3") || op.starts_with("nop") || op == "ud2") {
+            function.last_instruction = here;
+            function.last_is_call_to = None;
+        }
+        if op == "cli" {
+            function.cli_at.push(here);
+        } else if op == "hlt" {
+            function.hlt_at.push(here);
+        }
         if op.starts_with("ret") || op.starts_with("sysret") {
             function.returns = true;
         } else if op.starts_with("iret") {
@@ -519,9 +553,11 @@ pub fn parse_disassembly(text: &str) -> Graph {
                 function.dynamic_rsp.retain(|site| site != SWITCH[1]);
                 function.switches += 1;
             }
+            function.calls_at.push(here);
             match (args.starts_with('*'), target()) {
                 (false, Some(to)) => {
                     function.callees.insert(to);
+                    function.last_is_call_to = Some(to);
                 }
                 _ => function.indirect.push(squeeze(code)),
             }
@@ -908,6 +944,28 @@ impl Graph {
         !function.returns && !function.leaves_by_jump
     }
 
+    /// A function that never returns because it **halts**, with a depth:
+    /// it makes direct calls only, and it either ends in a `cli; hlt` loop
+    /// itself or its last instruction is a direct call to a function that
+    /// does (the stop IPI's handler: an EOI, then `park`). Nothing wider:
+    /// a function that never returns in any other way is still refused.
+    fn halts_for_good(&self, addr: u64) -> bool {
+        let direct_only_and_diverges = |f: &Function| Self::diverges(f) && f.indirect.is_empty();
+        let Some(function) = self.functions.get(&addr) else {
+            return false;
+        };
+        if !direct_only_and_diverges(function) {
+            return false;
+        }
+        if function.ends_in_a_halt_loop() {
+            return true;
+        }
+        function
+            .last_is_call_to
+            .and_then(|to| self.functions.get(&to))
+            .is_some_and(|callee| direct_only_and_diverges(callee) && callee.ends_in_a_halt_loop())
+    }
+
     pub fn entries(&self, is_entry: impl Fn(&str) -> bool) -> Vec<u64> {
         self.functions
             .iter()
@@ -1071,7 +1129,10 @@ impl Graph {
                 }
             }
             state.insert(addr, State::Open);
-            let follow = if Self::diverges(function) {
+            let follow = if self.halts_for_good(addr) {
+                // A halt with a depth: its frames and its direct callees'.
+                function.callees.iter().copied().collect()
+            } else if Self::diverges(function) {
                 if !self.is_panic_path(addr, &mut BTreeSet::new()) {
                     problems.insert(format!(
                         "{} never returns and is not a known panic path",
@@ -1115,7 +1176,8 @@ impl Graph {
             let function = &self.functions[&addr];
             let own = frames.get(&addr).copied().unwrap_or(0);
             let mut best = (own, None);
-            if !Self::diverges(function) {
+            // A panic path is not followed; a halt of the accepted shape is.
+            if !Self::diverges(function) || self.halts_for_good(addr) {
                 for callee in &function.callees {
                     if let Some(State::Done(depth, _)) = state.get(callee) {
                         // The call's return address, then the callee.
@@ -2071,6 +2133,126 @@ mod tests {
         assert!(
             why.iter()
                 .any(|w| w.starts_with("the stack pointer is set at run time in a")),
+            "{why:?}"
+        );
+    }
+
+    /// The stop IPI's shape: a handler that sends its EOI and calls a
+    /// function that stores a byte and loops on `cli; hlt`.
+    const HALT: &str = "\
+0000000000001000 <stop>:
+    1000:\tsubq\t$0x100, %rsp
+    1007:\tcallq\t0x2000 <eoi>
+    100c:\tcallq\t0x3000 <park>
+    1011:\tint3
+    1012:\tint3
+
+0000000000002000 <eoi>:
+    2000:\tretq
+
+0000000000003000 <park>:
+    3000:\tpushq\t%rax
+    3001:\tcallq\t0x2000 <eoi>
+    3006:\tcli
+    3007:\thlt
+    3008:\tjmp\t0x3006 <park+0x6>
+    300a:\tint3
+";
+
+    fn halt_sizes() -> BTreeMap<u64, u64> {
+        sizes(&[(0x1000, 256), (0x2000, 40), (0x3000, 8)])
+    }
+
+    #[test]
+    fn a_halt_of_the_accepted_shape_has_a_depth() {
+        let bound = parse_disassembly(HALT)
+            .bound(0x1000, &halt_sizes())
+            .unwrap();
+        // stop's frame, the return address into park, park's frame, the
+        // return address into eoi, eoi's frame.
+        assert_eq!(bound.depth, 256 + 8 + 8 + 8 + 40);
+    }
+
+    /// A function that never returns and is not of that shape is still
+    /// refused, each way the shape can be missed.
+    #[test]
+    fn a_function_that_never_returns_any_other_way_is_still_refused() {
+        let refused = |text: &str| {
+            let why = parse_disassembly(text)
+                .bound(0x1000, &halt_sizes())
+                .unwrap_err()
+                .reasons;
+            assert!(
+                why.iter()
+                    .any(|w| w.ends_with("never returns and is not a known panic path")),
+                "{why:?}"
+            );
+        };
+        // A loop with no `hlt`.
+        refused(&HALT.replace("    3007:\thlt\n", "    3007:\tpause\n"));
+        // A `hlt` loop that leaves interrupts on.
+        refused(&HALT.replace("    3006:\tcli\n", "    3006:\tnop\n"));
+        // A call inside the loop.
+        refused(&HALT.replace(
+            "    3007:\thlt\n",
+            "    3007:\thlt\n    3007:\tcallq\t0x2000 <eoi>\n",
+        ));
+        // The stack grows inside the loop.
+        refused(&HALT.replace(
+            "    3007:\thlt\n",
+            "    3007:\thlt\n    3007:\tpushq\t%rax\n",
+        ));
+        // The loop is not where the function ends: code follows it.
+        refused(&HALT.replace(
+            "    300a:\tint3\n",
+            "    300a:\tcallq\t0x2000 <eoi>\n    300f:\tud2\n",
+        ));
+        // The halting call is not the caller's last instruction.
+        refused(&HALT.replace(
+            "    1011:\tint3\n",
+            "    1011:\tcallq\t0x2000 <eoi>\n    1016:\tud2\n",
+        ));
+        // Two levels down: only the function itself, or its last call.
+        refused(
+            &(HALT.replace("0x3000 <park>", "0x4000 <middle>")
+                + "\n0000000000004000 <middle>:\n    4000:\tcallq\t0x3000 <park>\n    4005:\tint3\n"),
+        );
+    }
+
+    /// A `hlt` loop reached through an indirect call is refused: the call
+    /// is not followed, so nothing says a halt is what it reaches.
+    #[test]
+    fn a_halt_loop_reached_through_an_indirect_call_is_refused() {
+        let text = HALT.replace(
+            "    100c:\tcallq\t0x3000 <park>\n",
+            "    100c:\tcallq\t*%rax\n",
+        );
+        let why = parse_disassembly(&text)
+            .bound(0x1000, &halt_sizes())
+            .unwrap_err()
+            .reasons;
+        assert!(
+            why.iter()
+                .any(|w| w == "indirect transfer in stop: callq *%rax"),
+            "{why:?}"
+        );
+        assert!(
+            why.iter()
+                .any(|w| w == "stop never returns and is not a known panic path"),
+            "{why:?}"
+        );
+        // And an indirect call inside the halting function itself.
+        let text = HALT.replace(
+            "    3001:\tcallq\t0x2000 <eoi>\n",
+            "    3001:\tcallq\t*%rax\n",
+        );
+        let why = parse_disassembly(&text)
+            .bound(0x1000, &halt_sizes())
+            .unwrap_err()
+            .reasons;
+        assert!(
+            why.iter()
+                .any(|w| w.ends_with("never returns and is not a known panic path")),
             "{why:?}"
         );
     }

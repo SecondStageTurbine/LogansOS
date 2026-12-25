@@ -732,3 +732,36 @@ Run for this: `cargo test -p xtask` 365 passed, 0 failed, 1 ignored (the depth c
 xtask and `cargo fmt --all --check` clean; the command on both kernels' existing builds: dev exit 0 (strict 2),
 product exit 2 (strict 2). No kernel code changed. Nothing weakened: the three fixes each turn an exit 0 into
 an exit 1, and the product kernel's exit went from 0 to 2.
+
+### 12.1 The stop IPI is bounded, not recorded (the PM's choice, 2026-12-25)
+
+**The rule, and nothing wider.** A function that never returns is accepted as a halt with a depth only when
+it makes direct calls only and either
+
+- its **last instruction** (padding aside) is a jump back over a span that holds a `cli` and a `hlt` and
+  holds no call and nothing that grows the stack; or
+- its last instruction is a direct call to a function of that first kind (one level, no further).
+
+Its depth is then computed like any other function's: its frame and its direct callees'. Every other function
+that never returns is refused as before, unless it is a panic path (which is still not followed).
+
+**On the product kernel:** the stop IPI is `shim` → `cpu_stop::stop_ipi` → `cpu_stop::park`: **495 B** below
+the interrupted stack pointer, over 5 frames. The product kernel is back to 6 unbounded arrivals, all
+recorded, exit 0 (`--strict` 2); the dev kernel is unchanged (it has no stop IPI). The recorded list is as the
+PM approved it.
+
+**A slip caught by its own test.** My first version let a halting function's callees be opened but did not
+add them to its depth (the summing step skipped every function that never returns), so it reported 415 B for
+the stop IPI: its shim and its own frame only. `a_halt_of_the_accepted_shape_has_a_depth` failed on exactly
+that (256 where 320), and the summing step now includes a halt of the accepted shape. 495 B is the corrected
+figure.
+
+Tests: `a_halt_of_the_accepted_shape_has_a_depth`; `a_function_that_never_returns_any_other_way_is_still_refused`
+(seven ways to miss the shape: no `hlt`; no `cli`; a call in the loop; a push in the loop; code after the
+loop; the halting call not last; two levels down); `a_halt_loop_reached_through_an_indirect_call_is_refused`
+(the call to it indirect; an indirect call inside it). The existing
+`a_diverging_function_must_be_a_known_panic_path` still passes.
+
+Run: `cargo test -p xtask` 368 passed, 0 failed, 1 ignored (the depth check's own: 44); clippy on xtask and
+fmt clean; the command on both kernels' existing builds as above. No kernel code changed. **Loosened, by the
+PM's order:** one shape of non-returning function now gets a bound where before it was refused.
