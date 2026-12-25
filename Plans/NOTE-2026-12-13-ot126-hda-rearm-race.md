@@ -95,21 +95,26 @@ Entries on `main` are cited from `main`. CP-122 is on the audio stack (#231 @ `4
 deferred-log branch (`ea24e440d`) and CP-124 on the codec-identity branch (`0b6a8b20e`), none landed yet. Their
 content is cited from those revisions, not inferred from the numbers.
 
+**Updated for the single-gate design (relay 1041 item 4).** The gate reads the entry count, as the base's does;
+only the INTCTL enable waits, until as many entries have completed (masked, or returned at `MMIO == 0`) as the
+decision counted. The rows below say that; earlier wording about a gate reading the mask count is gone.
+
 | CP | Its trap | This change | Discriminator |
 |---|---|---|---|
-| CP-72 (an edge-triggered line left asserted when the ISR returns) | An edge source that is still asserted at ISR exit never interrupts again. | **Not applicable as written.** HDA uses MSI, and the handler acknowledges every status bit it read. This race isn't the device's line; it's the driver re-enabling INTCTL before its own mask lands. The shared rule (re-check after the last acknowledgement, so no event is lost between acknowledgement and re-enable) is what the fix applies to the enable: the service re-enables only on a count published after the mask. | `audio_hda_rearm_race` and its off control (below). |
-| CP-75 (a level-triggered line EOI'd or unmasked while the device still asserts it) | Unmask while still asserted gives a storm. | **Guarded, unchanged.** The service re-enables on any pass whose delta is non-zero, progress or not, until the third consecutive pass without progress quarantines (the gate allows two fruitless re-arms; corrected after relay 1024). The fix changes which count the gate reads, not its rule: the gate gets the same deltas, later. | `audio_hda_storm` (fruitless interrupts must still quarantine, pending bounded); host `storm_gate_quarantines_after_three_fruitless_passes`. |
+| CP-72 (an edge-triggered line left asserted when the ISR returns) | An edge source that is still asserted at ISR exit never interrupts again. | **Not applicable as written.** HDA uses MSI, and the handler acknowledges every status bit it read. This race isn't the device's line; it's the driver re-enabling INTCTL before its own mask lands. The shared rule (re-check after the last acknowledgement, so no event is lost between acknowledgement and re-enable) is what the fix applies to the enable: the service writes it only once the completions published after each mask's read-back reach the entries its decision counted. | `audio_hda_rearm_race` and its off control (below). |
+| CP-75 (a level-triggered line EOI'd or unmasked while the device still asserts it) | Unmask while still asserted gives a storm. | **Guarded, unchanged.** The service re-enables on any pass whose delta is non-zero, progress or not, until the third consecutive pass without progress quarantines (the gate allows two fruitless re-arms; corrected after relay 1024). The fix doesn't change the gate at all: it reads the same entry deltas through the same code; only the enable that follows a Rearm can come later. | `audio_hda_storm` (fruitless interrupts must still quarantine, pending bounded); host `storm_gate_quarantines_after_three_fruitless_passes`. |
 | CP-76 (two writers interleaving on the I/O APIC's index/data pair) | An index/data register pair written from two contexts. | **Not applicable.** HDA's INTCTL is a direct 32-bit register, not an index/data pair; its enabling writers are serialised by the driver lock. Recorded because the ordering here is also between two writers (the handler's mask, the service's enable) of one register. | Review item. |
-| CP-116 (a driver that starts its service thread from its boot probe) | Interrupts taken before the service exists. | **Unchanged.** The handler still masks on entry; before the service runs, the controller stays masked. With the fix, an interrupt taken before the service exists bumps `MASKS` after its mask, and the service's first pass sees it and re-arms (the same `rearms > 0` that `audio_hda_codec_identity` requires). | `audio_hda_codec_identity` (`rearms > 0`), `audio_hda_no_iommu`. |
-| CP-122 (authority checked at lookup, used after the revoke returned; #231 @ `4834bae87`) | Publication after revoke. | **Not touched, and teardown checked.** The case relay 1007 names: the last handle closes while an interrupt is pending. Teardown runs `hw_stop` first, which removes the stream's bit from `intctl` under the driver lock. A later re-arm, on either count source, writes the current `intctl` without that bit, so pending mask credit can't restore a removed stream's interrupt. The fix changes only the count the service reads. | `audio_hda_playback` (revoke legs), `audio_hda_revoke`, `audio_hda_recovery`. |
+| CP-116 (a driver that starts its service thread from its boot probe) | Interrupts taken before the service exists. | **Unchanged.** The handler still masks on entry; before the service runs, the controller stays masked. With the fix, an interrupt taken before the service exists is counted in `IRQS` and publishes `MASKS` after its mask; the service's first pass sees the entry, decides Rearm, and writes the enable once that mask is counted (the same `rearms > 0` that `audio_hda_codec_identity` requires). | `audio_hda_codec_identity` (`rearms > 0`), `audio_hda_no_iommu`. |
+| CP-122 (authority checked at lookup, used after the revoke returned; #231 @ `4834bae87`) | Publication after revoke. | **Not touched, and teardown checked.** The case relay 1007 names: the last handle closes while an interrupt is pending. Teardown runs `hw_stop` first, which removes the stream's bit from `intctl` under the driver lock. A later enable, deferred or not, writes the current `intctl` without that bit, so a pending enable can't restore a removed stream's interrupt. The fix changes only when the enable is written. | `audio_hda_playback` (revoke legs), `audio_hda_revoke`, `audio_hda_recovery`. |
 | CP-123 (a serial print under a driver lock; `ea24e440d`) | A wait under the driver lock. | **Not applicable.** The fix adds one MMIO read in the handler (no lock) and no print anywhere. | `audio_hda_bringup_capture_churn` (START hold bound) stays armed. |
-| CP-124 (a counter shared by an interrupt handler and thread context that brackets an MMIO write; `0b6a8b20e`) | Classifying a read by a thread-side counter can excuse a fault. | **Applies to the method, and avoided.** The fix doesn't classify: the service consumes a count the handler publishes after a non-posted read-back of its own mask (Release), loaded with Acquire. It records this race as CP-124's product finding. The test-only window protocol there is independent, and is unchanged by this fix. | `audio_hda_rearm_race` (on) and `audio_hda_rearm_race_off` (must observe `left_masked`, and passes when it does: `control=race_reproduced`), plus a host model of both count sources. |
+| CP-124 (a counter shared by an interrupt handler and thread context that brackets an MMIO write; `0b6a8b20e`) | Classifying a read by a thread-side counter can excuse a fault. | **Applies to the method, and avoided.** The fix doesn't classify: the deferred enable waits on a count the handler publishes after a non-posted read-back of its own mask (Release), loaded with Acquire. It is an aggregate count, not a record of which entries completed (relay 1041 item 2). It records this race as CP-124's product finding. The test-only window protocol there is independent, and is unchanged by this fix. | `audio_hda_rearm_race` (on) and `audio_hda_rearm_race_off` (must observe `left_masked`, and passes when it does: `control=race_reproduced`), plus the host mask and matched models. |
 | Release/Acquire on a count (CP-9, store→load reordering) | A count read before the write it stands for. | **Guarded.** On x86 the `lock add` orders the earlier MMIO read and the mask write before the count is published, and the read-back makes the mask non-posted first. The Release/Acquire states the order for other architectures. | Review item; the host model. |
 
 **Teardown rows (relay 1007).** Closing the last handle while an interrupt is pending removes that stream's bit
-(`hw_stop`, from `teardown`), as above. If the handler's `MASKS` bump lands after teardown, the next pass sees a delta and re-arms with the
-current `intctl`, which lacks the bit. That is one harmless re-enable of the controller summary bit, bounded by the
-storm gate.
+(`hw_stop`, from `teardown`), as above. If that interrupt's entry is counted after the pass that tore the stream
+down, the next pass sees the entry delta, decides Rearm, and writes the enable once the entry's mask is counted, with
+the current `intctl`, which lacks the bit. That is one harmless re-enable of the controller summary bit, bounded by
+the storm gate.
 
 ## The off mode (PM, 2026-12-13)
 The fix is on wherever `audio-hda` is built. Its off mode is a feature, `audio-hda-rearm-on-entry`, off by default.
@@ -493,14 +498,23 @@ below.
   mask and `MASKS` on purpose. When the two stacks are combined, that control's branch must count `UNMASKED`, or a
   deferred enable would wait for ever in that control kernel. I'll make that change when the stacks meet. It is a
   test kernel only; the product build has no such branch.
-- **Wrap:** all three counters are `u64` and count one per interrupt, so they can't wrap.
+- **Wrap and the sentinel (corrected in relay 1041).** The first version said the `u64` counters can't wrap. That was
+  an assertion, not a bound, and the reviewer gave two states where it mattered: `REARM_WANT = u64::MAX` collided
+  with the "none" sentinel, and a plain `done >= want` accepted one entry early across the wrap. Both are now handled
+  rather than argued: a separate armed flag (`REARM_ARMED`), and the wrapping-distance test
+  `hda_logic::rearm_enable_due`, correct while the counts differ by less than 2^63. They differ by at most the
+  entries in flight, one per CPU. The two states are host tests.
 - **Another pass is always coming.** The service thread naps one tick and runs a pass (`service_thread`, the
   `nap(SERVICE_TICKS)` loop). A deferred enable is retried every tick, with or without interrupts.
-- **Counts can be reordered.** An entry counted *after* the decision can publish `MASKS` before one counted in it.
-  The sum then reaches `REARM_WANT` while the earlier entry's mask is still on its way. But that later entry moved
+- **Counts can be reordered, so the claim is the eventual one.** The deferred enable waits for a *number* of
+  completions, not for the particular entries its decision counted. An entry counted *after* the decision can
+  publish `MASKS` before one counted in it. The sum then reaches `REARM_WANT`, and the enable is written while the
+  earlier entry's mask is still on its way; that mask can land after the enable (relay 1041's witness, now a test). But that later entry moved
   `IRQS`, so the next pass sees a nonzero delta. A nonzero delta is never Idle (`StormGate::observe`), so the next
-  decision is a new Rearm, which waits for both, or Quarantine. The three-entry mask model below includes this
-  ordering.
+  decision is a new Rearm, which waits for both, or Quarantine. So the controller is re-armed after the last
+  outstanding mask, given that handlers finish, the service is scheduled, and the counts stay within 2^63. The
+  three-entry mask model below includes this ordering, and
+  `a_later_mask_can_stand_in_for_an_earlier_one_and_the_next_pass_re_arms` replays the reviewer's exact state.
 
 ### Condition 2: stop and quarantine
 - `stop` (`:1514`) and `quarantine` (`:764`) set the state under `CTRL`, and `deferred_enable` runs under `CTRL`
@@ -530,16 +544,16 @@ handler and service steps:
 It compares, on every terminal path:
 - the delivered count;
 - the gate's verdict sequence;
-- the pass on which quarantine is reached;
+- the pass on which each side first quarantined (since relay 1041; before, only whether each side ended quarantined);
 - every enable the fix writes: it must be justified (a base Rearm decided it, at or before that pass) and covered
   (each base enable has a fix enable at or after it, unless the fix stopped or quarantined first).
 
-| Policy | Terminal paths | Unequal deliveries | Unequal verdicts | Unequal quarantine | Unjustified enable | Uncovered enable |
+| Policy | Terminal paths | Unequal deliveries | Unequal verdicts | Unequal first-quarantine pass | Unjustified enable | Uncovered enable |
 |---|---|---|---|---|---|---|
 | **single gate, deferred enable (built)** | 1,651,976,645,102,784,000 | **0** | **0** | **0** | **0** | **0** |
-| two gates (`2c24f3185`) | 1,651,976,645,102,784,000 | 234,178,452,859,619,940 | 1,635,370,153,838,307,600 | 304,140,020,967,006,000 | 1,215,870,747,563,008,320 | 1,313,486,015,304,960 |
+| two gates (`2c24f3185`) | 1,651,976,645,102,784,000 | 234,178,452,859,619,940 | 1,635,370,153,838,307,600 | 318,748,517,585,859,480 | 1,215,870,747,563,008,320 | 1,313,486,015,304,960 |
 
-Across those paths, the base itself loses the FIFO error on 55,357,784,807,870,947 paths and delivers it twice on 1,393,551,703,206,737,200. Those
+Across those paths, the base itself loses the FIFO error on 55,357,784,807,870,947 paths and delivers it at least twice on 1,393,551,703,206,737,200. Those
 counts are B-28, the same for every policy. They aren't zero, and the change doesn't claim they are.
 
 **Tests:**
@@ -638,3 +652,32 @@ check is unchanged.
   serial log were lost. I can't attribute it, either to this change or away from it. The scenario's path through
   this change is the deferred enable, which panics nowhere (no `unwrap`, no index, no assertion). That is an argument,
   not evidence. Every later run keeps the serial log of any failure. If it recurs, the log goes into a separate report.
+
+## Relay 1041 (Jarvis): four items fixed (2026-12-25)
+The `file:line` references in the relay-1036 section above are at `42269a2ed`, the reviewed head.
+
+The review is `Plans/RETURN-2026-12-25-hda-rearm-single-gate-jarvis.md` on `main`. It closed the base's decisions,
+both witnesses, stop and quarantine, static ownership, the product text and the capture evidence. Four items were open.
+
+1. **Counter boundaries: handled.** `REARM_ARMED` (an `AtomicBool`) replaces the `u64::MAX` sentinel, so every count
+   is usable. `hda_logic::rearm_enable_due(want, done)` tests the wrapping distance. Tests:
+   - `a_want_of_u64_max_is_an_ordinary_count` (boundary A);
+   - `a_want_past_the_wrap_waits_for_the_wrapped_count` (boundary B);
+   - `the_due_test_holds_across_the_whole_ring`.
+   Each boundary test also asserts that the reviewed form gets it wrong. Both models now call the product's function.
+2. **Per-entry ordering: the claim was false as worded, and the effect is harmless.** The enable counts completions,
+   not which entries completed, so a later entry's mask can stand in for an earlier one. The earlier mask can then
+   land after the enable. The later entry's count makes the next pass decide again, so the controller is re-armed
+   after the last outstanding mask, or quarantines. The race stays closed in the eventual sense, which is the claim
+   now, here and in the code comment.
+   - The reviewer's exact state is a permanent test:
+     `a_later_mask_can_stand_in_for_an_earlier_one_and_the_next_pass_re_arms`.
+   - No per-entry gate is needed for this. A completed-prefix guarantee would need per-entry records; nothing here
+     claims one.
+3. **Quarantine metric: it compares the pass now.** `unequal_quarantine_pass` compares the pass on which each side
+   first quarantined. Single gate: 0. Two gates: 318,748,517,585,859,480 (the final-boolean check had 304,140,020,967,006,000).
+4. **Stale wording:** the consultation rows (CP-72, CP-75, CP-116, CP-122, CP-124), the teardown paragraph, and the
+   handler's and `deferred_enable`'s comments now describe the single gate.
+
+Also from the review: the `stage_period` assertion (B-31) is reachable with no re-arm change, through the lose
+control's `debug_lose` and `period_done`'s admission of a fifth period. That is recorded in B-31, not here.
