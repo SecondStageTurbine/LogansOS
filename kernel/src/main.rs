@@ -31,6 +31,10 @@
 ))]
 compile_error!("integrated Arthur must render through its G1 surface, not framebuffer-console");
 
+// OT-126 (PM decisions 2026-12-05): the audio playback root goes only to a
+// test fixture or the Lenovo bring-up step. No image a user runs holds it.
+#[cfg(all(feature = "audio-playback-root", feature = "product"))]
+compile_error!("audio-playback-root (and audio-bringup) can't be built into the product image");
 // Park audit H6 (relay 746): `sak-lock` latches Super+L and keeps it from
 // every client, but only `atrium-pointer-forward` gives the WM a way to take
 // it (`SYS_INPUT_SAK_TAKE`) or to wait on it (`WAIT_KIND_SAK`). A desktop

@@ -793,4 +793,33 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **#273 (F0a)**: CI went red on `927b791d0` (shard 6, `panic_serial_wedged_other`, the seat's own change); fixed in `373f762e1`; CI running. Needs main merged after #265 if it conflicts. Re-check `b80539a9f..<green head>` is relay 1064 when green.
 - **#222**: head `a051a4c84` predates #265; Seat O merges main again; lands when green.
 
-Next relay number: **1064**. Next backlog row: **B-41**. Next backlog row: **B-40**.
+- 15:35 UTC: checker's three fixed, `4ee8f88ea..b14ef8315`: relay 1064 (last round before the PR; any remaining hand-built-input finding becomes a printed limit and a backlog row). PR #274 (CP-128, docs) merged as `63d5ba87e`. #273's re-check is relay 1065 when its merged head is green.
+
+### PL scope, 2026-12-25 (in force until he changes it)
+
+- **Keep going on the interrupt stack (OT-134) only.** That covers #271, #273 (F0a), F0b, the later rungs, and the stack-depth checker they depend on (Seats J and Q).
+- **Seat O finishes the audio stack** (#222, #223, #224, #231, #266, #272), **then stops.** No new work for Seat O after that without his word.
+- Seat L stays idle. No other seat is woken. No other lane is started (B-36, B-39, the older audit backlog, OT-135 all wait).
+
+### 2026-12-25 18:30 UTC
+
+- **PR #222 (audio, second of the stack) LANDED** (run 51817399006). Eleven code PRs landed this session. Seat O merges main into #223 next.
+- **Checker**: relay 1064 CLEAR as a report-only tool. It is **PR #275** (`claude/stack-depth-checker`, `7078eac7e`), checker only, onto main, nothing from the parked PQ install stack; tier full-alone (xtask is gate machinery). About 400 lines unreviewed (conditional reporting, `--chain`, an `xchg` fix, the recorded list): relay 1067. Running it on main found that PR #270 left four interrupt entries without a bound: recorded with a printed reason, B-42, OT-134 note section 21 (`10dce2249`).
+- **#273 (F0a)** green on `3b81f3f8e`: relay 1065.
+- **#271** green on `5dc1e2e7f` after merging #265; the seat dropped its own checked bit reader as redundant with #265's route, so it gets a cross-family check, not a PM-only one: relay 1066.
+- Backlog rows B-41, B-42.
+
+### 2026-12-25 19:15 UTC
+
+- Three reviews back, all clear: **1065 (#273 F0a) clear to land**; **1067 (#275 checker) clear to land**; **1066 (#271)** no production blocker, one CP-130 wording item, fixed in docs after landing.
+- Trial merges onto `67aef29bf`: #271, #273, #275, #223 each clean. Pairwise: only **#271 and #273 conflict** (4 files). Landing order: **#271** (run dispatched after this push; main frozen), then **#275**, then **#223** when its run `51828725197` is green, then **#273** after Seat Q merges main and its run is green.
+- Do not edit `docs/BACKLOG.md` on main until #223 lands (it carries rows there).
+- After #273: F0b (the closed reporter) is the next OT-134 rung; not started, needs a design section review first.
+
+### 2026-12-25 20:15 UTC
+
+- **PR #271 (OT-134 P0a: interrupt and fatal paths stage only) LANDED** (run 51833675963). Twelve code PRs landed this session. Seat J follows with a docs-only CP-130 wording PR, then waits.
+- **#275** (checker) landing run dispatched after this push; main frozen. Then **#223** (green on `01016d689`). Then **#273** after Seat Q merges main (conflicts with #271).
+- **F0b design**: note section 22, `10dce2249..8b9055ca2`: relay 1068. No F0b code until it returns READY.
+
+Next relay number: **1069**. Next backlog row: **B-43**. Next backlog row: **B-40**.

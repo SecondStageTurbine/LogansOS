@@ -55,7 +55,8 @@ pub use scheduler::ParkHold;
 pub use scheduler::context_switch_count_for_test;
 #[cfg(any(
     feature = "neo-test-kthread-stack-overflow",
-    feature = "neo-test-fatal-report-holding-serial"
+    feature = "neo-test-fatal-report-holding-serial",
+    feature = "neo-test-sink-gate-panic"
 ))]
 pub use scheduler::current_stack_floor_for_test;
 #[cfg(feature = "neo-test-phase3-neofs-entries-park")]

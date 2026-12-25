@@ -57,6 +57,35 @@ static mut TIMER_SCRATCH: [u64; 2] = [0; 2];
 /// the anchor slot, 15 saved registers, then RIP), so it can retire a thread of
 /// a process being retired only when it interrupted ring 3. OT-93 reads it in
 /// every build (a thread of a force-killed process ends there too).
+/// B-37 / OT-134 P0: the timer body runs inside this CPU's `irq_depth`
+/// (`gs:[28]`), like the entry macro's bodies (`idt.rs`). A switch from inside
+/// it carries the count with the thread (`scheduler::carry_irq_depth`). Empty
+/// with the kill switch.
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! timer_irq_depth_raise {
+    () => {
+        "    inc dword ptr gs:[28]\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! timer_irq_depth_raise {
+    () => {
+        ""
+    };
+}
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! timer_irq_depth_lower {
+    () => {
+        "    dec dword ptr gs:[28]\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! timer_irq_depth_lower {
+    () => {
+        ""
+    };
+}
+
 macro_rules! timer_ring3_arg {
     () => {
         "    mov rdi, [rbp + 136]\n"
@@ -158,9 +187,12 @@ timer_isr_entry:
 
 "#,
     timer_ring3_arg!(),
+    timer_irq_depth_raise!(),
     r#"
     call timer_rust_handler
-
+"#,
+    timer_irq_depth_lower!(),
+    r#"
     fxrstor [rsp]
 
     # Unwind: restore RSP from rbp anchor, pop the anchor, pop the 15 GP regs.
@@ -295,9 +327,12 @@ timer_isr_entry:
 
 "#,
     timer_ring3_arg!(),
+    timer_irq_depth_raise!(),
     r#"
     call timer_rust_handler
-
+"#,
+    timer_irq_depth_lower!(),
+    r#"
     mov rdi, rsp
     call fpu_restore_area_asm
 

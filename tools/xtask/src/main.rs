@@ -7176,6 +7176,15 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    TestScenario {
+        // OT-126 R2A (PM decision A): neo-init's Lenovo bring-up step on
+        // QEMU: the program three times, then the playback root closed.
+        name: "audio_hda_bringup",
+        feature: "neo-test-audio-hda-bringup",
+        user_feature: Some("audio-bringup-test"),
+        ignored: false,
+        limine_kaslr: None,
+    },
     // I2C-HID touchpad lane: the driver on QEMU, which is not the Zenbook:
     // no quirk match and nothing probed, the no-controller bounded-timeout
     // proof, and the ISR run under every driver lock (I-14(a)). Control:
@@ -8092,6 +8101,81 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         // traced_under_lock).
         name: "admission_traces_after_lock",
         feature: "neo-test-admission-traces",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-37 (CP-129): a print in the virtio-blk completion interrupt, with
+        // the sink's staging buffer one line short of full, is staged: no
+        // flush (a block write) and no switch inside the interrupt, written
+        // out from thread context after. Needs NEO_SMP>=2. Control:
+        // NEO_TEST_EXTRA_FEATURES=irq-depth-off (must FAIL flush_in_interrupt).
+        name: "irq_sink_flush",
+        feature: "neo-test-irq-sink-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-37: a thread switched to from inside the timer resumes with its
+        // own interrupt count, 0. Needs NEO_SMP>=2.
+        name: "irq_depth_carry",
+        feature: "neo-test-irq-depth-carry",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1057 F1): a print and the panic drain on a GS that
+        // names no per-CPU slot stage and don't drain.
+        name: "sink_gate_gs_unknown",
+        feature: "neo-test-sink-gate-gs",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1061 open 1): the same with another CPU's stage-only
+        // bit set.
+        name: "sink_gate_gs_mask",
+        feature: "neo-test-sink-gate-gs-mask",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1061 open 2): an NMI's print stages, never flushes.
+        // Needs NEO_SMP>=2.
+        name: "sink_gate_nmi_stage",
+        feature: "neo-test-sink-gate-nmi",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (relay 1057 F2): a gate holder stopped by its stack canary at
+        // the switch: the panic doesn't drain to the disk whose gate it holds.
+        name: "sink_gate_canary_panic",
+        feature: "neo-test-sink-gate-panic",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (CP-130): a print from inside the sink device's own submit
+        // path stages instead of flushing. Needs NEO_SMP>=2.
+        name: "sink_gate_flush",
+        feature: "neo-test-sink-gate-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // B-38 (CP-130): the same print under a second virtio-blk disk's
+        // gate stages too, with no lock-order panic. Needs NEO_SMP>=2.
+        name: "sink_gate_flush_two",
+        feature: "neo-test-sink-gate-flush-two",
         user_feature: None,
         ignored: false,
         limine_kaslr: None,
@@ -19171,9 +19255,10 @@ fn scenario_qemu_icount(scenario_name: &str) -> Option<&'static str> {
         // OT-126 rung 1B (design §4.1): QEMU's HDA timers and WAV writer run
         // on the virtual clock; with instruction counting the tone's rate
         // and duration never depend on how fast the host is.
-        "audio_hda_playback" | "audio_hda_playback_arena" | "audio_hda_recovery" => {
-            Some("shift=0,align=off,sleep=off")
-        }
+        "audio_hda_playback"
+        | "audio_hda_playback_arena"
+        | "audio_hda_recovery"
+        | "audio_hda_bringup" => Some("shift=0,align=off,sleep=off"),
         _ => None,
     }
 }
@@ -19433,6 +19518,7 @@ fn run_qemu_test_invocation(
     if scenario.name == "audio_hda_playback"
         || scenario.name == "audio_hda_playback_arena"
         || scenario.name == "audio_hda_recovery"
+        || scenario.name == "audio_hda_bringup"
     {
         // OT-126 rung 1B: the same controller and codec, recorded to a WAV
         // in this cell's own output file (design §4.1). Fixed 48 kHz stereo
@@ -21061,6 +21147,13 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "panic_serial_absent"
         || scenario.name == "fatal_report_no_flush"
         || scenario.name == "fatal_report_holding_sink"
+        || scenario.name == "irq_sink_flush"
+        || scenario.name == "sink_gate_flush"
+        || scenario.name == "sink_gate_flush_two"
+        || scenario.name == "sink_gate_gs_unknown"
+        || scenario.name == "sink_gate_gs_mask"
+        || scenario.name == "sink_gate_nmi_stage"
+        || scenario.name == "sink_gate_canary_panic"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -21318,11 +21411,26 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "panic_serial_absent"
         || scenario_name == "fatal_report_no_flush"
         || scenario_name == "fatal_report_holding_sink"
+        || scenario_name == "irq_sink_flush"
+        || scenario_name == "sink_gate_flush"
+        || scenario_name == "sink_gate_gs_unknown"
+        || scenario_name == "sink_gate_gs_mask"
+        || scenario_name == "sink_gate_nmi_stage"
+        || scenario_name == "sink_gate_canary_panic"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =
             prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
         return Ok(vec![sink]);
+    }
+    // B-38: the log-sink disk as disk 0 and a second virtio-blk disk.
+    if scenario_name == "sink_gate_flush_two" {
+        let output_dir = workspace_root().join(TEST_OUTPUT_REL);
+        let sink =
+            prepare_log_sink_storage_disk(&output_dir.join(format!("{scenario_name}.sink.raw")))?;
+        let other =
+            prepare_raw_storage_disk(&output_dir.join(format!("{scenario_name}.device1.raw")))?;
+        return Ok(vec![sink, other]);
     }
     if scenario_name == "block_write_guard" || scenario_name == "block_write_guard_4k" {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
@@ -21971,6 +22079,7 @@ fn audio_hda_scenario_uses_iommu(scenario_name: &str) -> bool {
             | "audio_hda_playback"
             | "audio_hda_recovery"
             | "audio_hda_revoke"
+            | "audio_hda_bringup"
             | "audio_hda_no_vtd"
             | "audio_hda_admit_fail"
             | "audio_hda_dma_fault"

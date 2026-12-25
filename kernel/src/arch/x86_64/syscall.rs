@@ -1158,6 +1158,17 @@ extern "C" fn syscall_dispatch(
         CS::get_reg().rpl() == PrivilegeLevel::Ring0,
         "syscall_dispatch entered without kernel CS"
     );
+    // B-37 test builds: thread context always sees its own count, 0.
+    #[cfg(all(feature = "neo-test", not(feature = "irq-depth-off")))]
+    {
+        let depth = crate::arch::x86_64::per_cpu::irq_depth();
+        if depth != 0 {
+            panic!(
+                "irq_depth={} at a syscall entry: thread context must see 0",
+                depth
+            );
+        }
+    }
     // Clears the handoff preemption credit and marks the thread as inside a
     // syscall (OT-93); a thread of a force-killed process ends here.
     crate::sched::enter_syscall();

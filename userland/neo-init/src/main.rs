@@ -48,6 +48,8 @@
         feature = "exit-codes-test",
         feature = "audio-playback-test",
         feature = "audio-recovery-test",
+        feature = "audio-bringup-test",
+        feature = "audio-bringup-test",
         feature = "mount-authority-test",
         feature = "frame-audit-dirty-exit-test",
         feature = "arthur-store-test",
@@ -175,8 +177,23 @@ const KILL_STALE_WRONG: &[u8] = b"[ neo-init ] BUG: sys_kill on stale did NOT re
 pub extern "C" fn _start() -> ! {
     #[cfg(feature = "wm-stack-watermark")]
     stack_watermark::paint();
-    let code = run_selected_scenario();
-    sys_exit(code);
+    // OT-126 R2A (PM decision A, item 7): the Lenovo bring-up image runs the
+    // bring-up step and nothing else: it closes the playback root, then
+    // neo-init idles.
+    #[cfg(all(feature = "audio-bringup", not(feature = "audio-bringup-test")))]
+    {
+        audio_bringup::run();
+        audio_bringup::idle()
+    }
+    // Every other image; on QEMU (`audio-bringup-test`) the same step runs
+    // first and the scenario ends with its verdict.
+    #[cfg(not(all(feature = "audio-bringup", not(feature = "audio-bringup-test"))))]
+    {
+        #[cfg(feature = "audio-bringup-test")]
+        audio_bringup::run();
+        let code = run_selected_scenario();
+        sys_exit(code);
+    }
 }
 
 #[cfg(any(
@@ -268,6 +285,13 @@ fn run_selected_scenario() -> i32 {
 #[cfg(feature = "audio-recovery-test")]
 fn run_selected_scenario() -> i32 {
     audio_recovery_tests::run()
+}
+
+/// The bring-up step already ran in `_start`; on QEMU the scenario ends
+/// with its verdict.
+#[cfg(feature = "audio-bringup-test")]
+fn run_selected_scenario() -> i32 {
+    audio_bringup::verdict()
 }
 
 #[cfg(feature = "mount-authority-test")]
@@ -2205,6 +2229,7 @@ mod gpu_glass_slice6_tests {
     feature = "exit-codes-test",
     feature = "audio-playback-test",
     feature = "audio-recovery-test",
+    feature = "audio-bringup-test",
     feature = "mount-authority-test",
     feature = "frame-audit-dirty-exit-test",
     feature = "arthur-store-test",
@@ -11953,5 +11978,240 @@ mod audio_recovery_tests {
                 code
             }
         }
+    }
+}
+
+/// OT-126 R2A, PM decision A: the Lenovo bring-up step. neo-init holds the
+/// playback root only for this step: it plays the R2 acceptance program
+/// (design §4.1's 2.000 s program: left 1 kHz, right 1.5 kHz, both,
+/// silence) three times, one stream each, then closes the root and checks
+/// it is gone, before neo-init starts anything else. The kernel attenuates
+/// the hardware by 20 dB (R2A); jack moves are the kernel's (it prints
+/// them). A failure is printed and the boot goes on: audio never stops the
+/// machine.
+#[cfg(feature = "audio-bringup")]
+mod audio_bringup {
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+    use libneo::audio_abi as abi;
+    use libneo::audio_fixture as fixture;
+    use libneo::{
+        FileHandle, sys_audio_control, sys_audio_open, sys_audio_query, sys_audio_write, sys_close,
+        sys_write,
+    };
+
+    const EAGAIN: i64 = -11;
+    const EBADF: i64 = -9;
+    const EINVAL: i64 = -22;
+    pub const REPEATS: u32 = 3;
+
+    static VERDICT: AtomicI32 = AtomicI32::new(-1);
+    static RESTARTS: AtomicI32 = AtomicI32::new(0);
+    static ROOT_GONE: AtomicBool = AtomicBool::new(false);
+
+    fn say(line: &str) {
+        sys_write(1, line.as_ptr(), line.len());
+    }
+
+    fn config() -> [u8; abi::CONFIG_V1_SIZE] {
+        abi::encode_config(
+            abi::DIRECTION_PLAYBACK,
+            abi::Config {
+                rate_hz: 48_000,
+                channels: 2,
+                period_frames: 480,
+                period_count: 4,
+            },
+        )
+    }
+
+    /// The root, found through the ABI: a malformed config is EINVAL only
+    /// on a playback cap.
+    fn find_cap() -> Option<u32> {
+        let mut bad = config();
+        bad[0] = 0;
+        (0..64).find(|&i| sys_audio_open(i, &bad) == EINVAL)
+    }
+
+    /// Restarts after an underrun or a lost lap, per repeat, before the
+    /// repeat counts as failed.
+    const RESTARTS_MAX: u32 = 5;
+
+    /// One repeat: open, feed the whole program, START once the queue is
+    /// full, wait for every frame, close. A stream that stops on its own
+    /// (XRUN: the service fell behind, which a loaded machine can do) is
+    /// started again, at most `RESTARTS_MAX` times; the gap is audible, and
+    /// the count is printed.
+    fn play_once(cap: u32) -> Result<u32, i32> {
+        let s = sys_audio_open(cap, &config());
+        if s < 0 {
+            return Err(10);
+        }
+        let s = s as u32;
+        let mut buf = [0u8; 1920];
+        let mut next: u32 = 0;
+        let mut started = false;
+        let mut restarts: u32 = 0;
+        let mut spins: u64 = 0;
+        while next < fixture::FRAMES {
+            let want = ((fixture::FRAMES - next) as usize).min(480);
+            fixture::fill(next, &mut buf[..want * 4]);
+            let r = sys_audio_write(s, &buf[..want * 4]);
+            if r > 0 {
+                next += r as u32;
+                spins = 0;
+                continue;
+            }
+            if r != EAGAIN {
+                let _ = sys_close(FileHandle(s));
+                return Err(11);
+            }
+            if !started {
+                if sys_audio_control(s, abi::ACTION_START) != 0 {
+                    let _ = sys_close(FileHandle(s));
+                    return Err(12);
+                }
+                started = true;
+                continue;
+            }
+            match sys_audio_query(s, abi::QUERY_STATE) {
+                x if x == abi::State::Running as i64 => {}
+                x if x == abi::State::Xrun as i64 && restarts < RESTARTS_MAX => {
+                    restarts += 1;
+                    if sys_audio_control(s, abi::ACTION_START) != 0 {
+                        let _ = sys_close(FileHandle(s));
+                        return Err(16);
+                    }
+                    continue;
+                }
+                _ => {
+                    let _ = sys_close(FileHandle(s));
+                    return Err(17);
+                }
+            }
+            spins += 1;
+            if spins > 50_000_000 {
+                let _ = sys_close(FileHandle(s));
+                return Err(13);
+            }
+            libneo::sys_sched_yield();
+        }
+        // A repeat counts only when every frame of it completed (Janus,
+        // relay 557 F3). Everything is queued now: a stream that stops
+        // short is started again while it has frames staged (bounded);
+        // frames a lost lap dropped never complete, so that repeat fails, as
+        // does FAILED or a query error.
+        let mut spins: u64 = 0;
+        loop {
+            let done = sys_audio_query(s, abi::QUERY_COMPLETED_FRAMES);
+            if done < 0 {
+                let _ = sys_close(FileHandle(s));
+                return Err(18);
+            }
+            if done >= fixture::FRAMES as i64 {
+                break;
+            }
+            match sys_audio_query(s, abi::QUERY_STATE) {
+                x if x == abi::State::Running as i64 => {}
+                x if x == abi::State::Xrun as i64 => {
+                    // The last period can finish between the count above
+                    // and this state read: a drained stream reads XRUN with
+                    // every frame played and nothing left to start. Read
+                    // the count again before calling it a gap.
+                    if sys_audio_query(s, abi::QUERY_COMPLETED_FRAMES) >= fixture::FRAMES as i64 {
+                        break;
+                    }
+                    restarts += 1;
+                    if restarts > RESTARTS_MAX || sys_audio_control(s, abi::ACTION_START) != 0 {
+                        let _ = sys_close(FileHandle(s));
+                        return Err(19);
+                    }
+                }
+                _ => {
+                    let _ = sys_close(FileHandle(s));
+                    return Err(14);
+                }
+            }
+            spins += 1;
+            if spins > 50_000_000 {
+                let _ = sys_close(FileHandle(s));
+                return Err(13);
+            }
+            libneo::sys_sched_yield();
+        }
+        if sys_audio_control(s, abi::ACTION_STOP) != 0 {
+            let _ = sys_close(FileHandle(s));
+            return Err(22);
+        }
+        if sys_close(FileHandle(s)) != 0 {
+            return Err(15);
+        }
+        Ok(restarts)
+    }
+
+    fn run_inner() -> Result<(), i32> {
+        // No root at all: nothing to play and nothing to close.
+        let cap = find_cap().ok_or(1)?;
+        let mut played = Ok(());
+        let mut restarts = 0;
+        for _ in 0..REPEATS {
+            match play_once(cap) {
+                Ok(r) => restarts += r,
+                Err(e) => {
+                    played = Err(e);
+                    break;
+                }
+            }
+        }
+        RESTARTS.store(restarts as i32, Ordering::SeqCst);
+        // On every path from here, success or failure: close the root, then
+        // probe that it is gone (the slot refuses, and no slot answers as a
+        // playback cap), whatever the close returned (PM, item 7).
+        let closed = sys_close(FileHandle(cap)) == 0;
+        let gone = sys_audio_open(cap, &config()) == EBADF && find_cap().is_none();
+        ROOT_GONE.store(gone, Ordering::SeqCst);
+        if !gone {
+            return Err(21);
+        }
+        if !closed {
+            return Err(20);
+        }
+        played
+    }
+
+    pub fn run() {
+        let code = match run_inner() {
+            Ok(()) => 0,
+            Err(code) => code,
+        };
+        VERDICT.store(code, Ordering::SeqCst);
+        let restarts = RESTARTS.load(Ordering::SeqCst);
+        if code == 0 && restarts == 0 {
+            say("audio-bringup: played=3 root=closed\n");
+        } else if code == 0 {
+            say(
+                "audio-bringup: played=3 with restarts (gaps; the service fell behind) root=closed\n",
+            );
+        } else if ROOT_GONE.load(Ordering::SeqCst) || code == 1 {
+            say("audio-bringup: FAILED (see the audio-hda lines) root=closed\n");
+        } else {
+            say("audio-bringup: FAILED (see the audio-hda lines) root=STILL-HELD\n");
+        }
+    }
+
+    /// With `audio-bringup`, neo-init runs no other scenario after the step
+    /// (PM, item 7): it idles here for good. The machine stays up for the
+    /// photos; nothing else starts.
+    #[allow(dead_code)]
+    pub fn idle() -> ! {
+        static NEVER: AtomicU32 = AtomicU32::new(0);
+        say("audio-bringup: done; neo-init idles (nothing else starts in this image)\n");
+        loop {
+            let _ = libneo::sys_futex_wait(NEVER.as_ptr(), 0, libneo::FUTEX_DEADLINE_INFINITE);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn verdict() -> i32 {
+        VERDICT.load(Ordering::SeqCst)
     }
 }
