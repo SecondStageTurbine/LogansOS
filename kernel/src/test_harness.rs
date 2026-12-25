@@ -32493,9 +32493,10 @@ fn audio_hda_transport_irq_and_stop(report: &crate::drivers::audio::hda::Report)
         };
         fail(&format!("reason={} {}", reason, line));
     }
-    if !audio_hda_wait(|| {
-        hda::service_passes() > passes_before + 1 && hda::rearms() > rearms_before
-    }) {
+    // One service pass after resume (relay 1039): the service is parked
+    // between passes while paused, so the next pass count is a new pass, and
+    // its re-arm (from the direct call's entry) shows it completed.
+    if !audio_hda_wait(|| hda::service_passes() > passes_before && hda::rearms() > rearms_before) {
         fail(&format!(
             "reason=audio_hda_no_service_pass_after_check {}",
             line
