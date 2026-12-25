@@ -422,7 +422,8 @@ thread stack likewise.
 So after OT-134 nothing unbounded is charged to a stack that has no guard **by an interrupt**. What remains
 unbounded runs on a guarded stack and stops the machine by name if it overflows, except the four IST stacks,
 which have no guard until OT-135. A thread's own call chain on its own 32 KiB stack is not touched by this
-work at all: Seat L's 14,352-byte frame would overflow exactly as it did, less the timer's frames.
+work at all: Seat L's 14,352-byte frame would overflow exactly as it did, less the timer's frames. Section 16 says what
+that leaves and what the checker could report about it.
 
 ## 14. Order of work, in dependencies
 
@@ -449,3 +450,75 @@ that seam is where the C1.1 class of cross-CPU defects lived. R1 and R3 are mech
    left to OT-135. Recommended: a fresh mapping cannot exist when the IDT is first loaded.
 4. **The reschedule IPI stays EOI-only for ring 0.** Recommended; the fix is a separate item (CP-21).
 5. **The non-maskable interrupt's GS exposure** (7.3) noted for its own item, not fixed here. Recommended.
+
+## 16. What stays the thread's own problem, and what the checker could report about it
+
+Added at the PM's request, from Seat L's survey: main's hot-plug chain was measured at 29,768 B of 32,768 B with
+no interrupt on it, and a USB-Ethernet bind frame of 23,048 B is computed to overflow on hot-plug.
+
+### 16.1 The budget after OT-134
+
+A kernel thread's stack then carries exactly three things:
+
+| What | Size | Whose |
+|---|---|---|
+| The canary at the floor (PR #268) | 64 B | fixed |
+| One interrupt's fixed frame, and the switch if it preempts | 1,095 B + about 150 B, **about 1.3 KiB**, provable by the checker (section 13) | fixed by OT-134 |
+| The thread's own deepest call chain, from its entry | whatever the code is | **the thread's** |
+
+So the rule a thread must meet is: **its own deepest chain is at most 32,768 − 64 − 1,3xx, about 31.4 KiB.**
+OT-134 changes the middle row from "unknown" to a number. It does nothing for the last row:
+
+- the hot-plug chain at 29,768 B fits that rule with about 1.6 KiB to spare, which is no margin at all;
+- a 23,048 B frame on that chain does not fit on any reading, interrupt or no interrupt.
+
+Both are frames that have to shrink (Seat L's fix), or run on a larger or borrowed stack. OT-135 turns the
+overflow into a named fault at the instant it happens; PR #268 turns it into a named stop at the next switch
+or tick. Neither makes the chain fit.
+
+### 16.2 What the checker has today
+
+`tools/xtask/src/stack_depth.rs` already holds what such a report needs: every function's frame (`.stack_sizes`,
+and the assembly accounts), every direct call and tail jump, and `Graph::bound(entry)`, which gives the deepest
+chain below any function **when every path below it is bounded**. It prints one frame figure for the whole
+image today, the largest (51,832 B in the product build). It does not know which functions are thread entries,
+and for a chain with an indirect call or a cycle it reports the reason and no number.
+
+### 16.3 Three additions, cheapest first (none built)
+
+1. **The largest frames, listed.** The ten (or N) largest frames in the image by name, each with its direct
+   callers and whether it is reachable from the inference-stack entries only (where a 51 KiB frame is expected)
+   or from anywhere else. This is a sort of a map the checker already has and one reachability pass. It needs
+   no inventory and no new analysis. **It alone would have named both of Seat L's cases**: a 14,352 B and a
+   23,048 B frame in driver code that runs on a 32 KiB stack. It can be made a gate with one number: no frame
+   over a cap (4 KiB, say; to be chosen from the list) outside the functions that only run on the inference
+   stack, with exceptions written down by name the way `RECORDED_UNBOUNDED` is.
+2. **The inventory of kernel thread entries.** A thread entry is an `extern "C" fn() -> !` passed to
+   `sched::spawn` (`scheduler.rs:642`) and its siblings. The checker finds interrupt handlers by the addresses
+   the IDT builder loads; the same reading finds thread entries: the address loaded into the entry argument's
+   register before each call to a spawn function. A spawn call whose entry is not a constant address is
+   reported, not guessed. Unknown until tried: how many call sites there are and whether any passes the entry
+   through a variable. One function and its tests.
+3. **The deepest known chain per entry.** For an entry that is fully bounded, `bound` gives it today. Most
+   thread entries will not be: they reach the allocator, the log, and calls through pointers. For those the
+   report needs a second traversal that `bound` does not have: the deepest chain over the **direct** calls
+   only, cycles cut at the first repeat, printed as "at least N B" with the chain's frames and the number of
+   indirect call sites it did not follow. That figure is a lower bound, so it can only ever fail a thread
+   (lower bound over the 31.4 KiB rule is a certain overflow), never pass one. It is a memoised longest-path
+   walk; small.
+
+**What 2 and 3 would and would not have found.** The hot-plug chain at 29,768 B is found by 3 if the chain
+from the usb-ports thread's entry to the bind is made of direct calls. If the bind is reached through a driver
+table (a pointer), the chain stops at that call and the report shows two shorter pieces. Which it is has not
+been checked. Addition 1 finds the frames either way, which is why it is first.
+
+**What would make 3 an upper bound**, and so a gate: each indirect call site given its possible targets. The
+checker already reads every code pointer in the loaded data, but a call site does not say which table it
+reads, so "any address-taken function" is the only sound answer without more information, and that answer is
+cyclic and useless. A written list of targets per call site (as `ASSEMBLY` accounts are written and then held
+to the code) is the workable form. That is not cheap, and it is the same work as bounding the interrupt
+bodies in section 13's table.
+
+**Where it would land.** All of `tools/xtask/` is machinery that judges a run, so any of these is a
+full-alone PR. Addition 1 is small enough to ride in the 2b.3 PR with the checker itself; 2 and 3 are one
+further PR, host tests only, no kernel change.
