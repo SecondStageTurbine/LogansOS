@@ -103,8 +103,7 @@ pub fn acquire(charge: &Charge) {
     // already poisoned keeps taking locks (it never gets a window again).
     let was_poisoned = is_poisoned(counter.load(Ordering::Relaxed));
     if !charge.take(counter) && !was_poisoned {
-        note_total(POISONED.fetch_add(1, Ordering::Relaxed) + 1);
-        debug_assert!(false, "held-spin count over its limit: a lock leak");
+        newly_poisoned_by_charge();
     }
 }
 
@@ -112,12 +111,29 @@ pub fn acquire(charge: &Charge) {
 #[inline(always)]
 pub fn release(charge: &Charge) {
     if !charge.release() {
-        note_total(POISONED.fetch_add(1, Ordering::Relaxed) + 1);
-        debug_assert!(
-            false,
-            "held-spin count underflow: a release with nothing charged"
-        );
+        poisoned_by_release();
     }
+}
+
+// The leak paths, out of line: every lock site inlines `acquire` and
+// `release`, and these run only on a defect (PR #265's size budget: inlined
+// at every site, the debug assertion's panic path was most of the count's
+// code).
+#[cold]
+#[inline(never)]
+fn newly_poisoned_by_charge() {
+    note_total(POISONED.fetch_add(1, Ordering::Relaxed) + 1);
+    debug_assert!(false, "held-spin count over its limit: a lock leak");
+}
+
+#[cold]
+#[inline(never)]
+fn poisoned_by_release() {
+    note_total(POISONED.fetch_add(1, Ordering::Relaxed) + 1);
+    debug_assert!(
+        false,
+        "held-spin count underflow: a release with nothing charged"
+    );
 }
 
 /// The current thread's count.
