@@ -1163,3 +1163,69 @@ With 19.1 and this rule, P0b's report gate can pass on today's bodies: the timer
 graphs contain recorded pairs (the futex expiry, the scheduler's own locks) and must contain no forbidden or
 unrecorded site. I have not built the two code generations with the rule, so which sites survive
 optimisation is not known yet; P0b's first act is to print them.
+
+## 20. Fourth amendment: F0 is split into F0a and F0b (PM's ruling, 2026-12-25; supersedes 18.2 and 18.5's F0 row)
+
+Relay 1059 (`Plans/RETURN-2026-12-25-ot134-f0-fatal-report-janus.md` on `main`) read the first build of F0
+(PR #273) and held that it cannot be accepted as F0 without the closed stack account 18.2 promises. It does
+not have one, and cannot get one while the report goes through `core::fmt` and the ordinary panic's tail.
+The PM ruled the rung split.
+
+### 20.1 F0a: what PR #273 is
+
+**"The fatal report does no block I/O and its own calls wait for no lock."**
+
+- Every fatal entry (the ring-0 exceptions and the machine check through the shared helper, the
+  inference-guard leg of the double fault, the terminal NMI, the stack canary) sets one global flag before
+  anything else.
+- After it the **reporting CPU** reaches the log sink's device by no route, waits for neither sink lock,
+  does not wait for the serial lock, and waits for neither the console lock (the panic takeover's last
+  acquisition is a bounded try) nor, in a test kernel, the framebuffer lock (no phase indicator is drawn).
+- It gives up that report's durable copy.
+
+**What F0a does not promise** (this replaces the last sentence of 18.2):
+
+- **A stack bound.** Its report is measured (about 2.7 to 3.1 KiB written in its scenarios) and not
+  bounded: the formatter calls through pointers, a panic inside the report is a cycle, and two sink routes
+  are cut by a run-time flag the graph cannot see.
+- **Anything about another CPU.** A write another CPU was already admitted to goes on; another CPU can wait
+  for ever on a lock the faulted code held.
+- **A second CPU's fatal report.** It is lost: the second panic halts at the first's claim (the existing
+  first-panic-only policy).
+- **The product panic's screen bar.** After the takeover has taken the locks, the bar's draw can still wait
+  on the framebuffer lock if another CPU takes it afterwards and then stops for good.
+- An ordinary panic (not from a fatal entry) still makes its one bounded attempt to flush. A halt that a
+  later rung adds for interrupt context calls the setter itself, before it panics.
+- Output when the port, the screen or the stack it runs on is itself unusable; and a failed delivery of a
+  double fault is a shutdown.
+
+**F0a clears no dependent rung.**
+
+### 20.2 F0b: the closed reporter (not started)
+
+A reporter of its own for every fatal entry, in the product and the test kernels:
+
+- **no `core::fmt`**: fixed strings and a bounded hexadecimal emitter;
+- **its own claim and its own halt**: it does not enter the panic handler, its flush step, the phase
+  indicator or the screen bar's waiting draws;
+- **a per-CPU, non-waiting record of a second fatal**, so that a second CPU's report is not lost;
+- **bounded by the checker**: a finite graph from every fatal entry to its halt or test exit, every
+  indirect target resolved or absent, the hardware frame (48 bytes for a double fault), alignment, the
+  entry's assembly and any cookie included, the total held to the 20,480 bytes of the stack it runs on,
+  for both code generations. The checker's invocation fails on an unresolved target, a cycle or an excess.
+- It keeps F0a's held-lock and no-write witnesses and adds the peer and second-fault cases.
+
+### 20.3 The rungs (supersedes 18.5's table for the rows shown; the others stand)
+
+| Rung | What | Depends on | Gate |
+|---|---|---|---|
+| P0a | as 18.5 | none | as 18.5 |
+| F0a | 20.1 (PR #273) | none | a fatal trap, a fatal NMI and a canary stop with the serial lock, the sink's lock and the framebuffer lock held by the interrupted code complete; no block write is started by the reporting CPU; transcripts hold the lines; kill-switch text equality. **No stack bound** |
+| F0b | 20.2 | F0a | the checker bounds every fatal entry's chain against 20,480 bytes, both code generations; second-fault record witnessed; F0a's witnesses kept |
+| P0b | as 18.5 | P0a, **F0b** | as 18.5 |
+| R0 | as 18.5 | **F0b** | as 18.5 |
+| R4 | as 18.5 | **F0b** | as 18.5 |
+
+**P0b and every rung after it wait on F0b's closed account, not on F0a.** Where 17, 18 and 19 say "F0"
+as a dependency or as "F0's chain", read F0b; where they describe skipping the flush and the non-waiting
+print, read F0a.
