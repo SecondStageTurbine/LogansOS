@@ -465,8 +465,16 @@ struct Function {
     /// Control can run past the last instruction and no symbol follows.
     falls_into_nothing: bool,
     /// `mov %reg, %rsp` straight after a `cli`: the stack is left with
-    /// interrupts off.
+    /// interrupts off. Only moves that **every** path reaches through
+    /// that `cli` stay here (`parse_disassembly`'s last pass; relay 1056).
     leaves_after_cli: Vec<String>,
+    /// Where those moves are, in the same order.
+    cli_moves_at: Vec<u64>,
+    /// What this check cannot read in the function: an instruction that
+    /// transfers control in a way it does not model, a mnemonic in no
+    /// table, a line that is not an instruction. A function with any is
+    /// refused: it proves nothing and has no bound.
+    unread: Vec<String>,
     /// Jumps inside the function that are always taken (`jmp`), by where
     /// they are. A conditional branch can fall through.
     unconditional_jumps: BTreeSet<u64>,
@@ -498,6 +506,10 @@ impl Function {
     /// the path and not a step to the next instruction.
     fn exits(&self, start: u64, successor: Option<u64>, never: &BTreeSet<u64>) -> Exits {
         let mut exits = Exits::default();
+        if !self.unread.is_empty() {
+            // Control may leave an unread function in a way not seen.
+            exits.wild = true;
+        }
         if self.steps.is_empty() {
             // A label with no code of its own.
             exits.falls_off = true;
@@ -615,6 +627,501 @@ fn squeeze(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What control does at an instruction, by its mnemonic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// On to the next instruction, always. (`hlt` is here: an interrupt
+    /// comes back to the instruction after it.)
+    Plain,
+    /// A prefix the disassembler prints as a word of its own: before the
+    /// instruction on the same line (`rep`, a double tab, `movsb`), or on
+    /// a line by itself (`lock`).
+    Prefix,
+    /// Taken or not, to a direct target.
+    Branch,
+    /// `jmp`: direct, a jump table, or unknown.
+    Jump,
+    Call,
+    /// A near return, an interrupt return, `sysret`.
+    Return,
+    /// `lret`. Read only in the one shape the kernel has: the reload of
+    /// CS, which pushes the address of the instruction after the `lret`
+    /// and so goes on there. Any other is refused.
+    FarReturn,
+    /// `ud2`.
+    Stop,
+    /// `int3`.
+    Pad,
+    /// A transfer of control this check does not model. A function that
+    /// holds one is refused.
+    Refused,
+}
+
+/// Prefixes, as `llvm-objdump` writes them.
+const PREFIXES: &[&str] = &["addr32", "lock", "rep", "repne", "{vex}"];
+
+/// Every instruction that transfers control, modelled or refused, in the
+/// spellings of the pinned `llvm-objdump` (taken from its output for a
+/// file assembled with each of them; `int1`, `ud0` and `into` it prints as
+/// `<unknown>`, which is in no table). Sorted.
+const TRANSFERS: &[(&str, Kind)] = &[
+    ("callq", Kind::Call),
+    ("erets", Kind::Refused),
+    ("eretu", Kind::Refused),
+    ("int", Kind::Refused),
+    ("int3", Kind::Pad),
+    ("iretl", Kind::Return),
+    ("iretq", Kind::Return),
+    ("iretw", Kind::Return),
+    ("ja", Kind::Branch),
+    ("jae", Kind::Branch),
+    ("jb", Kind::Branch),
+    ("jbe", Kind::Branch),
+    ("je", Kind::Branch),
+    ("jecxz", Kind::Branch),
+    ("jg", Kind::Branch),
+    ("jge", Kind::Branch),
+    ("jl", Kind::Branch),
+    ("jle", Kind::Branch),
+    ("jmp", Kind::Jump),
+    ("jmpq", Kind::Jump),
+    ("jne", Kind::Branch),
+    ("jno", Kind::Branch),
+    ("jnp", Kind::Branch),
+    ("jns", Kind::Branch),
+    ("jo", Kind::Branch),
+    ("jp", Kind::Branch),
+    ("jrcxz", Kind::Branch),
+    ("js", Kind::Branch),
+    ("lcalll", Kind::Refused),
+    ("lcallq", Kind::Refused),
+    ("ljmpl", Kind::Refused),
+    ("ljmpq", Kind::Refused),
+    ("loop", Kind::Branch),
+    ("loope", Kind::Branch),
+    ("loopne", Kind::Branch),
+    ("lretl", Kind::FarReturn),
+    ("lretq", Kind::FarReturn),
+    ("retq", Kind::Return),
+    ("rsm", Kind::Refused),
+    ("syscall", Kind::Refused),
+    ("sysenter", Kind::Refused),
+    ("sysexitl", Kind::Refused),
+    ("sysexitq", Kind::Refused),
+    ("sysretl", Kind::Return),
+    ("sysretq", Kind::Return),
+    ("ud1l", Kind::Refused),
+    ("ud1q", Kind::Refused),
+    ("ud1w", Kind::Refused),
+    ("ud2", Kind::Stop),
+    ("uiret", Kind::Refused),
+    ("vmcall", Kind::Refused),
+    ("vmfunc", Kind::Refused),
+    ("vmlaunch", Kind::Refused),
+    ("vmmcall", Kind::Refused),
+    ("vmresume", Kind::Refused),
+    ("xabort", Kind::Refused),
+    ("xbegin", Kind::Refused),
+];
+
+/// Every other mnemonic in the two kernels this check reads (the gate's
+/// and the product image's code generation, with prefixes taken off): 378 of them, none of which
+/// transfers control. **A mnemonic in none of the three tables is not
+/// guessed at**: the function that holds it is refused and the check
+/// fails, so a new compiler, target feature or piece of assembly is a
+/// loud failure until someone classifies what it introduced. Sorted.
+const PLAIN: &[&str] = &[
+    "adcb",
+    "adcl",
+    "adcq",
+    "addb",
+    "addl",
+    "addps",
+    "addq",
+    "addss",
+    "addw",
+    "andb",
+    "andl",
+    "andnps",
+    "andps",
+    "andq",
+    "andw",
+    "blendvps",
+    "bsrl",
+    "bsrq",
+    "bswapl",
+    "bswapq",
+    "btl",
+    "btq",
+    "btrl",
+    "btsl",
+    "btsq",
+    "clac",
+    "cld",
+    "cli",
+    "cltd",
+    "cltq",
+    "cmovael",
+    "cmovaeq",
+    "cmoval",
+    "cmovaq",
+    "cmovbel",
+    "cmovbeq",
+    "cmovbl",
+    "cmovbq",
+    "cmovel",
+    "cmoveq",
+    "cmovgel",
+    "cmovgeq",
+    "cmovgl",
+    "cmovlel",
+    "cmovll",
+    "cmovlq",
+    "cmovnel",
+    "cmovneq",
+    "cmovnol",
+    "cmovnoq",
+    "cmovnpl",
+    "cmovnpq",
+    "cmovnsl",
+    "cmovnsq",
+    "cmovol",
+    "cmovoq",
+    "cmovpl",
+    "cmovsl",
+    "cmovsq",
+    "cmpb",
+    "cmpl",
+    "cmpltss",
+    "cmpnleps",
+    "cmpq",
+    "cmpunordss",
+    "cmpw",
+    "cmpxchgb",
+    "cmpxchgl",
+    "cmpxchgq",
+    "cpuid",
+    "cqto",
+    "cvtdq2ps",
+    "cvtsi2ss",
+    "cvttps2dq",
+    "cvttss2si",
+    "cwtl",
+    "decb",
+    "decl",
+    "decq",
+    "decw",
+    "divl",
+    "divq",
+    "divss",
+    "divw",
+    "endbr64",
+    "fninit",
+    "fxrstor",
+    "fxsave",
+    "hlt",
+    "idivl",
+    "idivq",
+    "imull",
+    "imulq",
+    "inb",
+    "incb",
+    "incl",
+    "incq",
+    "incw",
+    "inl",
+    "invlpg",
+    "inw",
+    "kmovw",
+    "knotw",
+    "ldmxcsr",
+    "leal",
+    "leaq",
+    "lfence",
+    "lgdtq",
+    "lidtq",
+    "lldtw",
+    "ltrw",
+    "maxss",
+    "mfence",
+    "movabsq",
+    "movaps",
+    "movb",
+    "movd",
+    "movdqa",
+    "movdqu",
+    "movl",
+    "movlhps",
+    "movlps",
+    "movmskps",
+    "movq",
+    "movsb",
+    "movsbl",
+    "movsbq",
+    "movsd",
+    "movslq",
+    "movsq",
+    "movss",
+    "movswl",
+    "movupd",
+    "movups",
+    "movw",
+    "movzbl",
+    "movzbq",
+    "movzwl",
+    "mulb",
+    "mull",
+    "mulps",
+    "mulq",
+    "mulss",
+    "negb",
+    "negl",
+    "negq",
+    "nop",
+    "nopl",
+    "nopw",
+    "notb",
+    "notl",
+    "notq",
+    "orb",
+    "orl",
+    "orps",
+    "orq",
+    "orw",
+    "outb",
+    "outl",
+    "outw",
+    "packssdw",
+    "packsswb",
+    "packuswb",
+    "paddb",
+    "paddd",
+    "paddq",
+    "paddsw",
+    "paddw",
+    "pand",
+    "pandn",
+    "pause",
+    "pblendw",
+    "pcmpeqb",
+    "pcmpeqd",
+    "pcmpgtd",
+    "pinsrd",
+    "pinsrw",
+    "pmaddwd",
+    "pmaxub",
+    "pminub",
+    "pmovmskb",
+    "pmuludq",
+    "popfq",
+    "popq",
+    "por",
+    "prefetcht0",
+    "psadbw",
+    "pshufb",
+    "pshufd",
+    "pshufhw",
+    "pshuflw",
+    "pslld",
+    "pslldq",
+    "psllq",
+    "psllw",
+    "psrad",
+    "psraw",
+    "psrld",
+    "psrlq",
+    "psrlw",
+    "psubd",
+    "punpckhbw",
+    "punpckhdq",
+    "punpckhqdq",
+    "punpckhwd",
+    "punpcklbw",
+    "punpckldq",
+    "punpcklqdq",
+    "punpcklwd",
+    "pushfq",
+    "pushq",
+    "pxor",
+    "rdmsr",
+    "rdrandq",
+    "rdtsc",
+    "rolb",
+    "roll",
+    "rolq",
+    "rolw",
+    "rorb",
+    "rorq",
+    "rorw",
+    "sarl",
+    "sarq",
+    "sbbb",
+    "sbbl",
+    "sbbq",
+    "seta",
+    "setae",
+    "setb",
+    "setbe",
+    "sete",
+    "setg",
+    "setge",
+    "setl",
+    "setle",
+    "setne",
+    "setno",
+    "setns",
+    "seto",
+    "setp",
+    "sets",
+    "sfence",
+    "shlb",
+    "shldq",
+    "shll",
+    "shlq",
+    "shlw",
+    "shrb",
+    "shrdq",
+    "shrl",
+    "shrq",
+    "shrw",
+    "shufps",
+    "stac",
+    "std",
+    "sti",
+    "stmxcsr",
+    "stosb",
+    "stosq",
+    "subb",
+    "subl",
+    "subps",
+    "subq",
+    "subss",
+    "subw",
+    "swapgs",
+    "testb",
+    "testl",
+    "testq",
+    "testw",
+    "tzcntl",
+    "tzcntq",
+    "ucomiss",
+    "unpckhpd",
+    "unpcklpd",
+    "vaddps",
+    "vaddss",
+    "vandps",
+    "vblendps",
+    "vblendvps",
+    "vbroadcasti128",
+    "vbroadcasti32x4",
+    "vbroadcastss",
+    "vcmpltss",
+    "vcvtdq2ps",
+    "vcvtsi2ss",
+    "vdivss",
+    "vextracti128",
+    "vextracti32x4",
+    "vinsertf128",
+    "vinserti128",
+    "vinserti32x4",
+    "vinserti64x4",
+    "vmaxss",
+    "vmovaps",
+    "vmovd",
+    "vmovdqa",
+    "vmovdqa32",
+    "vmovdqu",
+    "vmovdqu32",
+    "vmovq",
+    "vmovss",
+    "vmovups",
+    "vmulps",
+    "vmulss",
+    "vpackusdw",
+    "vpackuswb",
+    "vpaddb",
+    "vpaddd",
+    "vpaddw",
+    "vpand",
+    "vpblendd",
+    "vpblendmd",
+    "vpbroadcastb",
+    "vpbroadcastd",
+    "vpbroadcastw",
+    "vpcmpeqd",
+    "vpcmpgtd",
+    "vpcmpltud",
+    "vpdpbusd",
+    "vperm2f128",
+    "vpermi2d",
+    "vpermq",
+    "vpermt2d",
+    "vpextrb",
+    "vpextrd",
+    "vpextrw",
+    "vphaddd",
+    "vpinsrb",
+    "vpinsrd",
+    "vpmaddubsw",
+    "vpmaddwd",
+    "vpmaxud",
+    "vpminud",
+    "vpmovsxbw",
+    "vpmullw",
+    "vpor",
+    "vprord",
+    "vpshufb",
+    "vpshufd",
+    "vpslld",
+    "vpsrld",
+    "vpsrlvd",
+    "vpsrlw",
+    "vpsubd",
+    "vpunpckhdq",
+    "vpunpckhqdq",
+    "vpunpckldq",
+    "vpunpcklqdq",
+    "vpxor",
+    "vpxord",
+    "vshufi32x4",
+    "vshufps",
+    "vsubss",
+    "vucomiss",
+    "vunpckhpd",
+    "vunpckhps",
+    "vunpcklpd",
+    "vunpcklps",
+    "vxorps",
+    "vzeroupper",
+    "wrmsr",
+    "xaddl",
+    "xaddq",
+    "xaddw",
+    "xchgb",
+    "xchgl",
+    "xchgq",
+    "xgetbv",
+    "xorb",
+    "xorl",
+    "xorps",
+    "xorq",
+    "xorw",
+    "xrstor",
+    "xsave",
+    "xsetbv",
+];
+
+/// The class of a mnemonic; `None` when it is in no table.
+fn kind(op: &str) -> Option<Kind> {
+    if let Ok(i) = TRANSFERS.binary_search_by_key(&op, |(name, _)| name) {
+        return Some(TRANSFERS[i].1);
+    }
+    if PREFIXES.binary_search(&op).is_ok() {
+        return Some(Kind::Prefix);
+    }
+    PLAIN.binary_search(&op).ok().map(|_| Kind::Plain)
+}
+
 /// The four instructions before `callq *%rdx` in `call_on_stack`.
 const SWITCH: [&str; 4] = [
     "movq %rsp, %rax",
@@ -633,10 +1140,23 @@ pub fn parse_disassembly(text: &str) -> Graph {
         to: u64,
         unconditional: bool,
     }
+    /// How far into `lea next(%rip), %r; push %r; lret` the last
+    /// instructions are.
+    enum Far {
+        None,
+        Loaded(String, u64),
+        Pushed(u64),
+    }
     let mut graph = Graph::default();
     let mut current: Option<u64> = None;
     let mut recent: Vec<String> = Vec::new();
     let mut jumps: Vec<Jump> = Vec::new();
+    let mut far = Far::None;
+    // (function, the `lret`, where it must go on).
+    let mut far_returns: Vec<(u64, u64, u64)> = Vec::new();
+    // The instruction above was a call or a jump: its comment names a
+    // target, not something loaded.
+    let mut after_transfer = false;
     for line in text.lines() {
         // `ffffffff80001000 <name>:`
         if let Some(rest) = line.strip_suffix(">:")
@@ -653,52 +1173,126 @@ pub fn parse_disassembly(text: &str) -> Graph {
             );
             current = Some(addr);
             recent.clear();
+            far = Far::None;
+            after_transfer = false;
             continue;
         }
         let Some(at) = current else { continue };
-        // `ffffffff80001004:      \tcallq\t0xffffffff80002000 <name>`
-        let Some((here, body)) = line.trim_start().split_once(':') else {
-            continue;
-        };
-        let Some(here) = hex(here) else { continue };
-        let body = body.trim();
-        if body.is_empty() {
+        let text = line.trim();
+        if text.is_empty() {
             continue;
         }
+        if text.starts_with("Disassembly of section ") {
+            current = None;
+            continue;
+        }
+        if let Some(more) = text.strip_prefix("# ") {
+            // The second comment of the instruction above, on a line of
+            // its own (`movl $imm, sym(%rip) # imm = ...` is followed by
+            // `# 0x... <sym>`): what its memory operand refers to.
+            if !after_transfer && let Some(value) = more.split_whitespace().next().and_then(hex) {
+                graph.constants.insert(value);
+                let function = graph.functions.get_mut(&at).expect("current function");
+                function.loads_code.insert(value);
+            }
+            continue;
+        }
+        // `ffffffff80001004:      \tcallq\t0xffffffff80002000 <name>`
+        let instruction = text
+            .split_once(':')
+            .and_then(|(here, body)| Some((hex(here)?, body.trim())))
+            .filter(|(_, body)| !body.is_empty());
+        let Some((here, body)) = instruction else {
+            // Never skipped: a line that cannot be read is not known to
+            // be harmless.
+            let function = graph.functions.get_mut(&at).expect("current function");
+            function
+                .unread
+                .push(format!("a line that is not an instruction: `{text}`"));
+            continue;
+        };
         // A trailing `# 0x... <symbol>` names what an operand refers to.
         // (`{closure#0}` has no space after its `#`.)
         let (code, comment) = match body.find("# ") {
             Some(cut) => (body[..cut].trim(), body[cut + 2..].trim()),
             None => (body, ""),
         };
-        let (op, args) = code
-            .split_once(|c: char| c.is_whitespace())
-            .map_or((code, ""), |(op, args)| (op, args.trim()));
+        fn split(code: &str) -> (&str, &str) {
+            code.split_once(|c: char| c.is_whitespace())
+                .map_or((code, ""), |(op, args)| (op, args.trim()))
+        }
+        let (mut op, mut args) = split(code);
+        // `rep<tab><tab>movsb ...`: the instruction is what follows the
+        // prefix. (A prefix alone on its line is an instruction of that
+        // name, and falls through to the next line.)
+        while kind(op) == Some(Kind::Prefix) && !args.is_empty() {
+            (op, args) = split(args);
+        }
+        let class = kind(op);
         let function = graph.functions.get_mut(&at).expect("current function");
         let target = || args.split_whitespace().next().and_then(hex);
-        let step = if op.starts_with("ret") || op.starts_with("sysret") || op.starts_with("iret") {
-            Step::Return
-        } else if op == "ud2" {
-            Step::Stop
-        } else if op == "int3" {
-            Step::Pad
-        } else if op.starts_with("call") {
-            match (args.starts_with('*'), target()) {
+        let is_call = class == Some(Kind::Call);
+        let is_jump = matches!(class, Some(Kind::Jump | Kind::Branch));
+        let is_return = class == Some(Kind::Return);
+        let step = match class {
+            Some(Kind::Return) => Step::Return,
+            Some(Kind::Stop) => Step::Stop,
+            Some(Kind::Pad) => Step::Pad,
+            Some(Kind::Call) => match (args.starts_with('*'), target()) {
                 (false, Some(to)) => Step::Call(to),
                 _ => Step::Fall,
-            }
-        } else if op.starts_with('j') {
-            match (args.starts_with('*'), target()) {
+            },
+            Some(Kind::Jump | Kind::Branch) => match (args.starts_with('*'), target()) {
                 // Settled below, where a jump table is recognised.
                 (true, _) | (false, None) => Step::Wild,
-                (false, Some(to)) if op == "jmp" || op == "jmpq" => Step::Jump(to),
+                (false, Some(to)) if class == Some(Kind::Jump) => Step::Jump(to),
                 (false, Some(to)) => Step::Branch(to),
+            },
+            Some(Kind::Plain | Kind::Prefix) => Step::Fall,
+            Some(Kind::FarReturn) => match far {
+                // `lea next(%rip), %r; push %r; lret`: goes on at `next`,
+                // which the last pass holds to be the next instruction.
+                Far::Pushed(next) if args.is_empty() => {
+                    far_returns.push((at, here, next));
+                    Step::Fall
+                }
+                _ => {
+                    function.unread.push(format!(
+                        "`{op}` at {here:#x}: a far return of no known shape"
+                    ));
+                    Step::Wild
+                }
+            },
+            Some(Kind::Refused) => {
+                function.unread.push(format!(
+                    "`{op}` at {here:#x}: a transfer of control this check does not model"
+                ));
+                Step::Wild
             }
-        } else {
-            Step::Fall
+            None => {
+                function
+                    .unread
+                    .push(format!("`{op}` at {here:#x}: a mnemonic in no table"));
+                Step::Wild
+            }
         };
         function.steps.push((here, step));
-        let transfer = op.starts_with("call") || op.starts_with('j');
+        // The far return's shape, one instruction at a time.
+        far = match (far, op) {
+            (_, "leaq") if args.contains("(%rip), %") => {
+                match (
+                    args.rsplit_once(", ").map(|(_, r)| r),
+                    comment.split_whitespace().next().and_then(hex),
+                ) {
+                    (Some(register), Some(next)) => Far::Loaded(register.to_string(), next),
+                    _ => Far::None,
+                }
+            }
+            (Far::Loaded(register, next), "pushq") if args == register => Far::Pushed(next),
+            _ => Far::None,
+        };
+        let transfer = is_call || is_jump;
+        after_transfer = transfer;
         if !transfer {
             let mut seen = Vec::new();
             if let Some(value) = comment.split_whitespace().next().and_then(hex) {
@@ -726,18 +1320,17 @@ pub fn parse_disassembly(text: &str) -> Graph {
             && recent.last().is_some_and(|before| before == "cli")
         {
             function.leaves_after_cli.push(squeeze(code));
+            function.cli_moves_at.push(here);
         }
         if op == "cli" {
             function.cli_at.push(here);
         } else if op == "hlt" {
             function.hlt_at.push(here);
         }
-        if op.starts_with("ret") || op.starts_with("sysret") {
+        if is_return {
             function.returns = true;
-        } else if op.starts_with("iret") {
-            function.returns = true;
-            function.iret = true;
-        } else if op.starts_with("call") {
+            function.iret |= op.starts_with("iret");
+        } else if is_call {
             let switch =
                 squeeze(code) == "callq *%rdx" && recent.iter().map(String::as_str).eq(SWITCH);
             if switch {
@@ -755,7 +1348,7 @@ pub fn parse_disassembly(text: &str) -> Graph {
                 }
                 _ => function.indirect.push(squeeze(code)),
             }
-        } else if op.starts_with('j') {
+        } else if is_jump {
             if args.starts_with('*') {
                 // A jump table: `movslq (%base,%index,4), %r`, `addq
                 // %base, %r`, `jmpq *%r`. It stays inside the function.
@@ -776,7 +1369,7 @@ pub fn parse_disassembly(text: &str) -> Graph {
                     function: at,
                     from: here,
                     to,
-                    unconditional: op == "jmp" || op == "jmpq",
+                    unconditional: class == Some(Kind::Jump),
                 });
             }
         } else if op.starts_with("push") {
@@ -815,6 +1408,14 @@ pub fn parse_disassembly(text: &str) -> Graph {
         } else if squeeze(code) == "popq %rsp" {
             function.pops_rsp += 1;
         } else if op.starts_with("xchg") && args.contains("%rsp") {
+            function.dynamic_rsp.push(squeeze(code));
+        } else if ["%esp", "%sp", "%spl"]
+            .iter()
+            .any(|part| args.split(',').any(|operand| operand.trim() == *part))
+        {
+            // Part of the stack pointer named as an operand: a write
+            // through it sets `rsp` to something no rule here follows.
+            // Neither kernel has one; none is waved through.
             function.dynamic_rsp.push(squeeze(code));
         } else if args.ends_with("%rsp")
             && !args.starts_with("%rsp")
@@ -879,6 +1480,57 @@ pub fn parse_disassembly(text: &str) -> Graph {
         if recent.len() > 4 {
             recent.remove(0);
         }
+    }
+    // Everywhere a direct jump or call lands, from any function.
+    let mut landings: BTreeSet<u64> = jumps.iter().map(|jump| jump.to).collect();
+    for function in graph.functions.values() {
+        landings.extend(function.callees.iter().copied());
+    }
+    for (addr, function) in graph.functions.iter_mut() {
+        // A far return goes on at the next instruction, or is not read.
+        for (_, at, next) in far_returns.iter().filter(|(owner, _, _)| owner == addr) {
+            let i = function
+                .steps
+                .binary_search_by_key(at, |(a, _)| *a)
+                .expect("recorded when it was pushed");
+            if function.steps.get(i + 1).map(|(a, _)| *a) != Some(*next) {
+                function.steps[i].1 = Step::Wild;
+                function.unread.push(format!(
+                    "`lret` at {at:#x}: the address it was given is not the next instruction"
+                ));
+            }
+        }
+        // A stack-pointer move counts as "after `cli`" only if the `cli`
+        // is its one way in (relay 1056, F2): it is the instruction
+        // before it, no direct jump or call from anywhere lands on the
+        // move, the function has no jump whose target is unknown (a jump
+        // table can land on any instruction), and nothing takes the
+        // move's address.
+        let unknown_landing = !function.unread.is_empty()
+            || function
+                .steps
+                .iter()
+                .any(|(_, step)| matches!(step, Step::Table | Step::Wild));
+        let mut kept = Vec::new();
+        let mut kept_at = Vec::new();
+        for (site, at) in function.leaves_after_cli.iter().zip(&function.cli_moves_at) {
+            let after_the_cli = function
+                .steps
+                .binary_search_by_key(at, |(a, _)| *a)
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .is_some_and(|before| function.cli_at.contains(&function.steps[before].0));
+            if after_the_cli
+                && !unknown_landing
+                && !landings.contains(at)
+                && !graph.constants.contains(at)
+            {
+                kept.push(site.clone());
+                kept_at.push(*at);
+            }
+        }
+        function.leaves_after_cli = kept;
+        function.cli_moves_at = kept_at;
     }
     for jump in jumps {
         let owner = graph
@@ -1487,6 +2139,13 @@ impl Graph {
             for site in &function.indirect {
                 problems.insert(format!("indirect transfer in {}: {site}", function.name));
             }
+            for what in &function.unread {
+                // Not a chain without a bound: code this check cannot
+                // read is a wrong input until someone classifies it.
+                let why = format!("{} is not read: {what}", function.name);
+                broken.borrow_mut().insert(why.clone());
+                problems.insert(why);
+            }
             if function.falls_into_nothing {
                 // Not a chain without a bound: an image whose code runs
                 // off the end of its last function is a wrong input.
@@ -1881,6 +2540,29 @@ pub fn check(
         )),
         Err(e) => failures.push(e),
     }
+    // Loud, wherever it is: a function this check could not read, reached
+    // by a bound or not.
+    let unread: Vec<(&Function, &String)> = graph
+        .functions
+        .values()
+        .flat_map(|f| f.unread.iter().map(move |what| (f, what)))
+        .collect();
+    if let Some((first, what)) = unread.first() {
+        failures.push(format!(
+            "{} instruction(s) or line(s) this check cannot read, in {} function(s); the first: {} in {}",
+            unread.len(),
+            graph.functions.values().filter(|f| !f.unread.is_empty()).count(),
+            what,
+            first.name
+        ));
+    }
+    lines.push(format!(
+        "instructions: every mnemonic is classified ({} that transfer control, {} prefixes, {} that do not); unread: {}",
+        TRANSFERS.len(),
+        PREFIXES.len(),
+        PLAIN.len(),
+        unread.len()
+    ));
 
     // What can arrive on the interrupted stack, from the interrupt table
     // the kernel installs: every handler address its builder loads. (Not
@@ -4262,5 +4944,397 @@ mod tests {
             code_pointers_in_data(&elf).unwrap(),
             BTreeMap::from([(0x40_2003, 0x40_1004), (0x40_2100, 0x40_1006)])
         );
+    }
+    /// Relay 1056, F1, the reviewer's input: the wrapper's way round its
+    /// panic is a `loop` (then `loope`, `loopne`, `jrcxz`), not a `j..`
+    /// branch. The taken edge is an edge.
+    #[test]
+    fn reviewer_1056_f1_a_loop_instruction_is_a_branch() {
+        for branch in ["loop", "loope", "loopne", "jrcxz", "jecxz", "jne"] {
+            let text = whole().replace(
+                "   13000:\tretq",
+                "   13000:\tcallq\t0x18000 <wrapper>\n   13005:\tretq",
+            ) + &format!(
+                "
+0000000000018000 <wrapper>:
+   18000:\t{branch}\t0x18007 <wrapper+0x7>
+   18002:\tcallq\t0x19000 <core::panicking::panic_fmt>
+   18007:\tnop
+
+0000000000018008 <fallthrough_return>:
+   18008:\tsubq\t$0x100, %rsp
+   1800f:\taddq\t$0x100, %rsp
+   18016:\tretq
+
+0000000000019000 <core::panicking::panic_fmt>:
+   19000:\tud2
+"
+            );
+            let mut sizes = whole_sizes();
+            for (addr, frame) in [(0x18000, 0), (0x18008, 256), (0x19000, 0)] {
+                sizes.insert(addr, frame);
+            }
+            let graph = parse_disassembly(&text);
+            assert!(!graph.functions[&0x18000].never_returns, "{branch}");
+            assert!(
+                !graph.is_panic_path(0x18000, &mut BTreeSet::new()),
+                "{branch}"
+            );
+            assert_eq!(
+                graph.bound(0x13000, &sizes).unwrap().depth,
+                8 + 8 + 8 + 256,
+                "{branch}"
+            );
+            let report = check(&text, &sizes, &none());
+            assert!(
+                report
+                    .lines
+                    .iter()
+                    .any(|l| l.contains("call chain 280 bytes over 3 frames")),
+                "{branch}: {:#?}",
+                report.lines
+            );
+        }
+    }
+
+    /// Relay 1056, F2, the reviewer's input: a branch lands on the stack
+    /// pointer's move, round the `cli`. The move is then not "after
+    /// `cli`", and the function is refused like any other that sets the
+    /// stack pointer at run time.
+    #[test]
+    fn reviewer_1056_f2_the_cli_must_be_the_moves_only_way_in() {
+        const OVERFLOWED: &str = "kernel::sched::stack_canary::overflowed";
+        let sizes = sizes(&[(0x1000, 8), (0x2000, 0), (0x3000, 8)]);
+        let shape = |body: &str| {
+            format!(
+                "\
+0000000000001000 <caller>:
+    1000:\tcallq\t0x2000 <{OVERFLOWED}>
+    1005:\tretq
+
+0000000000002000 <{OVERFLOWED}>:
+{body}
+0000000000003000 <core::panicking::panic_fmt>:
+    3000:\tud2
+"
+            )
+        };
+        let rest = "    2003:\tmovq\t%rax, %rsp
+    2006:\tcallq\t0x3000 <core::panicking::panic_fmt>
+    200b:\tud2
+";
+        let refused = |text: &str| {
+            let graph = parse_disassembly(text);
+            let function = &graph.functions[&0x2000];
+            assert!(!graph.leaves_its_stack_for_good(function), "{text}");
+            assert!(
+                graph
+                    .stack_pointer_problems(0x2000, &sizes)
+                    .iter()
+                    .any(|p| p.starts_with("the stack pointer is set at run time in")),
+                "{text}"
+            );
+            assert!(graph.bound(0x2000, &sizes).is_err(), "{text}");
+        };
+        // The reviewer's input, exactly.
+        refused(&shape(&format!(
+            "    2000:\tje\t0x2003 <{OVERFLOWED}+0x3>\n    2002:\tcli\n{rest}"
+        )));
+        // The same with every other conditional transfer.
+        for branch in ["loop", "jrcxz", "jmp"] {
+            refused(&shape(&format!(
+                "    2000:\t{branch}\t0x2003 <{OVERFLOWED}+0x3>\n    2002:\tcli\n{rest}"
+            )));
+        }
+        // A jump from another function lands on the move.
+        refused(
+            &(shape(&format!("    2000:\tnop\n    2002:\tcli\n{rest}"))
+                + "
+0000000000004000 <elsewhere>:
+    4000:\tjmp\t0x2003 <kernel::sched::stack_canary::overflowed+0x3>
+"),
+        );
+        // A call into the middle of it.
+        refused(
+            &(shape(&format!("    2000:\tnop\n    2002:\tcli\n{rest}"))
+                + "
+0000000000004000 <elsewhere>:
+    4000:\tcallq\t0x2003 <kernel::sched::stack_canary::overflowed+0x3>
+    4005:\tretq
+"),
+        );
+        // The move's address is taken (something can jump to it through a
+        // pointer).
+        refused(
+            &(shape(&format!("    2000:\tnop\n    2002:\tcli\n{rest}"))
+                + "
+0000000000004000 <elsewhere>:
+    4000:\tleaq\t-0x2004(%rip), %rax # 0x2003 <kernel::sched::stack_canary::overflowed+0x3>
+    4007:\tretq
+"),
+        );
+        // A jump table in the function can land anywhere in it.
+        refused(&shape(&format!(
+            "    1ff0:\tmovslq\t(%rcx,%rax,4), %rax\n    1ff4:\taddq\t%rcx, %rax\n    \
+             1ff7:\tjmpq\t*%rax\n    2002:\tcli\n{rest}"
+        )));
+        // With the `cli` as the one way in, it is the accounted shape.
+        let good = shape(&format!("    2000:\tnop\n    2002:\tcli\n{rest}"));
+        let graph = parse_disassembly(&good);
+        assert!(graph.leaves_its_stack_for_good(&graph.functions[&0x2000]));
+        assert!(graph.bound(0x1000, &sizes).is_ok());
+    }
+
+    #[test]
+    fn the_mnemonic_tables_are_sorted_disjoint_and_complete_for_transfers() {
+        let transfers: Vec<&str> = TRANSFERS.iter().map(|(name, _)| *name).collect();
+        for table in [&transfers[..], PREFIXES, PLAIN] {
+            assert!(table.windows(2).all(|pair| pair[0] < pair[1]), "{table:?}");
+        }
+        for name in &transfers {
+            assert!(!PLAIN.contains(name) && !PREFIXES.contains(name), "{name}");
+        }
+        for name in PREFIXES {
+            assert!(!PLAIN.contains(name), "{name}");
+        }
+        // No plain mnemonic has a transfer's spelling. (`jmp`, every
+        // `j..`, `call`, `loop`, a return, an interrupt or a system call.)
+        for name in PLAIN {
+            let transfer_like = name.starts_with('j')
+                || name.starts_with("call")
+                || name.starts_with("lcall")
+                || name.starts_with("ljmp")
+                || name.starts_with("loop")
+                || name.contains("ret")
+                || name.starts_with("int")
+                || name.starts_with("sys")
+                || name.starts_with("ud")
+                || ["vmcall", "vmmcall", "vmlaunch", "vmresume", "vmfunc", "rsm"].contains(name)
+                || name.starts_with("xbegin")
+                || name.starts_with("xabort")
+                || name.starts_with('<');
+            assert!(!transfer_like, "{name} is in the table of plain mnemonics");
+        }
+    }
+
+    /// The pinned `llvm-objdump`'s own output for a file assembled (GNU
+    /// as 2.42) with one of each control transfer: every spelling it
+    /// prints has a class, and none is plain. `int1`, `ud0` and a stray
+    /// byte it prints as `<unknown>`.
+    #[test]
+    fn every_transfer_spelling_the_disassembler_prints_has_a_class() {
+        const PRINTED: &str = "jo jno jb jae je jne jbe ja js jns jp jnp jl jge jle jg jrcxz \
+            jecxz loop loope loopne jmp jmpq ljmpl ljmpq callq lcalll lcallq retq lretl lretq \
+            iretl iretq iretw sysretl sysretq syscall sysenter sysexitl sysexitq int int3 ud2 \
+            ud1l xbegin xabort vmcall vmmcall vmlaunch vmresume vmfunc rsm uiret erets eretu";
+        for name in PRINTED.split_whitespace() {
+            let class = kind(name);
+            assert!(
+                !matches!(class, None | Some(Kind::Plain | Kind::Prefix)),
+                "{name}: {class:?}"
+            );
+        }
+        for name in ["loop", "loope", "loopne", "jrcxz", "jecxz", "jne"] {
+            assert_eq!(kind(name), Some(Kind::Branch), "{name}");
+        }
+        assert_eq!(kind("<unknown>"), None);
+        assert_eq!(
+            kind("xend"),
+            None,
+            "not seen in a kernel: unclassified, so refused"
+        );
+    }
+
+    /// A function with an instruction the check does not model, or does
+    /// not know, proves nothing, has no bound, and fails the whole check
+    /// even when nothing that is bounded reaches it.
+    #[test]
+    fn an_unmodelled_or_unknown_instruction_refuses_its_function() {
+        for odd in [
+            "int\t$0x80",
+            "syscall",
+            "xbegin\t0x19000 <core::panicking::panic_fmt>",
+            "ljmpq\t*(%rax)",
+            "lcallq\t*(%rax)",
+            "<unknown>",
+            "frobnicate\t%rax, %rbx",
+            "lretq",
+        ] {
+            let stray = format!(
+                "
+0000000000018000 <odd>:
+   18000:\t{odd}
+   18002:\tcallq\t0x19000 <core::panicking::panic_fmt>
+   18007:\tud2
+
+0000000000019000 <core::panicking::panic_fmt>:
+   19000:\tud2
+"
+            );
+            let text = whole() + &stray;
+            let graph = parse_disassembly(&text);
+            let function = &graph.functions[&0x18000];
+            assert_eq!(function.unread.len(), 1, "{odd}");
+            assert!(!function.never_returns, "{odd}");
+            assert!(!graph.is_panic_path(0x18000, &mut BTreeSet::new()), "{odd}");
+            let mut sizes = whole_sizes();
+            sizes.insert(0x18000, 8);
+            sizes.insert(0x19000, 0);
+            let no_bound = graph.bound(0x18000, &sizes).unwrap_err();
+            assert!(
+                no_bound.broken.iter().any(|b| b.contains("is not read")),
+                "{odd}: {no_bound:?}"
+            );
+            // Nothing bounded reaches `odd`; the report fails all the same.
+            let report = check(&text, &sizes, &none());
+            assert!(failed_with(&report, "this check cannot read"), "{odd}");
+        }
+        // The same function without the odd instruction is a panic path.
+        let plain = whole()
+            + "
+0000000000018000 <odd>:
+   18000:\tnop
+   18002:\tcallq\t0x19000 <core::panicking::panic_fmt>
+   18007:\tud2
+
+0000000000019000 <core::panicking::panic_fmt>:
+   19000:\tud2
+";
+        let graph = parse_disassembly(&plain);
+        assert!(graph.functions[&0x18000].unread.is_empty());
+        assert!(graph.is_panic_path(0x18000, &mut BTreeSet::new()));
+    }
+
+    /// Prefixes as the disassembler writes them: on the same line before
+    /// the instruction (a double tab), or alone on a line.
+    #[test]
+    fn an_instruction_behind_a_prefix_is_read_as_itself() {
+        let body = |lines: &str| {
+            format!("0000000000001000 <f>:\n{lines}\n0000000000002000 <g>:\n    2000:\tretq\n")
+        };
+        // `rep ret` is a return, not a plain instruction.
+        let graph = parse_disassembly(&body("    1000:\trep\t\tretq\n"));
+        assert!(graph.functions[&0x1000].returns);
+        assert!(!graph.functions[&0x1000].never_returns);
+        assert_eq!(graph.functions[&0x1000].falls_into, None);
+        // A prefixed jump is a jump.
+        let graph = parse_disassembly(&body("    1000:\trepne\t\tjmp\t0x2000 <g>\n"));
+        assert!(graph.functions[&0x1000].callees.contains(&0x2000));
+        assert!(graph.functions[&0x1000].leaves_by_jump);
+        // A prefixed `loop` is a branch.
+        let graph = parse_disassembly(&body(
+            "    1000:\taddr32\t\tloop\t0x1000 <f>\n    1003:\tretq\n",
+        ));
+        assert_eq!(graph.functions[&0x1000].jumps, vec![(0x1000, 0x1000)]);
+        // A string instruction behind `rep`, and `lock` on its own line.
+        let graph = parse_disassembly(&body(
+            "    1000:\trep\t\tmovsb\t(%rsi), %es:(%rdi)\n    1002:\tlock\n    \
+             1003:\tcmpxchgq\t%rcx, (%rdx)\n    1007:\tretq\n",
+        ));
+        assert!(graph.functions[&0x1000].unread.is_empty());
+        // What is behind a prefix is held to the tables too.
+        let graph = parse_disassembly(&body("    1000:\trep\t\tfrobnicate\n    1002:\tretq\n"));
+        assert_eq!(graph.functions[&0x1000].unread.len(), 1);
+    }
+
+    /// A line inside a function that is not an instruction is never
+    /// skipped: the second comment of the instruction above is read, and
+    /// anything else refuses the function.
+    #[test]
+    fn a_line_that_is_not_an_instruction_is_read_or_refuses() {
+        let text = "\
+0000000000001000 <f>:
+    1000:\tmovl\t$0x77686804, 0x1f0f94(%rip) # imm = 0x77686804
+                                                # 0x2000 <g>
+    100a:\tretq
+
+0000000000002000 <g>:
+    2000:\tretq
+";
+        let graph = parse_disassembly(text);
+        assert!(graph.functions[&0x1000].unread.is_empty());
+        // What the memory operand refers to is a named address.
+        assert!(graph.functions[&0x1000].loads_code.contains(&0x2000));
+        for odd in [
+            "\t\t...",
+            "    1004:",
+            "    not an address:\tnop",
+            "garbage",
+        ] {
+            let text = format!("0000000000001000 <f>:\n    1000:\tnop\n{odd}\n    100a:\tretq\n");
+            let graph = parse_disassembly(&text);
+            assert_eq!(graph.functions[&0x1000].unread.len(), 1, "{odd:?}");
+        }
+        // A new section's heading ends the function before it.
+        let text = "0000000000001000 <f>:\n    1000:\tretq\n\nDisassembly of section .text.x:\n\n0000000000002000 <g>:\n    2000:\tretq\n";
+        let graph = parse_disassembly(text);
+        assert!(graph.functions.values().all(|f| f.unread.is_empty()));
+    }
+
+    /// The far return, in the one shape the kernel has (the reload of
+    /// CS): it goes on at the next instruction. Any other is refused.
+    #[test]
+    fn a_far_return_is_read_only_as_the_reload_of_cs() {
+        let body = |lines: &str| format!("0000000000001000 <f>:\n{lines}    1020:\tretq\n");
+        let reload = "    1000:\tpushq\t%rax\n    1001:\tleaq\t0x3(%rip), %rax # 0x100b <f+0xb>\n    \
+                      1008:\tpushq\t%rax\n    1009:\tlretq\n    100b:\tmovq\t%rbx, %rcx\n";
+        let graph = parse_disassembly(&body(reload));
+        let function = &graph.functions[&0x1000];
+        assert!(function.unread.is_empty(), "{:?}", function.unread);
+        assert!(function.returns && !function.never_returns);
+        // The address pushed is not the next instruction.
+        let elsewhere = reload.replace("# 0x100b <f+0xb>", "# 0x1020 <f+0x20>");
+        assert_eq!(
+            parse_disassembly(&body(&elsewhere)).functions[&0x1000]
+                .unread
+                .len(),
+            1
+        );
+        // Another register pushed.
+        let other = reload.replace("    1008:\tpushq\t%rax", "    1008:\tpushq\t%rcx");
+        assert_eq!(
+            parse_disassembly(&body(&other)).functions[&0x1000]
+                .unread
+                .len(),
+            1
+        );
+        // Something between the push and the return.
+        let between = reload.replace("    1009:\tlretq", "    1009:\tnop\n    100a:\tlretq");
+        assert_eq!(
+            parse_disassembly(&body(&between)).functions[&0x1000]
+                .unread
+                .len(),
+            1
+        );
+        // A far return that drops stack too.
+        let drops = reload.replace("lretq\n", "lretq\t$0x8\n");
+        assert_eq!(
+            parse_disassembly(&body(&drops)).functions[&0x1000]
+                .unread
+                .len(),
+            1
+        );
+        // Nothing follows it.
+        let last = "0000000000001000 <f>:\n    1001:\tleaq\t0x3(%rip), %rax # 0x100b <f+0xb>\n    \
+                    1008:\tpushq\t%rax\n    1009:\tlretq\n";
+        assert_eq!(parse_disassembly(last).functions[&0x1000].unread.len(), 1);
+    }
+    /// The stack pointer written through one of its parts.
+    #[test]
+    fn a_write_through_part_of_the_stack_pointer_is_a_run_time_move() {
+        for odd in [
+            "movl\t%eax, %esp",
+            "movw\t%ax, %sp",
+            "xorl\t%esp, %esp",
+            "movb\t%al, %spl",
+        ] {
+            let text = format!("0000000000001000 <f>:\n    1000:\t{odd}\n    1002:\tretq\n");
+            let graph = parse_disassembly(&text);
+            assert_eq!(graph.functions[&0x1000].dynamic_rsp.len(), 1, "{odd}");
+            assert!(
+                graph.bound(0x1000, &sizes(&[(0x1000, 8)])).is_err(),
+                "{odd}"
+            );
+        }
     }
 }

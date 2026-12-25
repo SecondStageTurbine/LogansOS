@@ -917,3 +917,81 @@ no exit code. It is how the cycle and the by-name mistake above were found.
 Run: `cargo test -p xtask` 383 passed, 0 failed, 1 ignored (the depth check's own: 52); clippy on xtask and
 fmt clean. No kernel code changed. Nothing loosened: every change here refuses or follows something that
 was silently bounded.
+
+### 12.5 After relay 1056: every mnemonic is classified, and the canary's `cli` is its move's only way in
+
+Relay 1056 (`Plans/RETURN-2026-12-25-ot129-2b3a-never-returns-property-chad.md` on `main`): the fixed point
+is sound for the control flow the parser represents; two things it did not represent.
+
+**F1, the root: no instruction is read by the shape of its name any more.** The parser took a branch to be
+any mnemonic starting with `j`, a return any starting with `ret`, and everything else to fall through. So
+`loop`, `loope` and `loopne` lost their taken edge. Now each instruction's mnemonic is looked up in three
+tables in the source (`stack_depth.rs`, `Kind`, `PREFIXES`, `TRANSFERS`, `PLAIN`):
+
+- **`TRANSFERS`, 57 entries: every instruction that transfers control**, modelled or refused. Modelled:
+  the conditional branches (the sixteen `j..` the disassembler prints, `jrcxz`, `jecxz`, `loop`, `loope`,
+  `loopne`: all a taken edge and a fall-through), `jmp`/`jmpq`, `callq`, the returns (`retq`, `iretq`,
+  `iretl`, `iretw`, `sysretq`, `sysretl`), `ud2`, `int3`. Refused: `int`, far jumps and calls, `syscall`,
+  `sysenter`, `sysexit`, `xbegin`, `xabort`, the `vm..` family, `rsm`, `uiret`, `erets`, `eretu`, `ud1`.
+- **`PREFIXES`, 5:** `lock`, `rep`, `repne`, `addr32`, `{vex}`.
+- **`PLAIN`, 378: every other mnemonic in the two kernels**, none of which transfers control.
+- **A mnemonic in none of them is not guessed at.** Its function is refused (it proves nothing, it is never
+  "never returns", it has no bound) **and the whole check fails**, reached by a bound or not. A new
+  compiler, target feature or piece of assembly is a loud failure until someone classifies what it brought.
+
+How the tables were derived:
+
+- The spellings of the transfers are the pinned `llvm-objdump`'s own: a file with one of each (55 forms,
+  including the aliases `jc`, `jz`, `loopz` and so on) was assembled with GNU as 2.42 and disassembled with
+  the toolchain's `llvm-objdump`. It prints the aliases under 16 canonical `j..` names; `int1`, `ud0` and a
+  stray byte as `<unknown>` (in no table, so refused); `into` does not assemble in 64-bit mode. A test holds
+  every spelling it printed to a non-plain class.
+- `PLAIN` is every distinct mnemonic in the disassembly of the two kernels (the gate's and the product
+  image's code generation, 837,271 and 446,240 lines), with prefixes taken off, less the transfers:
+  **403 distinct mnemonics**, of which 24 transfer control, 1 is a prefix alone on its line (`lock`) and
+  378 are plain.
+- **Unmodelled transfers found in the real kernels: one, `lretq`** (once in each, in
+  `gdt::init_for_cpu`, the reload of CS: `lea next(%rip), %rax; push %rax; lretq`). The old parser read it
+  as a plain instruction, which happened to be right. It is now read only in that shape and only when the
+  address pushed is the next instruction; any other far return is refused.
+
+Three more things the same pass found, all of the "silently not read" kind:
+
+- **A prefix on the same line hid the instruction.** The disassembler writes `rep<tab><tab>movsb`, and the
+  first word was taken as the mnemonic: `rep retq` would have been a plain instruction. Prefixes are now
+  taken off first. (My first enumeration made the same mistake and missed `movsb`, `movsq`, `stosb`,
+  `stosq`, `vpdpbusd` and `xaddw`; the refusal caught it on the first run against the real kernels, which
+  failed with 19 and 22 unread instructions until those six were classified.)
+- **Lines that are not instructions were skipped.** There is one such shape in the kernels, 41 and 378
+  times: the second comment of an instruction with an immediate and a memory operand, on a line of its
+  own (`# 0x... <symbol>`). It is now read (the address is added to what the function names). Any other
+  line inside a function refuses the function.
+- **A write through `%esp`, `%sp` or `%spl`** was not seen as a write of the stack pointer. Neither kernel
+  has one. It is now a run-time move, like any the check cannot follow.
+
+**F2: the canary account's `cli`.** "Straight after a `cli`" was a check on the text. It is now a check on
+the paths: the `cli` is the instruction before the move, no direct jump or call from any function lands on
+the move, the function has no jump table and no jump to an unknown target (either can land anywhere),
+nothing unread, and nothing takes the move's address. Otherwise the move is an ordinary run-time move and
+the function is refused.
+
+**Tests** (9 added; the checker's own are 61, `cargo test -p xtask` 392 passed, 0 failed, 1 ignored):
+the reviewer's F1 input with `loop`, `loope`, `loopne`, `jrcxz`, `jecxz` and `jne` (each: not "never
+returns", not a panic path, 280 bytes in the whole report); the reviewer's F2 input, and the same with
+`loop`, `jrcxz`, `jmp`, a jump and a call from another function, the address taken, a jump table; the
+tables sorted, disjoint, and no plain mnemonic with a transfer's spelling; the disassembler's printed
+spellings; eight unmodelled or unknown instructions, each refusing its function and failing the report
+though nothing bounded reaches it; prefixes; lines that are not instructions; the far return's shape and
+five ways to miss it; the sub-register writes.
+
+**The real kernels** (the builds of 12.4, unchanged source): the report for each is line-for-line what it
+was, plus one line: `instructions: every mnemonic is classified (57 that transfer control, 5 prefixes, 378
+that do not); unread: 0`. Dev exit 0 (4 unbounded arrivals, none unrecorded), product exit 0 (6, none
+unrecorded), `--strict` 2 for both. `cargo clippy -p xtask --all-targets -- -D warnings` and
+`cargo fmt --all --check` are clean. No scenario was re-run: this range changes `tools/xtask` only.
+
+**What this does not do.** It classifies by mnemonic what control does. It does not prove the table of
+plain mnemonics against the instruction set's definition (it is the 378 seen, and the complete list of
+transfers is what keeps an unseen one from being called plain: an unseen plain one is refused, which is the
+safe side). Faults raised by an instruction are arrivals, counted where the report counts exceptions, not
+edges here. Jump tables are still recognised by their three-instruction shape.
