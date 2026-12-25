@@ -302,8 +302,13 @@ const SCENARIO: &str = "xsave_area_over_cap";
     not(feature = "neo-test-fatal-report-no-flush")
 ))]
 const SCENARIO: &str = "fatal_report_holding_serial";
-#[cfg(feature = "neo-test-fatal-report-no-flush")]
+#[cfg(all(
+    feature = "neo-test-fatal-report-no-flush",
+    not(feature = "neo-test-fatal-report-holding-sink")
+))]
 const SCENARIO: &str = "fatal_report_no_flush";
+#[cfg(feature = "neo-test-fatal-report-holding-sink")]
+const SCENARIO: &str = "fatal_report_holding_sink";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
 #[cfg(all(
@@ -15689,6 +15694,8 @@ extern "C" fn fatal_report_thread() -> ! {
     }
     crate::arch::x86_64::disable_interrupts();
     crate::drivers::console::serial::hold_lock_for_test();
+    #[cfg(feature = "neo-test-fatal-report-holding-sink")]
+    crate::log::block_sink::hold_sink_lock_for_test();
     FATAL_REPORT_ARMED.store(true, Ordering::Release);
     // What the report writes on this stack, by a fill and a scan: the
     // fault's frame lands at this stack pointer and everything the report

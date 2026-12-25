@@ -683,6 +683,13 @@ pub fn fatal_report_begins() {
     FATAL_REPORT.store(true, Ordering::Release);
 }
 
+/// `fatal_report_holding_sink`: take the sink's lock and never give it
+/// back, as code that faults inside a print's sink section leaves it.
+#[cfg(feature = "neo-test-fatal-report-holding-sink")]
+pub fn hold_sink_lock_for_test() {
+    core::mem::forget(SINK.lock());
+}
+
 /// Whether a fatal report has begun.
 #[cfg(not(feature = "fatal-report-flushes"))]
 pub fn fatal_report_begun() -> bool {

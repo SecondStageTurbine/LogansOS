@@ -9462,6 +9462,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // ...and with the sink's own lock held by the code that faulted: the
+    // report and the test kernel's exit must not wait for it. Control: the
+    // same kill-switch (the exit's flush waits: must FAIL).
+    TestScenario {
+        name: "fatal_report_holding_sink",
+        feature: "neo-test-fatal-report-holding-sink",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-90 P2: power-off and restart. Judged by QMP (`qmp::judge`), not by
     // debug-exit; see `run_ot90_power_scenario`.
     TestScenario {
@@ -20832,6 +20842,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "serial_probe_sink_failed"
         || scenario.name == "panic_serial_absent"
         || scenario.name == "fatal_report_no_flush"
+        || scenario.name == "fatal_report_holding_sink"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -21088,6 +21099,7 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "serial_probe_sink_failed"
         || scenario_name == "panic_serial_absent"
         || scenario_name == "fatal_report_no_flush"
+        || scenario_name == "fatal_report_holding_sink"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =

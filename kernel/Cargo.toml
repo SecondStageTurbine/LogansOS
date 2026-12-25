@@ -839,6 +839,12 @@ neo-test-fatal-report-holding-serial = ["neo-test"]
 # in it. The panic must not start a write to that disk. Control: the same
 # kill-switch (the panic flushes: must FAIL).
 neo-test-fatal-report-no-flush = ["neo-test", "neo-test-fatal-report-holding-serial"]
+# `fatal_report_holding_sink`: the same, and the faulting code also holds
+# the log sink's lock (it faulted inside a print's sink section). The
+# report's lines are dropped from the sink after a bounded try, and the
+# test kernel's exit does not wait for the lock. Control: the same
+# kill-switch (the exit's flush waits for the lock for ever: must FAIL).
+neo-test-fatal-report-holding-sink = ["neo-test", "neo-test-fatal-report-no-flush"]
 test-xsave-ebx-576 = ["xsave-fpu"]
 test-xsave-ebx-trusted = ["xsave-fpu"]
 # The XSAVE area cap's kill-switch: with it, an area larger than
