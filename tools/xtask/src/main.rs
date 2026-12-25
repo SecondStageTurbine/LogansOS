@@ -4693,6 +4693,28 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Kernel thread stacks have no guard page: a canary in the lowest words
+    // of each, looked at in the timer interrupt and at every context switch
+    // (`sched::stack_canary`). A kernel thread recurses to the low end of
+    // its stack and pushes into the canary; the machine must stop with the
+    // named panic, raised on the timer's own stack. Control:
+    // NEO_TEST_EXTRA_FEATURES=kthread-stack-unchecked (the kill-switch:
+    // nothing looks, and the scenario must FAIL).
+    TestScenario {
+        name: "kthread_stack_overflow",
+        feature: "neo-test-kthread-stack-overflow",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // ...and the same overflow seen at the context switch, interrupts off.
+    TestScenario {
+        name: "kthread_stack_overflow_switch",
+        feature: "neo-test-kthread-stack-overflow-switch",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     TestScenario {
         name: "irq_xmm_preserve_fxsave",
         feature: "neo-test-irq-xmm-preserve-fxsave",
@@ -27282,6 +27304,28 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "BOOTMOD admitted guaranteed_order=9",
             "the admitted zone must supply the order its span guarantees",
         )?;
+    }
+    if scenario.name == "kthread_stack_overflow" || scenario.name == "kthread_stack_overflow_switch"
+    {
+        let site = if scenario.name == "kthread_stack_overflow" {
+            "(seen in the timer interrupt)"
+        } else {
+            "(seen at a context switch)"
+        };
+        for needle in [
+            "kernel thread stack overflow: thread ",
+            " 'stack-eater' stack 0x",
+            ": canary word 1 at 0x",
+            site,
+            "kthread_stack_overflow: panic named=true on_timer_stack=true",
+        ] {
+            require_serial_contains(
+                scenario,
+                observed,
+                needle,
+                "a kernel thread that pushes into its stack's canary must stop the machine with the named panic, raised on the timer's stack",
+            )?;
+        }
     }
     if scenario.name == "xsave_area_over_cap" {
         for needle in [
