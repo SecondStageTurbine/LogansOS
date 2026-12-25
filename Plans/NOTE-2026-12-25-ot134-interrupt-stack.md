@@ -6,7 +6,8 @@ as follow-on." OT-135 (guard pages under kernel thread stacks) follows this and 
 Every line number is on `main` at `a3c84cb64`.
 
 **Amended after relay 1045** (the design review of this note at `a01992cb8`): the stack hop and the separation
-of deciding from switching stand; **section 17 supersedes** what sections 3.2, 4, 5, 7, 8, 11, 13 and 14 say
+of deciding from switching stand; **section 17 supersedes** what sections 3.2, 4, 5, 7, 8, 11, 13 and 14 say (and **section 18**, after relay 1049, supersedes section 17's rung
+table, its prerequisite rung and its fatal-chain placement)
 about nested arrivals, what handler bodies may do, the assertion, the entry census, the guard report, the
 machine check's entry, bring-up, the residual bound and the rung order. Where an earlier section and section
 17 disagree, section 17 is the design. Plain errors of fact are corrected in place and marked.
@@ -612,8 +613,9 @@ synchronous I/O, so this has to be true before any body runs on the interrupt st
 ### 17.3 F3: the assertion is in all three switch wrappers (replaces 4.2's "asserted in `switch_context`")
 
 `main` has three wrappers, each with its own assembly primitive: `switch_context` (`scheduler.rs:1266`),
-`switch_context_with_release1` (`:1291`, used by exit, `:2607`) and `switch_context_with_release2` (`:1331`,
-used by the blocking paths, `:2881`, `:2942`, `:3021`). The release wrappers do not go through
+`switch_context_with_release1` (`:1331`, used by exit, `:2607`) and `switch_context_with_release2` (`:1291`,
+used by the blocking paths, `:2881`, `:2942`, `:3021`) (the two line numbers were swapped here; corrected,
+relay 1049). The release wrappers do not go through
 `switch_context`. The invariant, **`irq_depth` is 0 at every context switch**, is asserted at the top of each
 of the three, in every build with the interrupt stack on. Each gets a control (17.9).
 
@@ -643,7 +645,8 @@ By installation in `idt.rs`, including what the first table missed:
 |---|---|---|---|
 | `timer_isr_entry` | `:314` | all | hops; requests: none, quantum, exit check |
 | `tlb_shootdown_ipi_entry`, `reschedule_ipi_entry` | `:317`, `:319` | all | hop; the reschedule IPI can request an exit check (two producers) |
-| `ahci_`, `nvme_`, `virtio_blk_`, `virtio_accel_`, `xhci_msi_interrupt_entry` | `:321` to `:332` | by driver feature | hop; none |
+| `ahci_`, `nvme_msi_interrupt_entry` | `:321`, `:323` | all (installed unconditionally; corrected, relay 1049) | hop; none |
+| `virtio_blk_`, `virtio_accel_`, `xhci_msi_interrupt_entry` | `:325` to `:332` | by driver feature | hop; none |
 | `i8042_interrupt_entry`, `i2c_hid_interrupt_entry` | `:337`, `:340` | by feature | hop; none |
 | **`audio_hda_interrupt_entry`** | `:343` | `audio-hda` | **missed before.** Same macro; hop; none. Its driver's handler takes no lock (I-14(a)) |
 | `spurious_interrupt_entry` | `:345` | all | hop; none |
@@ -850,3 +853,162 @@ spins, device waits and long interrupts-off stretches remain (CP-21, CP-115).
 | The machine-check stack static and unguarded for now | accepted as a documented interim limit | with 17.7's cookie and fatal chain specified now; it does not close fatal-stack overflow |
 | The reschedule IPI stays EOI-only for ring 0 | approved | CP-21 stays open |
 | The non-maskable interrupt's GS repair deferred | accepted as tracked debt | the common fatal chain must add no GS reads to it |
+
+## 18. Second amendment, after relay 1049 (supersedes 17.2's rung P0, 17.4's table and 17.6's placement)
+
+Relay 1049 (re-check at `7c91b99aa`; its RETURN is
+`Plans/RETURN-2026-12-25-ot134-interrupt-stack-design-recheck-janus.md` on `main`): closed, the nested
+decision, ownership and layout, the three wrappers, the census, the residual. Open: A, the prerequisite rung
+could not pass its own gate; B, an unfollowed indirect call is not clearance; C, the ordinary guard fault has
+no space contract; and the fatal chain was placed after rungs that need it.
+
+### 18.1 Open A: the prerequisite is split, and the assertion arrives with the conversion
+
+P0 as written raised the count around **today's** bodies and asserted "the count is 0 at every switch". But
+today's timer body switches inside itself (`timer.rs:415` → `scheduler.rs:1498` → `:1456`), and a
+force-killed ring-3 thread exits inside the reschedule IPI's body (`idt.rs:1205` → `scheduler.rs:2006` →
+release1 at `:2607`). Those are the kernel's ordinary preemption and kill: the assertion would stop the
+first boot. The split, by the PM's ruling (Seat J builds the first part):
+
+**P0a: the count and the stage-only rule, no assertion.**
+
+- `irq_depth` is raised by each stub before its body and lowered after; non-zero makes the log stage-only
+  (17.2 item 1), keeping `on_stage_only_cpu`'s existing protection against reading GS before it is set up
+  (`block_sink.rs:705`).
+- **The count travels with a thread across a switch that starts inside a handler.** Otherwise it does not
+  balance: after the timer on CPU A switches to a thread that had yielded voluntarily, that thread runs in
+  thread context with CPU A's count still 1; and the preempted thread, resumed later on CPU B, lowers CPU
+  B's count in its stub's tail. So each of the three switch wrappers reads this CPU's count into a local on
+  the outgoing thread's stack and sets the CPU's count to 0 before the switch, and restores the local into
+  the current CPU's count when that thread resumes. A switch that never returns (an exit) leaves 0. Thread
+  context always reads 0; a handler always reads its own depth; on any CPU.
+- No assertion about switches is possible or wanted in this rung.
+
+**P0b: the conversion, with no hop.** On today's stacks, with no interrupt stack yet:
+
+- The timer's and the reschedule IPI's bodies return a **request**; the stub's tail makes the one decision
+  (17.1), **lowers the count to 0**, and then switches or exits. The nested protocol (17.1) comes with it.
+- Ordinary behaviour is preserved exactly: the same early returns, preemption-disable and defer checks,
+  counters, and the ring-3-only condition on exits.
+- **Exit is chosen before any rotation, and the two results are mutually exclusive.** An exit decided after
+  `rotate` would act on the thread `rotate` just made current, not on the interrupted one.
+- **How the decision's result crosses back.** `SwitchParams` is four pointers (`scheduler.rs:1257`); it must
+  not come back as an aggregate stored on a stack that is about to be left. The stub reserves the slot for
+  it in **its own frame on the interrupted stack** before the body, passes its address to the decision
+  function, and reads it after hopping back (in R1 and R2; in P0b there is no hop and the same slot is
+  used). The slot belongs to that entry: a nested arrival has its own frame and never writes it.
+- **Now the assertion is true and is added**, at the top of all three wrappers, in every build; P0a's save
+  and restore around the wrappers is **removed in this same rung** (a switch at non-zero depth is no longer
+  legitimate). The three controls of 17.9 item 3 must each reach a real switch: a non-empty ready queue for
+  the yield, a real exit, a real park.
+- Why not leave the timer uncounted instead: once a device entry hops (R1), an unconverted timer nested in
+  it would rotate and switch underneath the device body. Conversion has to precede every hop.
+
+### 18.2 The fatal chain comes first (supersedes 17.4's "R4" placement of it)
+
+P0b adds a named halt (the assertion); R0 and R1 add the guard, canary and nesting halts. Each needs a
+report that cannot wait. So the common chain is its own rung, ahead of all of them:
+
+**F0: the emergency report.** Every fatal path that can start in interrupt context, on an IST stack, or on
+the emergency transition of 18.3: the serial port and the screen through the non-waiting path; **no block
+I/O** (`log::panic_flush` is skipped: `panic.rs:72` → `block_sink.rs:674` otherwise enters a write, even
+with the sink's own locks free and an allocator or driver lock held by the interrupted code); no
+allocation; no lock wait; no scheduling. In test kernels `fatal_kernel_trap` prints (`idt.rs:826`, `:827`)
+and then calls the harness's `unexpected_trap` or halts (corrected wording: it does not "print before it
+panics"); that print must use the non-waiting path too, since the interrupted handler may hold the serial
+lock. The depth check bounds F0's chain from its entry function, against the 20 KiB of the stack it runs
+on. What F0 does not promise: output when the port, the screen or that stack is itself unusable; and a
+failed **delivery** of a double fault is a shutdown (a later ordinary fault inside a double-fault handler
+is not always one: corrected wording).
+
+### 18.3 Open C: an interrupt-stack fault is always reported from the double-fault stack
+
+"If its frame fits, `page_fault` runs" promised a report without reserving space for one: with `rsp` 64
+bytes above the floor, the 48-byte frame fits and `page_fault_shim` (`idt.rs:180`) and the handler then
+fault before anything is named. The contract, which needs no reserve:
+
+**Any ring-0 fault whose `cr2` lies in the interrupt stacks' virtual range is reported from this CPU's
+double-fault stack, reached in one of two ways and no other:**
+
+1. the CPU delivers a double fault (the frame did not fit), on IST 0; or
+2. the frame did fit: the page fault's assembly entry, **before it pushes or calls anything**, tests the
+   saved CS for ring 0 and `cr2` against the one range that holds every CPU's interrupt stack and guards,
+   and on a match loads this CPU's double-fault stack pointer and calls the same classifier there. Inside
+   that range a mapped page never faults, so a fault there is a guard hit by construction; the test is two
+   compares and uses registers only (nothing is preserved: the path never returns).
+
+Both arrive at one classifier (which CPU's stack, low or high guard) running on the double-fault stack with
+F0's chain. This covers the four cases of 17.6, the timer's frame copy on IST 2 (its `cr2` is in the
+range), and held locks (F0 does not wait). Limits, stated: a second such fault while the first is being
+reported restarts at the top of the same stack and overwrites it (both are fatal); the double-fault stack is
+20 KiB, static and unguarded until OT-135; a corrupted `rsp` outside every mapped or guard range is not
+this contract's case.
+
+**Discriminator added to 17.9 item 6:** the frame-fits, reporter-does-not case (`rsp` a few words above the
+floor, a far access into the guard): named from the double-fault stack; with the transition disabled
+(control), not named.
+
+### 18.4 Open B: an unfollowed call blocks clearance; the report is about the body window
+
+- **Unresolved means not cleared.** A body is enabled on the interrupt stack only when every indirect call
+  its graph reaches has either its possible targets written down or a written invariant, reviewed. A printed
+  list of unfollowed calls is disclosure. The runtime guards stay regardless: they stop a switch, but not an
+  interrupt-flag change or a scheduler mutation that happened before it.
+- **Two windows.** The report is about the **body window** (from the stub's call of the body to its
+  return). The **tail** legitimately reaches the decision (`rotate`), a switch wrapper or the exit, and the
+  stub legitimately ends in `iretq`: those are named as approved, not forbidden.
+- **The forbidden set for the body window, by name:** the three wrappers and the three raw
+  `arch::x86_64::context::context_switch*` primitives under them; `yield_now` and its recording form; each
+  blocking function by name, including `try_block_current_with_token_and_guard` (`scheduler.rs:2956`);
+  `sched::exit`; **scheduler-current mutation**, `rotate` and `rotate_compute` (F1 showed the mutation
+  matters before any switch); `with_interrupts_enabled`, `enable_interrupts` (`arch/x86_64/mod.rs:476`),
+  `enable_interrupts_and_halt` (`:496`); and, **in the machine code itself**, any `sti` and any
+  flags-restoring instruction (`popf`), because an inlined helper has no symbol.
+- **The log's branch is context-sensitive and is recorded as such.** A plain call-graph walk follows the
+  non-staging branch of `block_sink::write_fmt` to the flush, although `irq_depth` non-zero always selects
+  staging in a body. That one edge is exempted by name, with its invariant ("`on_stage_only_cpu()` is true
+  whenever `irq_depth` is non-zero") and its discriminator (17.9 item 4, which also covers the same-device
+  I/O-gate contention of relay 1045). No other log edge is exempted.
+
+### 18.5 The rungs (supersedes 17.4's table)
+
+| Rung | What | Depends on | Gate |
+|---|---|---|---|
+| P0a | 18.1: the count, travelling across legacy switches; interrupt context stage-only for the log. No assertion. **Seat J's, in flight** | none | the handler-log scenario (17.9 item 4); counts read 0 in thread context after a preemption to a yielded thread, after a cross-CPU resume, after a kill from the timer and from the IPI; kill-switch text equality |
+| F0 | 18.2: the emergency report; `panic_flush` skipped on fatal paths | none | a fatal trap with the serial lock, the log sink and a driver lock held by the interrupted code completes; no block write attempted; the checker bounds the chain |
+| P0b | 18.1: timer and reschedule IPI converted to requests and the outermost tail, no hop; the assertion in three wrappers; P0a's save and restore removed | P0a, F0 | 17.9 items 1, 3, 9, 14; ordinary preemption and kills unchanged (the scheduler and kill batteries); the body-window report (18.4) |
+| R0 | The range, the mappings and guards, the per-CPU words, the classifier and the transition of 18.3, host layout tests. Nothing hops | F0 | host tests; 17.9 item 6 by injected faults; kill-switch text equality |
+| R1 | The macro's entries hop (the IPI's exits are already requests) | P0b, R0; each body cleared per 18.4 | 11.1, 11.2, 11.6, 11.8; 17.9 items 2, 6, 12, 13; the depth cap |
+| R2 | The timer hops; its per-CPU scratch repaired | R1 | 11.3; 17.9 items 10, 11; high-water marks, including the outer decision and the deepest nesting |
+| R4 | The machine check: its stack, cookie and entry (17.7) | F0 | 11.7; 17.9 items 7, 8 |
+| R5 | The checker's two accounts; acceptance of the size | R2, R4 | the checker's tests; both code generations |
+
+### 18.6 Smaller corrections from relay 1049
+
+- **The nesting cap is witnessed at its edge:** four levels run; the fifth is refused **before its body
+  starts**, through F0, by name. A scenario that nests once does not exercise the cap.
+- **The stop IPI** need not raise the count (a stop from depth 0 parks at 0; one that lands inside a handler
+  parks with that handler's depth, for good). Its bound includes the CPU lookup `park` does, not only the
+  EOI and the loop (the checker's 495 B on the product kernel counts `park`'s callees).
+- **The syscall-exit test entry** keeps today's stub under its control's feature and is excluded, by name,
+  from every "all entries hop" and "every entry is counted" statement.
+- **The machine check's entry:** a cookie that fails its check halts **without using the rejected pointer
+  and without entering Rust that reads GS**; the entry keeps the direction and alignment-check flag
+  clearing the exception shim does today (`idt.rs:145` to `:147`); the GS base is written with `wrmsr`
+  (never by guessing from the saved CS, never requiring `CR4.FSGSBASE`). If the same idea is applied to the
+  double fault, its error code moves the cookie to `[rsp+48]` and `[rsp+56]`. 17.9 item 7 observes the
+  cookie **inside** the fatal test hook (the handler does not return for anyone to look afterwards).
+- **References corrected:** the release wrappers' lines (in place, 17.3); `append` begins at
+  `block_sink.rs:215` and the writer calls `write_fmt` at `:561`; there are **four** `enter_stage_only` call
+  sites (`ai/admission.rs:667`, `sched/process.rs:5741`, `:5761`, `:5854`), not three; AHCI and NVMe are
+  installed unconditionally (in place, 17.5).
+- **The two unnamed edges of 17.10 have candidates from the review, not yet confirmed against the built
+  kernels:** the I2C-HID handler wakes its service thread (`touchpad.rs:1096`), and the wake can reach
+  `push_ready_locked_or_panic` (`scheduler.rs:3190`), whose ring-full branch panics (`:787`) and so reaches
+  the panic printer and the log; `rotate_compute` (`:978`) reaches the same helper. Those are exceptional
+  edges into logging. Whether they are the edges the checker's graph followed in each build is for R5 to
+  print. A service thread's own I/O is not the handler's.
+- **The count of entries** (the reviewer's reproduction from the sources and features): 18 exception,
+  NMI and machine-check entries, 15 of them synchronous faults; six maskable entries in every build (timer,
+  TLB IPI, reschedule IPI, AHCI, NVMe, spurious): 24 in the default dev build; the product image adds the
+  stop IPI, xHCI, PS/2 and I2C-HID: 28. That matches what the checker read from the two kernels.
