@@ -27,7 +27,7 @@ counterexamples, not claims that either body occurs in a real kernel.
    (`stack_depth.rs:2244`). Its graph is no longer a halt; `bound` refuses it
    with `false_halt never returns and is not a known panic path` (`:2260`).
    The whole-report stop-IPI reproduction is retained at `:2291`; its asserted
-   result is one unbounded arrival and `unrecorded() == [stop]` (`:2317`). Both
+   result is one unbounded arrival and `unrecorded() == [stop]` (`:2310`). Both
    tests passed independently. The CLI sends an unrecorded arrival to exit 2
    (`tools/xtask/src/main.rs:10051`, `:10063`), rather than recording this stop
    IPI or silently bounding it.
@@ -50,7 +50,7 @@ counterexamples, not claims that either body occurs in a real kernel.
    and `park` loops on CLI/HLT (`:174`). Seat Q reports the existing product
    ELF remains **495 B over five frames, six unbounded arrivals all recorded,
    exit 0**, and dev remains exit 0
-   (`Plans/RETURN-2026-12-23-ot129-2b3a-stack-swap-seat-q.md:789`). The
+   (`Plans/RETURN-2026-12-23-ot129-2b3a-stack-swap-seat-q.md:791`). The
    unconditional-loop positive test and all prior controls pass here, but I
    did not rebuild or run the dev/product ELFs; those image numbers remain
    Seat Q's evidence, not a new measurement by this reviewer.
