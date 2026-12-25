@@ -1061,7 +1061,7 @@ warnings` and `cargo fmt --all --check` clean. This range changes `tools/xtask` 
 
 **What is still read from text and not proven** (so that the next reader does not have to find it):
 
-- **That a jump table is one.** `jmpq *%r` is taken to stay inside its function when a `movslq (..,4)` and
+- **That a jump table is one** (printed in the report's "taken on trust" line, with the next; the PM accepted both as stated assumptions, 2026-12-25)**.** `jmpq *%r` is taken to stay inside its function when a `movslq (..,4)` and
   an `addq` are among the three instructions before it. Nothing holds *that* run to one way in: the rule
   above cannot be applied to it without first knowing where tables land, which is what it decides.
 - **Stack effects by name:** pushes, `enter`, `leave`, and writes to `rsp` are recognised by mnemonic and

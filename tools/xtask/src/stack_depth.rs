@@ -3291,7 +3291,11 @@ pub fn check_image(
     lines.push(format!(
         "taken on trust: a thread stack is {THREAD_STACK} bytes; the non-maskable interrupt and the double fault have stacks \
          of their own; one interrupt at a time on a stack (an interrupt gate masks \
-         the next, and this check does not prove that no handler turns interrupts back on)"
+         the next, and this check does not prove that no handler turns interrupts back on); \
+         an indirect jump is a jump table, staying in its function, when a `movslq (..,4)` and \
+         an `addq` are among the three instructions before it (that run is not held to one \
+         way in); what an instruction does to the stack pointer is read from its mnemonic and \
+         operands (pushes, `enter`, `leave`, writes to `rsp`), not from the mnemonic tables"
     ));
     Report {
         lines,
@@ -4880,6 +4884,8 @@ mod tests {
             l.starts_with("taken on trust:")
                 && l.contains("one interrupt at a time on a stack")
                 && l.contains("does not prove that no handler turns interrupts back on")
+                && l.contains("an indirect jump is a jump table")
+                && l.contains("read from its mnemonic and operands")
         }));
     }
 
