@@ -239,7 +239,10 @@ const IDT_BUILDER: &str = "kernel::arch::x86_64::idt::IDT::{closure#0}";
 /// Handlers that arrive asynchronously on the interrupted stack and never
 /// return: the machine check (no stack of its own, `idt.rs`) and the
 /// shutdown's stop IPI. They run on that stack before they halt, so their
-/// depth is part of the reserve (design note, 3.1; relay 1030, h).
+/// depth is part of the reserve (design note, 3.1; relay 1030, h). As the
+/// check stands none of them can be bounded: a function that never
+/// returns is refused unless it is a panic path, and a panic path is not
+/// followed, so the check says NOT BOUNDED for each (relay 1035, h).
 const ARRIVES_AND_HALTS: &[&str] = &["::machine_check", "::stop_ipi"];
 
 /// Handlers `idt.rs` gives a stack of their own. **Taken on trust:** the
@@ -473,6 +476,34 @@ pub fn parse_disassembly(text: &str) -> Graph {
             function.grows_at.push(here);
         } else if squeeze(code) == "movq %rsp, %rbp" {
             function.frame_pointer = true;
+        } else if op == "leave" || op == "leaveq" {
+            // `mov %rbp, %rsp; pop %rbp` in one instruction, with no `rsp`
+            // operand to see: the same rule as the explicit restore (relay
+            // 1035).
+            if !function.frame_pointer {
+                function.dynamic_rsp.push(squeeze(code));
+            }
+        } else if op == "enter" || op == "enterq" {
+            // `push %rbp; mov %rsp, %rbp; sub $n, %rsp`. A nesting level
+            // other than zero copies frame pointers too: not read.
+            let mut operands = args.split(',').map(str::trim);
+            let size = operands
+                .next()
+                .and_then(|n| n.strip_prefix('$'))
+                .and_then(hex);
+            let level = operands
+                .next()
+                .and_then(|n| n.strip_prefix('$'))
+                .and_then(hex);
+            match (size, level) {
+                (Some(size), Some(0)) => {
+                    function.pushed += 8 + size;
+                    function.largest_step = function.largest_step.max(size);
+                    function.grows_at.push(here);
+                    function.frame_pointer = true;
+                }
+                _ => function.dynamic_rsp.push(squeeze(code)),
+            }
         } else if squeeze(code) == "popq %rsp" {
             function.pops_rsp += 1;
         } else if op.starts_with("xchg") && args.contains("%rsp") {
@@ -765,6 +796,31 @@ impl Graph {
             .callees
             .iter()
             .all(|callee| self.is_panic_path(*callee, seen))
+    }
+
+    /// The panic paths a chain from `entry` reaches and [`Self::bound`]
+    /// does not follow, by name.
+    pub fn stops_at_a_panic(&self, entry: u64) -> Vec<String> {
+        let mut seen = BTreeSet::from([entry]);
+        let mut queue = vec![entry];
+        let mut stops = BTreeSet::new();
+        while let Some(addr) = queue.pop() {
+            let Some(function) = self.functions.get(&addr) else {
+                continue;
+            };
+            if Self::diverges(function) {
+                if self.is_panic_path(addr, &mut BTreeSet::new()) {
+                    stops.insert(function.name.clone());
+                }
+                continue;
+            }
+            for callee in &function.callees {
+                if seen.insert(*callee) {
+                    queue.push(*callee);
+                }
+            }
+        }
+        stops.into_iter().collect()
     }
 
     /// Never returns: no return instruction and no jump out.
@@ -1330,7 +1386,35 @@ pub fn check(
             faults += 1;
             continue;
         };
+        // A handler that arrives and halts runs its halt on the
+        // interrupted stack. Where the halt is a panic, the bound above
+        // stops at the panic's entry (an overflow on a path that is
+        // already a halt is a halt), and that prefix is not the depth the
+        // reserve needs: the panic handler prints, draws and flushes on
+        // this stack. Not followed, so not bounded (relay 1035, h).
+        let halts = what != "interrupt";
+        let stops = if halts {
+            graph.stops_at_a_panic(*addr)
+        } else {
+            Vec::new()
+        };
         match graph.bound(*addr, sizes) {
+            Ok(bound) if !stops.is_empty() => {
+                largest_frame = largest_frame.max(bound.largest_frame);
+                reserve = None;
+                failures.push(format!(
+                    "{what} {name} cannot be bounded: its halt is a panic ({}), which runs on \
+                     the interrupted stack and whose depth this check does not follow; the \
+                     {} bytes it can state end where the panic begins",
+                    short(&stops[0]),
+                    bound.depth
+                ));
+                lines.push(format!(
+                    "{what} {name}: NOT BOUNDED: {} bytes down to the panic's entry, and the \
+                     panic handler's own depth below that is not followed",
+                    bound.depth
+                ));
+            }
             Ok(bound) => {
                 largest_frame = largest_frame.max(bound.largest_frame);
                 reserve = reserve.map(|r| r.max(bound.depth));
@@ -2208,8 +2292,8 @@ mod tests {
                 .iter()
                 .any(|l| l.starts_with("asynchronous reserve: NOT BOUNDED"))
         );
-        // Installed through its shim, halting in a panic: bounded, and
-        // too deep for the borrowed stack and for a thread's.
+        // Installed through its shim, halting in a panic: the check can
+        // state the depth down to the panic's entry, and no further.
         let shim = format!(
             "\n0000000000018100 <{SHIM}>:\n   18100:\tpushfq\n   18101:\tpopfq\n   18102:\tjmp\t0x18000 <{HANDLER}>\n"
         );
@@ -2220,24 +2304,56 @@ mod tests {
         let text = installing(&[(0x18100, SHIM)]) + &shim + &panics;
         sizes.insert(0x1b000, 24);
         let report = check(&text, &sizes, &none());
-        assert!(failed_with(&report, "bytes; the stack has 262080"));
-        assert!(failed_with(&report, "a thread stack has 32768"));
-        // With a frame that fits, it is the reserve when it is the
-        // deepest: the shim's account (8 pushed, 15 of alignment, 56 from
-        // the CPU), the jump's 8, the handler's 2,000. What a function
-        // that only panics calls is not followed (`PANIC_PATHS`).
+        assert!(
+            failed_with(
+                &report,
+                "the 524375 bytes it can state end where the panic begins"
+            ),
+            "{:#?}",
+            report.failures
+        );
+        // With a frame that fits, it is still not bounded: the 2,087
+        // bytes the check can state (the shim's account, the jump, the
+        // handler's 2,000) end where the panic begins, and the panic
+        // handler runs on this stack too.
         sizes.insert(0x18000, 2_000);
         let report = check(&text, &sizes, &none());
-        assert_eq!(report.failures, Vec::<String>::new());
-        let reserve = 8 + 15 + 56 + 8 + 2_000;
+        assert_eq!(report.failures.len(), 1, "{:#?}", report.failures);
+        assert!(
+            failed_with(
+                &report,
+                "cannot be bounded: its halt is a panic (kernel::arch::x86_64::idt::machine_check), which \
+                 runs on the interrupted stack and whose depth this check does not follow; \
+                 the 2087 bytes it can state end where the panic begins"
+            ),
+            "{:#?}",
+            report.failures
+        );
         assert!(
             report
                 .lines
                 .iter()
-                .any(|l| l.starts_with(&format!("asynchronous reserve: {reserve} bytes"))),
-            "{:#?}",
-            report.lines
+                .any(|l| l.starts_with("asynchronous reserve: NOT BOUNDED"))
         );
+        // Relay 1035's input: a 392-byte handler whose panic entry has a
+        // 65,536-byte frame. It used to print 479 bytes and pass.
+        sizes.insert(0x18000, 392);
+        sizes.insert(0x1b000, 65_536);
+        let deep = text.replace(
+            "   1b000:\tud2",
+            "   1b000:\tsubq\t$0x10000, %rsp\n   1b007:\tud2",
+        );
+        let report = check(&deep, &sizes, &none());
+        assert!(
+            failed_with(
+                &report,
+                "the 479 bytes it can state end where the panic begins"
+            ),
+            "{:#?}",
+            report.failures
+        );
+        sizes.insert(0x18000, 2_000);
+        sizes.insert(0x1b000, 24);
         // A handler that halts some other way has no bound.
         let spins = handler.replace("ud2", "jmp\t0x18007 <x>");
         let text = installing(&[(0x18100, SHIM)]) + &shim + &spins;
@@ -2350,6 +2466,22 @@ mod tests {
             f("    1000:\tmovq\t%rsp, %rbp\n    1003:\tleaq\t0x28(%rbp), %rsp\n").dynamic_rsp,
             ["leaq 0x28(%rbp), %rsp"]
         );
+        // `leave` restores from the frame pointer with no operand to see.
+        assert_eq!(f("    1000:\tleave\n").dynamic_rsp, ["leave"]);
+        assert_eq!(f("    1000:\tleaveq\n").dynamic_rsp, ["leaveq"]);
+        assert!(
+            f("    1000:\tmovq\t%rsp, %rbp\n    1003:\tleave\n")
+                .dynamic_rsp
+                .is_empty()
+        );
+        // `enter` sets the frame pointer and lowers `rsp`.
+        let enter = f("    1000:\tenter\t$0x100, $0x0\n    1004:\tleave\n");
+        assert_eq!((enter.pushed, enter.frame_pointer), (8 + 0x100, true));
+        assert!(enter.dynamic_rsp.is_empty());
+        assert_eq!(
+            f("    1000:\tenter\t$0x100, $0x1\n").dynamic_rsp,
+            ["enter $0x100, $0x1"]
+        );
         // An exchange, either way round; a pop; a comparison writes nothing.
         assert_eq!(
             f("    1000:\txchgq\t%rsp, %rax\n").dynamic_rsp,
@@ -2394,6 +2526,28 @@ mod tests {
             why.reasons,
             ["f pops the stack pointer 1 time(s) outside a stack switch"]
         );
+    }
+
+    /// Relay 1035, the reviewer's input: the timer's handler does `leave;
+    /// ret` and never set a frame pointer, so `rsp` is loaded from
+    /// whatever `rbp` its caller left.
+    #[test]
+    fn reviewer_f3_a_leave_without_a_frame_pointer_fails() {
+        for leave in ["leave", "leaveq"] {
+            let text = whole().replace(
+                "   16000:\tretq",
+                &format!("   16000:\t{leave}\n   16001:\tretq"),
+            );
+            let report = check(&text, &whole_sizes(), &none());
+            assert!(
+                failed_with(
+                    &report,
+                    &format!("the stack pointer is set at run time in timer_rust_handler: {leave}")
+                ),
+                "{:#?}",
+                report.failures
+            );
+        }
     }
 
     /// Relay 1030, g, the reviewer's input: a timer handler that turns

@@ -566,3 +566,48 @@ No test was ignored, and no budget or timeout was raised.
   on both, with 4 failures (dev) and 5 (product), as the table in 10.2 gives.
 - Nothing else: no kernel build, no QEMU, no workspace-wide run. Only this one host file changed.
 
+### 10.7 Relay 1035: `leave`, and the machine check is not bounded on either kernel
+
+Reviewer's RETURN: `Plans/RETURN-2026-12-24-ot129-2b3a-depth-recheck2-chad.md` (branch
+`codex/ot129-2b3a-depth-recheck2-chad`). The two F3 inputs of relay 1030 are closed and F2 stays closed with
+relocations read. Two things were open; both are answered in the checker only.
+
+**`leave`.** It is `mov %rbp, %rsp; pop %rbp` in one instruction with no `rsp` operand, so the parser did not
+see it. It now follows the explicit restore's rule: allowed only in a function that has set its frame pointer,
+otherwise a run-time move, which fails. `enter` is read too (it sets the frame pointer and lowers `rsp` by its
+operand; a nesting level other than zero fails). The reviewer's input is a test,
+`reviewer_f3_a_leave_without_a_frame_pointer_fails`, for both spellings. No function in either kernel is newly
+refused.
+
+**The machine check (h).** Section 10.2 reported 479 B for the product kernel and said that figure stops where
+the panic begins. The reviewer rejects stopping there, and is right: the panic handler prints, draws and
+flushes on the interrupted stack, and a prefix of the path is not its depth. The check no longer offers the
+prefix as a bound. For a handler that arrives and halts, if the chain ends in a panic the result is NOT
+BOUNDED, with the reason and the prefix stated as a prefix (`stops_at_a_panic`). I did not try to bound the
+panic handler: that is the same unbounded printing and formatting the timer's path already fails on.
+
+As the rules stand, **no handler that arrives and halts can be bounded by this check**: a function that never
+returns is refused unless it is a panic path, and a panic path is not followed. So the honest result is:
+
+| Arrivals with no bound | Gate (dev) | Product |
+|---|---|---|
+| Maskable interrupts | timer, reschedule, AHCI | timer, reschedule, AHCI, xHCI, I2C-HID |
+| Machine check | yes: `machine_check` never returns and is not a panic path | **yes**: its halt is a panic; 479 B down to the panic's entry |
+| Failures printed | 4 | 6 |
+
+That is the case for giving the machine check a stack of its own (an IST slot, as the non-maskable interrupt
+and the double fault have) in the work item J.c. is deciding: on its own stack it leaves this reserve
+altogether, and no bound of its halt is needed here. Until then the machine check is one of the unbounded
+arrivals on both kernels.
+
+The reviewer's input (a 392-byte handler whose panic entry has a 65,536-byte frame, which printed 479 bytes and
+passed) is now in `reviewer_h_a_machine_check_path_is_part_of_the_reserve` and fails.
+
+**Changed expectation, for the standing item:** that test used to assert that a machine-check handler halting
+in a panic *is* bounded and sets the reserve. It now asserts the opposite. That is the reviewer's ruling, not a
+loosening: the check refuses more than before.
+
+Run for this: `cargo test -p xtask stack_depth`, 35 passed (34 before; one added); clippy on xtask and
+`cargo fmt --all --check` clean; `cargo xtask stack-depth` on both kernels rebuilt at this head: exits 1, with 4
+failures (dev) and 6 (product). No kernel code changed; no QEMU run was repeated.
+
