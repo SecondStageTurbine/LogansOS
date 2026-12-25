@@ -9,7 +9,8 @@
 //!
 //! Not IRQ-safe by itself: callers hold it with interrupts off, and no
 //! interrupt path takes it. It imports only `core`, so the host KAT crate
-//! (`tools/cap-graph-logic-tests`) mounts it via `#[path]`.
+//! (`tools/cap-graph-logic-tests`) mounts it via `#[path]`; its held-spin
+//! count (`sync::held`, THINK long-IF=0 §5.1) is kernel-only.
 
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
@@ -20,6 +21,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub struct TicketMutex<T> {
     next: AtomicU32,
     serving: AtomicU32,
+    /// The held-spin counter the live holder charged; swapped out at release
+    /// so it is discharged exactly once (kernel only).
+    #[cfg(target_os = "none")]
+    held: crate::sync::held::Charge,
     value: UnsafeCell<T>,
 }
 
@@ -41,6 +46,8 @@ impl<T> TicketMutex<T> {
         Self {
             next: AtomicU32::new(0),
             serving: AtomicU32::new(0),
+            #[cfg(target_os = "none")]
+            held: crate::sync::held::Charge::new(),
             value: UnsafeCell::new(value),
         }
     }
@@ -51,6 +58,7 @@ impl<T> TicketMutex<T> {
         while self.serving.load(Ordering::Acquire) != ticket {
             spin_loop();
         }
+        self.charge_held();
         TicketMutexGuard {
             lock: self,
             _shares_t: PhantomData,
@@ -76,10 +84,25 @@ impl<T> TicketMutex<T> {
                 Ordering::Relaxed,
             )
             .ok()
-            .map(|_| TicketMutexGuard {
-                lock: self,
-                _shares_t: PhantomData,
+            .map(|_| {
+                self.charge_held();
+                TicketMutexGuard {
+                    lock: self,
+                    _shares_t: PhantomData,
+                }
             })
+    }
+
+    #[inline(always)]
+    fn charge_held(&self) {
+        #[cfg(target_os = "none")]
+        crate::sync::held::acquire(&self.held);
+    }
+
+    #[inline(always)]
+    fn discharge_held(&self) {
+        #[cfg(target_os = "none")]
+        crate::sync::held::release(&self.held);
     }
 }
 
@@ -101,6 +124,7 @@ impl<T> DerefMut for TicketMutexGuard<'_, T> {
 
 impl<T> Drop for TicketMutexGuard<'_, T> {
     fn drop(&mut self) {
+        self.lock.discharge_held();
         // Only the holder writes `serving`, so a plain increment is enough.
         let next = self.lock.serving.load(Ordering::Relaxed).wrapping_add(1);
         self.lock.serving.store(next, Ordering::Release);

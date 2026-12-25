@@ -162,6 +162,8 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-117 | **A park that sleeps on work it already read** (park audit, 2026-12-07; #197's batch red). An event loop reads its input (consuming it), notes work for its next turn instead of doing it now, then parks on a wait set that no longer has anything ready: the work waits for an unrelated wake (a key, a client message, the idle deadline). On an idle desktop that is never | Any level-triggered event loop that consumes its wake source before it acts: the WM's session loop (`apps::turns` → pointer tick → park), Home's loops, the lock | **Guarded (WM, the one park rule):** every kind of read-but-not-done work is one `neo_atrium::park::PendingWork` variant; the loop's park deadline is 0 while any is pending; work that can't run in the next turn (the screen changed hands) is dropped or answered at that exit, never carried. Events with no wake source at all get a bounded watch, scoped to while they can happen, not a global tick (CP-58) | **Yes: `desktop_park_latch_boot` (H1), `login_windows_open_with_yield` (relay 739), `login_lock_no_pointer` (H6), `desktop_lens_exit_boot` (H3); each fails without its fix; host tests walk `PendingWork::ALL`** |
 | CP-122 | **Authority checked at lookup, used after the revoke returned** (OT-126 rung 1B, 2026-12-05). A syscall copies a handle's object out of the table (a transient `Arc`), then works outside the table lock; a revoke on another CPU removes the handle and returns, and the syscall then publishes through its copy. The object's lifetime is not its authority | Any handle whose object a syscall uses after dropping the table lock (streams, sockets, pipes) | **Designed out (audio streams):** table membership carries the count; the last removal clears ALIVE and waits out any publish already in its IF-off window; a publish starts only while ALIVE. No lock in the release path (CP-37), no hardware (the service stops the converter) | **Yes (`audio_hda_playback`: the stream revoked, then the cap above a second stream granted to another process: every later write and query is EBADF in both)** |
 | CP-125 | **A non-owner CPU's one admitted UART section racing the panic owner's unlocked output** (serial phase B0, 2026-12-13). In a build without `fb-progress-console`, the panic owner never waits for `SERIAL`: one try, then a lock-free COM1 handle. Another CPU whose gate read "no panic" just before the claim can still be writing its one admitted UART section, so the two writers' bytes interleave on the wire | Serial / panic path (`serial::gate`, `uart_panicking`) | **Accepted, bounded:** every UART writer's gate is the first statement inside its IF-off section, so at most one residual section per non-owner CPU after the claim; its next section halts at the gate; the forced write is marked once (`[serial] panic: SERIAL held, unlocked writes (forced=1)`); text may garble, no software ownership cycle forms (transmit is one `outb` after an LSR read; nothing reprograms the UART). Kill-switch `serial-panic-blocking` | **Yes (`panic_serial_nested_admission`: exactly one post-claim section, then a halt at the outer print's gate; control with the gate at entry writes two; `panic_serial_other_cpu_halts`, `_isr`, `_bytes`: a live writer halts per entry point; `panic_serial_wedged_other`: a silent holder, intact text)** |
+| CP-127 | **A section guard that fails open when it can't read its own identity** (relay 1021 R3.1, 2026-12-24). A per-CPU section ("this CPU may not block or do I/O") is checked by reading this CPU's id. When that read isn't safe (GS unknown after another CPU's fatal mark, or readiness never published after a degraded AP bringup) the check answers "not in a section", so the caller takes the very path the section forbids, on a CPU that may be inside one | Any guard keyed by per-CPU identity whose answer chooses between a safe path and a forbidden one: the log sink's stage-only check (`log/block_sink.rs`, `on_stage_only_cpu`), and any later per-CPU "no-block" or "no-IRQ-window" section | **Was EXPOSED (round 3 of the IRQ-window primitive, with the primitive off) → guarded:** `log/stage_route.rs::must_stage`: with a section open anywhere and identity unknown, the line is staged (try-lock only, no flush); identity is read only when it is safe | **Yes (host: `open_section_with_gs_unknown_stages_without_reading_gs`, which fails on the round-3 expression)** |
+| CP-128 | **A kernel thread stack that overflows into the heap beside it** (PR #265's CI, 2026-12-25; B-30, B-33). Kernel thread stacks are 32 KiB heap `Vec`s with no guard page (`sched/thread.rs`), so a chain that runs past the low end writes into whatever heap object lies below, silently. The symptom shows up far from the cause: a timer interrupt's `pushfq` landed in CPU 0's `PerCpuScheduler` (its lock byte read 8, CPU 0 spun for good); a CDC-ECM hot-plug faulted in `consume_preempt_defer`, and with the canary in place in the allocator's free list | Every kernel thread stack, deepest where a class driver binds on the `usb-ports` kthread (hot-plug enumeration behind a hub); any large frame on a kthread chain | **Was EXPOSED → guarded per driver, not in general:** the class drivers' slot tables moved to the heap (`hid_keyboard` #267, `cdc_ecm` and `hid_mouse` #269), so no bind frame copies a kilobyte table by value; the canary at the stack floor (#268) catches gradual growth at a switch or tick, but not one large frame that steps past it; a guard page (OT-135) is the general fix. Product kernels (opt-level 3) have bind frames of 3-6 KB | **Yes for the measured chains: `usb_hotplug` (keyboard replug through a hub; hung 4/4 on #265 before #267) and `usb_net_hotplug` (USB-Ethernet, then a mouse, behind a hub; faults on main before #269); `kthread_stack_overflow` and its switch and exhausted legs (#268) for the canary** |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. CP-114 was added by #115 (OT-101).
 
@@ -5125,3 +5127,81 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   holder halts at the gate. Kill-switch `serial-panic-blocking`: the holding and wedged legs time out.
 - **Source.** Ours (B0's relays 970, 976, 982, 994). Linux's 8250 console takes the same trade on oops: with
   `oops_in_progress` it only tries the port lock and writes either way. Read for the principle only.
+
+### CP-127 — A section guard that fails open when it can't read its own identity
+
+- **Shape.** A per-CPU section forbids something on the CPU inside it: the fault-kill's stage-only log
+  section forbids waiting on the sink's inner lock and inline block I/O (CP-71). The check reads this
+  CPU's id to see whether it is inside one. Round 3 of the IRQ-window primitive (relay 999 F6) gated that
+  read on readiness, correctly, because GS may not be readable. But the gate answered "not in a
+  section", and "not in a section" picks the normal path: the blocking, flushing one.
+- **How it is reached, with the primitive off (relay 1021).** CPU 0 is in a ring-3 fault-kill's IF=0
+  stage-only section with a full staged buffer. CPU 1 takes an NMI and marks GS unknown (global). CPU 0
+  logs its next line: readiness is false, so it takes `SinkWriter`, whose `append` takes the inner lock
+  and flushes inline at IF=0. A second route needs no trap at all: an AP bringup that never publishes
+  READY leaves every later stage-only section unprotected.
+- **The rule.** When a guard can't tell whether this CPU is in a restricted section, it takes the
+  restricted (safe) path, not the normal one. The safe path here never waits and never does block I/O.
+  Its durability contract is stage-or-counted-drop, not lossless: a line is staged for a later
+  `flush_pending`, or, with the staging buffer full or a sink lock busy, dropped and counted. Taking it
+  on a CPU that wasn't in a section costs only that. The normal path taken inside a section costs the
+  contract.
+- **Guard.** `kernel/src/log/stage_route.rs::must_stage(mask, gs_ready, own_bit)`: no section open
+  anywhere → not staged, GS never read; a section open and GS unknown → staged, GS never read; GS
+  readable → staged only on a CPU in the section. Pure, so the host tests mount it unchanged.
+- **Discriminator.** `tools/irq-window-logic-tests`, `stage_route_tests`: three tests;
+  `open_section_with_gs_unknown_stages_without_reading_gs` fails when the body is replaced with the
+  round-3 expression (`mask != 0 && gs_ready && mask & own_bit() != 0`). No guest leg: the guest
+  scenarios that mark GS unknown have no block sink to observe.
+- **Source.** Ours. The principle is fail-safe defaults: a check that can't be evaluated is answered
+  with the restrictive outcome.
+
+### CP-128 — A kernel thread stack that overflows into the heap beside it
+
+- **Shape.** Kernel thread stacks are 32 KiB `Vec`s from the kernel heap, with no guard page below them
+  (`kernel/src/sched/thread.rs`). A call chain that goes past the low end doesn't fault: it writes into
+  the heap object that happens to sit below, and the damage shows up later, in that object's owner.
+- **How it was reached.**
+  - PR #265 (the held-spin count) hung `usb_hotplug` 4/4 on CI. A gdb watchpoint on CPU 0's
+    `PerCpuScheduler.cpu_id`, which nothing writes after boot, fired on a timer interrupt's `pushfq`:
+    the `usb-ports` kthread's hot-plug chain had reached 33,440 B. CPU 0's scheduler lock byte read 8,
+    and CPU 0 spun on it for good.
+  - B-33: a USB-Ethernet (CDC-ECM) adapter hot-plugged behind a hub overflowed on main with no other
+    change. `cdc_ecm::bind_inner` was entered 10,744 B deep and its own frame was 23,048 B, so its
+    locals alone ended past 32,768 B. The run took a `#PF` in `consume_preempt_defer`.
+  - The cause in both was the same shape: a driver's `Inner` held a kilobyte slot table inline, and
+    `bind_inner` moved `Inner` by value (into the struct literal, the lock, the `Arc`). At opt-level 0,
+    the scenario kernels' profile, every move is another full copy in the frame.
+- **Depths, measured with gdb in test kernels** (from `kthread_trampoline`; the deepest point is the
+  allocator leaf, `linked_list_allocator::hole::Cursor::split_current`, under `configure_endpoints`):
+
+  | Tree | Keyboard replug through the hub |
+  |---|---|
+  | main before #267 | 29,768 B (3,000 B left) |
+  | main with #267 | 21,656 B (11,112 B left) |
+  | #267 and #265 | 24,984 B (7,784 B left) |
+
+  The CDC-ECM bind with #269 reaches 21,976 B at `configure_endpoints`' entry; its callees and the
+  allocator bring it to about 26.9 KB, leaving about 5.9 KB.
+- **What each guard covers.**
+  - **Smaller frames (#267, #269):** the slot tables live on the heap, allocated before any endpoint is
+    activated. That removes the measured overflows, not the class.
+  - **The canary (#268):** 64 bytes at the stack floor, checked at every switch and timer tick. It
+    catches a stack that grows down into it. It does not catch one large frame that moves `rsp` past
+    it: run on #268's branch without the CDC-ECM fix, `usb_net_hotplug` faulted in the allocator's
+    free list (`#PF`, `cr2=0x2`) before any check ran, and no canary panic was printed.
+  - **A guard page (OT-135):** the general fix, a fault at the first byte past the stack.
+- **Exposure in the product kernel.** Computed from the optimised image's frames (prologue
+  `sub $…,%rsp`, summed along the chain), not measured: CDC-ECM bind 5,784 B, keyboard 3,144 B,
+  mouse 3,048 B, and the deepest hot-plug chain about 10 KB of 32 KiB. The test builds are the exposed
+  ones; they are also what the gate runs.
+- **Frames still over 4 KB in a test build, not changed** (computed from prologues):
+  `mt7601u::bind_inner` 11,704 B (`bring_up` 6,312, `set_channel_accounted` 5,496), `msc::bind_inner`
+  8,776 B. Both drivers bind on the same kthread when their device is plugged after boot.
+- **Discriminators.** `usb_hotplug` (keyboard replug behind a hub) hung 4/4 on #265's tree before #267
+  was merged into it; it passes on main, which was 3 KB from the end. `usb_net_hotplug` (USB-Ethernet,
+  then a mouse, both behind a hub) fails on main before #269 with `unexpected_trap`. Neither enforces a
+  byte threshold, so a frame that grows but still fits passes.
+  `kthread_stack_overflow`, `_switch` and `_exhausted` (#268) for the canary itself.
+- **Source.** Ours. The principle (a stack needs an unmapped page below it, or an overflow is silent
+  memory corruption) is the standard one; Linux's `CONFIG_VMAP_STACK` is the same answer.

@@ -467,9 +467,21 @@ pub fn rebind_window_hook(pid: ProcessId) {
 #[cfg(feature = "neo-test-wait-any-race")]
 pub static RACE_SPIN: AtomicU64 = AtomicU64::new(0);
 
+/// CP-14 race leg: set when a parking waiter enters the widened window, so
+/// the leg's sender fires inside it rather than at the registration, where a
+/// send can instead land in the readiness scan (PR #265: with 16 items the
+/// scan grew, and the 16-item leg stopped reaching the window). Test-only.
+#[cfg(feature = "neo-test-wait-any-race")]
+pub static RACE_IN_WINDOW: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
 #[cfg(feature = "neo-test-wait-any-race")]
 fn race_hook() {
-    for _ in 0..RACE_SPIN.load(Ordering::Relaxed) {
+    let spins = RACE_SPIN.load(Ordering::Relaxed);
+    if spins != 0 {
+        RACE_IN_WINDOW.store(true, Ordering::Release);
+    }
+    for _ in 0..spins {
         core::hint::spin_loop();
     }
 }

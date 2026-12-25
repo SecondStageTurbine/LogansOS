@@ -32,7 +32,7 @@ use core::cmp;
 use core::sync::atomic::AtomicU8;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use spin::Lazy;
+use crate::sync::spin::Lazy;
 
 use crate::serial_println;
 use crate::sync::SwitchMutex;
