@@ -727,6 +727,15 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 | 1048 | 2b.3 checker re-check | Not clear: the halt rule accepts a conditional backward branch. |
 | 1049 | OT-134 note re-review | Changes needed: P0 cannot assert at the switches before R1/R2 convert the timer and IPI bodies; fatal chain ordering; guard-fault reporting space. |
 
-**Main must not move until #268 lands.**
+### 2026-12-25 07:40 UTC
 
-Next relay number: **1053**.
+- **PR #268 (kernel thread stack canary) LANDED** as `883f8424d` (run 51739515507, batch-land-check exit 0, deletions 0, scan clean). Six landed this session.
+- **#270** green on its head `c88943cd6` (run 51733767899) and review clear, but it now conflicts with main after #268 (`kernel/Cargo.toml`, `kernel/src/test_harness.rs`: adjacent additions). Seat Q merges main; then its own run again, then landing.
+- **#265**: PR body fixed (relay 1052's one item). Own run on `32f31a199` red on `v1_console_liveness` 4/4: a test-output race (neo-shell wrote its exit line in three writes; a kernel line from another CPU landed inside). Fix `d80fafad8` (one write) goes in with the merge of main as one push. B-39 records two more split lines.
+- **#269**: relay 1047's two items answered in `4ecc042a9..ecd1fb060` (tables allocated before endpoint activation, a pure move, PM-verified; figures labelled). Own run in flight.
+- **OT-126 re-arm fix**: relay 1050's comment items fixed `1193d0ab1..0e30be27f`, PM-verified comments and note only; product text byte-identical (seat's measure). Clear for its PR after the merge-up.
+- **Audio stack merge-up** (Seat O): approved plan: merge main into each branch (no rebase), one pass after #268: #221, #222, #223, #224, #231, re-arm, #266. One real conflict (xtask retry loop). B-31 tests: closure search on #223 `e7eaebac2`; real-control replay local, first commit on #231 after its merge. One relay for the resolutions when the table arrives.
+- **B-37/B-38** (Seat J, `claude/irq-entry-stage-only`): depth count carried across the switch wrappers (Seat Q's trap), no switch assertion (relay 1049); B-38 by gate-holder record; PM ruling: widen to any block gate held (two-device lock-order panic), or the seat says why not. PR after merging main; core-SMP review.
+- Relays 1053 (checker halt rule) and 1054 (OT-134 note, third read) queued. Backlog rows B-34 to B-39 added.
+
+Next relay number: **1055**. Next backlog row: **B-40**.
