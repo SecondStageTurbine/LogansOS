@@ -26486,14 +26486,14 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     }
     if scenario.name == "xsave_area_over_cap" {
         for needle in [
-            "[ kernel ] cpu: XSAVE area over cap: cpuid asks 16384 bytes for x87|SSE|AVX, the cap is 832; saving with FXSAVE, AVX off",
-            "xsave_area_over_cap: refused=16384 xsave=false area=512 mask=0x3 xcr0=0x3",
+            "[ kernel ] cpu: XSAVE area over cap: cpuid asks 16384 bytes for x87|SSE|AVX, the cap is 832; saving with FXSAVE, AVX and OSXSAVE off",
+            "xsave_area_over_cap: refused=16384 xsave=false area=512 mask=0x3 cpus=4 osxsave_cr4=0 osxsave_cpuid=0 bsp_now_cr4=false bsp_now_cpuid=false",
         ] {
             require_serial_contains(
                 scenario,
                 observed,
                 needle,
-                "an XSAVE area over the cap must be refused by name, and the boot CPU must save with FXSAVE with AVX off",
+                "an XSAVE area over the cap must be refused by name, and every CPU must end with FXSAVE and OSXSAVE off (NEO_SMP=4)",
             )?;
         }
     }

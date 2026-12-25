@@ -48123,14 +48123,24 @@ fn run_irq_xmm_preserve() -> ! {
     #[cfg(feature = "neo-test-xsave-area-over-cap")]
     {
         use crate::arch::x86_64::fpu;
-        let (refused, xcr0) = fpu::over_cap_for_test();
+        let refused = fpu::over_cap_for_test();
+        // Every CPU must agree on OSXSAVE, in CR4 and in what CPUID tells
+        // ring 3: a thread that checks on one CPU and migrates must find
+        // the same answer (#262 review, F1). Each CPU counted itself when
+        // its FPU setup finished; the boot CPU is read again here.
+        let (cpus, cr4_on, cpuid_on) = fpu::osxsave_census_for_test();
+        let (cr4_here, cpuid_here) = fpu::osxsave_here_for_test();
         serial_println!(
-            "xsave_area_over_cap: refused={} xsave={} area={} mask=0x{:x} xcr0=0x{:x}",
+            "xsave_area_over_cap: refused={} xsave={} area={} mask=0x{:x} cpus={} osxsave_cr4={} osxsave_cpuid={} bsp_now_cr4={} bsp_now_cpuid={}",
             refused,
             fpu::xsave_active(),
             fpu::save_area_size(),
             fpu::xstate_mask(),
-            xcr0
+            cpus,
+            cr4_on,
+            cpuid_on,
+            cr4_here,
+            cpuid_here
         );
         if fpu::xsave_active() || fpu::save_area_size() != 512 {
             fail("reason=area_over_cap_published");
@@ -48138,8 +48148,16 @@ fn run_irq_xmm_preserve() -> ! {
         if refused != 16_384 {
             fail("reason=over_cap_area_not_recorded");
         }
-        if fpu::xstate_mask() != 0x3 || xcr0 != 0x3 {
-            fail("reason=avx_left_on_under_fxsave");
+        if fpu::xstate_mask() != 0x3 {
+            fail("reason=avx_left_in_the_mask_under_fxsave");
+        }
+        // An application processor must be in the census, or there is no
+        // second CPU to disagree. (The gate's oracle requires all four.)
+        if cpus < 2 {
+            fail("reason=osxsave_census_needs_an_ap (NEO_SMP>=2)");
+        }
+        if cr4_on != 0 || cpuid_on != 0 || cr4_here || cpuid_here {
+            fail("reason=osxsave_differs_between_cpus_under_fxsave");
         }
     }
     #[cfg(all(
