@@ -687,4 +687,18 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - 04:23 UTC, Seat Q: **OT-134 design note** pushed, no code: `claude/ot134-interrupt-stack-design` `a01992cb8`, `Plans/NOTE-2026-12-25-ot134-interrupt-stack.md`. Relay 1045 (design review; Q holds on OT-134 until it returns). Side findings the note states, each to be ruled real or not by the reviewer, then given its own row: the timer stub's scratch slot is a global (safe only while one CPU ticks); the machine check and the NMI can run with a stack or GS chosen by ring 3 in the SYSCALL window; the four IST stacks are adjacent with no guard.
 - PR #268's first run failed only the size budget (`.text` 1,638,005 against 1,633,221; the canary adds 6,512 B and main had 1,728 B of margin left). Q raised the ceiling to measured + 32 KiB at `696f6b47f` (budget file only; PM checked the diff). **Accepted.** #265 raises the same ceiling: whichever lands second re-measures on the merged tree and sets measured + 32 KiB.
 
+### Reviews returned, 2026-12-25 04:42 UTC (all five within the hour)
+
+| Relay | Subject | Result |
+|---|---|---|
+| 1041 jarvis | OT-126 single-gate re-arm | **Open, narrowly**: counter sentinel and wrap boundaries; the per-entry ordering statement is false as worded; one model metric; wording. Decisions, stop paths, product text close. |
+| 1042 atlas | PR #267 HID keyboard frame | **Clear to land.** The HID mouse has the same table: follow-up. |
+| 1043 janus | PR #268 stack canary | **Fail, one finding**: the failure record is built on, and read from, the damaged stack. |
+| 1044 chad | 2b.3 checker report mode | **Not clear**: three ways the report mode returns 0 where 1 is right (F1 to F3). |
+| 1045 janus | OT-134 design note | **Changes needed first**: handler bodies can reach yielding block I/O through logging; a nested preemption action must not be dropped. |
+
+- Seat Q, SYSCALL-window note (`28f293595` on the design branch): **not** something ring 3 can trigger (needs a machine check inside three instructions of `syscall_entry`); closed by OT-134's machine-check IST slot plus a GS write first in the non-returning handlers. Open by measurement: CR4.MCE and CR4.FSGSBASE as found; whether ring 3 can get a non-canonical address to the exit `iretq`. B-34 (timer stub's global scratch), B-35 (IST stacks adjacent, no guard): rows to add from the note's section 8.
+- Seat O: `scrub_kill` option A built on `claude/ot126-r3-land` `65032969a` (9/20 to 20/20; new `audio_hda_capture_scrub_overrun`); merge-up held until #231's rebase. `audio_hda_capture` `code=24` about 1 in 8, predates the change: being measured on #231's head.
+- **#267 landing run dispatched after this push; main must not move until it lands.**
+
 Next relay number: **1046**.
