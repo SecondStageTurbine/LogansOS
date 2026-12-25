@@ -10268,12 +10268,14 @@ fn cmd_image_kernel_build(args: &[String]) -> Result<(), String> {
 fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
     let mut elf = None;
     let mut strict = false;
+    let mut why = None;
     let mut codes: Vec<&str> = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--elf" => elf = Some(iter.next().ok_or("--elf needs a path")?.clone()),
             "--strict" => strict = true,
+            "--why" => why = Some(iter.next().ok_or("--why needs part of a name")?.clone()),
             "--code" => match iter.next().map(String::as_str) {
                 Some(code @ ("dev" | "product")) => codes.push(code),
                 _ => return Err("--code needs `dev` or `product`".to_string()),
@@ -10291,6 +10293,17 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
         for code in codes {
             kernels.push((code.to_string(), build_stack_depth_kernel(code)?));
         }
+    }
+    if let Some(part) = why {
+        // A diagnostic: which functions are proven never to return, and
+        // how control leaves the others. It checks nothing.
+        for (label, elf) in &kernels {
+            println!("stack-depth [{label}] --why {part}");
+            for line in stack_depth::why_elf(elf, &part)? {
+                println!("  {line}");
+            }
+        }
+        return Ok(());
     }
     let mut failed = Vec::new();
     let mut gaps = Vec::new();

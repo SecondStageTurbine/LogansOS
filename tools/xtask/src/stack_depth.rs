@@ -364,6 +364,50 @@ const PANIC_PATHS: &[&str] = &[
     "__rg_oom",
 ];
 
+/// What control does after one instruction, as far as its own function is
+/// concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// On to the next instruction (an indirect call included: it is taken
+    /// to return; `hlt` and `int3` included: an interrupt, or the
+    /// breakpoint handler, comes back to the next instruction).
+    Fall,
+    /// `int3`: the padding between functions. Reached by falling into
+    /// it, control goes on (the breakpoint handler returns); but it is
+    /// never where a jump table lands.
+    Pad,
+    /// `ret`, `iretq`, `sysretq`.
+    Return,
+    /// `ud2`: a fatal trap in ring 0. Nothing follows.
+    Stop,
+    /// A direct call.
+    Call(u64),
+    /// `jmp` to an address.
+    Jump(u64),
+    /// A conditional branch to an address: taken or not.
+    Branch(u64),
+    /// An indirect jump through a jump table: stays in the function,
+    /// lands anywhere in it.
+    Table,
+    /// Any other indirect jump: leaves to somewhere unknown.
+    Wild,
+}
+
+/// The ways control can leave one function, over every path from its
+/// entry.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Exits {
+    /// A return instruction is reachable.
+    returns: bool,
+    /// An indirect jump that is not a jump table is reachable.
+    wild: bool,
+    /// Control can run past the function's last instruction, into
+    /// whatever symbol follows it.
+    falls_off: bool,
+    /// Direct jumps out of the function that are reachable, by target.
+    leaves_to: BTreeSet<u64>,
+}
+
 /// One function of the disassembly.
 #[derive(Debug, Default, Clone)]
 struct Function {
@@ -405,6 +449,21 @@ struct Function {
     iret: bool,
     /// `sub <FPU_SAVE_AREA_SIZE>, %rsp`: an extended-state area.
     xsave_reserves: u32,
+    /// Every instruction, in address order, with what control does after
+    /// it.
+    steps: Vec<(u64, Step)>,
+    /// **Proven** over every path from the entry ([`Graph::settle`]): no
+    /// return is reachable, no unknown jump, control cannot run off the
+    /// end into a function that returns, and every jump out goes to a
+    /// function with the same property. This, not "has no `ret`", is what
+    /// every "never returns" in this check means (relay 1053).
+    never_returns: bool,
+    /// Control can run past the last instruction into the next symbol
+    /// (assembly written as several labels does this on purpose). That
+    /// symbol is then one of [`Function::callees`]: followed, not ignored.
+    falls_into: Option<u64>,
+    /// Control can run past the last instruction and no symbol follows.
+    falls_into_nothing: bool,
     /// `mov %reg, %rsp` straight after a `cli`: the stack is left with
     /// interrupts off.
     leaves_after_cli: Vec<String>,
@@ -422,6 +481,78 @@ struct Function {
 }
 
 impl Function {
+    /// Control that enters this function **ends in it**: it is proven
+    /// never to return, and it does not hand control on by jumping to
+    /// another function or running into the next one. Only such a function
+    /// may be a place where the check stops following (a panic path, a
+    /// halt, the one stack switch that is for good). A function that never
+    /// returns only because of where it jumps to is followed there.
+    fn ends_here(&self) -> bool {
+        self.never_returns && !self.leaves_by_jump && self.falls_into.is_none()
+    }
+
+    /// Every way control can leave this function, starting at its first
+    /// instruction. `start` is its address and `successor` the next
+    /// symbol's; `never` is the set of functions already proven never to
+    /// return, which is what makes a direct call to one of them an end of
+    /// the path and not a step to the next instruction.
+    fn exits(&self, start: u64, successor: Option<u64>, never: &BTreeSet<u64>) -> Exits {
+        let mut exits = Exits::default();
+        if self.steps.is_empty() {
+            // A label with no code of its own.
+            exits.falls_off = true;
+            return exits;
+        }
+        let index_of = |at: u64| self.steps.binary_search_by_key(&at, |(a, _)| *a).ok();
+        let inside = |at: u64| at >= start && successor.is_none_or(|next| at < next);
+        let mut seen = vec![false; self.steps.len()];
+        let mut work = vec![0usize];
+        // A jump table can land on any instruction of the function that
+        // is not padding.
+        if self.steps.iter().any(|(_, step)| *step == Step::Table) {
+            work = (0..self.steps.len())
+                .filter(|i| self.steps[*i].1 != Step::Pad)
+                .collect();
+        }
+        while let Some(i) = work.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            let next = |exits: &mut Exits, work: &mut Vec<usize>| {
+                if i + 1 < self.steps.len() {
+                    work.push(i + 1);
+                } else {
+                    exits.falls_off = true;
+                }
+            };
+            let go = |to: u64, exits: &mut Exits, work: &mut Vec<usize>| match index_of(to) {
+                Some(j) => work.push(j),
+                // Inside the function and not at an instruction: unknown.
+                None if inside(to) => exits.wild = true,
+                None => {
+                    exits.leaves_to.insert(to);
+                }
+            };
+            match self.steps[i].1 {
+                Step::Fall | Step::Pad => next(&mut exits, &mut work),
+                Step::Return => exits.returns = true,
+                Step::Stop | Step::Table => {}
+                Step::Wild => exits.wild = true,
+                Step::Call(to) => {
+                    if !never.contains(&to) {
+                        next(&mut exits, &mut work);
+                    }
+                }
+                Step::Jump(to) => go(to, &mut exits, &mut work),
+                Step::Branch(to) => {
+                    go(to, &mut exits, &mut work);
+                    next(&mut exits, &mut work);
+                }
+            }
+        }
+        exits
+    }
+
     /// The function ends in a halt: its last instruction is an
     /// **unconditional** jump back over a span that holds a `cli` and a
     /// `hlt` and nothing that calls or grows the stack, and no branch in
@@ -463,6 +594,8 @@ pub struct Graph {
     /// jump. One that is a function's address means that function can be
     /// reached through a pointer.
     constants: BTreeSet<u64>,
+    /// The functions proven never to return ([`Graph::settle`]).
+    never: BTreeSet<u64>,
 }
 
 fn hex(text: &str) -> Option<u64> {
@@ -543,6 +676,28 @@ pub fn parse_disassembly(text: &str) -> Graph {
             .map_or((code, ""), |(op, args)| (op, args.trim()));
         let function = graph.functions.get_mut(&at).expect("current function");
         let target = || args.split_whitespace().next().and_then(hex);
+        let step = if op.starts_with("ret") || op.starts_with("sysret") || op.starts_with("iret") {
+            Step::Return
+        } else if op == "ud2" {
+            Step::Stop
+        } else if op == "int3" {
+            Step::Pad
+        } else if op.starts_with("call") {
+            match (args.starts_with('*'), target()) {
+                (false, Some(to)) => Step::Call(to),
+                _ => Step::Fall,
+            }
+        } else if op.starts_with('j') {
+            match (args.starts_with('*'), target()) {
+                // Settled below, where a jump table is recognised.
+                (true, _) | (false, None) => Step::Wild,
+                (false, Some(to)) if op == "jmp" || op == "jmpq" => Step::Jump(to),
+                (false, Some(to)) => Step::Branch(to),
+            }
+        } else {
+            Step::Fall
+        };
+        function.steps.push((here, step));
         let transfer = op.starts_with("call") || op.starts_with('j');
         if !transfer {
             let mut seen = Vec::new();
@@ -610,7 +765,9 @@ pub fn parse_disassembly(text: &str) -> Graph {
                     .take(3)
                     .any(|i| i.starts_with("movslq") && i.contains(",4)"))
                     && recent.iter().rev().take(3).any(|i| i.starts_with("addq"));
-                if !table {
+                if table {
+                    function.steps.last_mut().expect("this instruction").1 = Step::Table;
+                } else {
                     function.indirect.push(squeeze(code));
                     function.leaves_by_jump = true;
                 }
@@ -744,6 +901,7 @@ pub fn parse_disassembly(text: &str) -> Graph {
             function.leaves_by_jump = true;
         }
     }
+    graph.settle();
     graph
 }
 
@@ -938,6 +1096,173 @@ pub struct Above {
 }
 
 impl Graph {
+    /// Work out, for every function, whether it is **proven never to
+    /// return** and whether control can run off its end.
+    ///
+    /// Never-returning is one rule, taken at its greatest fixed point: a
+    /// function qualifies when, over every path from its entry, no return
+    /// and no unknown jump is reachable, and each way out (a direct jump to
+    /// another function, running off the end into the next symbol) goes to
+    /// a function that qualifies. A direct call to a qualifying function
+    /// ends its path.
+    fn settle(&mut self) {
+        let successor: BTreeMap<u64, Option<u64>> = self
+            .functions
+            .keys()
+            .map(|addr| {
+                (
+                    *addr,
+                    self.functions
+                        .range(addr + 1..)
+                        .next()
+                        .map(|(next, _)| *next),
+                )
+            })
+            .collect();
+        // The **greatest** set consistent with the rule: start from every
+        // function and strike out each one that, with calls to the
+        // remaining ones taken as ends of the path, still has a way out.
+        // Nothing qualifies by its name (a name on `PANIC_PATHS` also
+        // matches functions that check and return).
+        //
+        // Why the greatest set is sound and the least is too small: the
+        // panic handler contains overflow checks that call the panic entry
+        // again, a cycle no bottom-up proof enters. And if any function of
+        // the final set did return in some run, take the first of them to
+        // do so: every call it made to a member of the set had not
+        // returned (it is the first), so the path it took to its `ret`
+        // passes only calls to functions outside the set, and that `ret`
+        // is then reachable in the analysis above, which would have struck
+        // it out.
+        let mut never: BTreeSet<u64> = self.functions.keys().copied().collect();
+        let qualifies = |exits: &Exits, next: Option<u64>, never: &BTreeSet<u64>| {
+            !exits.returns
+                && !exits.wild
+                && (!exits.falls_off || next.is_some_and(|n| never.contains(&n)))
+                && exits.leaves_to.iter().all(|to| never.contains(to))
+        };
+        loop {
+            let struck: Vec<u64> = never
+                .iter()
+                .copied()
+                .filter(|addr| {
+                    let next = successor[addr];
+                    !qualifies(
+                        &self.functions[addr].exits(*addr, next, &never),
+                        next,
+                        &never,
+                    )
+                })
+                .collect();
+            if struck.is_empty() {
+                break;
+            }
+            for addr in struck {
+                never.remove(&addr);
+            }
+        }
+        self.never = never.clone();
+        for (addr, function) in &mut self.functions {
+            let next = successor[addr];
+            let exits = function.exits(*addr, next, &never);
+            function.never_returns = never.contains(addr);
+            if exits.falls_off {
+                match next {
+                    // Running into the next symbol is an edge like a jump
+                    // to it: followed.
+                    Some(next) => {
+                        function.falls_into = Some(next);
+                        function.callees.insert(next);
+                    }
+                    None => function.falls_into_nothing = true,
+                }
+            }
+        }
+    }
+
+    /// For each function whose name contains `part`: whether it is proven
+    /// never to return, and if not, each way control can leave it. What
+    /// `cargo xtask stack-depth --why <part>` prints.
+    pub fn why(&self, part: &str) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (addr, function) in &self.functions {
+            if !function.name.contains(part) {
+                continue;
+            }
+            let next = self.functions.range(addr + 1..).next().map(|(n, _)| *n);
+            let exits = function.exits(*addr, next, &self.never);
+            let mut ways = Vec::new();
+            if exits.returns {
+                ways.push("a return is reachable".to_string());
+            }
+            if exits.wild {
+                ways.push("an unknown jump is reachable".to_string());
+            }
+            if exits.falls_off {
+                ways.push(match next {
+                    Some(n) => format!(
+                        "it can run off its end into {} ({})",
+                        short(&self.name(n)),
+                        if self.never.contains(&n) {
+                            "never returns"
+                        } else {
+                            "returns"
+                        }
+                    ),
+                    None => "it can run off its end into nothing".to_string(),
+                });
+            }
+            for to in &exits.leaves_to {
+                ways.push(format!(
+                    "it jumps to {} ({})",
+                    short(&self.name(*to)),
+                    if self.never.contains(to) {
+                        "never returns"
+                    } else {
+                        "returns"
+                    }
+                ));
+            }
+            // The calls after which control goes on, because the callee
+            // is not proven never to return.
+            let mut last_calls: Vec<String> = function
+                .steps
+                .iter()
+                .rev()
+                .filter_map(|(_, step)| match step {
+                    Step::Call(to) if !self.never.contains(to) => Some(short(&self.name(*to))),
+                    _ => None,
+                })
+                .take(3)
+                .collect();
+            last_calls.reverse();
+            // What the test this property replaced said ("no return
+            // instruction and no jump out"), where it differs.
+            let before = !function.returns && !function.leaves_by_jump;
+            if before != function.ends_here() {
+                ways.push(format!(
+                    "DIFFERS from the old test, which said {}",
+                    if before { "never returns" } else { "returns" }
+                ));
+            }
+            lines.push(format!(
+                "{:#x} {}: {}; its last calls to functions that return: {}",
+                addr,
+                short(&function.name),
+                if function.never_returns {
+                    std::iter::once("never returns".to_string())
+                        .chain(ways.iter().cloned())
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                } else {
+                    ways.join("; ")
+                },
+                last_calls.join(", ")
+            ));
+        }
+        lines
+    }
+
     /// A known panic entry point, or a function that never returns and
     /// calls nothing but panic paths (the closure of an `unwrap_or_else(||
     /// panic!(..))`, an `expect` wrapper).
@@ -948,7 +1273,7 @@ impl Graph {
         if PANIC_PATHS.iter().any(|p| function.name.contains(p)) {
             return true;
         }
-        if !Self::diverges(function) || function.callees.is_empty() || !seen.insert(addr) {
+        if !function.ends_here() || function.callees.is_empty() || !seen.insert(addr) {
             return false;
         }
         function
@@ -967,7 +1292,7 @@ impl Graph {
             let Some(function) = self.functions.get(&addr) else {
                 continue;
             };
-            if Self::diverges(function) {
+            if function.ends_here() {
                 if self.is_panic_path(addr, &mut BTreeSet::new()) {
                     stops.insert(function.name.clone());
                 }
@@ -990,16 +1315,11 @@ impl Graph {
     /// time is still a failure.
     fn leaves_its_stack_for_good(&self, function: &Function) -> bool {
         LEAVES_ITS_STACK.contains(&function.name.as_str())
-            && Self::diverges(function)
+            && function.ends_here()
             && function.indirect.is_empty()
             && function.dynamic_rsp.len() == 1
             && function.leaves_after_cli == function.dynamic_rsp
             && function.last_is_call_to.is_some()
-    }
-
-    /// Never returns: no return instruction and no jump out.
-    fn diverges(function: &Function) -> bool {
-        !function.returns && !function.leaves_by_jump
     }
 
     /// A function that never returns because it **halts**, with a depth:
@@ -1008,7 +1328,7 @@ impl Graph {
     /// does (the stop IPI's handler: an EOI, then `park`). Nothing wider:
     /// a function that never returns in any other way is still refused.
     fn halts_for_good(&self, addr: u64) -> bool {
-        let direct_only_and_diverges = |f: &Function| Self::diverges(f) && f.indirect.is_empty();
+        let direct_only_and_diverges = |f: &Function| f.ends_here() && f.indirect.is_empty();
         let Some(function) = self.functions.get(&addr) else {
             return false;
         };
@@ -1167,6 +1487,16 @@ impl Graph {
             for site in &function.indirect {
                 problems.insert(format!("indirect transfer in {}: {site}", function.name));
             }
+            if function.falls_into_nothing {
+                // Not a chain without a bound: an image whose code runs
+                // off the end of its last function is a wrong input.
+                let why = format!(
+                    "{} can run past its last instruction and no function follows it",
+                    function.name
+                );
+                broken.borrow_mut().insert(why.clone());
+                problems.insert(why);
+            }
             let moves = self.stack_pointer_problems(addr, sizes);
             broken.borrow_mut().extend(moves.iter().cloned());
             problems.extend(moves);
@@ -1191,7 +1521,7 @@ impl Graph {
             let follow = if self.halts_for_good(addr) {
                 // A halt with a depth: its frames and its direct callees'.
                 function.callees.iter().copied().collect()
-            } else if Self::diverges(function) {
+            } else if function.ends_here() {
                 if !self.is_panic_path(addr, &mut BTreeSet::new()) {
                     problems.insert(format!(
                         "{} never returns and is not a known panic path",
@@ -1236,7 +1566,7 @@ impl Graph {
             let own = frames.get(&addr).copied().unwrap_or(0);
             let mut best = (own, None);
             // A panic path is not followed; a halt of the accepted shape is.
-            if !Self::diverges(function) || self.halts_for_good(addr) {
+            if !function.ends_here() || self.halts_for_good(addr) {
                 for callee in &function.callees {
                     if let Some(State::Done(depth, _)) = state.get(callee) {
                         // The call's return address, then the callee.
@@ -1629,6 +1959,21 @@ pub fn check(
                 [(known, Exception::ArrivesAndHalts)] => {
                     // Asynchronous, on the interrupted stack, and it runs
                     // there before it halts: part of the reserve.
+                    // "Halts" is a claim about the code, and it is checked:
+                    // a handler that can return is not the handler this
+                    // list describes (relay 1053).
+                    let returns = std::iter::once(addr)
+                        .chain(function.callees.iter())
+                        .filter_map(|a| graph.functions.get(a))
+                        .any(|f| f.name == *known && !f.never_returns);
+                    if returns {
+                        reserve = None;
+                        failures.push(format!(
+                            "{known} is installed as an arrival that halts, and it is not proven \
+                             never to return: some path from its entry reaches a return, an \
+                             unknown jump, or the end of the function"
+                        ));
+                    }
                     handler = known;
                     entries_seen += 1;
                     "machine check or stop entry"
@@ -2051,6 +2396,11 @@ pub fn disassemble(elf: &Path) -> Result<String, String> {
     String::from_utf8(out.stdout).map_err(|_| "llvm-objdump wrote non-UTF-8 output".to_string())
 }
 
+/// [`Graph::why`] on a built kernel.
+pub fn why_elf(elf: &Path, part: &str) -> Result<Vec<String>, String> {
+    Ok(parse_disassembly(&disassemble(elf)?).why(part))
+}
+
 /// The check on a built kernel.
 pub fn check_elf(elf: &Path) -> Result<Report, String> {
     let bytes = std::fs::read(elf).map_err(|e| format!("read {}: {e}", elf.display()))?;
@@ -2076,6 +2426,7 @@ mod tests {
 0000000000002000 <a>:
     2000:\tsubq\t$0x100, %rsp
     2007:\tcallq\t0x4000 <leaf>
+    200b:\tje\t0x2011 <a+0x11>
     200c:\tcallq\t0x5000 <core::panicking::panic_fmt>
     2011:\tretq
 
@@ -2141,6 +2492,21 @@ mod tests {
 
     #[test]
     fn recursion_is_refused() {
+        // Recursion as it occurs: behind a branch.
+        let text = SMALL.replace(
+            "    4000:\tretq",
+            "    4000:\tje\t0x4007 <leaf+0x7>\n    4002:\tcallq\t0x2000 <a>\n    4007:\tretq",
+        );
+        let why = parse_disassembly(&text)
+            .bound(0x1000, &small_sizes())
+            .unwrap_err()
+            .reasons;
+        assert!(
+            why.iter().any(|w| w.starts_with("recursion through ")),
+            "{why:?}"
+        );
+        // Recursion on every path never returns at all, and is refused as
+        // that.
         let text = SMALL.replace(
             "    4000:\tretq",
             "    4000:\tcallq\t0x2000 <a>\n    4005:\tretq",
@@ -2150,7 +2516,8 @@ mod tests {
             .unwrap_err()
             .reasons;
         assert!(
-            why.iter().any(|w| w.starts_with("recursion through ")),
+            why.iter()
+                .any(|w| w.ends_with("never returns and is not a known panic path")),
             "{why:?}"
         );
     }
@@ -2270,6 +2637,233 @@ mod tests {
             "    200a:\tud2\n",
             "    200a:\tpushq\t%rax\n    200b:\tud2\n",
         ));
+        // A branch round the call (relay 1053's shape): it then runs off
+        // its end, so it is not a function that ends here.
+        refused(&leaves(OVERFLOWED).replace(
+            "    2005:\tcallq\t0x3000 <core::panicking::panic_fmt>\n    200a:\tud2\n",
+            "    2004:\tje\t0x200a <f+0xa>\n    2005:\tcallq\t0x3000 \
+             <core::panicking::panic_fmt>\n    200a:\tnop\n",
+        ));
+    }
+
+    /// Relay 1053, F1, the reviewer's input: a wrapper whose last
+    /// instruction is a call to a real halt loop, with a branch that skips
+    /// the call, lands on padding and runs into the next symbol's `ret`.
+    #[test]
+    fn reviewer_1053_f1_a_branch_past_the_halting_call_is_not_a_halt() {
+        let stop = "kernel::arch::x86_64::cpu_stop::stop_ipi";
+        let body = format!(
+            "
+0000000000019000 <{stop}>:
+   19000:\ttestl\t%eax, %eax
+   19002:\tje\t0x19009 <{stop}+0x9>
+   19004:\tcallq\t0x1a000 <park>
+   19009:\tnop
+
+000000000001900a <fallthrough_return>:
+   1900a:\tretq
+
+000000000001a000 <park>:
+   1a000:\tcli
+   1a001:\thlt
+   1a002:\tjmp\t0x1a000 <park>
+"
+        );
+        let graph = parse_disassembly(&body);
+        assert!(graph.halts_for_good(0x1a000));
+        assert!(!graph.halts_for_good(0x19000));
+        assert!(!graph.functions[&0x19000].never_returns);
+        assert_eq!(graph.functions[&0x19000].falls_into, Some(0x1900a));
+        // The whole report: installed through its shim.
+        let text = installing(&[(0x18000, SHIM)])
+            + &format!(
+                "\n0000000000018000 <{SHIM}>:\n   18000:\tcallq\t0x19000 <{stop}>\n   18005:\tiretq\n"
+            )
+            + &body;
+        let mut sizes = whole_sizes();
+        for (addr, frame) in [(0x18000, 8), (0x19000, 0), (0x1900a, 0), (0x1a000, 0)] {
+            sizes.insert(addr, frame);
+        }
+        let report = check(&text, &sizes, &none());
+        assert!(
+            failed_with(
+                &report,
+                &format!("{stop} is installed as an arrival that halts, and it is not proven")
+            ),
+            "{:#?}",
+            report.failures
+        );
+    }
+
+    /// Relay 1053, F2, the reviewer's input: a wrapper that calls a panic
+    /// entry on one path and, on the other, runs off its end into a
+    /// function with a 256-byte frame that returns. It is not a panic
+    /// path, and the 256 bytes are in the entry's bound.
+    #[test]
+    fn reviewer_1053_f2_a_wrapper_that_can_skip_its_panic_is_followed() {
+        let text = whole().replace(
+            "   13000:\tretq",
+            "   13000:\tcallq\t0x18000 <wrapper>\n   13005:\tretq",
+        ) + "
+0000000000018000 <wrapper>:
+   18000:\ttestl\t%eax, %eax
+   18002:\tje\t0x18009 <wrapper+0x9>
+   18004:\tcallq\t0x19000 <core::panicking::panic_fmt>
+   18009:\tnop
+
+000000000001800a <fallthrough_return>:
+   1800a:\tsubq\t$0x100, %rsp
+   18011:\taddq\t$0x100, %rsp
+   18018:\tretq
+
+0000000000019000 <core::panicking::panic_fmt>:
+   19000:\tud2
+";
+        let mut sizes = whole_sizes();
+        for (addr, frame) in [(0x18000, 0), (0x1800a, 256), (0x19000, 0)] {
+            sizes.insert(addr, frame);
+        }
+        let graph = parse_disassembly(&text);
+        assert!(!graph.is_panic_path(0x18000, &mut BTreeSet::new()));
+        let bound = graph.bound(0x13000, &sizes).unwrap();
+        // The closure's 8, the return address, the wrapper's 0, the edge
+        // into the next symbol (counted as a call's 8), its 256.
+        assert_eq!(bound.depth, 8 + 8 + 8 + 256);
+        assert_eq!(bound.reachable, 4);
+        let report = check(&text, &sizes, &none());
+        assert!(
+            report
+                .lines
+                .iter()
+                .any(|l| l.contains("call chain 280 bytes over 3 frames")),
+            "{:#?}",
+            report.lines
+        );
+        // The same wrapper with no way round its panic is a panic path.
+        let always = text.replace("   18002:\tje\t0x18009 <wrapper+0x9>\n", "");
+        assert!(parse_disassembly(&always).is_panic_path(0x18000, &mut BTreeSet::new()));
+    }
+
+    /// The property itself, one clause at a time: how control can leave a
+    /// function, and when it is proven never to.
+    #[test]
+    fn never_returns_is_proven_over_every_path() {
+        let exits = |body: &str| {
+            let text = format!(
+                "0000000000001000 <f>:\n{body}\n0000000000002000 <next>:\n    2000:\tretq\n\n\
+                 0000000000003000 <stops>:\n    3000:\tud2\n"
+            );
+            let graph = parse_disassembly(&text);
+            let f = &graph.functions[&0x1000];
+            (f.never_returns, f.falls_into, f.ends_here())
+        };
+        // Ends in a return: returns.
+        assert_eq!(exits("    1000:\tretq\n"), (false, None, false));
+        // Ends in `ud2`: never returns, ends here.
+        assert_eq!(exits("    1000:\tud2\n"), (true, None, true));
+        // Ends in a jump to itself: never returns.
+        assert_eq!(exits("    1000:\tjmp\t0x1000 <f>\n"), (true, None, true));
+        // Ends in a call to a function proven never to return.
+        assert_eq!(
+            exits("    1000:\tcallq\t0x3000 <stops>\n    1005:\tint3\n"),
+            (true, None, true)
+        );
+        // Ends in a call to a function that returns: runs off its end,
+        // into the next symbol, which returns.
+        assert_eq!(
+            exits("    1000:\tcallq\t0x2000 <next>\n    1005:\tint3\n"),
+            (false, Some(0x2000), false)
+        );
+        // An ordinary instruction last: the same.
+        assert_eq!(exits("    1000:\tnop\n"), (false, Some(0x2000), false));
+        // `hlt` is not an end: an interrupt comes back to what follows.
+        assert_eq!(
+            exits("    1000:\tcli\n    1001:\thlt\n"),
+            (false, Some(0x2000), false)
+        );
+        // A branch that lands on padding past the last real instruction.
+        assert_eq!(
+            exits(
+                "    1000:\tje\t0x1007 <f+0x7>\n    1002:\tcallq\t0x3000 <stops>\n    1007:\tint3\n"
+            ),
+            (false, Some(0x2000), false)
+        );
+        // A return on one path only is still a return.
+        assert_eq!(
+            exits("    1000:\tje\t0x1004 <f+0x4>\n    1002:\tud2\n    1004:\tretq\n"),
+            (false, None, false)
+        );
+        // A return that no path reaches does not count.
+        assert_eq!(
+            exits("    1000:\tud2\n    1002:\tretq\n"),
+            (true, None, true)
+        );
+        // A jump out to a function that returns: returns.
+        assert_eq!(
+            exits("    1000:\tjmp\t0x2000 <next>\n"),
+            (false, None, false)
+        );
+        // A jump out to a function proven never to return: never returns,
+        // but it does not end here: it is followed there.
+        assert_eq!(
+            exits("    1000:\tjmp\t0x3000 <stops>\n"),
+            (true, None, false)
+        );
+        // An indirect jump that is not a table: unknown, so not proven.
+        assert_eq!(exits("    1000:\tjmpq\t*%rax\n"), (false, None, false));
+        // An indirect call is taken to return.
+        assert_eq!(
+            exits("    1000:\tcallq\t*%rax\n    1002:\tint3\n"),
+            (false, Some(0x2000), false)
+        );
+    }
+
+    /// Running off the end is an edge like a jump: the next symbol's depth
+    /// is in the bound. With nothing after the function, it is refused.
+    #[test]
+    fn running_off_the_end_is_followed_or_refused() {
+        let text = "\
+0000000000001000 <first>:
+    1000:\tpushq\t%rax
+
+0000000000002000 <second>:
+    2000:\tsubq\t$0x100, %rsp
+    2007:\tretq
+";
+        let sizes = sizes(&[(0x1000, 8), (0x2000, 256)]);
+        let bound = parse_disassembly(text).bound(0x1000, &sizes).unwrap();
+        assert_eq!(bound.depth, 8 + 8 + 256);
+        let alone = "0000000000001000 <first>:\n    1000:\tpushq\t%rax\n";
+        let why = parse_disassembly(alone).bound(0x1000, &sizes).unwrap_err();
+        assert_eq!(
+            why.broken,
+            ["first can run past its last instruction and no function follows it"]
+        );
+    }
+
+    /// Two functions that only ever call each other never return, and are
+    /// proven so together: the panic handler's own overflow checks call
+    /// the panic entry again.
+    #[test]
+    fn a_cycle_with_no_way_out_never_returns() {
+        let text = "\
+0000000000001000 <handler>:
+    1000:\tje\t0x1007 <handler+0x7>
+    1002:\tcallq\t0x2000 <core::panicking::panic_fmt>
+    1007:\tjmp\t0x1007 <handler+0x7>
+
+0000000000002000 <core::panicking::panic_fmt>:
+    2000:\tcallq\t0x1000 <handler>
+    2005:\tint3
+";
+        let graph = parse_disassembly(text);
+        assert!(graph.functions[&0x1000].never_returns);
+        assert!(graph.functions[&0x2000].never_returns);
+        // One way out anywhere in the cycle, and neither is proven.
+        let out = text.replace("    1007:\tjmp\t0x1007 <handler+0x7>", "    1007:\tretq");
+        let graph = parse_disassembly(&out);
+        assert!(!graph.functions[&0x1000].never_returns);
+        assert!(!graph.functions[&0x2000].never_returns);
     }
 
     /// The stop IPI's shape: a handler that sends its EOI and calls a
@@ -2372,14 +2966,14 @@ mod tests {
 ";
         let graph = parse_disassembly(text);
         assert!(!graph.halts_for_good(0x1000));
-        let why = graph
+        // It is not a function that never returns at all: control runs off
+        // its end into the next symbol, and the bound follows it there.
+        assert!(!graph.functions[&0x1000].never_returns);
+        assert_eq!(graph.functions[&0x1000].falls_into, Some(0x1006));
+        let bound = graph
             .bound(0x1000, &sizes(&[(0x1000, 0), (0x1006, 0)]))
-            .unwrap_err()
-            .reasons;
-        assert_eq!(
-            why,
-            ["false_halt never returns and is not a known panic path"]
-        );
+            .unwrap();
+        assert_eq!(bound.reachable, 2);
         // The same body closed by `jmp` is the accepted shape.
         let halts = text.replace("jne\t0x1000", "jmp\t0x1000");
         assert!(parse_disassembly(&halts).halts_for_good(0x1000));
@@ -2398,10 +2992,10 @@ mod tests {
     }
 
     /// The same, in the whole report: installed as the stop IPI's handler
-    /// under its real name. It gets no bound, and the stop IPI is not on
-    /// the recorded list: a new gap.
+    /// under its real name. The check fails: a handler listed as halting
+    /// can return.
     #[test]
-    fn reviewer_1048_a_false_halt_as_the_stop_ipi_is_an_unrecorded_gap() {
+    fn reviewer_1048_a_false_halt_as_the_stop_ipi_fails() {
         let stop = "kernel::arch::x86_64::cpu_stop::stop_ipi";
         let text = installing(&[(0x18000, SHIM)])
             + &format!(
@@ -2425,8 +3019,16 @@ mod tests {
         sizes.insert(0x19000, 0);
         sizes.insert(0x19006, 0);
         let report = check(&text, &sizes, &none());
-        assert_eq!(report.unbounded.len(), 1, "{:#?}", report.lines);
-        assert_eq!(report.unrecorded(), [stop]);
+        // Not a halt, and not passed off as a bounded stop either: the
+        // handler the list says halts can return.
+        assert!(
+            failed_with(
+                &report,
+                &format!("{stop} is installed as an arrival that halts, and it is not proven")
+            ),
+            "{:#?}",
+            report.failures
+        );
     }
 
     /// A `hlt` loop reached through an indirect call is refused: the call
@@ -2446,11 +3048,9 @@ mod tests {
                 .any(|w| w == "indirect transfer in stop: callq *%rax"),
             "{why:?}"
         );
-        assert!(
-            why.iter()
-                .any(|w| w == "stop never returns and is not a known panic path"),
-            "{why:?}"
-        );
+        // (The caller is no longer "a function that never returns": after
+        // an indirect call it runs on into whatever follows it. The
+        // indirect call is the refusal.)
         // And an indirect call inside the halting function itself.
         let text = HALT.replace(
             "    3001:\tcallq\t0x2000 <eoi>\n",
@@ -2715,6 +3315,25 @@ mod tests {
         let mut sizes = whole_sizes();
         sizes.insert(0x16000, 4096);
         let report = check(&text, &sizes, &none());
+        // The reviewer's input recurses on every path, so the handler never
+        // returns at all, and neither does the stub that calls it: refused,
+        // and since relay 1053 for that reason.
+        assert!(
+            unbounded_with(
+                &report,
+                "interrupt timer_isr_entry cannot be bounded: 1 reason(s): timer_isr_entry never \
+                 returns and is not a known panic path"
+            ),
+            "{:#?}",
+            report.unbounded
+        );
+        // The same recursion behind a branch is refused as recursion.
+        let text = whole().replace(
+            "   16000:\tretq",
+            "   16000:\tje\t0x16007 <timer_rust_handler+0x7>\n   16002:\tcallq\t0x16000 \
+             <timer_rust_handler>\n   16007:\tretq",
+        );
+        let report = check(&text, &sizes, &none());
         assert!(
             unbounded_with(
                 &report,
@@ -2722,7 +3341,7 @@ mod tests {
                  timer_rust_handler"
             ),
             "{:#?}",
-            report.failures
+            report.unbounded
         );
     }
 

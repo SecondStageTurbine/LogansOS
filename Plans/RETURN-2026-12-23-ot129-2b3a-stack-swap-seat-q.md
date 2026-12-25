@@ -835,3 +835,85 @@ caller stack across the hashing 9,568 B); `irq_xmm_preserve_signed`, `kill_ready
 23-scenario set of section 9 was **not** rerun (the PM: the PR's own full run covers it). `cargo test -p
 xtask` 378 passed, 0 failed, 1 ignored; clippy on xtask clean; kernel clippy clean
 with `signed-install`, and with `signed-install` and the canary's kill-switch; fmt clean.
+
+### 12.4 Relay 1053: one property for "never returns", everywhere (the root, not another shape)
+
+Relay 1053 (re-check of `61dfd7b51..b6ed30ed2`): the conditional-jump finding closed; two open, one root. F1:
+a wrapper whose last instruction calls a real halt loop was accepted although a branch skips the call and
+control runs into the next symbol's `ret`. F2: a function was inferred to be a panic path from "has no
+return instruction" and its callees' names, with a path round the panic call that runs into a returning
+function with a 256-byte frame, which the bound then omitted. Both came from one test, "no return
+instruction and no jump out", standing in for "never returns". That test is gone.
+
+**The property.** For every function the check records what control does after each instruction (next;
+return; `ud2`; direct call; `jmp`; conditional branch; jump table; unknown jump) and computes, over **every
+path from the entry**, the ways control can leave: a return, an unknown jump, a direct jump to another
+function, or **running past the last instruction into the next symbol**. Then:
+
+- **`never_returns`**: no return and no unknown jump is reachable, and every way out (a jump to another
+  function, running into the next symbol) goes to a function that also never returns. A direct call to a
+  never-returning function ends its path; any other call, an indirect call included, is taken to return.
+  `hlt` and `int3` are not ends: an interrupt, or the breakpoint handler, comes back to what follows.
+- It is the **greatest** set consistent with that rule, not the least. The least cannot enter a cycle, and
+  there is a real one: the panic handler's own overflow checks call the panic entry again. The greatest is
+  sound: if a member did return in some run, the first member to do so made no call to a member that had
+  returned, so its path to `ret` passes only calls to non-members and that `ret` is reachable in the
+  analysis, which would have struck it out. (The comment in `Graph::settle` carries the same argument.)
+- Nothing qualifies **by name**. The panic list's names also match functions that check and return
+  (`precondition_check`); a first attempt that seeded the set by name made every caller of one "never
+  return", and was dropped.
+- **`ends_here`**: `never_returns`, and the function does not hand control on by a jump out or by running
+  into the next symbol. A function that never returns only because of where it jumps to is followed there.
+- **Running off the end is an edge**, like a jump to the next symbol: that symbol is followed and its depth
+  is in the bound. With no symbol after it, the function is a wrong input and fails.
+
+**Every place the check stops following a function, and what it now requires:**
+
+| Place | Before | Now |
+|---|---|---|
+| `is_panic_path`, the inferred wrapper | no `ret`, no jump out, all callees panic paths | `ends_here`, all callees panic paths (F2) |
+| `stops_at_a_panic` | no `ret`, no jump out | `ends_here` |
+| `halts_for_good`, the loop function and the wrapper that calls it last | no `ret`, no jump out | `ends_here` for both (F1); the loop's own rules of 12.1 and 12.2 unchanged |
+| `leaves_its_stack_for_good`, the canary's account (12.3) | no `ret`, no jump out | `ends_here` |
+| `bound`, opening a function | no `ret`, no jump out ⇒ not followed (a panic path) or refused | `ends_here` ⇒ the same; otherwise every callee is followed, the next symbol included when control can run into it |
+| `bound`, summing depth | the same test | the same property |
+| The handlers listed as "arrives and halts" | taken on the list's word | **must be `never_returns`**, or the check fails: a handler said to halt that can return is not the handler the list describes |
+
+There is no other place: the caller walk above the hashing (`Graph::above`) stops at nothing; it now sees
+the run-into-the-next-symbol edges too.
+
+**Tests.** The reviewer's inputs: `reviewer_1053_f1_a_branch_past_the_halting_call_is_not_a_halt` (not a
+halt; in the whole report, a failure) and `reviewer_1053_f2_a_wrapper_that_can_skip_its_panic_is_followed`
+(not a panic path; the entry's bound is 280 B with the 256 in it, where it was 16). One per clause:
+`never_returns_is_proven_over_every_path` (fourteen bodies: each kind of last instruction, a branch onto
+padding, a return on one path only, an unreachable return, jumps out to a returning and to a
+never-returning function, an unknown jump, an indirect call, `hlt`);
+`running_off_the_end_is_followed_or_refused`; `a_cycle_with_no_way_out_never_returns`; and a branch round
+the call added to the canary account's refusals (nine now). Three existing tests changed with reasons
+written in them: unconditional recursion is now refused as "never returns" (it is true) and the same
+recursion behind a branch as recursion; the 1048 input is now followed into its successor, and as an
+installed stop handler it is a failure. One fixture (`SMALL`) had a panic call on every path of a function
+that was meant to return; it has the branch real code has.
+
+**What the real kernels do under the stricter rule** (the merged tree's builds):
+
+| | dev | product |
+|---|---|---|
+| Functions | 13,987 | 2,217 |
+| Proven never to return | 110 | 103 |
+| Classified differently from the old test | 4 | 4 |
+| The check's report | **identical, line for line** | **identical, line for line** |
+
+The four are the same in both, and all are assembly written as several labels, which the old test called
+"never returns" and which in fact run into the next label: `syscall_entry` → `syscall_exit_swapgs` →
+`syscall_exit_iretq`, `neo_user_copy` → `neo_user_copy_insn`, `neo_user_load_u32` →
+`neo_user_load_u32_insn`. No function is newly refused. Exit codes unchanged: 0 and 0, `--strict` 2 and 2;
+the stop IPI 495 B.
+
+**A diagnostic added:** `cargo xtask stack-depth --why <part of a name>` prints, for each matching function,
+whether it is proven never to return and otherwise each way control leaves it. It checks nothing and changes
+no exit code. It is how the cycle and the by-name mistake above were found.
+
+Run: `cargo test -p xtask` 383 passed, 0 failed, 1 ignored (the depth check's own: 52); clippy on xtask and
+fmt clean. No kernel code changed. Nothing loosened: every change here refuses or follows something that
+was silently bounded.
