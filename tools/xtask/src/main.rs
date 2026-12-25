@@ -8018,9 +8018,11 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
-        // B-37 (CP-129): a print in the virtio-blk completion interrupt fills
-        // the log sink's staging buffer; the witness counts a flush (a block
-        // write) and a context switch inside the interrupt. Needs NEO_SMP>=2.
+        // B-37 (CP-129): a print in the virtio-blk completion interrupt, with
+        // the sink's staging buffer one line short of full, is staged: no
+        // flush (a block write) and no switch inside the interrupt, written
+        // out from thread context after. Needs NEO_SMP>=2. Control:
+        // NEO_TEST_EXTRA_FEATURES=irq-depth-off (must FAIL flush_in_interrupt).
         name: "irq_sink_flush",
         feature: "neo-test-irq-sink-flush",
         user_feature: None,

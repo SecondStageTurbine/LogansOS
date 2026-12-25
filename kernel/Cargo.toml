@@ -244,6 +244,15 @@ serial-timing = []
 # holds it). Off (the default): the panic path never waits
 # (`docs/THINK-2026-12-13-serial-phase-b0.md`).
 serial-panic-blocking = []
+# B-37 (CP-129) kill switch: no `irq_depth`. Maskable-interrupt bodies are
+# then not a stage-only section of the log (a handler's print can flush the
+# block sink inside the handler, main's behaviour) and the switch wrappers
+# don't carry the count. Product `.text` equals main's.
+irq-depth-off = []
+# B-38 (CP-130) kill switch: a sink write while this thread holds the sink
+# device's submit gate flushes as on main (and self-deadlocks on a full
+# staging buffer) instead of staging.
+sink-gate-stage-off = []
 # Print sites follow-up (`docs/THINK-2026-12-13-print-sites-followup.md`).
 # A: the admission traces of `complete` and `cancel_pid` print after `QUEUES`
 # drops, each with a trace number taken under it. Off: today's code.

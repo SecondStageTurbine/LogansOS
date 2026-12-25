@@ -1263,31 +1263,55 @@ struct SwitchParams {
     next_fpu: *mut u8,
 }
 
+/// B-37 / OT-134 P0: `irq_depth` belongs to the thread that runs. A switch
+/// takes this CPU's count with the outgoing thread (to 0, so the next thread,
+/// and a new one, starts from its own value) and puts it back when that thread
+/// runs again, on whichever CPU. Today's timer preemption and the exits inside
+/// the timer and the reschedule IPI switch at depth 1 by design; their thread
+/// resumes at 1 and its entry's epilogue lowers it. No check here: that is a
+/// later OT-134 rung's (relay 1049).
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! carry_irq_depth {
+    ($switch:block) => {{
+        let depth = crate::arch::x86_64::per_cpu::irq_depth_take();
+        $switch
+        crate::arch::x86_64::per_cpu::irq_depth_restore(depth);
+    }};
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! carry_irq_depth {
+    ($switch:block) => {
+        $switch
+    };
+}
+
 unsafe fn switch_context(params: SwitchParams) {
     #[cfg(feature = "neo-test-irq-sink-flush")]
     crate::test_harness::irq_sink_flush::note_switch();
-    #[cfg(not(feature = "xsave-fpu"))]
-    {
-        // SAFETY: caller upholds the scheduler/context_switch invariants for
-        // the captured previous RSP slot and next saved RSP.
-        unsafe { context_switch(params.prev_rsp_ptr, params.next_rsp) };
-    }
+    carry_irq_depth!({
+        #[cfg(not(feature = "xsave-fpu"))]
+        {
+            // SAFETY: caller upholds the scheduler/context_switch invariants for
+            // the captured previous RSP slot and next saved RSP.
+            unsafe { context_switch(params.prev_rsp_ptr, params.next_rsp) };
+        }
 
-    #[cfg(feature = "xsave-fpu")]
-    {
-        // SAFETY: caller upholds the scheduler/context_switch invariants. The
-        // FPU pointers are captured from live Thread boxes before ownership is
-        // moved into scheduler queues or parking holders, so the save areas
-        // remain heap-stable across the asm switch.
-        unsafe {
-            context_switch(
-                params.prev_rsp_ptr,
-                params.next_rsp,
-                params.prev_fpu,
-                params.next_fpu,
-            )
-        };
-    }
+        #[cfg(feature = "xsave-fpu")]
+        {
+            // SAFETY: caller upholds the scheduler/context_switch invariants. The
+            // FPU pointers are captured from live Thread boxes before ownership is
+            // moved into scheduler queues or parking holders, so the save areas
+            // remain heap-stable across the asm switch.
+            unsafe {
+                context_switch(
+                    params.prev_rsp_ptr,
+                    params.next_rsp,
+                    params.prev_fpu,
+                    params.next_fpu,
+                )
+            };
+        }
+    });
 }
 
 unsafe fn switch_context_with_release2(
@@ -1297,34 +1321,36 @@ unsafe fn switch_context_with_release2(
 ) {
     #[cfg(feature = "neo-test-irq-sink-flush")]
     crate::test_harness::irq_sink_flush::note_switch();
-    #[cfg(not(feature = "xsave-fpu"))]
-    {
-        // SAFETY: caller upholds the release-on-new-stack contract.
-        unsafe {
-            context_switch_with_release2(
-                params.prev_rsp_ptr,
-                params.next_rsp,
-                channel_lock,
-                sched_lock,
-            )
-        };
-    }
+    carry_irq_depth!({
+        #[cfg(not(feature = "xsave-fpu"))]
+        {
+            // SAFETY: caller upholds the release-on-new-stack contract.
+            unsafe {
+                context_switch_with_release2(
+                    params.prev_rsp_ptr,
+                    params.next_rsp,
+                    channel_lock,
+                    sched_lock,
+                )
+            };
+        }
 
-    #[cfg(feature = "xsave-fpu")]
-    {
-        // SAFETY: caller upholds the release-on-new-stack contract and the FPU
-        // save-area pointer lifetime described in `switch_context`.
-        unsafe {
-            context_switch_with_release2(
-                params.prev_rsp_ptr,
-                params.next_rsp,
-                params.prev_fpu,
-                params.next_fpu,
-                channel_lock,
-                sched_lock,
-            )
-        };
-    }
+        #[cfg(feature = "xsave-fpu")]
+        {
+            // SAFETY: caller upholds the release-on-new-stack contract and the FPU
+            // save-area pointer lifetime described in `switch_context`.
+            unsafe {
+                context_switch_with_release2(
+                    params.prev_rsp_ptr,
+                    params.next_rsp,
+                    params.prev_fpu,
+                    params.next_fpu,
+                    channel_lock,
+                    sched_lock,
+                )
+            };
+        }
+    });
 }
 
 /// The single-lock sibling of [`switch_context_with_release2`], used by
@@ -1335,26 +1361,30 @@ unsafe fn switch_context_with_release2(
 unsafe fn switch_context_with_release1(params: SwitchParams, sched_lock: *const AtomicBool) {
     #[cfg(feature = "neo-test-irq-sink-flush")]
     crate::test_harness::irq_sink_flush::note_switch();
-    #[cfg(not(feature = "xsave-fpu"))]
-    {
-        // SAFETY: caller upholds the release-on-new-stack contract.
-        unsafe { context_switch_with_release1(params.prev_rsp_ptr, params.next_rsp, sched_lock) };
-    }
+    carry_irq_depth!({
+        #[cfg(not(feature = "xsave-fpu"))]
+        {
+            // SAFETY: caller upholds the release-on-new-stack contract.
+            unsafe {
+                context_switch_with_release1(params.prev_rsp_ptr, params.next_rsp, sched_lock)
+            };
+        }
 
-    #[cfg(feature = "xsave-fpu")]
-    {
-        // SAFETY: caller upholds the release-on-new-stack contract and the FPU
-        // save-area pointer lifetime described in `switch_context`.
-        unsafe {
-            context_switch_with_release1(
-                params.prev_rsp_ptr,
-                params.next_rsp,
-                params.prev_fpu,
-                params.next_fpu,
-                sched_lock,
-            )
-        };
-    }
+        #[cfg(feature = "xsave-fpu")]
+        {
+            // SAFETY: caller upholds the release-on-new-stack contract and the FPU
+            // save-area pointer lifetime described in `switch_context`.
+            unsafe {
+                context_switch_with_release1(
+                    params.prev_rsp_ptr,
+                    params.next_rsp,
+                    params.prev_fpu,
+                    params.next_fpu,
+                    sched_lock,
+                )
+            };
+        }
+    });
 }
 
 enum TokenTakeResult {

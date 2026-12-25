@@ -512,7 +512,7 @@ pub const SYSCALL_EXIT_IRQ_TEST_VECTOR: u8 = 0xe1;
 #[cfg(feature = "neo-test-syscall-exit-irq-window")]
 macro_rules! syscall_exit_irq_test_instance {
     () => {
-        "swapgs_irq_entry syscall_exit_irq_test_entry, syscall_exit_irq_test_shim\n"
+        "swapgs_irq_entry syscall_exit_irq_test_entry, syscall_exit_irq_test_shim, 0\n"
     };
 }
 
@@ -523,9 +523,39 @@ macro_rules! syscall_exit_irq_test_instance {
     };
 }
 
+/// B-37 / OT-134 P0: raise and lower this CPU's `irq_depth` (`gs:[28]`,
+/// `per_cpu::IRQ_DEPTH_OFFSET`) around a handler body, on kernel GS. The
+/// entry macro's `count` argument (default 1) leaves one entry out: the
+/// syscall-exit window test, whose vector lands on the user's GS exactly when
+/// the defect it looks for is back. Empty with the kill switch.
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! irq_depth_raise {
+    () => {
+        "    .if \\count\n    inc dword ptr gs:[28]\n    .endif\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! irq_depth_raise {
+    () => {
+        ""
+    };
+}
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! irq_depth_lower {
+    () => {
+        "    .if \\count\n    dec dword ptr gs:[28]\n    .endif\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! irq_depth_lower {
+    () => {
+        ""
+    };
+}
+
 global_asm!(concat!(
     r#"
-.macro swapgs_irq_entry entry, body
+.macro swapgs_irq_entry entry, body, count=1
 .global \entry
 .type \entry, @function
 \entry:
@@ -577,8 +607,12 @@ global_asm!(concat!(
     # ALIGNMENT INVARIANT (do not insert any push between here and `call`):
     # the save area leaves RSP 16-aligned, so the body enters at RSP = 8 mod 16.
     mov rdi, [rbp + 128]
+"#,
+    irq_depth_raise!(),
+    r#"
     call \body
 "#,
+    irq_depth_lower!(),
     irq_fpu_restore!(),
     r#"
     mov rsp, rbp

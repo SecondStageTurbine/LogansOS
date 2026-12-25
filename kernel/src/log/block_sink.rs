@@ -719,6 +719,15 @@ fn cpu_bit() -> u64 {
 }
 
 fn on_stage_only_cpu() -> bool {
+    // B-37 (CP-129): a maskable interrupt's body is a stage-only section, so a
+    // handler's line is staged or dropped (counted), and never flushed (a
+    // block write, and with virtio-blk a yield or a park) inside the handler.
+    // `flush_pending`, a later print that fills the buffer, or `flush` writes
+    // it from thread context.
+    #[cfg(not(feature = "irq-depth-off"))]
+    if crate::arch::x86_64::per_cpu::in_interrupt() {
+        return true;
+    }
     // The mask is zero outside a kill, so early boot (GS not yet wired) never
     // reads the CPU id.
     let mask = STAGE_ONLY_CPUS.load(Ordering::Acquire);
@@ -742,6 +751,8 @@ fn write_fmt_staged(args: fmt::Arguments<'_>) {
     let mut stage = StageOnly(&mut inner);
     let _ = stage.write_fmt(args);
     FLUSH_PENDING.store(true, Ordering::Release);
+    #[cfg(feature = "neo-test-irq-sink-flush")]
+    crate::test_harness::irq_sink_flush::note_staged();
 }
 
 /// Normal context: write out lines a stage-only section left staged. Never

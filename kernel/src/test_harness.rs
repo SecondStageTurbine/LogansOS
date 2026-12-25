@@ -23953,6 +23953,8 @@ pub mod irq_sink_flush {
     pub static FLUSH_IN_IRQ_CPU: AtomicU64 = AtomicU64::new(u64::MAX);
     pub static SWITCH_IN_IRQ: AtomicU64 = AtomicU64::new(0);
     pub static REPORTED: AtomicBool = AtomicBool::new(false);
+    /// Thread context wrote the staged bytes out after the read.
+    pub static FLUSHED_AFTER: AtomicBool = AtomicBool::new(false);
     pub static WATCHER_READY: AtomicBool = AtomicBool::new(false);
     /// The scenario is about to read with completions held.
     pub static READ_STARTED: AtomicBool = AtomicBool::new(false);
@@ -24027,6 +24029,13 @@ pub mod irq_sink_flush {
     pub fn note_completion_print() {
         note_step(9);
     }
+    /// A line staged by `write_fmt_staged` inside the interrupt.
+    pub static STAGED_IN_IRQ: AtomicU64 = AtomicU64::new(0);
+    pub fn note_staged() {
+        if ARMED.load(Ordering::Acquire) && in_irq() {
+            STAGED_IN_IRQ.fetch_add(1, Ordering::AcqRel);
+        }
+    }
     /// At the top of each switch wrapper.
     pub fn note_switch() {
         if ARMED.load(Ordering::Acquire) && in_irq() {
@@ -24044,27 +24053,50 @@ fn irq_sink_flush_report(by: &str) -> ! {
         }
     }
     let flush_in_irq = FLUSH_IN_IRQ.load(Ordering::Acquire);
-    // COM1 only, and a direct exit: the CPU that flushed inside the interrupt
-    // may hold the sink's lock, which `pass` (it flushes the log) would wait
-    // on for good.
+    let switch_in_irq = SWITCH_IN_IRQ.load(Ordering::Acquire);
+    let staged_in_irq = STAGED_IN_IRQ.load(Ordering::Acquire);
+    let flushed_after = FLUSHED_AFTER.load(Ordering::Acquire);
+    // COM1 only, and a direct exit: on a kernel without the fix the CPU that
+    // flushed inside the interrupt may hold the sink's lock, which `pass` (it
+    // flushes the log) would wait on for good.
     crate::serial_println_isr!(
-        "irq_sink_flush: by={} flushes={} flush_in_irq={} flush_cpu={} switch_in_irq={} virtio_blk_irqs={}",
+        "irq_sink_flush: by={} flushes={} flush_in_irq={} flush_cpu={} switch_in_irq={} staged_in_irq={} flushed_after={} virtio_blk_irqs={}",
         by,
         FLUSHES.load(Ordering::Acquire),
         flush_in_irq,
         FLUSH_IN_IRQ_CPU.load(Ordering::Acquire) as i64,
-        SWITCH_IN_IRQ.load(Ordering::Acquire),
+        switch_in_irq,
+        staged_in_irq,
+        flushed_after,
         crate::drivers::block::virtio_blk::debug_interrupt_count()
     );
-    if flush_in_irq > 0 {
-        crate::serial_println_isr!("NEO_TEST/1 event=PASS name={} defect=reproduced", SCENARIO);
-        write_debug_exit_port(EXIT_SUCCESS);
+    // Pass: the interrupt's line was staged (or dropped, counted), no flush
+    // and no switch happened inside the interrupt, and thread context wrote
+    // the staged bytes out afterwards.
+    let reason = if flush_in_irq > 0 {
+        Some("flush_in_interrupt")
+    } else if switch_in_irq > 0 {
+        Some("switch_in_interrupt")
+    } else if staged_in_irq == 0 {
+        Some("interrupt_line_not_staged")
+    } else if !flushed_after {
+        Some("staged_line_not_flushed_after")
     } else {
-        crate::serial_println_isr!(
-            "NEO_TEST/1 event=FAIL name={} reason=no_flush_in_interrupt",
-            SCENARIO
-        );
-        write_debug_exit_port(EXIT_FAILURE);
+        None
+    };
+    match reason {
+        None => {
+            crate::serial_println_isr!(
+                "NEO_TEST/1 event=PASS name={} staged_in_irq={}",
+                SCENARIO,
+                staged_in_irq
+            );
+            write_debug_exit_port(EXIT_SUCCESS);
+        }
+        Some(reason) => {
+            crate::serial_println_isr!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
+            write_debug_exit_port(EXIT_FAILURE);
+        }
     }
     crate::arch::halt_forever();
 }
@@ -24192,6 +24224,15 @@ fn run_irq_sink_flush() -> ! {
         }
         ARMED.store(false, Ordering::Release);
         if FLUSH_IN_IRQ.load(Ordering::Acquire) > 0 {
+            irq_sink_flush_report("cpu0-scenario");
+        }
+        if STAGED_IN_IRQ.load(Ordering::Acquire) > 0 {
+            // Thread context: the staged line goes out now.
+            let before = FLUSHES.load(Ordering::Acquire);
+            ARMED.store(true, Ordering::Release);
+            crate::log::flush_pending();
+            ARMED.store(false, Ordering::Release);
+            FLUSHED_AFTER.store(FLUSHES.load(Ordering::Acquire) > before, Ordering::Release);
             irq_sink_flush_report("cpu0-scenario");
         }
         serial_println!(
