@@ -221,7 +221,7 @@ pub fn send_stop_ipi(target_cpu: u32) {
 /// OT-90 P3b: an NMI to `target_cpu`, for a CPU that never took the STOP
 /// IPI (interrupts off too long). ICR delivery mode 100b; the vector field
 /// is ignored.
-#[cfg(feature = "power-stop-cpus")]
+#[cfg(any(feature = "power-stop-cpus", feature = "neo-test-serial-b0-nmi"))]
 pub fn send_nmi_ipi(target_cpu: u32) {
     const ICR_DELIVERY_NMI: u32 = 0b100 << 8;
     send_ipi_low(target_cpu, ICR_LEVEL_ASSERT | ICR_DELIVERY_NMI);
@@ -294,7 +294,7 @@ fn send_fixed_ipi(target_cpu: u32, vector: u8) {
 /// OT-90 P3b: [`send_fixed_ipi`]'s body for any ICR low word (the NMI's
 /// delivery mode). A separate copy, so the feature-off `send_fixed_ipi` is the
 /// unchanged function (review #6 item 4: feature-off binary identity).
-#[cfg(feature = "power-stop-cpus")]
+#[cfg(any(feature = "power-stop-cpus", feature = "neo-test-serial-b0-nmi"))]
 fn send_ipi_low(target_cpu: u32, icr_low: u32) {
     let target = lapic_id_for_cpu(target_cpu);
     debug_assert_ne!(

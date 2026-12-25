@@ -744,6 +744,41 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
+      # A scenario that passed only after a retry leaves the job green, so the
+      # failure upload above never fires and the failed attempt's serial log
+      # was lost (Plans/NOTE-2026-12-13-neo-test-retry-policy.md). Keep every
+      # attempt's log of each such scenario, pass or fail. Advisory, like the
+      # upload above: storage trouble is never a test verdict.
+      - name: Collect the serial logs of retried passes
+        id: retried_logs
+        if: always()
+        continue-on-error: true
+        run: |
+          tsv=target/neo-test/timings.tsv
+          keep=target/neo-test/retried-logs
+          [ -f "$tsv" ] || exit 0
+          found=false
+          for scenario in $(awk -F'\t' 'NR > 1 && $6 ~ /^(rerun-)?pass-retried$/ { print $1 }' "$tsv" | sort -u); do
+            mkdir -p "$keep"
+            for log in target/neo-test/"$scenario".*serial.log; do
+              [ -f "$log" ] || continue
+              cp "$log" "$keep/"
+              found=true
+            done
+          done
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+          [ "$found" = true ] && ls -l "$keep" || echo "no scenario passed only after a retry"
+
+      - name: Upload the serial logs of retried passes
+        if: always() && steps.retried_logs.outputs.found == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: neo-test-retried-serial-logs-shard-${{ matrix.shard }}
+          path: target/neo-test/retried-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
       # OT-58 S0: the failures and the timing table again, last, so they sit in
       # the tail of the job log even after the dump above.
       - name: neo-test failures and timings (end of log)
@@ -756,8 +791,10 @@ jobs:
             exit 0
           fi
           echo "--- failed scenarios ---"
-          awk -F'\t' 'NR > 1 && $6 != "pass"' "$tsv"
-          echo "--- all scenarios, slowest first (scenario wall_s qemu_s build_s qemu_runs result) ---"
+          awk -F'\t' 'NR > 1 && $6 !~ /^(rerun-)?pass/' "$tsv"
+          echo "--- passed only after a retry (scenario attempts first_failure) ---"
+          awk -F'\t' 'NR > 1 && $6 ~ /^(rerun-)?pass-retried$/ { print $1 "\t" $7 "\t" $8 }' "$tsv"
+          echo "--- all scenarios, slowest first (scenario wall_s qemu_s build_s qemu_runs result attempts first_failure) ---"
           tail -n +2 "$tsv" | sort -t$'\t' -k2,2 -rn
 
       - name: Probe disk usage (after QEMU tests)
@@ -1747,13 +1784,19 @@ jobs:
           k=$(jq 'length' <<<"${SHARDS:-[]}" 2>/dev/null || echo 0)
           present=$(ls -d timings/*/ 2>/dev/null | wc -l)
           # Every row of every table, as: shard \t scenario \t result \t wall.
+          # A pass that needed a retry (`pass-retried`) is a pass here, and is
+          # listed apart with its attempts and first failure (columns 7, 8).
           rows="$RUNNER_TEMP/rows.tsv"
+          retried="$RUNNER_TEMP/retried.tsv"
           : > "$rows"
+          : > "$retried"
           for tsv in timings/*/timings.tsv; do
             [ -f "$tsv" ] || continue
             shard="$(basename "$(dirname "$tsv")")"
-            tail -n +2 "$tsv" | awk -F'\t' -v s="${shard#neo-test-timings-shard-}" '{ print s "\t" $1 "\t" $6 "\t" $2 }' >> "$rows"
+            tail -n +2 "$tsv" | awk -F'\t' -v s="${shard#neo-test-timings-shard-}" '{ r = $6; sub(/pass-retried$/, "pass", r); print s "\t" $1 "\t" r "\t" $2 }' >> "$rows"
+            tail -n +2 "$tsv" | awk -F'\t' -v s="${shard#neo-test-timings-shard-}" '$6 ~ /pass-retried$/ { print s "\t" $1 "\t" $7 "\t" $8 }' >> "$retried"
           done
+          retried_count="$(wc -l < "$retried")"
           # A scenario's final word is its re-run's, if it had one.
           final="$RUNNER_TEMP/final.tsv"
           awk -F'\t' '{ k = $1 "\t" $2; r = $3; sub(/^rerun-/, "", r); if (!(k in st) || $3 ~ /^rerun-/) st[k] = r; if ($3 ~ /^rerun-/) rr[k] = 1 }
@@ -1807,6 +1850,9 @@ jobs:
             echo
             echo "#### Timeouts that passed their one re-run ($timeout_flaky): not failures; raise each timeout"
             list pass rerun
+            echo
+            echo "#### Passed only after a retry ($retried_count): not failures; each is a result the gate should show"
+            awk -F'\t' '{ printf "- `%s` (shard %s): %s attempts; first failure: %s\n", $2, $1, $3, $4 }' "$retried"
             if [ "$missing" -gt 0 ]; then
               echo
               echo "**Infra: ${missing} QEMU job(s) left no timing table (runner loss, disk, OOM). Re-fire the run; don't bisect.**"

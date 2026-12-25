@@ -132,3 +132,47 @@ impl SpanTable {
         self.spans.iter().filter(|s| s.used).map(|s| s.pages).sum()
     }
 }
+
+/// The highest naturally aligned block of `2^order` pages that lies wholly
+/// inside one of `regions` (usable `[base, end)` spans), wholly below
+/// `ceiling`, and wholly outside `exclude` (the `[start, end)` span the frame
+/// allocator manages, so the block can never be handed out twice). `None` when
+/// no region has room. Total: a span whose arithmetic overflows is skipped.
+///
+/// Used to keep the arena reachable by a 32-bit-only controller (EHCI, trap
+/// E6) when the allocator's own memory lies above 4 GiB.
+#[cfg_attr(not(feature = "usb-ehci"), allow(dead_code))]
+pub fn pick_low_block(
+    regions: impl IntoIterator<Item = (u64, u64)>,
+    exclude: (u64, u64),
+    order: u32,
+    ceiling: u64,
+) -> Option<u64> {
+    let size = 1u64.checked_shl(order.checked_add(12)?)?;
+    let top_block = |lo: u64, hi: u64| -> Option<u64> {
+        let start = hi.checked_sub(size)? & !(size - 1);
+        (start >= lo).then_some(start)
+    };
+    let mut best: Option<u64> = None;
+    for (base, end) in regions {
+        let hi = end.min(ceiling);
+        if base >= hi {
+            continue;
+        }
+        // The region minus the excluded span: up to two pieces.
+        let (ex_lo, ex_hi) = exclude;
+        let pieces = if ex_hi <= base || ex_lo >= hi {
+            [(base, hi), (0, 0)]
+        } else {
+            [(base, ex_lo.max(base)), (ex_hi.min(hi), hi)]
+        };
+        for (lo, hi) in pieces {
+            if lo < hi
+                && let Some(b) = top_block(lo, hi)
+            {
+                best = Some(best.map_or(b, |x| x.max(b)));
+            }
+        }
+    }
+    best
+}
