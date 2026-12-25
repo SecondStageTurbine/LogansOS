@@ -5287,15 +5287,24 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   - **Prints that can land in that window (relay 1061 open 2).** The scheduler's own code between publication and
     the switch holds no print, and IF=0 keeps maskable interrupts out, but an NMI is not masked: its handler prints
     its frame (`dump`) before it halts, on whatever thread id is published. A fatal kernel trap is the same shape.
-    Both now call `log::enter_terminal_trap` before any print: in `fatal_kernel_trap` it is the first statement,
+    Both call `log::enter_terminal_trap` before they print: in `fatal_kernel_trap` it is the first statement,
     ahead of the test-build hook `ring0_fault_reached_halt` (which prints and exits), and the double fault's
     inference-guard branch, which prints and halts without that helper, records first too (relay 1063). The CPU,
     named by its APIC id through CPUID (no GS), goes into a table the sink's stage-only check reads, and every line
     it logs from then on stages and never flushes. These paths never return, so nothing has to leave the table.
-    Panic prints already only stage (`print_panicking`). So no NMI, fatal-trap or panic print starts block I/O
-    with the published id ahead of the running thread; ordinary prints, which the scheduler's code there doesn't
-    make, still ask by identity. Not covered: `#BP` (`dump`, then it returns) is an ordinary print; no `int3` sits
-    in that window.
+    Panic prints already only stage (`print_panicking`). Ordinary prints, which the scheduler's code there doesn't
+    make, still ask by identity.
+  - **What holds, by build (relay 1066).**
+    - **Production builds:** every NMI print and every fatal-trap print comes after the CPU's record, so it
+      stages and never starts block I/O, whatever thread id is published. Panic prints only stage.
+    - **Test builds:** some verdict hooks run before their handler reaches the record, and their prints are
+      ordinary (not covered). `test_harness::syscall_msr_trap`, called first by the `#GP`, `#DF` and
+      compatibility-mode `#PF` handlers, can print an unexpected-trap FAIL and exit (its recursive-trap fallback
+      writes raw UART, not the sink). `test_harness::handle_page_fault`, called by the `#PF` handler before
+      `fatal_kernel_trap`, prints its expected-fault verdicts (`pass`, or a wrong-CR2 FAIL) and exits. None of
+      them is known to run in the publication window with a block gate held.
+    - **Not covered in either:** `#BP` (`dump`, then it returns) is an ordinary print; no `int3` sits in that
+      window.
   - **The stage-only mask's own-bit read (relay 1061 open 1, CP-44; closed by CP-127).** With another CPU's
     stage-only bit set, `on_stage_only_cpu` reads this CPU's bit through `gs:`. A ring-3 NMI or machine check that
     prints there would fault. #265's route (`stage_route::must_stage`, CP-127) closes it: such a handler marks GS
