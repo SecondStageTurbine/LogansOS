@@ -165,7 +165,7 @@ pub fn init(
         .map(|e| e.base + e.length)
         .max()
         .unwrap_or(0);
-    let mut frame_alloc = frame::BuddyAllocator::new(memmap);
+    let mut frame_alloc = FrameAllocInit::new(memmap);
     let usable_bytes: u64 = memmap
         .iter()
         .filter(|e| e.type_ == limine::memmap::MEMMAP_USABLE)
@@ -696,4 +696,34 @@ pub fn boot_census(label: &str) {
         inference_stack::high_water(),
         inference_stack::calls()
     );
+}
+
+// Added at the end of the file so no existing line moves. Without `usb-ehci`,
+// `FrameAllocInit` is `frame::BuddyAllocator` itself, so `mm::init` compiles
+// to exactly what it did before.
+#[cfg(not(feature = "usb-ehci"))]
+use frame::BuddyAllocator as FrameAllocInit;
+
+/// With `usb-ehci`: build the frame allocator, then set aside a block below
+/// 4 GiB outside its span for the DMA arena (trap E6; see
+/// `dma_arena::note_low_spare`).
+#[cfg(feature = "usb-ehci")]
+struct FrameAllocInit;
+
+#[cfg(feature = "usb-ehci")]
+impl FrameAllocInit {
+    // Named `new` so the call in `mm::init` is the same text with or without
+    // the feature; it returns the allocator, not this marker type.
+    #[allow(clippy::new_ret_no_self)]
+    fn new(memmap: &'static [&'static Entry]) -> frame::BuddyAllocator {
+        let fa = frame::BuddyAllocator::new(memmap);
+        crate::drivers::dma_arena::note_low_spare(
+            memmap
+                .iter()
+                .filter(|e| e.type_ == limine::memmap::MEMMAP_USABLE)
+                .map(|e| (e.base, e.base.saturating_add(e.length))),
+            fa.primary_span(),
+        );
+        fa
+    }
 }

@@ -920,3 +920,48 @@ pub const fn isolation_verdict(state: Isolation) -> Result<(), &'static str> {
         Isolation::Unknown => Err("isolation=unknown: the firmware tables have not been read"),
     }
 }
+
+/// Why a running controller was stopped after a failure (`ehci::kill`), as the
+/// code an atomic holds: 0 means it was never stopped. The kernel passes one
+/// of these exact strings; anything else is code `u8::MAX`.
+pub const STOP_CAUSES: [&str; 4] = [
+    "host system error",
+    "halted by itself",
+    "schedule would not pause",
+    "schedule would not resume",
+];
+
+/// What the usb-summary says for each stop cause, after "NOT driven: ".
+const STOP_SUMMARIES: [&str; 4] = [
+    "stopped after a host system error",
+    "stopped after it halted by itself",
+    "stopped: schedule would not pause",
+    "stopped: schedule would not resume",
+];
+
+/// The code for `why` (see [`STOP_CAUSES`]).
+pub fn stop_code(why: &str) -> u8 {
+    STOP_CAUSES
+        .iter()
+        .position(|c| *c == why)
+        .map_or(u8::MAX, |i| i as u8 + 1)
+}
+
+/// Why the summary must call a controller not driven: a boot-time refusal
+/// first, else the cause it was stopped for later (`stopped`, a
+/// [`stop_code`]), else `None` (it runs).
+#[cfg_attr(not(feature = "xhci-silicon"), allow(dead_code))]
+pub fn summary_reason(refused: Option<&'static str>, stopped: u8) -> Option<&'static str> {
+    if refused.is_some() {
+        return refused;
+    }
+    match stopped {
+        0 => None,
+        c => Some(
+            STOP_SUMMARIES
+                .get(usize::from(c) - 1)
+                .copied()
+                .unwrap_or("stopped after a failure"),
+        ),
+    }
+}

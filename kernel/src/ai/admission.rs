@@ -109,6 +109,145 @@ static QUEUES: SwitchMutex<BTreeMap<u32, DeviceQueue>> =
     SwitchMutex::new_ordered(BTreeMap::new(), crate::sync::lock_order::ADMISSION_QUEUES);
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Print sites follow-up A (`docs/THINK-2026-12-13-print-sites-followup.md`):
+/// the admission traces' own order, one number per trace event, taken while
+/// `QUEUES` is held, so the numbers are the order of the decisions. Separate
+/// from `NEXT_SEQ`, which is the FIFO submission order.
+#[cfg(feature = "print-after-lock")]
+static TRACE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Take the next trace number. Callers hold `QUEUES`.
+#[cfg(feature = "print-after-lock")]
+fn next_trace_seq() -> u64 {
+    TRACE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// One admission trace event, recorded under `QUEUES` and printed after it.
+/// `Copy`: printing it drops nothing shared.
+#[cfg(feature = "print-after-lock")]
+#[derive(Clone, Copy)]
+enum TraceEvent {
+    Admitted {
+        seq: u64,
+        device_abi: u32,
+        principal: u32,
+        priority: u32,
+    },
+    Withdrawn {
+        seq: u64,
+        device_abi: u32,
+        principal: u32,
+        why: &'static str,
+    },
+}
+
+#[cfg(feature = "print-after-lock")]
+impl TraceEvent {
+    fn seq(&self) -> u64 {
+        match *self {
+            TraceEvent::Admitted { seq, .. } | TraceEvent::Withdrawn { seq, .. } => seq,
+        }
+    }
+
+    fn print(&self) {
+        match *self {
+            TraceEvent::Admitted {
+                seq,
+                device_abi,
+                principal,
+                priority,
+            } => trace_line(format_args!(
+                "accel-sched: seq={} infer principal=PID{} device=0x{:08x} priority={} ADMITTED",
+                seq, principal, device_abi, priority,
+            )),
+            TraceEvent::Withdrawn {
+                seq,
+                device_abi,
+                principal,
+                why,
+            } => trace_line(format_args!(
+                "accel-sched: seq={} infer principal=PID{} device=0x{:08x} WITHDRAWN — {}",
+                seq, principal, device_abi, why,
+            )),
+        }
+        #[cfg(feature = "neo-test-admission-traces-hooks")]
+        traces_test::note_printed(self.seq());
+    }
+}
+
+/// How many events a [`Traces`] keeps for printing; later ones are counted.
+#[cfg(feature = "print-after-lock")]
+const TRACE_CAPACITY: usize = 8;
+
+/// The events one `complete` or `cancel_pid` call recorded under `QUEUES`.
+/// Declared before the `QUEUES` guard, so it is dropped after it: its `Drop`
+/// prints every event, then one line for any it couldn't keep, always after
+/// the unlock and on every returning path. A fatal stop before the `Drop`
+/// loses them (`panic = "abort"`; the THINK's section A.2).
+#[cfg(feature = "print-after-lock")]
+struct Traces {
+    events: [Option<TraceEvent>; TRACE_CAPACITY],
+    len: usize,
+    omitted: u64,
+    omitted_first: u64,
+    omitted_last: u64,
+}
+
+#[cfg(feature = "print-after-lock")]
+impl Traces {
+    fn new() -> Self {
+        Self {
+            events: [None; TRACE_CAPACITY],
+            len: 0,
+            omitted: 0,
+            omitted_first: 0,
+            omitted_last: 0,
+        }
+    }
+
+    /// Keep the event (the first `TRACE_CAPACITY`), or count it. Never
+    /// prints: the caller holds `QUEUES`. (`admission_traces_after_lock`'s
+    /// control prints here, under the lock, the behaviour this replaces.)
+    fn record(&mut self, event: TraceEvent) {
+        #[cfg(feature = "neo-test-admission-traces-control")]
+        {
+            event.print();
+            return;
+        }
+        #[allow(unreachable_code)]
+        if self.len < TRACE_CAPACITY {
+            self.events[self.len] = Some(event);
+            self.len += 1;
+        } else {
+            if self.omitted == 0 {
+                self.omitted_first = event.seq();
+            }
+            self.omitted += 1;
+            self.omitted_last = event.seq();
+        }
+    }
+}
+
+#[cfg(feature = "print-after-lock")]
+impl Drop for Traces {
+    fn drop(&mut self) {
+        #[cfg(feature = "neo-test-admission-traces-hooks")]
+        traces_test::before_replay(self.events[0].map(|e| e.seq()));
+        for event in self.events[..self.len].iter().flatten() {
+            event.print();
+        }
+        if self.omitted != 0 {
+            trace_line(format_args!(
+                "accel-sched: {} more trace event{} omitted (seq {}..{})",
+                self.omitted,
+                if self.omitted == 1 { "" } else { "s" },
+                self.omitted_first,
+                self.omitted_last,
+            ));
+        }
+    }
+}
+
 /// Quota predicate — reads the §9.5 accounting table (the single source of truth).
 /// Lock order: callers hold `QUEUES` while calling this, which takes the accounting
 /// `TABLE` lock; the accounting paths never take `QUEUES`, so `QUEUES → TABLE` is a
@@ -142,8 +281,13 @@ pub fn submit(device: Device, principal: ProcessId, priority: u32, reserved: boo
             if reserved {
                 queue.reservation = Some(principal);
             }
+            #[cfg(feature = "print-after-lock")]
+            let seq = next_trace_seq();
             drop(queues);
+            #[cfg(not(feature = "print-after-lock"))]
             trace_admitted(device, principal, priority);
+            #[cfg(feature = "print-after-lock")]
+            trace_admitted_seq(seq, device, principal, priority);
             crate::log::flush_pending();
         }
         Decision::Defer(reason) => {
@@ -151,8 +295,13 @@ pub fn submit(device: Device, principal: ProcessId, priority: u32, reserved: boo
                 req,
                 wake_token: None,
             });
+            #[cfg(feature = "print-after-lock")]
+            let seq = next_trace_seq();
             drop(queues);
+            #[cfg(not(feature = "print-after-lock"))]
             trace_deferred(device, principal, reason);
+            #[cfg(feature = "print-after-lock")]
+            trace_deferred_seq(seq, device, principal, reason);
             crate::log::flush_pending();
         }
     }
@@ -223,16 +372,25 @@ pub fn submit_and_park(
             if reserved {
                 queue.reservation = Some(principal);
             }
+            #[cfg(feature = "print-after-lock")]
+            let seq = next_trace_seq();
             drop(queues);
+            #[cfg(not(feature = "print-after-lock"))]
             trace_admitted(device, principal, priority);
+            #[cfg(feature = "print-after-lock")]
+            trace_admitted_seq(seq, device, principal, priority);
             crate::log::flush_pending();
             Ok(())
         }
         Decision::Defer(reason) => {
             // Emit the cross-tenant decision trace before parking (still holding
             // QUEUES — stage-only, so it never waits on the log sink; flushed
-            // once we resume).
+            // once we resume). (With `print-after-lock` it takes its number
+            // here too, and stays the one trace printed under the lock.)
+            #[cfg(not(feature = "print-after-lock"))]
             trace_deferred(device, principal, reason);
+            #[cfg(feature = "print-after-lock")]
+            trace_deferred_seq(next_trace_seq(), device, principal, reason);
             let device_abi = device.as_abi();
             // Atomic: install the pending request (with this thread's wake token)
             // while QUEUES is held, then release QUEUES + scheduler lock on the
@@ -294,6 +452,63 @@ pub fn run_scheduled<R>(
 /// pending request by policy (priority → under-quota → FIFO), emitting its
 /// `ADMITTED` trace. Returns the newly-admitted principal, or `None` if the queue is
 /// empty. Run-to-completion: this is the only point a new request starts.
+#[cfg(feature = "print-after-lock")]
+#[allow(dead_code)] // gate/baseline entry point — feature-gated scenario consumer
+pub fn complete(device: Device, principal: ProcessId) -> Option<ProcessId> {
+    // Print sites follow-up A: the decisions under `QUEUES`, their traces
+    // after it. Both locals drop at the closure's end, guard first, on the
+    // normal return and on `?` alike; then the staged lines are flushed.
+    let result = (|| {
+        let mut traces = Traces::new();
+        let mut queues = QUEUES.lock();
+        let queue = queues.get_mut(&device.as_abi())?;
+        if queue.running == Some(principal) {
+            queue.running = None;
+        }
+        if queue.reservation == Some(principal) {
+            queue.reservation = None;
+        }
+        loop {
+            let reqs: Vec<Request> = queue.pending.iter().map(|p| p.req).collect();
+            let index = admission_policy::choose_next(&reqs, |p| over_quota(device, p))?;
+            let next = queue.pending.remove(index);
+            let next_principal = ProcessId(next.req.principal);
+            queue.running = Some(next_principal);
+            if next.req.reserved {
+                queue.reservation = Some(next_principal);
+            }
+            let wake_token = next.wake_token;
+            traces.record(TraceEvent::Admitted {
+                seq: next_trace_seq(),
+                device_abi: device.as_abi(),
+                principal: next_principal.0,
+                priority: next.req.priority,
+            });
+            // Wake while still holding QUEUES (QUEUES → scheduler), as below.
+            let woken = match wake_token {
+                Some(token) => wake_thread_token(token, 0) == WakeTokenResult::Woken,
+                None => true,
+            };
+            if woken || !CANCEL_ON {
+                return Some(next_principal);
+            }
+            traces.record(TraceEvent::Withdrawn {
+                seq: next_trace_seq(),
+                device_abi: device.as_abi(),
+                principal: next_principal.0,
+                why: "admitted principal gone",
+            });
+            queue.running = None;
+            if queue.reservation == Some(next_principal) {
+                queue.reservation = None;
+            }
+        }
+    })();
+    crate::log::flush_pending();
+    result
+}
+
+#[cfg(not(feature = "print-after-lock"))]
 #[allow(dead_code)] // gate/baseline entry point — feature-gated scenario consumer
 pub fn complete(device: Device, principal: ProcessId) -> Option<ProcessId> {
     let mut queues = QUEUES.lock();
@@ -352,6 +567,46 @@ pub fn complete(device: Device, principal: ProcessId) -> Option<ProcessId> {
 /// Returns how many of `pid`'s threads are in the admission section — the
 /// cancelled waiters plus a running holder — which the kill paths count as
 /// handled. A no-op in the control build.
+#[cfg(feature = "print-after-lock")]
+pub fn cancel_pid(pid: ProcessId) -> usize {
+    if !CANCEL_ON {
+        return 0;
+    }
+    // Print sites follow-up A: traces after the unlock (stage-only; no flush
+    // here, which may run at IF=0).
+    let mut traces = Traces::new();
+    let mut queues = QUEUES.lock();
+    let mut handled = 0usize;
+    for (&abi, queue) in queues.iter_mut() {
+        let mut i = 0;
+        while i < queue.pending.len() {
+            if queue.pending[i].req.principal != pid.0 {
+                i += 1;
+                continue;
+            }
+            let withdrawn = queue.pending.remove(i);
+            if let Some(token) = withdrawn.wake_token {
+                // QUEUES → scheduler, the order `complete` uses.
+                if wake_thread_token(token, ECANCELED) == WakeTokenResult::Woken {
+                    handled += 1;
+                }
+            }
+            traces.record(TraceEvent::Withdrawn {
+                seq: next_trace_seq(),
+                device_abi: abi,
+                principal: pid.0,
+                why: "process torn down",
+            });
+        }
+        if queue.running == Some(pid) {
+            handled += 1;
+        }
+    }
+    drop(queues);
+    handled
+}
+
+#[cfg(not(feature = "print-after-lock"))]
 pub fn cancel_pid(pid: ProcessId) -> usize {
     if !CANCEL_ON {
         return 0;
@@ -406,6 +661,8 @@ pub fn running(device: Device) -> Option<ProcessId> {
 /// what is left.
 #[cfg(not(feature = "neo-test-admission-park-kill-sink-held-control"))]
 fn trace_line(args: core::fmt::Arguments<'_>) {
+    #[cfg(feature = "neo-test-admission-traces-hooks")]
+    traces_test::note_line();
     crate::arch::x86_64::without_interrupts(|| {
         let was = crate::log::enter_stage_only();
         serial_println!("{}", args);
@@ -420,6 +677,7 @@ fn trace_line(args: core::fmt::Arguments<'_>) {
     crate::log::flush();
 }
 
+#[cfg_attr(feature = "print-after-lock", allow(dead_code))]
 fn trace_admitted(device: Device, principal: ProcessId, priority: u32) {
     trace_line(format_args!(
         "accel-sched: infer principal=PID{} device=0x{:08x} priority={} ADMITTED",
@@ -429,6 +687,7 @@ fn trace_admitted(device: Device, principal: ProcessId, priority: u32) {
     ));
 }
 
+#[cfg_attr(feature = "print-after-lock", allow(dead_code))]
 fn trace_withdrawn(device_abi: u32, principal: ProcessId, why: &str) {
     trace_line(format_args!(
         "accel-sched: infer principal=PID{} device=0x{:08x} WITHDRAWN — {}",
@@ -436,6 +695,45 @@ fn trace_withdrawn(device_abi: u32, principal: ProcessId, why: &str) {
     ));
 }
 
+#[cfg(feature = "print-after-lock")]
+fn trace_admitted_seq(seq: u64, device: Device, principal: ProcessId, priority: u32) {
+    trace_line(format_args!(
+        "accel-sched: seq={} infer principal=PID{} device=0x{:08x} priority={} ADMITTED",
+        seq,
+        principal.0,
+        device.as_abi(),
+        priority,
+    ));
+    #[cfg(feature = "neo-test-admission-traces-hooks")]
+    traces_test::note_printed(seq);
+}
+
+#[cfg(feature = "print-after-lock")]
+fn trace_deferred_seq(seq: u64, device: Device, principal: ProcessId, reason: DeferReason) {
+    let (other, why) = defer_words(reason);
+    trace_line(format_args!(
+        "accel-sched: seq={} infer principal=PID{} device=0x{:08x} DEFERRED — PID{} {}",
+        seq,
+        principal.0,
+        device.as_abi(),
+        other,
+        why,
+    ));
+    #[cfg(feature = "neo-test-admission-traces-hooks")]
+    traces_test::note_printed(seq);
+}
+
+#[cfg(feature = "print-after-lock")]
+fn defer_words(reason: DeferReason) -> (u32, &'static str) {
+    match reason {
+        DeferReason::Reservation { holder } => (holder, "reservation active"),
+        DeferReason::DeviceBusy { running } => (running, "device busy"),
+        DeferReason::OverQuota { admitted } => (admitted, "over quota"),
+        DeferReason::LowerPriority { admitted } => (admitted, "lower priority"),
+    }
+}
+
+#[cfg_attr(feature = "print-after-lock", allow(dead_code))]
 fn trace_deferred(device: Device, principal: ProcessId, reason: DeferReason) {
     let (other, why) = match reason {
         DeferReason::Reservation { holder } => (holder, "reservation active"),
@@ -450,4 +748,101 @@ fn trace_deferred(device: Device, principal: ProcessId, reason: DeferReason) {
         other,
         why,
     ));
+}
+
+/// `admission_traces_*` (print sites follow-up A.3): what the scenarios read.
+#[cfg(feature = "neo-test-admission-traces-hooks")]
+pub mod traces_test {
+    use super::{DeviceQueue, PendingRequest, QUEUES, Request};
+    use crate::ai::tensor::Device;
+    use crate::sched::ThreadWakeToken;
+    use crate::sched::process::ProcessId;
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    static UNDER_LOCK: AtomicU64 = AtomicU64::new(0);
+    /// The highest trace number printed so far (`admission_traces_seq`).
+    static LAST_PRINTED: AtomicU64 = AtomicU64::new(0);
+    /// The pause hook is armed on one thread at a time.
+    pub static PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+    static PAUSES: AtomicU64 = AtomicU64::new(0);
+    static INVERSIONS: AtomicU64 = AtomicU64::new(0);
+
+    /// Every trace line; counted as under the lock when `QUEUES`'s raw bit is
+    /// set (the quiescent fixture: nobody else uses admission, so a set bit
+    /// means this thread holds it).
+    pub(super) fn note_line() {
+        LINES.fetch_add(1, Ordering::AcqRel);
+        if QUEUES.locked_for_test() {
+            UNDER_LOCK.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// A printed trace number (the scenario records it after each print).
+    pub fn note_printed(seq: u64) {
+        LAST_PRINTED.fetch_max(seq, Ordering::AcqRel);
+    }
+
+    /// From `Traces::drop`, after the unlock and before the replay: when
+    /// armed (on the pausing thread only), hold for a while and count an
+    /// inversion if a larger number is printed meanwhile.
+    pub(super) fn before_replay(first: Option<u64>) {
+        let Some(seq) = first else { return };
+        if !PAUSE_ARMED.load(Ordering::Acquire)
+            || crate::arch::x86_64::per_cpu::current_cpu_id() != 0
+        {
+            return;
+        }
+        PAUSES.fetch_add(1, Ordering::AcqRel);
+        for _ in 0..2_000_000 {
+            if LAST_PRINTED.load(Ordering::Acquire) > seq {
+                INVERSIONS.fetch_add(1, Ordering::AcqRel);
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// (lines, under-lock lines, pauses, inversions).
+    pub fn counts() -> (u64, u64, u64, u64) {
+        (
+            LINES.load(Ordering::Acquire),
+            UNDER_LOCK.load(Ordering::Acquire),
+            PAUSES.load(Ordering::Acquire),
+            INVERSIONS.load(Ordering::Acquire),
+        )
+    }
+
+    /// The next trace number (the scenario's expected ranges).
+    pub fn next_seq() -> u64 {
+        super::TRACE_SEQ.load(Ordering::Acquire)
+    }
+
+    /// A pending request whose wake will fail (a token no thread holds), as
+    /// a principal whose thread is gone leaves behind.
+    pub fn push_gone(device: Device, principal: ProcessId) {
+        let mut queues = QUEUES.lock();
+        let queue = queues
+            .entry(device.as_abi())
+            .or_insert_with(DeviceQueue::new);
+        queue.pending.push(PendingRequest {
+            req: Request {
+                principal: principal.0,
+                priority: 0,
+                submit_seq: super::NEXT_SEQ.fetch_add(1, Ordering::Relaxed),
+                reserved: false,
+            },
+            wake_token: Some(ThreadWakeToken {
+                cpu_id: 0,
+                slot: u32::MAX,
+                generation: u64::MAX,
+                tid: 0,
+            }),
+        });
+    }
+
+    /// The principal `device` is running.
+    pub fn running(device: Device) -> Option<ProcessId> {
+        QUEUES.lock().get(&device.as_abi()).and_then(|q| q.running)
+    }
 }

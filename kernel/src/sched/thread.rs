@@ -65,6 +65,15 @@ pub const STACK_SIZE: usize = 32 * 1024;
 pub const STACK_SIZE: usize = 256 * 1024;
 const STACK_WORDS: usize = STACK_SIZE / 16; // u128 = 16 bytes
 
+/// A new kernel stack with the canary in its lowest words
+/// (`stack_canary_logic`). Not a wrapper around the allocation: with
+/// `kthread-stack-unchecked` each constructor is the text it was.
+#[cfg(not(feature = "kthread-stack-unchecked"))]
+fn with_canary(mut stack: Box<[u128]>) -> Box<[u128]> {
+    super::stack_canary_logic::write(&mut stack);
+    stack
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct ThreadId(pub u64);
 
@@ -168,6 +177,37 @@ pub struct Thread {
     /// under its CPU's scheduler lock; read by the scans under the lock of the
     /// queue that holds it.
     pub(super) admission_section: bool,
+    /// OT-101 (CP-30, CP-114): the thread is parked in a `ParkMutex` wait,
+    /// whose frames own kernel state (its caller's locks, the writeback pause,
+    /// a write count, `Arc`s). A force-kill scan never zombifies it raw: the
+    /// wait always ends (the holder releases the lock), and the thread then
+    /// exits at its syscall boundary. Written by the thread itself under its
+    /// CPU's scheduler lock, around the park.
+    pub(super) park_owns_state: bool,
+    /// OT-101 F3 (CP-114): how many kill-deferring holds the thread has open:
+    /// one per `ParkMutex` it holds or is acquiring, and one while it owns a
+    /// block device's I/O gate (`sched::ParkHold`). While it is non-zero a
+    /// force-kill scan leaves the thread wherever it is parked: reaping it raw
+    /// would discard the guards on its stack and leave those locks held for
+    /// good. The thread finishes, releases, and exits at its syscall boundary.
+    /// Written by the thread itself under its CPU's scheduler lock.
+    pub(super) park_holds: u32,
+    /// What the most recently opened hold is for (a lock's name, a device
+    /// gate), for the stalled-kill report. Empty when `park_holds` is zero.
+    pub(super) park_hold_what: &'static str,
+    /// A force-kill of this thread's process has been deferred by its holds
+    /// at least once. Sticky: a killed thread stays killed. It lets the
+    /// stalled-kill check find the thread again at a later park even when
+    /// it has no process anchor.
+    pub(super) kill_deferred: bool,
+    /// The tick at which the stalled-kill check (or `terminate`) first saw
+    /// the thread in its **current** park, deferred (0: no clock running).
+    /// Cleared whenever the thread is woken: a holder that keeps being
+    /// scheduled is making progress, however long the kill has waited.
+    pub(super) kill_deferred_since: u64,
+    /// The stalled-kill report for the current park was printed. Cleared
+    /// with the clock, on wake (`stalled_kill_logic`).
+    pub(super) kill_stall_reported: bool,
     /// OT-93 (CP-95): the thread is inside a syscall, from `syscall_dispatch`'s
     /// entry to its return decision. A Ready thread with this set resumes in
     /// kernel mode with a live syscall frame, which may own `Arc`s and `Vec`s
@@ -265,6 +305,9 @@ impl Thread {
             // this thread can no longer dereference the process — and
             // dropped after this IF-off block, so a last `Arc` it holds drops
             // in the reaper's own context (Janus #188 recheck 2, item 3).
+            // OT-101 F3: this thread no longer counts as one whose kill is
+            // deferred (it ended, or the control reaped it).
+            super::scheduler::forget_kill_deferred(&mut thread);
             let anchor = thread.process.take();
             // CP-67: a thread reaped while parked in IPC (force-killed).
             thread.ipc_anchor = None;
@@ -314,6 +357,8 @@ impl Thread {
     /// frame that will `ret` into `entry` on first switch-in.
     pub fn new(name: &'static str, entry: extern "C" fn() -> !) -> Box<Self> {
         let stack = vec![0u128; STACK_WORDS].into_boxed_slice();
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        let stack = with_canary(stack);
         let stack_base = stack.as_ptr() as u64;
         let stack_top = stack_base + STACK_SIZE as u64;
 
@@ -356,6 +401,12 @@ impl Thread {
             #[cfg(feature = "inference-stack")]
             inference_lifecycle: false,
             admission_section: false,
+            park_owns_state: false,
+            park_holds: 0,
+            park_hold_what: "",
+            kill_deferred: false,
+            kill_deferred_since: 0,
+            kill_stall_reported: false,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
@@ -420,6 +471,12 @@ impl Thread {
             #[cfg(feature = "inference-stack")]
             inference_lifecycle: false,
             admission_section: false,
+            park_owns_state: false,
+            park_holds: 0,
+            park_hold_what: "",
+            kill_deferred: false,
+            kill_deferred_since: 0,
+            kill_stall_reported: false,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
@@ -436,6 +493,16 @@ impl Thread {
     /// parked thread's pid against an exiting process's pid.
     pub fn pid(&self) -> ProcessId {
         self.pid
+    }
+
+    /// The lowest address of this thread's own kernel stack, where its
+    /// canary is; `None` for the adopted boot thread, which owns none.
+    #[cfg(any(
+        not(feature = "kthread-stack-unchecked"),
+        feature = "neo-test-kthread-stack-overflow"
+    ))]
+    pub(super) fn stack_floor(&self) -> Option<u64> {
+        self.stack.as_ref().map(|stack| stack.as_ptr() as u64)
     }
 
     /// Returns the top-of-kernel-stack address, suitable for TSS.rsp0 and
@@ -490,6 +557,8 @@ impl Thread {
         pmap: Arc<Pmap>,
     ) -> Box<Self> {
         let stack = vec![0u128; STACK_WORDS].into_boxed_slice();
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        let stack = with_canary(stack);
         let stack_base = stack.as_ptr() as u64;
         let stack_top = stack_base + STACK_SIZE as u64;
 
@@ -547,6 +616,12 @@ impl Thread {
             #[cfg(feature = "inference-stack")]
             inference_lifecycle: false,
             admission_section: false,
+            park_owns_state: false,
+            park_holds: 0,
+            park_hold_what: "",
+            kill_deferred: false,
+            kill_deferred_since: 0,
+            kill_stall_reported: false,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,
@@ -580,6 +655,8 @@ impl Thread {
         pmap: Arc<Pmap>,
     ) -> Box<Self> {
         let stack = vec![0u128; STACK_WORDS].into_boxed_slice();
+        #[cfg(not(feature = "kthread-stack-unchecked"))]
+        let stack = with_canary(stack);
         let stack_base = stack.as_ptr() as u64;
         let stack_top = stack_base + STACK_SIZE as u64;
 
@@ -627,6 +704,12 @@ impl Thread {
             #[cfg(feature = "inference-stack")]
             inference_lifecycle: false,
             admission_section: false,
+            park_owns_state: false,
+            park_holds: 0,
+            park_hold_what: "",
+            kill_deferred: false,
+            kill_deferred_since: 0,
+            kill_stall_reported: false,
             in_syscall: false,
             #[cfg(feature = "obj-quota")]
             obj_charge: None,

@@ -291,11 +291,24 @@ const SCENARIO: &str = "xsave_ap_policy";
 const SCENARIO: &str = "xsave_ebx_understated";
 #[cfg(all(
     feature = "neo-test-irq-xmm-preserve",
-    not(feature = "neo-test-irq-xmm-preserve-fxsave")
+    not(feature = "neo-test-irq-xmm-preserve-fxsave"),
+    not(feature = "neo-test-xsave-area-over-cap")
 ))]
 const SCENARIO: &str = "irq_xmm_preserve";
+#[cfg(feature = "neo-test-xsave-area-over-cap")]
+const SCENARIO: &str = "xsave_area_over_cap";
 #[cfg(feature = "neo-test-irq-xmm-preserve-fxsave")]
 const SCENARIO: &str = "irq_xmm_preserve_fxsave";
+#[cfg(all(
+    feature = "neo-test-kthread-stack-overflow",
+    not(feature = "neo-test-kthread-stack-overflow-switch"),
+    not(feature = "neo-test-kthread-stack-overflow-exhausted")
+))]
+const SCENARIO: &str = "kthread_stack_overflow";
+#[cfg(feature = "neo-test-kthread-stack-overflow-exhausted")]
+const SCENARIO: &str = "kthread_stack_overflow_exhausted";
+#[cfg(feature = "neo-test-kthread-stack-overflow-switch")]
+const SCENARIO: &str = "kthread_stack_overflow_switch";
 #[cfg(feature = "neo-test-exception-entry-flags")]
 const SCENARIO: &str = "exception_entry_flags";
 #[cfg(feature = "neo-test-phase2-perf-proxy-baseline")]
@@ -645,6 +658,8 @@ const SCENARIO: &str = "desktop_launch_chip_boot";
 const SCENARIO: &str = "desktop_park_latch_boot";
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
 const SCENARIO: &str = "desktop_launch_home_boot";
+#[cfg(feature = "neo-test-desktop-yield-front-boot")]
+const SCENARIO: &str = "desktop_yield_front_boot";
 #[cfg(feature = "neo-test-desktop-terminal-echo-boot")]
 const SCENARIO: &str = "desktop_terminal_echo_boot";
 #[cfg(feature = "neo-test-desktop-terminal-flood-boot")]
@@ -779,6 +794,9 @@ const DESKTOP_PASS: &str = "desktop_launch_chip_boot=ok view=home clients=arthur
 #[cfg(feature = "neo-test-desktop-launch-home-boot")]
 const DESKTOP_PASS: &str =
     "desktop_launch_home_boot=ok view=home clients=arthur,terminal intent=home_terminal";
+#[cfg(feature = "neo-test-desktop-yield-front-boot")]
+const DESKTOP_PASS: &str =
+    "desktop_yield_front_boot=ok view=home clients=arthur,terminal front=arthur_from_yield";
 #[cfg(feature = "neo-test-desktop-terminal-shell-boot")]
 const DESKTOP_PASS: &str = "desktop_terminal_shell_boot=ok view=home clients=arthur,terminal child=neo-shell stdio=pipes_and_term_page keys=front_client_only terminal_end=with_session";
 #[cfg(feature = "neo-test-desktop-terminal-echo-boot")]
@@ -996,6 +1014,8 @@ const SCENARIO: &str = "audio_hda_capture_stopfail";
 const SCENARIO: &str = "audio_hda_capture_scrub_revoke";
 #[cfg(feature = "neo-test-audio-hda-capture-scrub-kill")]
 const SCENARIO: &str = "audio_hda_capture_scrub_kill";
+#[cfg(feature = "neo-test-audio-hda-capture-scrub-overrun")]
+const SCENARIO: &str = "audio_hda_capture_scrub_overrun";
 #[cfg(feature = "neo-test-audio-hda-capture-console")]
 const SCENARIO: &str = "audio_hda_capture_console";
 #[cfg(feature = "neo-test-audio-hda-recovery")]
@@ -1018,6 +1038,54 @@ const SCENARIO: &str = "audio_hda_off";
 const SCENARIO: &str = "iwl_be211_absent";
 #[cfg(feature = "neo-test-i2c-hid-absent")]
 const SCENARIO: &str = "i2c_hid_absent";
+#[cfg(feature = "neo-test-serial-probe-absent")]
+const SCENARIO: &str = "serial_probe_absent";
+#[cfg(feature = "neo-test-serial-probe-present")]
+const SCENARIO: &str = "serial_probe_present";
+#[cfg(feature = "neo-test-serial-probe-sink-failed")]
+const SCENARIO: &str = "serial_probe_sink_failed";
+#[cfg(feature = "neo-test-admission-traces")]
+const SCENARIO: &str = "admission_traces_after_lock";
+#[cfg(feature = "neo-test-admission-traces-seq")]
+const SCENARIO: &str = "admission_traces_seq";
+#[cfg(feature = "neo-test-completion-errors-kbd")]
+const SCENARIO: &str = "hid_keyboard_completion_errors";
+#[cfg(feature = "neo-test-completion-errors-mouse")]
+const SCENARIO: &str = "hid_mouse_completion_errors";
+#[cfg(feature = "neo-test-completion-errors-rx")]
+const SCENARIO: &str = "cdc_completion_errors_rx";
+#[cfg(feature = "neo-test-completion-errors-tx")]
+const SCENARIO: &str = "cdc_completion_errors_tx";
+#[cfg(feature = "neo-test-virtio-accel-completion-lines-shape")]
+const SCENARIO: &str = "virtio_accel_completion_lines_shape";
+#[cfg(feature = "neo-test-virtio-accel-completion-lines-malformed")]
+const SCENARIO: &str = "virtio_accel_completion_lines_malformed";
+#[cfg(feature = "neo-test-virtio-accel-completion-lines-unknown")]
+const SCENARIO: &str = "virtio_accel_completion_lines_unknown";
+#[cfg(feature = "neo-test-serial-b0-holding")]
+const SCENARIO: &str = "panic_holding_serial";
+#[cfg(feature = "neo-test-serial-b0-holding-audio")]
+const SCENARIO: &str = "audio_hda_panic_holding_serial";
+#[cfg(feature = "neo-test-serial-b0-early")]
+const SCENARIO: &str = "panic_holding_serial_early";
+#[cfg(feature = "neo-test-serial-b0-other-halts")]
+const SCENARIO: &str = "panic_serial_other_cpu_halts";
+#[cfg(feature = "neo-test-serial-b0-wedged")]
+const SCENARIO: &str = "panic_serial_wedged_other";
+#[cfg(feature = "neo-test-serial-b0-second")]
+const SCENARIO: &str = "panic_serial_second_cpu";
+#[cfg(feature = "neo-test-serial-b0-absent")]
+const SCENARIO: &str = "panic_serial_absent";
+#[cfg(feature = "neo-test-serial-b0-other-halts-isr")]
+const SCENARIO: &str = "panic_serial_other_cpu_halts_isr";
+#[cfg(feature = "neo-test-serial-b0-other-halts-bytes")]
+const SCENARIO: &str = "panic_serial_other_cpu_halts_bytes";
+#[cfg(feature = "neo-test-serial-b0-nested")]
+const SCENARIO: &str = "panic_serial_nested_admission";
+#[cfg(feature = "neo-test-serial-b0-nmi-window")]
+const SCENARIO: &str = "panic_serial_nmi_window";
+#[cfg(feature = "neo-test-serial-b0-before-init")]
+const SCENARIO: &str = "panic_serial_before_init";
 #[cfg(feature = "neo-test-input-queue-flood")]
 const SCENARIO: &str = "input_queue_flood";
 #[cfg(feature = "neo-test-hid-contention")]
@@ -1185,6 +1253,8 @@ const SCENARIO: &str = "net_dial_cap_kill_switch";
 const SCENARIO: &str = "tensor_create_query_drop";
 #[cfg(feature = "neo-test-mount-authority")]
 const SCENARIO: &str = "mount_authority";
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+const SCENARIO: &str = "frame_audit_dirty_exit";
 #[cfg(feature = "neo-test-arthur-store-gate")]
 const SCENARIO: &str = "arthur_store_gate";
 
@@ -1278,8 +1348,13 @@ const SCENARIO: &str = "vtd_fence";
 const SCENARIO: &str = "graphics_vtd_domain";
 #[cfg(feature = "neo-test-usb-storage-read")]
 const SCENARIO: &str = "usb_storage_read";
-#[cfg(feature = "neo-test-usb-ehci-hs")]
+#[cfg(all(
+    feature = "neo-test-usb-ehci-hs",
+    not(feature = "neo-test-usb-ehci-hs-6g")
+))]
 const SCENARIO: &str = "usb_ehci_hs";
+#[cfg(feature = "neo-test-usb-ehci-hs-6g")]
+const SCENARIO: &str = "usb_ehci_hs_6g";
 #[cfg(feature = "neo-test-usb-ehci-hid")]
 const SCENARIO: &str = "usb_ehci_hid";
 #[cfg(feature = "neo-test-usb-storage-unplug")]
@@ -1306,8 +1381,13 @@ const SCENARIO: &str = "usb_persist_second_stick";
 const SCENARIO: &str = "usb_persist_two_sticks";
 #[cfg(feature = "neo-test-usb-persist-flip-user")]
 const SCENARIO: &str = "usb_persist_flip_race_user";
-#[cfg(feature = "neo-test-usb-persist-flip-failure")]
+#[cfg(all(
+    feature = "neo-test-usb-persist-flip-failure",
+    not(feature = "neo-test-usb-persist-flip-throttle")
+))]
 const SCENARIO: &str = "usb_persist_flip_race_failure";
+#[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+const SCENARIO: &str = "usb_persist_flip_race_throttle";
 #[cfg(feature = "neo-test-usb-enumerate")]
 const SCENARIO: &str = "usb_enumerate";
 #[cfg(feature = "neo-test-usb-storm")]
@@ -1622,6 +1702,8 @@ const SCENARIO: &str = "neofs_file_replace";
 const SCENARIO: &str = "neofs_dir_ops";
 #[cfg(feature = "neo-test-neofs-dir-ops-arthur")]
 const SCENARIO: &str = "neofs_dir_ops_arthur";
+#[cfg(feature = "neo-test-phase3-neofs-entries-park")]
+const SCENARIO: &str = "phase3_neofs_entries_park";
 #[cfg(feature = "neo-test-neofs-read-recheck")]
 const SCENARIO: &str = "neofs_read_recheck";
 #[cfg(feature = "neo-test-neofs-truncate")]
@@ -1763,6 +1845,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-tcp-listen-bounds",
     feature = "neo-test-exit-codes-bounded",
     feature = "neo-test-mount-authority",
+    feature = "neo-test-frame-audit-dirty-exit",
     feature = "neo-test-arthur-store-gate",
     feature = "neo-test-user-copy-fault",
     feature = "neo-test-vault-phase-b",
@@ -1866,8 +1949,33 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun",
     feature = "neo-test-audio-hda-capture-console",
     feature = "neo-test-i2c-hid-absent",
+    feature = "neo-test-serial-probe-absent",
+    feature = "neo-test-serial-probe-present",
+    feature = "neo-test-serial-probe-sink-failed",
+    feature = "neo-test-admission-traces",
+    feature = "neo-test-admission-traces-seq",
+    feature = "neo-test-completion-errors-kbd",
+    feature = "neo-test-completion-errors-mouse",
+    feature = "neo-test-completion-errors-rx",
+    feature = "neo-test-completion-errors-tx",
+    feature = "neo-test-virtio-accel-completion-lines-shape",
+    feature = "neo-test-virtio-accel-completion-lines-malformed",
+    feature = "neo-test-virtio-accel-completion-lines-unknown",
+    feature = "neo-test-serial-b0-holding",
+    feature = "neo-test-serial-b0-holding-audio",
+    feature = "neo-test-serial-b0-early",
+    feature = "neo-test-serial-b0-other-halts",
+    feature = "neo-test-serial-b0-wedged",
+    feature = "neo-test-serial-b0-second",
+    feature = "neo-test-serial-b0-absent",
+    feature = "neo-test-serial-b0-other-halts-isr",
+    feature = "neo-test-serial-b0-other-halts-bytes",
+    feature = "neo-test-serial-b0-nested",
+    feature = "neo-test-serial-b0-nmi-window",
+    feature = "neo-test-serial-b0-before-init",
     feature = "neo-test-input-queue-flood",
     feature = "neo-test-hid-contention",
     feature = "neo-test-wait-any-core",
@@ -1956,6 +2064,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-neofs-grow-write",
     feature = "neo-test-neofs-file-replace",
     feature = "neo-test-neofs-dir-ops",
+    feature = "neo-test-phase3-neofs-entries-park",
     feature = "neo-test-neofs-read-recheck",
     feature = "neo-test-neofs-truncate",
     // Rule-4 consolidation: the nine per-slice atrium entries collapse to the
@@ -2127,7 +2236,8 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-dma-isolation-none",
     feature = "neo-test-dma-isolation-dmar",
     feature = "neo-test-dma-isolation-ivrs",
-    feature = "neo-test-usb-ehci-iommu"
+    feature = "neo-test-usb-ehci-iommu",
+    feature = "neo-test-kthread-stack-overflow"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
 
@@ -2282,6 +2392,30 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-audio-hda-off",
         feature = "neo-test-iwl-be211-absent",
         feature = "neo-test-i2c-hid-absent",
+        feature = "neo-test-serial-probe-absent",
+        feature = "neo-test-serial-probe-present",
+        feature = "neo-test-serial-probe-sink-failed",
+        feature = "neo-test-admission-traces",
+        feature = "neo-test-admission-traces-seq",
+        feature = "neo-test-completion-errors-kbd",
+        feature = "neo-test-completion-errors-mouse",
+        feature = "neo-test-completion-errors-rx",
+        feature = "neo-test-completion-errors-tx",
+        feature = "neo-test-virtio-accel-completion-lines-shape",
+        feature = "neo-test-virtio-accel-completion-lines-malformed",
+        feature = "neo-test-virtio-accel-completion-lines-unknown",
+        feature = "neo-test-serial-b0-holding",
+        feature = "neo-test-serial-b0-holding-audio",
+        feature = "neo-test-serial-b0-early",
+        feature = "neo-test-serial-b0-other-halts",
+        feature = "neo-test-serial-b0-wedged",
+        feature = "neo-test-serial-b0-second",
+        feature = "neo-test-serial-b0-absent",
+        feature = "neo-test-serial-b0-other-halts-isr",
+        feature = "neo-test-serial-b0-other-halts-bytes",
+        feature = "neo-test-serial-b0-nested",
+        feature = "neo-test-serial-b0-nmi-window",
+        feature = "neo-test-serial-b0-before-init",
         feature = "neo-test-ipc-rendezvous-translate-fault",
         feature = "neo-test-phase3-pci-virtio-blk-probe-smoke",
         feature = "neo-test-phase3-virtio-blk-raw-rw-smoke",
@@ -2787,6 +2921,66 @@ fn strict_bare_metal_halt(display_reason: &'static str, frame_reason: &'static s
     );
     crate::log::flush();
     crate::arch::halt_forever();
+}
+
+/// `frame_audit_dirty_exit`: NeoFS blocks dirty when neo-init was reaped, the
+/// virtio-blk request's DMA buffers seen in flight just before the audit, and
+/// the passes the audit waited (`u64::MAX`: it never reported).
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+static FRAME_AUDIT_DIRTY_AT_EXIT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+static FRAME_AUDIT_IN_FLIGHT_BUFFERS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+static FRAME_AUDIT_WAITED_PASSES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// `frame_audit_dirty_exit`, called just before the frame audit: record how
+/// many blocks neo-init left dirty, hold virtio-blk's completions, release
+/// the writeback hold, and return once a request is in flight. With
+/// completions held that request **stays** in flight, on one CPU or
+/// several, so the audit's first read meets its buffers every time. The
+/// audit lets it go when it has seen it
+/// ([`frame_audit_dirty_exit_seen_busy`]).
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+pub fn frame_audit_dirty_exit_start_writeback() {
+    use core::sync::atomic::Ordering;
+    let dirty = crate::fs::debug_neofs_cache_stats().map_or(0, |stats| stats.dirty_blocks);
+    FRAME_AUDIT_DIRTY_AT_EXIT.store(dirty, Ordering::Release);
+    crate::drivers::block::virtio_blk::debug_set_completion_hold(true);
+    if crate::fs::debug_neofs_set_writeback_hold(false).is_err() {
+        return;
+    }
+    for _ in 0..10_000_000u64 {
+        let in_flight = crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers();
+        if in_flight != 0 {
+            FRAME_AUDIT_IN_FLIGHT_BUFFERS.store(in_flight, Ordering::Release);
+            serial_println!(
+                "[ frame-audit ] {} blocks dirty at exit; writeback released; a request with {} DMA buffers is in flight",
+                dirty,
+                in_flight
+            );
+            return;
+        }
+        crate::sched::yield_now();
+    }
+}
+
+/// `frame_audit_dirty_exit`: the audit's first read found the block layer
+/// busy. Let the held request complete (the interrupt for it has been and
+/// gone, so its completion is taken here).
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+pub fn frame_audit_dirty_exit_seen_busy() {
+    crate::drivers::block::virtio_blk::debug_set_completion_hold(false);
+    crate::drivers::block::virtio_blk::handle_interrupt();
+}
+
+/// `frame_audit_dirty_exit`: the audit found the block layer idle after
+/// `passes` passes.
+#[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+pub fn frame_audit_dirty_exit_waited(passes: u64) {
+    FRAME_AUDIT_WAITED_PASSES.store(passes, core::sync::atomic::Ordering::Release);
 }
 
 pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
@@ -4280,6 +4474,79 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-tick-preempt-ring3")]
     {
         let exit_code = _ipc_smoke();
+        // The limit (neo-init's `tick_preempt::MAX_GAP_NS`) is computed for a
+        // rotation of exactly the three ring-3 processes on the BSP. The window
+        // is the scenario's own (neo-init marks the start, C the end); the
+        // kernel counted every BSP tick in it (`tick_preempt_phase`). Each
+        // check fails by name, before the gap verdict.
+        use crate::sched::scheduler::tick_preempt_phase as phase;
+        let w = phase::summary();
+        serial_println!(
+            "TICKPRE window starts={} ends={} ticks={} delivered={} pids={:?} closer={} close_refused={} ran={:?} marker_ticks={} foreign_ticks={} foreign_pid={} over_ticks={}",
+            w.starts,
+            w.ends,
+            w.ticks,
+            w.delivered,
+            w.pids,
+            w.closer,
+            w.close_refused,
+            w.ran,
+            w.marker_ticks,
+            w.foreign_ticks,
+            w.foreign_pid,
+            w.over_ticks
+        );
+        let fail_named = |reason: &str| -> ! {
+            serial_println!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
+            debug_exit(EXIT_FAILURE);
+        };
+        // One window, opened and closed by the scenario, three members.
+        if w.starts != 1 || w.ends != 1 || w.pids.contains(&0) {
+            fail_named("tick_preempt_ring3_no_phase");
+        }
+        // Relay 960 item 1: closed by the measuring process it named, and by
+        // no one else.
+        if w.close_refused != 0 || !w.pids.contains(&w.closer) {
+            fail_named("tick_preempt_ring3_window_closed_by_other");
+        }
+        if w.ticks < phase::MIN_TICKS {
+            fail_named("tick_preempt_ring3_phase_short");
+        }
+        if w.ticks > phase::LOG_TICKS as u64 {
+            fail_named("tick_preempt_ring3_phase_long");
+        }
+        // Relay 960 item 2: every tick delivered in the window was counted.
+        if w.ticks.abs_diff(w.delivered) > phase::EDGE_SLACK {
+            fail_named("tick_preempt_ring3_tick_count_mismatch");
+        }
+        // Nothing but the three (and, briefly, the marker on its way to
+        // blocking) held the BSP or was runnable beside them.
+        if w.foreign_ticks != 0
+            || w.marker_ticks > phase::MARKER_ALLOWANCE
+            || w.over_ticks > phase::MARKER_ALLOWANCE
+        {
+            fail_named("tick_preempt_ring3_runnable_set");
+        }
+        // Relay 960 item 3: each of the three got at least 1/5 of the ticks of
+        // each fifth of the window. Fair is 1/3; a one-tick overrun (C, A, A,
+        // B) still leaves 1/4. A ratio of one clock's ticks: no tick duration
+        // or sampling enters it. Starvation for a whole segment (about 100
+        // ticks) fails wherever in the window it falls.
+        let n = w.ticks as usize;
+        for seg in 0..phase::SEGMENTS {
+            let (ran, len) = phase::segment(n, seg);
+            serial_println!("TICKPRE segment {} len={} ran={:?}", seg, len, ran);
+            if ran.iter().any(|&r| r * phase::SHARE_DEN < len) {
+                fail_named("tick_preempt_ring3_thread_starved");
+            }
+        }
+        // The marker-linger control is vacuous unless the lingering marker
+        // showed as a fourth runnable thread at more ticks than a plain run's
+        // one (the marker still in the ready ring at the window's first tick).
+        #[cfg(feature = "neo-test-tick-preempt-ring3-marker-linger")]
+        if w.marker_ticks + w.over_ticks <= 1 {
+            fail_named("tick_preempt_ring3_control_vacuous");
+        }
         if exit_code == 0 {
             pass("tick_preempt_ring3=ok spinners=2 compute_worst_gap<=40ms");
         }
@@ -5320,6 +5587,7 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
         feature = "neo-test-audio-hda-capture-stopfail",
         feature = "neo-test-audio-hda-capture-scrub-revoke",
         feature = "neo-test-audio-hda-capture-scrub-kill",
+        feature = "neo-test-audio-hda-capture-scrub-overrun",
         feature = "neo-test-audio-hda-capture-console"
     ))]
     match audio_capture_fail_legs() {
@@ -6578,6 +6846,31 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_iwl_be211_absent();
     #[cfg(feature = "neo-test-i2c-hid-absent")]
     run_i2c_hid_absent();
+    #[cfg(any(
+        feature = "neo-test-serial-probe-absent",
+        feature = "neo-test-serial-probe-present",
+        feature = "neo-test-serial-probe-sink-failed"
+    ))]
+    run_serial_probe();
+    #[cfg(feature = "neo-test-serial-b0")]
+    run_serial_b0();
+    #[cfg(feature = "neo-test-admission-traces")]
+    run_admission_traces();
+    #[cfg(feature = "neo-test-admission-traces-seq")]
+    run_admission_traces_seq();
+    #[cfg(any(
+        feature = "neo-test-completion-errors-kbd",
+        feature = "neo-test-completion-errors-mouse",
+        feature = "neo-test-completion-errors-rx",
+        feature = "neo-test-completion-errors-tx"
+    ))]
+    run_completion_errors();
+    #[cfg(any(
+        feature = "neo-test-virtio-accel-completion-lines-shape",
+        feature = "neo-test-virtio-accel-completion-lines-malformed",
+        feature = "neo-test-virtio-accel-completion-lines-unknown"
+    ))]
+    run_virtio_accel_completion_lines();
 
     #[cfg(feature = "neo-test-input-queue-flood")]
     run_input_queue_flood();
@@ -6701,6 +6994,103 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
             exit_code
         );
         debug_exit(EXIT_FAILURE);
+    }
+
+    // The frame audit after neo-init exits with NeoFS blocks dirty. Writeback
+    // is held while neo-init runs, so every block it writes is still dirty
+    // when it exits; the audit (in `spawn_neo_init`) then lets writeback go
+    // and is reached with a write in flight
+    // (`frame_audit_dirty_exit_start_writeback`). The audit must wait for the
+    // block layer and then find the frame count exactly at its baseline.
+    #[cfg(feature = "neo-test-frame-audit-dirty-exit")]
+    {
+        use core::sync::atomic::Ordering;
+        if crate::fs::mount_neofs_from_device0_readwrite().is_err() {
+            fail("reason=frame_audit_dirty_exit_mount_neofs_rw_failed");
+        }
+        if crate::fs::debug_neofs_set_writeback_hold(true).is_err() {
+            fail("reason=frame_audit_dirty_exit_hold_failed");
+        }
+        // Returns only if the audit was clean: a mismatch panics there.
+        let exit_code = _ipc_smoke();
+        if exit_code != 0 {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=frame_audit_dirty_exit_user code={}",
+                SCENARIO,
+                exit_code
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+        let dirty = FRAME_AUDIT_DIRTY_AT_EXIT.load(Ordering::Acquire);
+        let in_flight = FRAME_AUDIT_IN_FLIGHT_BUFFERS.load(Ordering::Acquire);
+        let passes = FRAME_AUDIT_WAITED_PASSES.load(Ordering::Acquire);
+        if dirty == 0 {
+            fail("reason=frame_audit_dirty_exit_nothing_dirty_at_exit");
+        }
+        if in_flight == 0 {
+            fail("reason=frame_audit_dirty_exit_no_request_in_flight");
+        }
+        // `u64::MAX`: the audit never reported. 0: its first read was
+        // already quiet, so the wait was not exercised.
+        if passes == u64::MAX || passes == 0 {
+            fail("reason=frame_audit_dirty_exit_audit_did_not_wait_for_the_block_layer");
+        }
+        // The replacement sequence (relay 853, item 1; relay 867): a
+        // buffer from before the mark is freed while a newer one is kept.
+        // The count of buffers allocated since the mark must stay at one,
+        // so a quiet read is not a zero and the audit would not accept it;
+        // only when the newer one goes is it zero.
+        {
+            use crate::drivers::block::dma::{
+                DmaBuffer, debug_frames_when_quiet, debug_mark_frame_buffers,
+            };
+            let quiet = || {
+                (0..1_000_000u32)
+                    .find_map(|_| debug_frames_when_quiet())
+                    .unwrap_or((u64::MAX, u64::MAX))
+            };
+            let Ok(old) = DmaBuffer::alloc_zeroed(4096) else {
+                fail("reason=frame_audit_replacement_alloc_failed");
+            };
+            debug_mark_frame_buffers();
+            let (frames_at_mark, live_at_mark) = quiet();
+            let Ok(new) = DmaBuffer::alloc_zeroed(4096) else {
+                fail("reason=frame_audit_replacement_alloc_failed");
+            };
+            drop(old);
+            let (frames_replaced, live_replaced) = quiet();
+            drop(new);
+            let (frames_after, live_after) = quiet();
+            serial_println!(
+                "[ frame-audit ] replacement: at the mark {} frames, {} since it; old freed and new kept: {} frames, {} since it; new freed: {} frames, {} since it",
+                frames_at_mark,
+                live_at_mark,
+                frames_replaced,
+                live_replaced,
+                frames_after,
+                live_after
+            );
+            // The frame count alone cannot tell: it is back where it was.
+            if live_at_mark != 0 || frames_replaced != frames_at_mark {
+                fail("reason=frame_audit_replacement_setup");
+            }
+            if live_replaced != 1 {
+                fail("reason=frame_audit_replacement_hidden_by_a_freed_old_buffer");
+            }
+            if live_after != 0 || frames_after + 1 != frames_at_mark {
+                fail("reason=frame_audit_replacement_not_zero_after_the_new_buffer_went");
+            }
+        }
+        serial_println!(
+            "NEO_TEST/1 event=FRAME_AUDIT_DIRTY_EXIT name={} dirty_blocks_at_exit={} in_flight_dma_buffers_at_audit={} waited_passes={}",
+            SCENARIO,
+            dirty,
+            in_flight,
+            passes
+        );
+        pass(
+            "frame_audit=clean dirty_at_exit=1 request_in_flight_at_audit=1 block_idle_wait=1 replacement=counted",
+        );
     }
 
     // The `.arthur` gate (THINK §6): neo-init's legs and four workers.
@@ -6884,6 +7274,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-usb-storage-read")]
     run_usb_storage_read();
 
+    #[cfg(feature = "neo-test-usb-ehci-hs-6g")]
+    check_ehci_arena_below_4g();
     #[cfg(feature = "neo-test-usb-ehci-hs")]
     run_usb_storage_read();
 
@@ -7322,6 +7714,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     #[cfg(feature = "neo-test-neofs-dir-ops")]
     run_neofs_dir_ops();
 
+    #[cfg(feature = "neo-test-phase3-neofs-entries-park")]
+    run_phase3_neofs_entries_park();
+
     #[cfg(feature = "neo-test-neofs-read-recheck")]
     run_neofs_read_recheck();
 
@@ -7558,6 +7953,9 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-irq-xmm-preserve")]
     run_irq_xmm_preserve();
+
+    #[cfg(feature = "neo-test-kthread-stack-overflow")]
+    run_kthread_stack_overflow();
 
     #[cfg(feature = "neo-test-exception-entry-flags")]
     run_exception_entry_flags();
@@ -7843,6 +8241,8 @@ pub fn unexpected_trap(kind: &str) -> ! {
 pub fn panic_failed(_info: &PanicInfo) -> ! {
     #[cfg(feature = "neo-test-fb-panic-holding-serial")]
     fb_panic_holding_serial_verdict();
+    #[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+    serial_b0_verdict();
     // B1c AAG J1 control: the pre-fix owner (IF kept at 0) cannot ACK, so
     // CPU 1's shootdown must time out and panic.
     #[cfg(feature = "neo-test-inference-shootdown-control")]
@@ -7870,6 +8270,8 @@ pub fn panic_failed(_info: &PanicInfo) -> ! {
             debug_exit(EXIT_SUCCESS);
         }
     }
+    #[cfg(feature = "neo-test-kthread-stack-overflow")]
+    kthread_stack_overflow_panic(_info);
     #[cfg(feature = "neo-test-user-access-nesting")]
     user_access_nesting_panic(_info);
     // CP-60 (Jarvis F1): a panic raised inside `with_frame_alloc` holds the
@@ -12219,14 +12621,29 @@ pub fn syscall_msr_trap(kind: SyscallMsrTrap, sf: &InterruptStackFrame, err: u64
         // No `serial_println!`: this CPU may already hold the serial lock.
         // SAFETY: COM1 was initialized at boot; polled writes only.
         let mut com1 = unsafe { uart_16550::SerialPort::new(0x3F8) };
-        for part in [
+        // Serial phase A: an absent COM1 is never written.
+        #[cfg(serial_verdict)]
+        let parts_to_write: &[&str] = if crate::drivers::console::serial::presence::uart_present() {
+            &[
+                "NEO_TEST/1 event=FAIL name=",
+                SCENARIO,
+                " reason=trap_in_trap_hook\n",
+            ]
+        } else {
+            &[]
+        };
+        #[cfg(not(serial_verdict))]
+        let parts_to_write: &[&str] = &[
             "NEO_TEST/1 event=FAIL name=",
             SCENARIO,
             " reason=trap_in_trap_hook\n",
-        ] {
+        ];
+        for part in parts_to_write.iter().copied() {
             for &b in part.as_bytes() {
                 com1.send(b);
             }
+            #[cfg(feature = "neo-test-com1-count")]
+            crate::drivers::console::serial::note_com1_write();
         }
         write_debug_exit_port(EXIT_FAILURE);
         crate::arch::halt_forever();
@@ -19087,6 +19504,10 @@ fn run_usb_persist() -> ! {
     feature = "neo-test-usb-persist-flip-failure"
 ))]
 fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>, failure: bool) {
+    /// NeoFS's dirty-throttle threshold with `neofs-cache-evict`
+    /// (`cache.rs`, `DIRTY_THROTTLE_BLOCKS`); the serial line prints both.
+    #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+    const FLIP_THROTTLE_BLOCKS: u64 = 128;
     use crate::drivers::block::partition::flip_race as device;
     use crate::fs::neofs::admission_hold as hold;
     use crate::sched::kthread::{KthreadExitState, KthreadJoinResult};
@@ -19106,6 +19527,57 @@ fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>,
             .is_err()
         {
             fail("reason=usb_persist_flip_trigger");
+        }
+        // `usb_persist_flip_race_throttle`: fill the cache past the dirty
+        // threshold while the volume is still healthy, so the writers held
+        // below throttle when they go on, after the flip. Each mutation
+        // throttles on the blocks dirty before it, so the write that crosses
+        // the threshold is the last one here.
+        #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+        {
+            // One block per write, as the cache scenarios write their
+            // pattern files; stop at the first write that reaches the
+            // threshold, so no later mutation here drains it away.
+            let block = [0x44u8; 4096];
+            let (mut file, mut writes) = (0u32, 0u32);
+            'fill: while f.debug_cache_stats().dirty_blocks < FLIP_THROTTLE_BLOCKS {
+                if file >= 40 {
+                    fail("reason=usb_persist_flip_never_over_throttle");
+                }
+                let name = alloc::format!("ballast-{file:02}");
+                let inode = match f.create_regular(&name) {
+                    Ok(inode) => inode,
+                    Err(error) => {
+                        serial_println!(
+                            "USB_PERSIST flip-race ballast create file={} error={:?}",
+                            file,
+                            error
+                        );
+                        fail("reason=usb_persist_flip_ballast");
+                    }
+                };
+                for index in 0..8usize {
+                    if let Err(error) = inode.write_at(index * 4096, &block) {
+                        serial_println!(
+                            "USB_PERSIST flip-race ballast write file={} block={} error={:?}",
+                            file,
+                            index,
+                            error
+                        );
+                        fail("reason=usb_persist_flip_ballast");
+                    }
+                    writes += 1;
+                    if f.debug_cache_stats().dirty_blocks >= FLIP_THROTTLE_BLOCKS {
+                        break 'fill;
+                    }
+                }
+                file += 1;
+            }
+            serial_println!(
+                "USB_PERSIST flip-race ballast writes={} dirty={}",
+                writes,
+                f.debug_cache_stats().dirty_blocks
+            );
         }
     }
     hold::RELEASE.store(false, SeqCst);
@@ -19162,6 +19634,11 @@ fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>,
         fail("reason=usb_persist_flip_still_writable");
     }
     let at_flip = device::SUBMITTED.load(SeqCst);
+    #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+    let (dirty_at_flip, throttles_at_flip) = (
+        f.debug_cache_stats().dirty_blocks,
+        crate::fs::neofs::debug_throttle_drains(),
+    );
     hold::RELEASE.store(true, SeqCst);
     for (name, handle) in [("small", small), ("large", large)] {
         if !matches!(
@@ -19187,6 +19664,24 @@ fn usb_persist_flip_race(fs: Option<&alloc::sync::Arc<crate::fs::neofs::NeoFs>>,
         after - at_flip,
         if later_sync.is_ok() { "ok" } else { "refused" }
     );
+    // The throttle leg is only a test if it was armed and a held writer
+    // really started a throttling drain after the flip.
+    #[cfg(feature = "neo-test-usb-persist-flip-throttle")]
+    {
+        let throttled = crate::fs::neofs::debug_throttle_drains() - throttles_at_flip;
+        serial_println!(
+            "USB_PERSIST flip-race throttle dirty_at_flip={} threshold={} throttle_drains_after_flip={}",
+            dirty_at_flip,
+            FLIP_THROTTLE_BLOCKS,
+            throttled
+        );
+        if dirty_at_flip < FLIP_THROTTLE_BLOCKS {
+            fail("reason=usb_persist_flip_throttle_not_armed");
+        }
+        if throttled == 0 {
+            fail("reason=usb_persist_flip_no_throttle_after_flip");
+        }
+    }
     if after != at_flip {
         fail("reason=usb_persist_flip_write_after_flip");
     }
@@ -19738,6 +20233,35 @@ fn check_ehci_queue_heads(min_async: usize, min_periodic: usize) {
             n_periodic,
             bad
         );
+        debug_exit(EXIT_FAILURE);
+    }
+}
+
+/// Trap E6 at 6 GiB. The precondition: the frame allocator's memory starts at
+/// or above 4 GiB (QEMU q35 puts 2 GiB low and 4 GiB high), so its arena block
+/// would be out of the 32-bit EHCI's reach. The claim: the arena lies below
+/// 4 GiB anyway. The stick read that follows proves EHCI was driven.
+#[cfg(feature = "neo-test-usb-ehci-hs-6g")]
+fn check_ehci_arena_below_4g() {
+    const G4: u64 = 1 << 32;
+    let (start, _) = crate::mm::with_frame_alloc(|fa| fa.primary_span());
+    let arena = crate::drivers::dma_arena::bounds();
+    serial_println!(
+        "USB_EHCI_6G allocator_start={:#x} arena={:?}",
+        start,
+        arena.map(|(b, l)| (b as *const u8, l))
+    );
+    let reason = if start < G4 {
+        Some("allocator_below_4g_precondition_not_met")
+    } else {
+        match arena {
+            None => Some("arena_unset"),
+            Some((b, l)) if b.checked_add(l).is_none_or(|end| end > G4) => Some("arena_above_4g"),
+            Some(_) => None,
+        }
+    };
+    if let Some(reason) = reason {
+        serial_println!("NEO_TEST/1 event=FAIL name={} reason={}", SCENARIO, reason);
         debug_exit(EXIT_FAILURE);
     }
 }
@@ -21248,7 +21772,9 @@ fn run_dhcp_rx_real_lease() -> ! {
 /// OFFER-refused are distinct verdicts in the stats line.
 #[cfg(any(
     feature = "neo-test-usb-ethernet",
-    feature = "neo-test-usb-ethernet-baremetal"
+    feature = "neo-test-usb-ethernet-baremetal",
+    feature = "neo-test-completion-errors-rx",
+    feature = "neo-test-completion-errors-tx"
 ))]
 mod usb_eth {
     use alloc::sync::Arc;
@@ -23546,6 +24072,947 @@ extern "C" fn fb_panic_ap_drawer() -> ! {
             core::hint::spin_loop();
         }
     }
+}
+
+/// Print sites follow-up B.3 (`docs/THINK-2026-12-13-print-sites-followup.md`):
+/// the decode injection. Each site's next decoded completion codes are
+/// rewritten from a per-scenario list, then pass through untouched; the
+/// moment a list is used up, a barrier line says so. The list makes no
+/// completion: real traffic does.
+#[cfg(feature = "neo-test-inject-completion-codes")]
+pub mod completion_inject {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Clone, Copy)]
+    pub enum Site {
+        Keyboard = 0,
+        Mouse = 1,
+        EcmIn = 2,
+        EcmOut = 3,
+    }
+
+    const NAMES: [&str; 4] = [
+        "hid-keyboard",
+        "hid-mouse",
+        "cdc-ecm bulk-in",
+        "cdc-ecm bulk-out",
+    ];
+
+    // The lists (`kernel/src/test_completion_lists.rs`), shared with xtask's
+    // host replay through the real throttle.
+    include!("test_completion_lists.rs");
+
+    fn list(site: Site) -> &'static [u32] {
+        match site {
+            Site::Keyboard if cfg!(feature = "neo-test-completion-errors-kbd") => &HID,
+            Site::Mouse if cfg!(feature = "neo-test-completion-errors-mouse") => &HID,
+            Site::EcmIn if cfg!(feature = "neo-test-completion-errors-rx") => &RX,
+            Site::EcmOut if cfg!(feature = "neo-test-completion-errors-tx") => &TX,
+            _ => &[],
+        }
+    }
+
+    static NEXT: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+
+    /// The code the driver's branch sees for this completion.
+    pub fn usb(site: Site, real: u32) -> u32 {
+        let list = list(site);
+        let i = NEXT[site as usize].fetch_add(1, Ordering::AcqRel);
+        if i >= list.len() {
+            return real;
+        }
+        if i + 1 == list.len() {
+            crate::serial_println!("inject: {} list empty", NAMES[site as usize]);
+        }
+        list[i]
+    }
+
+    /// Whether `site`'s list is used up.
+    pub fn consumed(site: Site) -> bool {
+        NEXT[site as usize].load(Ordering::Acquire) >= list(site).len()
+    }
+
+    static ACCEL_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+    /// The accelerator leg's list (after `ACCEL_PASSES` pass through).
+    pub fn accel_list() -> &'static [(u32, u64)] {
+        if cfg!(feature = "neo-test-virtio-accel-completion-lines-shape") {
+            &ACCEL_SHAPE
+        } else if cfg!(feature = "neo-test-virtio-accel-completion-lines-malformed") {
+            &ACCEL_MALFORMED
+        } else if cfg!(feature = "neo-test-virtio-accel-completion-lines-unknown") {
+            &ACCEL_UNKNOWN
+        } else {
+            &[]
+        }
+    }
+
+    /// The accelerator's status word and reported output length: the first
+    /// `ACCEL_PASSES` completions pass through; then the leg's list.
+    pub fn accel(status: u32, output_len: u64) -> (u32, u64) {
+        let n = ACCEL_SEEN.fetch_add(1, Ordering::AcqRel);
+        match n
+            .checked_sub(ACCEL_PASSES)
+            .and_then(|i| accel_list().get(i))
+        {
+            Some(&(status, extra)) => (status, output_len + extra),
+            None => (status, output_len),
+        }
+    }
+}
+
+/// Print sites follow-up B.3, USB legs: drive real traffic while the site's
+/// list is injected, until the barrier; then fresh traffic, which must be
+/// delivered (the driver's error branch reposted or recycled). xtask counts
+/// the lines.
+#[cfg(any(
+    feature = "neo-test-completion-errors-kbd",
+    feature = "neo-test-completion-errors-mouse",
+    feature = "neo-test-completion-errors-rx",
+    feature = "neo-test-completion-errors-tx"
+))]
+fn run_completion_errors() -> ! {
+    use completion_inject::{Site, consumed};
+    let ticks = || crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    let deadline = |s: u64| ticks() + s * 100;
+
+    #[cfg(feature = "neo-test-completion-errors-kbd")]
+    {
+        use crate::drivers::usb::hid_keyboard;
+        if !hid_keyboard::is_bound() {
+            fail("reason=keyboard_not_bound");
+        }
+        while hid_keyboard::try_read_byte().is_some() {}
+        let (_, _, errors0) = hid_keyboard::debug_counters();
+        serial_println!("COMPERR ready");
+        let end = deadline(60);
+        while !consumed(Site::Keyboard) {
+            let _ = hid_keyboard::try_read_byte();
+            if ticks() > end {
+                fail("reason=list_never_consumed");
+            }
+            crate::sched::yield_now();
+        }
+        // After the barrier: the five fresh keys (xtask types `vwxyz`).
+        let want = b"vwxyz";
+        let mut got = 0;
+        let end = deadline(60);
+        while got < want.len() {
+            if let Some(b) = hid_keyboard::try_read_byte()
+                && b == want[got]
+            {
+                got += 1;
+            }
+            if ticks() > end {
+                serial_println!("completion_errors: fresh keys {}/5", got);
+                fail("reason=keys_not_delivered_after_errors");
+            }
+            crate::sched::yield_now();
+        }
+        let (_, _, errors1) = hid_keyboard::debug_counters();
+        serial_println!(
+            "completion_errors: ep_errors_delta={} fresh=5",
+            errors1 - errors0
+        );
+        if errors1 - errors0 != completion_inject::HID.len() as u64 {
+            fail("reason=ep_errors_delta");
+        }
+        pass("recovered=keys");
+    }
+
+    #[cfg(feature = "neo-test-completion-errors-mouse")]
+    {
+        use crate::drivers::usb::hid_mouse;
+        if !hid_mouse::is_bound() {
+            fail("reason=mouse_not_bound");
+        }
+        while hid_mouse::try_read_pointer_event().is_some() {}
+        let (_, _, errors0, _) = hid_mouse::debug_counters();
+        serial_println!("COMPERR ready");
+        let end = deadline(60);
+        while !consumed(Site::Mouse) {
+            let _ = hid_mouse::try_read_pointer_event();
+            if ticks() > end {
+                fail("reason=list_never_consumed");
+            }
+            crate::sched::yield_now();
+        }
+        // After the barrier: five fresh moves of (-100,-100), each sent by
+        // xtask only after the kernel names the one before, so QEMU cannot
+        // merge them (it merges relative moves queued before a poll). Earlier
+        // moves were small and down-right, so each match is a fresh event.
+        let mut fresh = 0;
+        let end = deadline(60);
+        while fresh < 5 {
+            if let Some(event) = hid_mouse::try_read_pointer_event()
+                && event.dx <= -100
+                && event.dy <= -100
+            {
+                fresh += 1;
+                if fresh < 5 {
+                    serial_println!("COMPERR mouse fresh={}", fresh);
+                }
+            }
+            if ticks() > end {
+                serial_println!("completion_errors: fresh pointer events {}/5", fresh);
+                fail("reason=pointer_not_delivered_after_errors");
+            }
+            crate::sched::yield_now();
+        }
+        let (_, _, errors1, _) = hid_mouse::debug_counters();
+        serial_println!(
+            "completion_errors: ep_errors_delta={} fresh=5",
+            errors1 - errors0
+        );
+        if errors1 - errors0 != completion_inject::HID.len() as u64 {
+            fail("reason=ep_errors_delta");
+        }
+        pass("recovered=pointer");
+    }
+
+    #[cfg(any(
+        feature = "neo-test-completion-errors-rx",
+        feature = "neo-test-completion-errors-tx"
+    ))]
+    {
+        use crate::drivers::usb::cdc_ecm;
+        let Some(device) = cdc_ecm::debug_primary_device() else {
+            fail("reason=usb_eth_not_bound");
+        };
+        let site = if cfg!(feature = "neo-test-completion-errors-rx") {
+            Site::EcmIn
+        } else {
+            Site::EcmOut
+        };
+        let want_errors = if cfg!(feature = "neo-test-completion-errors-rx") {
+            completion_inject::RX.len()
+        } else {
+            completion_inject::TX.len()
+        } as u64;
+        let (_, _, _, _, errors0) = cdc_ecm::debug_counters();
+        // Frames are taken, handed to ARP/DHCP and recycled, as in `usb_ethernet`.
+        let mut stats = usb_eth::PumpStats::default();
+        // Injection: DISCOVERs out (TX) and slirp's OFFERs back (RX).
+        let end = deadline(120);
+        let mut spins = 0u64;
+        while !consumed(site) {
+            if spins.is_multiple_of(200) {
+                let _ = crate::net::dhcpv4::start_discover();
+            }
+            spins += 1;
+            let _ = usb_eth::pump_once(&device, 40000, &mut stats);
+            if ticks() > end {
+                fail("reason=list_never_consumed");
+            }
+            crate::sched::yield_now();
+        }
+        let (_, tx_done0, _, _, _) = cdc_ecm::debug_counters();
+        // After the barrier: a whole DORA, which needs both pipes.
+        let _ = crate::net::dhcpv4::start_discover();
+        let end = deadline(120);
+        let mut spins = 0u64;
+        loop {
+            let _ = usb_eth::pump_once(&device, 40000, &mut stats);
+            if crate::net::dhcpv4::snapshot().state == crate::net::dhcpv4::DhcpState::Bound {
+                break;
+            }
+            spins += 1;
+            if spins.is_multiple_of(2000) {
+                let _ = crate::net::dhcpv4::start_discover();
+            }
+            if ticks() > end {
+                fail("reason=no_lease_after_errors");
+            }
+            crate::sched::yield_now();
+        }
+        let (_, tx_done1, _, _, errors1) = cdc_ecm::debug_counters();
+        serial_println!(
+            "completion_errors: ep_errors_delta={} tx_after_barrier={}",
+            errors1 - errors0,
+            tx_done1 - tx_done0
+        );
+        if errors1 - errors0 != want_errors {
+            fail("reason=ep_errors_delta");
+        }
+        if tx_done1 <= tx_done0 {
+            fail("reason=no_tx_after_errors");
+        }
+        pass("recovered=lease");
+    }
+}
+
+/// Print sites follow-up B.3, the accelerator legs (CI only: the test
+/// device): `ACCEL_PASSES` good identity dispatches, then the leg's list
+/// (the failure budget spent on one class, then the leg's own class).
+#[cfg(any(
+    feature = "neo-test-virtio-accel-completion-lines-shape",
+    feature = "neo-test-virtio-accel-completion-lines-malformed",
+    feature = "neo-test-virtio-accel-completion-lines-unknown"
+))]
+fn run_virtio_accel_completion_lines() -> ! {
+    use core::time::Duration;
+
+    use crate::ai::ops::{OpKind, TensorView};
+    use crate::ai::tensor::{Dtype, Shape};
+    use crate::drivers::accel::{self, DispatchStatus, OpBatch};
+
+    let Some((_, driver)) = accel::find_device_by_driver("virtio_accel") else {
+        fail("reason=virtio_accel_missing");
+    };
+    let mut dims = [0u64; crate::ai::tensor::MAX_RANK];
+    dims[0] = 2;
+    let Ok(shape) = Shape::new(1, dims) else {
+        fail("reason=virtio_accel_shape_create_failed");
+    };
+    let passes = completion_inject::ACCEL_PASSES;
+    let total = passes + completion_inject::accel_list().len();
+    let before = crate::drivers::accel::virtio_accel::debug_completion_count();
+    for i in 0..total {
+        let mut input = [0u8; 8];
+        let mut out = [0u8; 8];
+        write_test_u32(&mut input, 0, 0x3f80_0000);
+        write_test_u32(&mut input, 1, 0x4000_0000);
+        let views = [TensorView {
+            dtype: Dtype::F32,
+            shape: &shape,
+            bytes: &input,
+        }];
+        let mut batch = OpBatch {
+            op: OpKind::Identity,
+            inputs: &views,
+            output_shape: &shape,
+            output: &mut out,
+        };
+        let Ok(token) = driver.dispatch(&mut batch) else {
+            fail("reason=virtio_accel_dispatch_failed");
+        };
+        let _ = driver.wait(token, Some(Duration::from_secs(3)));
+        let status = driver.poll(token);
+        let want_ok = i < passes;
+        match (want_ok, status) {
+            (true, DispatchStatus::Complete) | (false, DispatchStatus::Failed(_)) => {}
+            _ => {
+                serial_println!("completion_lines: dispatch {} status {:?}", i, status);
+                fail("reason=virtio_accel_unexpected_status");
+            }
+        }
+    }
+    let delta = crate::drivers::accel::virtio_accel::debug_completion_count() - before;
+    serial_println!("completion_lines: completions_delta={}", delta);
+    if delta != total as u64 {
+        fail("reason=completions_delta");
+    }
+    pass("completion_lines=done");
+}
+
+/// Print sites follow-up A.3 (`docs/THINK-2026-12-13-print-sites-followup.md`):
+/// the admission traces print after `QUEUES` drops. SMP=1 and a quiescent
+/// fixture (a private device, no user process, no other admission thread),
+/// so `QUEUES`'s raw bit set means this thread holds it. Each leg prints its
+/// expected trace numbers; xtask checks them against the trace lines.
+#[cfg(feature = "neo-test-admission-traces")]
+fn run_admission_traces() -> ! {
+    use crate::ai::admission::{self, traces_test};
+    use crate::ai::tensor::Device;
+    use crate::sched::process::ProcessId;
+    let dev = Device::Accel(7);
+    let leg = |name: &str, first: u64| {
+        serial_println!(
+            "admission_traces: leg={} seq={}..{}",
+            name,
+            first,
+            traces_test::next_seq() - 1
+        );
+    };
+    // exits: P901 admitted, P902 deferred; completing 901 admits 902 (after
+    // the unlock); completing 902 finds the queue empty (the `?` exit).
+    let first = traces_test::next_seq();
+    let _ = admission::submit(dev, ProcessId(901), 0, false);
+    let _ = admission::submit(dev, ProcessId(902), 0, false);
+    if admission::complete(dev, ProcessId(901)) != Some(ProcessId(902)) {
+        fail("reason=exits_not_admitted");
+    }
+    let _ = admission::complete(dev, ProcessId(902));
+    leg("exits", first);
+    // failed wakes: four principals whose threads are gone: each wake fails,
+    // two events each (ADMITTED, WITHDRAWN), then `choose_next` ends with `?`.
+    for (holder, gone) in [(910u32, 4u32), (920, 5)] {
+        let first = traces_test::next_seq();
+        let _ = admission::submit(dev, ProcessId(holder), 0, false);
+        for k in 1..=gone {
+            traces_test::push_gone(dev, ProcessId(holder + k));
+        }
+        if admission::complete(dev, ProcessId(holder)).is_some() {
+            fail("reason=failed_wakes_admitted_a_gone_principal");
+        }
+        leg(
+            if gone == 4 {
+                "failed_wakes_8"
+            } else {
+                "failed_wakes_10"
+            },
+            first,
+        );
+    }
+    // ninth event and many: N withdrawals in one `cancel_pid`.
+    for (holder, n) in [(930u32, 9u32), (940, 40)] {
+        let _ = admission::submit(dev, ProcessId(holder), 0, false);
+        let first = traces_test::next_seq();
+        for _ in 0..n {
+            let _ = admission::submit(dev, ProcessId(holder + 1), 0, false);
+        }
+        let withdraw_first = traces_test::next_seq();
+        let _ = admission::cancel_pid(ProcessId(holder + 1));
+        serial_println!(
+            "admission_traces: leg={} seq={}..{} withdraw={}..{}",
+            if n == 9 { "ninth" } else { "many" },
+            first,
+            traces_test::next_seq() - 1,
+            withdraw_first,
+            traces_test::next_seq() - 1
+        );
+        let first = traces_test::next_seq();
+        let _ = admission::complete(dev, ProcessId(holder));
+        leg("clear", first);
+    }
+    let (lines, under, _, _) = traces_test::counts();
+    serial_println!(
+        "admission_traces: lines={} under_lock={} next_seq={}",
+        lines,
+        under,
+        traces_test::next_seq()
+    );
+    if under != 0 {
+        fail("reason=traced_under_lock");
+    }
+    pass("traces=after_lock");
+}
+
+/// Print sites follow-up A.3: two threads chain admissions on one device
+/// (CPU 0 admits CPU 1's request; CPU 1 completes and is admitted again),
+/// with CPU 0 paused after its unlock and before its replay. The trace
+/// numbers are the decision order even when the wire order differs; the
+/// inversion must actually happen.
+#[cfg(feature = "neo-test-admission-traces-seq")]
+static TRACES_SEQ_B_DONE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(feature = "neo-test-admission-traces-seq")]
+const TRACES_SEQ_ROUNDS: u32 = 200;
+
+#[cfg(feature = "neo-test-admission-traces-seq")]
+fn traces_seq_round(principal: u32) {
+    use crate::ai::admission::{self, traces_test};
+    use crate::ai::tensor::Device;
+    use crate::sched::process::ProcessId;
+    let dev = Device::Accel(7);
+    let pid = ProcessId(principal);
+    if let crate::ai::admission::Decision::Defer(_) = admission::submit(dev, pid, 0, false) {
+        let mut spins = 0u64;
+        while traces_test::running(dev) != Some(pid) {
+            spins += 1;
+            if spins > 50_000_000 {
+                fail("reason=traces_seq_never_admitted");
+            }
+            core::hint::spin_loop();
+        }
+    }
+    let _ = admission::complete(dev, pid);
+}
+
+#[cfg(feature = "neo-test-admission-traces-seq")]
+extern "C" fn traces_seq_b() -> ! {
+    for _ in 0..TRACES_SEQ_ROUNDS {
+        traces_seq_round(952);
+    }
+    TRACES_SEQ_B_DONE.store(true, Ordering::Release);
+    loop {
+        crate::sched::yield_now();
+    }
+}
+
+#[cfg(feature = "neo-test-admission-traces-seq")]
+fn run_admission_traces_seq() -> ! {
+    use crate::ai::admission::traces_test;
+    if !crate::sched::scheduler::cpu_scheduler_ready(1) {
+        fail("reason=cpu1_scheduler_not_ready (needs NEO_SMP>=2)");
+    }
+    let first = traces_test::next_seq();
+    traces_test::PAUSE_ARMED.store(true, Ordering::Release);
+    let b = crate::sched::thread::Thread::new("traces-seq-b", traces_seq_b);
+    if crate::sched::scheduler::place_thread_on_cpu(b, 1).is_err() {
+        fail("reason=traces_seq_b_not_placed");
+    }
+    for _ in 0..TRACES_SEQ_ROUNDS {
+        traces_seq_round(951);
+    }
+    let mut spins = 0u64;
+    while !TRACES_SEQ_B_DONE.load(Ordering::Acquire) {
+        spins += 1;
+        if spins > 100_000_000 {
+            fail("reason=traces_seq_b_never_done");
+        }
+        crate::sched::yield_now();
+    }
+    traces_test::PAUSE_ARMED.store(false, Ordering::Release);
+    let (lines, _, pauses, inversions) = traces_test::counts();
+    serial_println!(
+        "admission_traces_seq: seq={}..{} lines={} pauses={} inversions={}",
+        first,
+        traces_test::next_seq() - 1,
+        lines,
+        pauses,
+        inversions
+    );
+    if inversions == 0 {
+        fail("reason=no_inversion_observed");
+    }
+    pass("traces=decision_order");
+}
+
+/// Serial phase B0 (`docs/THINK-2026-12-13-serial-phase-b0.md`): set just
+/// before the scenario's intended panic, so an earlier panic isn't taken for it.
+#[cfg(feature = "neo-test-serial-b0")]
+static SERIAL_B0_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// B0: prints by CPU 1 (`panic_serial_other_cpu_halts`).
+#[cfg(feature = "neo-test-serial-b0")]
+static SERIAL_B0_AP_PRINTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// B0: CPU 1 is in place (printing, holding `SERIAL`, or waiting to panic).
+#[cfg(feature = "neo-test-serial-b0")]
+static SERIAL_B0_AP_READY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// B0: the nested hook fires once, on CPU 1's outer print.
+#[cfg(feature = "neo-test-serial-b0-nested")]
+static SERIAL_B0_NESTED_ARMED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// B0: the nested (interrupt-context) print is inside its UART section.
+#[cfg(feature = "neo-test-serial-b0-nested")]
+static SERIAL_B0_NESTED_HOLDING: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// B0: CPU 1's outer print returned (it wrote: the control's schedule).
+#[cfg(feature = "neo-test-serial-b0-nested")]
+static SERIAL_B0_OUTER_RETURNED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// `panic_serial_nested_admission`, from `_print` before its UART section
+/// (IF=1): once, an interrupt-context print, as a timer tick here would make.
+#[cfg(feature = "neo-test-serial-b0-nested")]
+pub fn serial_b0_nested_hook() {
+    if SERIAL_B0_NESTED_ARMED.swap(false, Ordering::AcqRel) {
+        SERIAL_B0_NESTED_HOLDING.store(true, Ordering::Release);
+        crate::serial_println_isr!("serial_b0: cpu1 nested print");
+    }
+}
+
+/// `panic_serial_nested_admission`, inside the nested print's UART section
+/// (after its gate read no claim): signal CPU 0, then hold until the panic
+/// is claimed.
+#[cfg(feature = "neo-test-serial-b0-nested")]
+pub fn serial_b0_nested_hold() {
+    if SERIAL_B0_NESTED_HOLDING.swap(false, Ordering::AcqRel) {
+        SERIAL_B0_AP_READY.store(true, Ordering::Release);
+        #[cfg(serial_b0)]
+        while !crate::drivers::console::serial::claimed_for_test() {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// B0: both CPUs panic when this is set (`panic_serial_second_cpu`).
+#[cfg(feature = "neo-test-serial-b0")]
+static SERIAL_B0_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(
+    feature = "neo-test-serial-b0-other-halts",
+    feature = "neo-test-serial-b0-other-halts-isr",
+    feature = "neo-test-serial-b0-other-halts-bytes",
+    feature = "neo-test-serial-b0-nested",
+    feature = "neo-test-serial-b0-wedged",
+    feature = "neo-test-serial-b0-second"
+))]
+extern "C" fn serial_b0_ap() -> ! {
+    // A live writer through one entry point per boot: it must halt at that
+    // entry point's gate once CPU 0 has claimed the panic.
+    #[cfg(any(
+        feature = "neo-test-serial-b0-other-halts",
+        feature = "neo-test-serial-b0-other-halts-isr",
+        feature = "neo-test-serial-b0-other-halts-bytes"
+    ))]
+    loop {
+        let n = SERIAL_B0_AP_PRINTS.load(Ordering::Relaxed);
+        #[cfg(feature = "neo-test-serial-b0-other-halts")]
+        serial_println!("serial_b0: cpu1 print {}", n);
+        #[cfg(feature = "neo-test-serial-b0-other-halts-isr")]
+        crate::serial_println_isr!("serial_b0: cpu1 print {}", n);
+        #[cfg(feature = "neo-test-serial-b0-other-halts-bytes")]
+        {
+            let _ = n;
+            crate::drivers::console::serial::write_bytes(b"serial_b0: cpu1 print raw\n");
+        }
+        SERIAL_B0_AP_PRINTS.fetch_add(1, Ordering::AcqRel);
+        SERIAL_B0_AP_READY.store(true, Ordering::Release);
+    }
+    // Relay 976's schedule: one outer print, inside which (before its UART
+    // section) the nested hook makes an interrupt-context print.
+    #[cfg(feature = "neo-test-serial-b0-nested")]
+    {
+        SERIAL_B0_NESTED_ARMED.store(true, Ordering::Release);
+        serial_println!("serial_b0: cpu1 outer print");
+        // Reached only if the outer print wrote (the control): park here.
+        SERIAL_B0_OUTER_RETURNED.store(true, Ordering::Release);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(feature = "neo-test-serial-b0-wedged")]
+    {
+        crate::drivers::console::serial::hold_forever_for_test();
+        SERIAL_B0_AP_READY.store(true, Ordering::Release);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(feature = "neo-test-serial-b0-second")]
+    {
+        SERIAL_B0_AP_READY.store(true, Ordering::Release);
+        while !SERIAL_B0_GO.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+        panic!("serial_b0: second-cpu panic from cpu1");
+    }
+}
+
+/// B0: put `serial_b0_ap` on CPU 1 and wait until it is in place.
+#[cfg(any(
+    feature = "neo-test-serial-b0-other-halts",
+    feature = "neo-test-serial-b0-other-halts-isr",
+    feature = "neo-test-serial-b0-other-halts-bytes",
+    feature = "neo-test-serial-b0-nested",
+    feature = "neo-test-serial-b0-wedged",
+    feature = "neo-test-serial-b0-second"
+))]
+fn serial_b0_start_ap() {
+    if !crate::sched::scheduler::cpu_scheduler_ready(1) {
+        fail("reason=cpu1_scheduler_not_ready (needs NEO_SMP>=2)");
+    }
+    let ap = crate::sched::thread::Thread::new("serial-b0-ap", serial_b0_ap);
+    if crate::sched::scheduler::place_thread_on_cpu(ap, 1).is_err() {
+        fail("reason=serial_b0_ap_not_placed");
+    }
+    for _ in 0..10_000_000 {
+        if SERIAL_B0_AP_READY.load(Ordering::Acquire) {
+            return;
+        }
+        crate::sched::yield_now();
+    }
+    fail("reason=serial_b0_ap_never_ready");
+}
+
+/// `panic_serial_absent`: the sink the panic is read back from.
+#[cfg(feature = "neo-test-serial-b0-absent")]
+fn serial_b0_install_sink() {
+    use crate::log::block_sink::{BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE};
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+}
+
+/// `panic_serial_absent`: how many times `needle` is in the sink region's
+/// first 4 KiB of data (after the panic's flush).
+#[cfg(feature = "neo-test-serial-b0-absent")]
+fn serial_b0_sink_count(needle: &[u8]) -> Option<usize> {
+    use crate::log::block_sink::{DEFAULT_REGION_OFFSET, HEADER_SIZE};
+    let device = crate::drivers::block::get_device(0)?;
+    let block = device.geometry().logical_block_size as u64;
+    let lba = (DEFAULT_REGION_OFFSET + HEADER_SIZE as u64) / block;
+    let buffer = crate::drivers::block::DmaBuffer::alloc_zeroed(4096).ok()?;
+    device
+        .read_block(lba, core::slice::from_ref(&buffer))
+        .ok()?;
+    // SAFETY: filled by the read; not shared with a request.
+    let bytes = unsafe { buffer.as_slice() };
+    Some(bytes.windows(needle.len()).filter(|w| *w == needle).count())
+}
+
+/// B0's scenarios. Each ends in a panic; the verdict is `serial_b0_verdict`
+/// (or, for the NMI window, `serial_b0_nmi_verdict`).
+#[cfg(feature = "neo-test-serial-b0")]
+fn run_serial_b0() -> ! {
+    #[cfg(feature = "neo-test-serial-b0-holding-audio")]
+    if crate::drivers::audio::hda::state() != crate::drivers::audio::hda::State::Running {
+        fail("reason=audio_hda_not_running");
+    }
+    #[cfg(feature = "neo-test-serial-b0-absent")]
+    {
+        if crate::drivers::console::serial::presence::uart_present() {
+            fail("reason=premise_uart_present");
+        }
+        serial_b0_install_sink();
+    }
+    #[cfg(any(
+        feature = "neo-test-serial-b0-other-halts",
+        feature = "neo-test-serial-b0-other-halts-isr",
+        feature = "neo-test-serial-b0-other-halts-bytes",
+        feature = "neo-test-serial-b0-nested",
+        feature = "neo-test-serial-b0-wedged",
+        feature = "neo-test-serial-b0-second"
+    ))]
+    {
+        // Before CPU 1 starts: once it holds `SERIAL` (the wedged leg), an
+        // ordinary print here would wait for it.
+        serial_println!("serial_b0: {} - panicking", SCENARIO);
+        serial_b0_start_ap();
+    }
+    #[cfg(not(any(
+        feature = "neo-test-serial-b0-other-halts",
+        feature = "neo-test-serial-b0-other-halts-isr",
+        feature = "neo-test-serial-b0-other-halts-bytes",
+        feature = "neo-test-serial-b0-nested",
+        feature = "neo-test-serial-b0-wedged",
+        feature = "neo-test-serial-b0-second"
+    )))]
+    serial_println!("serial_b0: {} - panicking", SCENARIO);
+    SERIAL_B0_ARMED.store(true, Ordering::Release);
+    #[cfg(any(
+        feature = "neo-test-serial-b0-holding",
+        feature = "neo-test-serial-b0-holding-audio",
+        feature = "neo-test-serial-b0-early",
+        feature = "neo-test-serial-b0-nmi-window"
+    ))]
+    crate::drivers::console::serial::panic_holding_lock_for_test();
+    #[cfg(feature = "neo-test-serial-b0-second")]
+    SERIAL_B0_GO.store(true, Ordering::Release);
+    #[allow(unreachable_code)]
+    {
+        panic!("serial_b0: {} panic from cpu0", SCENARIO);
+    }
+}
+
+/// `panic_holding_serial_early`: the same panic, after SSE and before trap
+/// init sets GS (the claim must not read GS).
+#[cfg(feature = "neo-test-serial-b0-early")]
+pub fn serial_b0_early() {
+    serial_println!("NEO_TEST/1 event=BEGIN name={} phase=early", SCENARIO);
+    SERIAL_B0_ARMED.store(true, Ordering::Release);
+    crate::drivers::console::serial::panic_holding_lock_for_test();
+}
+
+/// `panic_serial_before_init`: a panic with `serial::init` never run.
+#[cfg(feature = "neo-test-serial-b0-before-init")]
+pub fn serial_b0_before_init() {
+    serial_println!("NEO_TEST/1 event=BEGIN name={} phase=before_init", SCENARIO);
+    SERIAL_B0_ARMED.store(true, Ordering::Release);
+    panic!("serial_b0: {} panic", SCENARIO);
+}
+
+/// `panic_serial_nmi_window`, from the panic handler right after the claim:
+/// an NMI to this CPU. Its `dump` must take the owner's path (it can't wait
+/// for `SERIAL`, which this CPU holds) and reach `serial_b0_nmi_verdict`.
+#[cfg(feature = "neo-test-serial-b0-nmi-window")]
+pub fn serial_b0_nmi_window_hook() {
+    if !SERIAL_B0_ARMED.load(Ordering::Acquire) {
+        return;
+    }
+    crate::arch::x86_64::apic::send_nmi_ipi(crate::arch::x86_64::per_cpu::current_cpu_id());
+    for _ in 0..200_000_000u64 {
+        core::hint::spin_loop();
+    }
+    serial_println!(
+        "NEO_TEST/1 event=FAIL name={} reason=nmi_not_delivered",
+        SCENARIO
+    );
+    debug_exit(EXIT_FAILURE);
+}
+
+/// B0, from the NMI handler after its `dump`.
+#[cfg(feature = "neo-test-serial-b0-nmi")]
+pub fn serial_b0_nmi_verdict() {
+    #[cfg(feature = "neo-test-serial-b0-nmi-window")]
+    {
+        let forced = crate::drivers::console::serial::forced_for_test();
+        if !forced {
+            serial_println!(
+                "NEO_TEST/1 event=FAIL name={} reason=nmi_print_not_forced",
+                SCENARIO
+            );
+            debug_exit(EXIT_FAILURE);
+        }
+        serial_println!(
+            "NEO_TEST/1 event=PASS name={} nmi_after_claim=owner_path forced=1",
+            SCENARIO
+        );
+        debug_exit(EXIT_SUCCESS);
+    }
+}
+
+/// B0: wait (bounded) until `done` holds.
+#[cfg(any(
+    feature = "neo-test-serial-b0-other-halts",
+    feature = "neo-test-serial-b0-other-halts-isr",
+    feature = "neo-test-serial-b0-other-halts-bytes",
+    feature = "neo-test-serial-b0-nested",
+    feature = "neo-test-serial-b0-wedged",
+    feature = "neo-test-serial-b0-second"
+))]
+fn serial_b0_wait(done: impl Fn() -> bool) -> bool {
+    for _ in 0..400_000_000u64 {
+        if done() {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    done()
+}
+
+/// B0, from the panic handler: the expected panic, on the CPU that won the
+/// claim. A failed check prints and exits failed.
+#[cfg(all(serial_b0, feature = "neo-test-serial-b0"))]
+fn serial_b0_verdict() {
+    use crate::drivers::console::serial;
+    if !SERIAL_B0_ARMED.load(Ordering::Acquire) {
+        serial_println!("serial_b0: unexpected panic before the scenario");
+        return;
+    }
+    let me = serial::cpu_id_for_test();
+    let owner = serial::panic_cpu_for_test();
+    let forced = serial::forced_for_test();
+    let fail_with = |reason: &str| -> ! {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason={} panic_cpu={:?} this_cpu={} forced={} gate_halts={:?} losers={}",
+            SCENARIO,
+            reason,
+            owner,
+            me,
+            forced,
+            serial::gate_halts_for_test(),
+            serial::claim_losers_for_test()
+        );
+        debug_exit(EXIT_FAILURE);
+    };
+    if owner != Some(me) {
+        fail_with("verdict_not_on_panic_cpu");
+    }
+    // The lock was held at the panic (by this CPU, or by CPU 1 for good):
+    // the forced write ran, and said so.
+    if cfg!(any(
+        feature = "neo-test-serial-b0-holding",
+        feature = "neo-test-serial-b0-holding-audio",
+        feature = "neo-test-serial-b0-early",
+        feature = "neo-test-serial-b0-wedged"
+    )) && !forced
+    {
+        fail_with("forced_write_not_marked");
+    }
+    // A live writer on CPU 1: its next entry halted at the gate (the
+    // witness says which entry point), and its prints stopped.
+    #[cfg(any(
+        feature = "neo-test-serial-b0-other-halts",
+        feature = "neo-test-serial-b0-other-halts-isr",
+        feature = "neo-test-serial-b0-other-halts-bytes"
+    ))]
+    {
+        // The entry point under test: print, print_isr, write_bytes.
+        let entry = if cfg!(feature = "neo-test-serial-b0-other-halts-isr") {
+            1
+        } else if cfg!(feature = "neo-test-serial-b0-other-halts-bytes") {
+            2
+        } else {
+            0
+        };
+        let halted = || serial::gate_halts_for_test()[entry] != 0;
+        if !serial_b0_wait(halted) {
+            fail_with("other_cpu_never_halted_at_gate");
+        }
+        if serial::post_claim_sections_for_test() > 1 {
+            fail_with("more_than_one_post_claim_section");
+        }
+        let before = SERIAL_B0_AP_PRINTS.load(Ordering::Acquire);
+        for _ in 0..20_000_000 {
+            core::hint::spin_loop();
+        }
+        if SERIAL_B0_AP_PRINTS.load(Ordering::Acquire) != before {
+            fail_with("other_cpu_still_printing");
+        }
+    }
+    // Relay 976's schedule: the nested print was admitted before the claim
+    // and is CPU 1's one residual section; the outer print, admitted earlier
+    // but not yet in its section, halts at its gate.
+    #[cfg(feature = "neo-test-serial-b0-nested")]
+    {
+        let settled = || {
+            serial::gate_halts_for_test()[0] != 0
+                || SERIAL_B0_OUTER_RETURNED.load(Ordering::Acquire)
+        };
+        if !serial_b0_wait(settled) {
+            fail_with("nested_never_settled");
+        }
+        let sections = serial::post_claim_sections_for_test();
+        if sections != 1 || serial::gate_halts_for_test()[0] != 1 {
+            serial_println!("serial_b0: post_claim_sections={}", sections);
+            fail_with("nested_bound");
+        }
+    }
+    // A silent holder on CPU 1: an NMI there, after the claim, halts at the
+    // gate before its dump can wait for the lock it holds.
+    #[cfg(feature = "neo-test-serial-b0-wedged")]
+    {
+        crate::arch::x86_64::apic::send_nmi_ipi(1);
+        let halted = || serial::gate_halts_for_test()[0] != 0;
+        if !serial_b0_wait(halted) {
+            fail_with("holder_nmi_never_halted_at_gate");
+        }
+    }
+    // Two panics: the loser lost the claim and halted, before this exits.
+    #[cfg(feature = "neo-test-serial-b0-second")]
+    if !serial_b0_wait(|| serial::claim_losers_for_test() != 0) {
+        fail_with("no_loser_witness");
+    }
+    // No COM1: the panic wrote nothing to it, and reached the sink.
+    #[cfg(feature = "neo-test-serial-b0-absent")]
+    {
+        if forced {
+            fail_with("forced_write_with_no_uart");
+        }
+        let writes = serial::com1_writes_after_probe_for_test();
+        if writes != 0 {
+            serial_println!("serial_b0: com1_writes_after_probe={}", writes);
+            fail_with("com1_written_after_probe");
+        }
+        crate::log::panic_flush();
+        match serial_b0_sink_count(b"panic_serial_absent panic from cpu0") {
+            Some(1..) => {}
+            other => {
+                serial_println!("serial_b0: sink panic lines={:?}", other);
+                fail_with("panic_not_in_sink");
+            }
+        }
+    }
+    // Before init: nothing was written to COM1 at all.
+    #[cfg(feature = "neo-test-serial-b0-before-init")]
+    {
+        if forced {
+            fail_with("forced_write_before_init");
+        }
+        let writes = serial::com1_writes_after_probe_for_test();
+        if writes != 0 {
+            serial_println!("serial_b0: com1_writes={}", writes);
+            fail_with("com1_written_before_init");
+        }
+    }
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} panic_cpu={} forced={} gate_halts={:?} losers={}",
+        SCENARIO,
+        me,
+        forced,
+        serial::gate_halts_for_test(),
+        serial::claim_losers_for_test()
+    );
+    debug_exit(EXIT_SUCCESS);
 }
 
 /// Janus F4: a CPU that panics while holding the serial lock (mid-print)
@@ -27895,7 +29362,10 @@ fn accel_test_shape2(rows: u64, cols: u64) -> crate::ai::tensor::Shape {
     feature = "neo-test-virtio-accel-identity-roundtrip",
     feature = "neo-test-virtio-accel-forward-equiv",
     feature = "neo-test-virtio-accel-migrate-roundtrip",
-    feature = "neo-test-accel-intel-add-bringup"
+    feature = "neo-test-accel-intel-add-bringup",
+    feature = "neo-test-virtio-accel-completion-lines-shape",
+    feature = "neo-test-virtio-accel-completion-lines-malformed",
+    feature = "neo-test-virtio-accel-completion-lines-unknown"
 ))]
 fn write_test_u32(bytes: &mut [u8], idx: usize, value: u32) {
     let off = idx * 4;
@@ -33353,6 +34823,120 @@ fn run_ps2_key_repeat() -> ! {
     pass("ps2_key_repeat=ok held=repeats(k>=500ms+k/30s) release=stops escape=no_repeat");
 }
 
+/// Serial phase A, `serial_probe_absent` / `serial_probe_present`
+/// (`docs/THINK-2026-12-13-serial-phase-a.md` section 1.2). The probe's
+/// verdict (the scenario's premise: absent with QEMU's `-serial none`,
+/// present otherwise), its report delivered exactly once to each recipient
+/// (the UART when present, the boot mirror, then the sink installed here on
+/// virtio disk 0, its sealed header provisioned by xtask), the line exactly
+/// once in the sink, and no COM1 write after the probe when absent. The boot
+/// summary's acknowledged mirror write is exercised too. The control
+/// (`neo-test-serial-probe-absent-control`) skips the probe: COM1 is
+/// written and FAILs `com1_written_after_probe`.
+#[cfg(any(
+    feature = "neo-test-serial-probe-absent",
+    feature = "neo-test-serial-probe-present",
+    feature = "neo-test-serial-probe-sink-failed"
+))]
+fn run_serial_probe() -> ! {
+    use crate::drivers::block::DmaBuffer;
+    use crate::drivers::console::serial::{self, presence};
+    use crate::log::block_sink::{
+        BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE, HEADER_SIZE,
+    };
+    let want_present = !cfg!(feature = "neo-test-serial-probe-absent");
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device.clone(), DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+    let mirror_summary = serial::timing::boot_summary_for_test();
+    // The summary's failure accounting: with the mirror stopped, a second
+    // boot summary is not drawn, is counted (`summary_mirror_failed=1` in the
+    // exit line, which xtask parses) and says so on the UART when present.
+    crate::drivers::fb::progress::stop();
+    let second_summary = serial::timing::boot_summary_for_test();
+    crate::log::flush();
+    let (uart, mirror, sink_n) = presence::deliveries_for_test();
+    let (mirror_failed, sink_failed) = presence::failures_for_test();
+    let want_sink_failed = cfg!(feature = "neo-test-serial-probe-sink-failed");
+    let writes = serial::com1_writes_after_probe_for_test();
+    // The region's first 4 KiB of data, in one read (as the sink reads its
+    // header).
+    let block = device.geometry().logical_block_size as u64;
+    let lba = (DEFAULT_REGION_OFFSET + HEADER_SIZE as u64) / block;
+    let buffer = DmaBuffer::alloc_zeroed(4096).unwrap_or_else(|_| fail("reason=sink_dma"));
+    if device
+        .read_block(lba, core::slice::from_ref(&buffer))
+        .is_err()
+    {
+        fail("reason=sink_read");
+    }
+    // SAFETY: filled by the read; not shared with a request.
+    let bytes = unsafe { buffer.as_slice() };
+    let count = |needle: &[u8]| bytes.windows(needle.len()).filter(|w| *w == needle).count();
+    let in_sink = count(b"uart: com1 ");
+    // The stopped-mirror summary's own notice, in the sink: every
+    // `mirror=not-drawn` occurrence, and how many are exactly the one
+    // expected line (count 1, the line's end).
+    let not_drawn_any = count(b"mirror=not-drawn");
+    let not_drawn_exact = count(b"serial-timing: mirror=not-drawn summary_mirror_failed=1\n");
+    serial_println!(
+        "serial_probe verdict={:?} deliveries uart={} mirror={} sink={} failed mirror={} sink={} sink_lines={} sink_not_drawn={}/{} com1_writes_after_probe={} boot_summary_mirror={} second_summary_mirror={}",
+        presence::verdict_for_test(),
+        uart,
+        mirror,
+        sink_n,
+        mirror_failed,
+        sink_failed,
+        in_sink,
+        not_drawn_exact,
+        not_drawn_any,
+        writes,
+        mirror_summary,
+        second_summary
+    );
+    if !want_present && writes != 0 {
+        fail("reason=com1_written_after_probe");
+    }
+    if presence::verdict_for_test() != Some(want_present) {
+        fail("reason=premise_verdict");
+    }
+    let want_uart = if want_present { 1 } else { 0 };
+    let (want_sink, want_sink_failed_n, want_lines) = if want_sink_failed {
+        (0, 1, 0)
+    } else {
+        (1, 0, 1)
+    };
+    if uart != want_uart
+        || mirror != 1
+        || sink_n != want_sink
+        || mirror_failed != 0
+        || sink_failed != want_sink_failed_n
+    {
+        fail("reason=delivery_counts");
+    }
+    if in_sink != want_lines {
+        fail("reason=sink_line_count");
+    }
+    // Relay 962 3B: the not-drawn notice reaches a healthy sink exactly once
+    // (absent UART included: there the sink is its only immediate carrier);
+    // a degraded sink has none.
+    if not_drawn_any != want_lines || not_drawn_exact != want_lines {
+        fail("reason=sink_not_drawn_count");
+    }
+    if !mirror_summary {
+        fail("reason=boot_summary_not_drawn");
+    }
+    if second_summary {
+        fail("reason=stopped_mirror_drew_summary");
+    }
+    pass("deliveries=exact");
+}
+
 /// I2C-HID touchpad lane: the driver on a machine that is not the Zenbook
 /// (QEMU's DSDT is `BOCHS`/`BXPCDSDT`). The quirk must not match and
 /// nothing may be probed; then two proofs that need no device:
@@ -35483,42 +37067,152 @@ fn run_phase3_virtio_blk_flush_negotiated_gate() -> ! {
 ))]
 compile_error!("phase3_virtio_blk_abandoned_io_no_leak is QEMU-only: not in a bare-metal build");
 
+// OT-101 F3 (CP-114): the scenario is now the holder-kill discriminator. Its
+// worker holds a parking lock and the device's I/O gate while it waits for a
+// completion the scenario withholds, and is force-killed there.
+//
+// Leg 1 (the fix): the kill leaves the worker parked. Once completions flow
+// it finishes, releases and ends; a second thread then takes the same lock
+// and its own device request completes.
+// Leg 2 (a device that does not complete): the same kill, with completions
+// withheld past the stalled-kill bound. The kernel reports the stalled kill
+// once, naming the thread and what it holds; it does not reap the holder;
+// an unrelated thread keeps running. Then completions flow and the holder
+// ends as in leg 1.
+// Leg 3 (a holder that makes progress): the killed holder makes eight writes
+// under one hold. Each completion is withheld for less than the bound; all
+// eight together take several bounds. No stalled kill is reported: what is
+// timed is one park, and the holder keeps being woken.
+// Leg 4 (two separate stalls): the killed holder makes two writes under one
+// hold, each withheld past the bound. Two reports, one per stalled park.
+// Leg 5 (the control, `PARK_HOLDER_KILL_CONTROL`): the kill reaps the worker
+// raw, as before F3. The checks this scenario always made hold (the late
+// completion wakes nobody, its DMA is returned), and the lock is stranded:
+// the second thread never gets it.
 #[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
-extern "C" fn virtio_blk_abandoned_io_worker() -> ! {
-    match crate::drivers::block::virtio_blk::debug_submit_abandoned_write(2, 0xa5) {
-        Ok(()) => fail("reason=virtio_blk_abandoned_io_resumed_ok"),
-        Err(err) => fail_block_error("virtio_blk_abandoned_io_submit_failed_or_resumed", err),
+mod holder_kill {
+    use crate::sync::ParkMutex;
+    use core::sync::atomic::{AtomicBool, AtomicU32};
+
+    pub static LOCK_FIX: ParkMutex<()> = ParkMutex::new_named((), "the scenario's lock");
+    pub static LOCK_CONTROL: ParkMutex<()> = ParkMutex::new_named((), "the scenario's lock");
+    pub static CONTROL_LEG: AtomicBool = AtomicBool::new(false);
+    /// Set once `terminate` has returned for the worker's process.
+    pub static KILLED: AtomicBool = AtomicBool::new(false);
+    pub static WORKER_RESUMED: AtomicU32 = AtomicU32::new(0);
+    pub static SECOND_STARTED: AtomicU32 = AtomicU32::new(0);
+    pub static SECOND_DONE: AtomicU32 = AtomicU32::new(0);
+    /// How many writes the worker makes under one hold of the lock, and how
+    /// many it has finished (since the leg reset it).
+    pub static WRITES: AtomicU32 = AtomicU32::new(1);
+    pub static WRITES_DONE: AtomicU32 = AtomicU32::new(0);
+    /// The worker may start write `n` once this is above `n`.
+    pub static GO: AtomicU32 = AtomicU32::new(u32::MAX);
+    /// Leg 2's unrelated thread: how far it has counted.
+    pub static BYSTANDER: AtomicU32 = AtomicU32::new(0);
+    pub const BYSTANDER_ROUNDS: u32 = 500;
+
+    pub fn lock() -> &'static ParkMutex<()> {
+        if CONTROL_LEG.load(core::sync::atomic::Ordering::Acquire) {
+            &LOCK_CONTROL
+        } else {
+            &LOCK_FIX
+        }
     }
 }
 
 #[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
-fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
+extern "C" fn virtio_blk_abandoned_io_worker() -> ! {
+    // One hold of the lock across every write: the holder is woken between
+    // writes but its hold count never reaches zero.
+    let result = {
+        let _held = holder_kill::lock().lock();
+        let mut result = Ok(());
+        for write in 0..holder_kill::WRITES.load(Ordering::Acquire) {
+            // The scenario lets each write start, so it can withhold that
+            // write's completion first. The holder runs while it waits here:
+            // it is not parked.
+            while holder_kill::GO.load(Ordering::Acquire) <= write {
+                crate::sched::yield_now();
+            }
+            result = crate::drivers::block::virtio_blk::debug_submit_abandoned_write(2, 0xa5);
+            if result.is_err() {
+                break;
+            }
+            holder_kill::WRITES_DONE.fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    };
+    holder_kill::WORKER_RESUMED.fetch_add(1, Ordering::AcqRel);
+    // A user thread reads the kill at its syscall return. This thread has no
+    // syscall frame, so it reads the scenario's flag here, after its guards
+    // have dropped.
+    if holder_kill::KILLED.load(Ordering::Acquire) {
+        if let Err(err) = result {
+            fail_block_error("virtio_blk_holder_kill_write_failed", err);
+        }
+        crate::sched::exit();
+    }
+    fail("reason=virtio_blk_abandoned_io_resumed_unkilled");
+}
+
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+extern "C" fn virtio_blk_holder_kill_second() -> ! {
+    holder_kill::SECOND_STARTED.fetch_add(1, Ordering::AcqRel);
+    {
+        let _held = holder_kill::lock().lock();
+        if let Err(err) = crate::drivers::block::virtio_blk::debug_submit_abandoned_write(3, 0x3c) {
+            fail_block_error("virtio_blk_holder_kill_second_write_failed", err);
+        }
+    }
+    holder_kill::SECOND_DONE.fetch_add(1, Ordering::AcqRel);
+    crate::sched::exit();
+}
+
+/// Leg 2: a thread that touches neither the lock nor the device.
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+extern "C" fn virtio_blk_holder_kill_bystander() -> ! {
+    for _ in 0..holder_kill::BYSTANDER_ROUNDS {
+        holder_kill::BYSTANDER.fetch_add(1, Ordering::AcqRel);
+        crate::sched::yield_now();
+    }
+    crate::sched::exit();
+}
+
+/// Yield and reap until `ticks` timer ticks have passed.
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn holder_kill_pass_ticks(ticks: u64) {
+    let ticks_now = || crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
+    let until = ticks_now() + ticks;
+    for _ in 0..50_000_000u64 {
+        if ticks_now() >= until {
+            return;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    fail("reason=virtio_blk_holder_kill_ticks_do_not_advance");
+}
+
+/// Start a process whose one thread takes the leg's lock, submits a write and
+/// parks for its withheld completion. Returns its pid.
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn holder_kill_park_worker(name: &'static str) -> crate::sched::process::ProcessId {
     use crate::sched::process::{self, Process};
 
-    let (probe, _device) = require_phase3_virtio_blk_ready();
-    // The abandoned write asks the write guard (Janus F3). Its first
-    // judgement reads the disk, so it is made here, before completions are
-    // held; the scratch disk must arm the target.
-    if !crate::drivers::block::virtio_blk::debug_abandoned_write_armed(2) {
-        fail("reason=virtio_blk_abandoned_io_target_not_armed");
-    }
+    holder_kill::KILLED.store(false, Ordering::Release);
     crate::drivers::block::virtio_blk::debug_set_completion_hold(true);
-    let live_before = crate::drivers::block::dma::debug_live_buffers();
-    let completions_before = crate::drivers::block::virtio_blk::debug_completion_count();
-
     let pmap = crate::mm::pmap::Pmap::new()
         .unwrap_or_else(|_| fail("reason=virtio_blk_abandon_pmap_new_failed"));
-    let proc = process::register(Process::new_user("virtio-blk-abandon", pmap));
+    let proc = process::register(Process::new_user(name, pmap));
     let pid = proc.pid;
     drop(proc);
-
     let worker = crate::sched::thread::Thread::new_kernel_for_process_test(
-        "virtio-blk-abandon",
+        name,
         pid,
         virtio_blk_abandoned_io_worker,
     );
     crate::sched::scheduler::push_ready(worker);
-
     for _ in 0..100_000 {
         if crate::drivers::block::virtio_blk::debug_in_flight_waiting() {
             break;
@@ -35529,56 +37223,375 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
     if !crate::drivers::block::virtio_blk::debug_in_flight_waiting() {
         fail("reason=virtio_blk_abandoned_io_not_waiting");
     }
-    let in_flight_dma = crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers();
+    pid
+}
+
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn holder_kill_reap_all(reason: &str) {
+    for _ in 0..100_000 {
+        crate::sched::reap();
+        if crate::sched::scheduler::debug_total_zombies() == 0 {
+            return;
+        }
+        crate::sched::yield_now();
+    }
+    fail(reason);
+}
+
+#[cfg(feature = "neo-test-phase3-virtio-blk-abandoned-io-no-leak")]
+fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
+    use crate::drivers::block::virtio_blk;
+    use crate::sched::process;
+    use crate::sched::scheduler;
+
+    let (probe, _device) = require_phase3_virtio_blk_ready();
+    // The writes ask the write guard (Janus F3). Its first judgement reads
+    // the disk, so it is made here, before completions are held; the scratch
+    // disk must arm both targets.
+    if !virtio_blk::debug_abandoned_write_armed(2) || !virtio_blk::debug_abandoned_write_armed(3) {
+        fail("reason=virtio_blk_abandoned_io_target_not_armed");
+    }
+    let live_before = crate::drivers::block::dma::debug_live_buffers();
+    let unlocated_before = process::kill_unlocated_count();
+
+    // ---- Leg 1: the fix. ----
+    let pid = holder_kill_park_worker("holder-kill-fix");
+    let zombies_before = scheduler::debug_total_zombies();
+    let kill_rc = process::terminate(pid);
+    holder_kill::KILLED.store(true, Ordering::Release);
+    if kill_rc != 0 {
+        fail_with_hex("reason=virtio_blk_holder_kill_failed rc", kill_rc as u64);
+    }
+    if scheduler::debug_total_zombies() != zombies_before {
+        fail("reason=virtio_blk_holder_kill_reaped_a_holder");
+    }
+    let deferred = scheduler::park_deferred_count(pid);
+    if deferred != 1 {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_not_deferred count",
+            deferred as u64,
+        );
+    }
+    if process::kill_unlocated_count() != unlocated_before {
+        fail("reason=virtio_blk_holder_kill_reported_unlocated");
+    }
+    if !virtio_blk::debug_in_flight_waiting() {
+        fail("reason=virtio_blk_holder_kill_waiter_gone");
+    }
+    // A second thread wants the same lock. It waits behind the killed holder.
+    crate::sched::spawn("holder-kill-second", virtio_blk_holder_kill_second);
+    for _ in 0..2_000 {
+        crate::sched::yield_now();
+    }
+    if holder_kill::SECOND_STARTED.load(Ordering::Acquire) != 1
+        || holder_kill::SECOND_DONE.load(Ordering::Acquire) != 0
+        || holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 0
+    {
+        fail("reason=virtio_blk_holder_kill_second_not_waiting");
+    }
+    virtio_blk::debug_set_completion_hold(false);
+    for _ in 0..200_000 {
+        virtio_blk::handle_interrupt();
+        if holder_kill::SECOND_DONE.load(Ordering::Acquire) == 1 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 1 {
+        fail("reason=virtio_blk_holder_kill_holder_never_finished");
+    }
+    if holder_kill::SECOND_DONE.load(Ordering::Acquire) != 1 {
+        fail("reason=virtio_blk_holder_kill_lock_stranded");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_zombie_not_reaped");
+    if process::get(pid).is_some() {
+        fail("reason=virtio_blk_holder_kill_process_left_registered");
+    }
+    if scheduler::park_deferred_count(pid) != 0 {
+        fail("reason=virtio_blk_holder_kill_still_deferred");
+    }
+    let live_fix = crate::drivers::block::dma::debug_live_buffers();
+    if live_fix != live_before {
+        serial_println!(
+            "NEO_TEST/1 event=FAIL name={} reason=virtio_blk_holder_kill_dma_live_leak before={} after={}",
+            SCENARIO,
+            live_before,
+            live_fix
+        );
+        debug_exit(EXIT_FAILURE);
+    }
+    serial_println!(
+        "HOLDER_KILL fix deferred={} holder_finished=1 second_done=1 live_before={} live_after={}",
+        deferred,
+        live_before,
+        live_fix
+    );
+
+    // ---- Leg 2: the device does not complete. ----
+    const STALL_BOUND_TICKS: u64 = 40;
+    scheduler::STALLED_KILL_TICKS_FOR_TEST.store(STALL_BOUND_TICKS, Ordering::Release);
+    if scheduler::stalled_kills_reported() != 0 {
+        fail("reason=virtio_blk_holder_kill_stall_reported_early");
+    }
+    let pid = holder_kill_park_worker("holder-kill-stall");
+    let zombies_before = scheduler::debug_total_zombies();
+    let kill_rc = process::terminate(pid);
+    holder_kill::KILLED.store(true, Ordering::Release);
+    if kill_rc != 0 {
+        fail_with_hex("reason=virtio_blk_holder_kill_failed rc", kill_rc as u64);
+    }
+    // Before the bound: deferred, and nothing reported.
+    holder_kill_pass_ticks(STALL_BOUND_TICKS / 4);
+    if scheduler::stalled_kills_reported() != 0 {
+        fail("reason=virtio_blk_holder_kill_stall_reported_before_the_bound");
+    }
+    crate::sched::spawn("holder-kill-bystander", virtio_blk_holder_kill_bystander);
+    // Past the bound, three times over: reported once, and only once.
+    holder_kill_pass_ticks(STALL_BOUND_TICKS * 3);
+    let reports = scheduler::stalled_kills_reported();
+    if reports != 1 {
+        fail_with_hex("reason=virtio_blk_holder_kill_stall_reports count", reports);
+    }
+    // The holder is still there, unreaped, and still waiting.
+    if scheduler::debug_total_zombies() != zombies_before
+        || scheduler::park_deferred_count(pid) != 1
+        || !virtio_blk::debug_in_flight_waiting()
+        || holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 1
+    {
+        fail("reason=virtio_blk_holder_kill_stalled_holder_gone");
+    }
+    // Everything else kept running.
+    for _ in 0..200_000 {
+        if holder_kill::BYSTANDER.load(Ordering::Acquire) == holder_kill::BYSTANDER_ROUNDS {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    let bystander = holder_kill::BYSTANDER.load(Ordering::Acquire);
+    if bystander != holder_kill::BYSTANDER_ROUNDS {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_bystander_stopped at",
+            u64::from(bystander),
+        );
+    }
+    // The device recovers: the holder finishes and ends, as in leg 1.
+    virtio_blk::debug_set_completion_hold(false);
+    for _ in 0..200_000 {
+        virtio_blk::handle_interrupt();
+        if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) == 2 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 2 {
+        fail("reason=virtio_blk_holder_kill_stalled_holder_never_finished");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_stall_zombie_not_reaped");
+    if scheduler::park_deferred_count(pid) != 0 || scheduler::stalled_kills_reported() != 1 {
+        fail("reason=virtio_blk_holder_kill_stall_not_cleared");
+    }
+    if crate::drivers::block::dma::debug_live_buffers() != live_before {
+        fail("reason=virtio_blk_holder_kill_stall_dma_live_leak");
+    }
+    scheduler::STALLED_KILL_TICKS_FOR_TEST.store(0, Ordering::Release);
+    serial_println!(
+        "HOLDER_KILL stall bound_ticks={} reports=1 holder_reaped=0 bystander={} then_finished=1",
+        STALL_BOUND_TICKS,
+        bystander
+    );
+
+    // ---- Leg 3: a killed holder that keeps making progress. ----
+    scheduler::STALLED_KILL_TICKS_FOR_TEST.store(STALL_BOUND_TICKS, Ordering::Release);
+    const PROGRESS_WRITES: u32 = 8;
+    holder_kill::WRITES.store(PROGRESS_WRITES, Ordering::Release);
+    holder_kill::WRITES_DONE.store(0, Ordering::Release);
+    holder_kill::GO.store(1, Ordering::Release);
+    let pid = holder_kill_park_worker("holder-kill-progress");
+    if process::terminate(pid) != 0 {
+        fail("reason=virtio_blk_holder_kill_progress_kill_failed");
+    }
+    holder_kill::KILLED.store(true, Ordering::Release);
+    let mut waited_parks = 0u32;
+    for write in 0..PROGRESS_WRITES {
+        // Withhold, then let this write start, and wait for it to park.
+        virtio_blk::debug_set_completion_hold(true);
+        holder_kill::GO.store(write + 1, Ordering::Release);
+        for _ in 0..200_000 {
+            if virtio_blk::debug_in_flight_waiting() {
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if !virtio_blk::debug_in_flight_waiting() {
+            fail("reason=virtio_blk_holder_kill_progress_not_waiting");
+        }
+        // Let this park age, for less than the bound, then complete it.
+        holder_kill_pass_ticks(STALL_BOUND_TICKS / 2);
+        waited_parks += 1;
+        virtio_blk::debug_set_completion_hold(false);
+        for _ in 0..200_000 {
+            virtio_blk::handle_interrupt();
+            if holder_kill::WRITES_DONE.load(Ordering::Acquire) > write {
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if holder_kill::WRITES_DONE.load(Ordering::Acquire) != write + 1 {
+            fail("reason=virtio_blk_holder_kill_progress_write_stuck");
+        }
+    }
+    virtio_blk::debug_set_completion_hold(false);
+    // The parks together outlasted the bound; no single one did.
+    if u64::from(waited_parks) * (STALL_BOUND_TICKS / 2) < STALL_BOUND_TICKS * 2 {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_progress_too_short parks",
+            u64::from(waited_parks),
+        );
+    }
+    let reports = scheduler::stalled_kills_reported();
+    if reports != 1 {
+        fail_with_hex(
+            "reason=virtio_blk_holder_kill_progress_reported count",
+            reports,
+        );
+    }
+    for _ in 0..200_000 {
+        if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) == 3 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 3 {
+        fail("reason=virtio_blk_holder_kill_progress_never_finished");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_progress_zombie_not_reaped");
+    serial_println!(
+        "HOLDER_KILL progress writes={} aged_parks={} each_ticks={} bound_ticks={} new_reports=0",
+        PROGRESS_WRITES,
+        waited_parks,
+        STALL_BOUND_TICKS / 2,
+        STALL_BOUND_TICKS
+    );
+
+    // ---- Leg 4: two separate stalls of one holder, under one hold. ----
+    holder_kill::WRITES.store(2, Ordering::Release);
+    holder_kill::WRITES_DONE.store(0, Ordering::Release);
+    holder_kill::GO.store(1, Ordering::Release);
+    let pid = holder_kill_park_worker("holder-kill-two-stalls");
+    if process::terminate(pid) != 0 {
+        fail("reason=virtio_blk_holder_kill_two_stalls_kill_failed");
+    }
+    holder_kill::KILLED.store(true, Ordering::Release);
+    for stall in 1..=2u32 {
+        if !virtio_blk::debug_in_flight_waiting() {
+            fail("reason=virtio_blk_holder_kill_two_stalls_not_waiting");
+        }
+        // Past the bound, three times over: this park is reported once.
+        holder_kill_pass_ticks(STALL_BOUND_TICKS * 3);
+        let reports = scheduler::stalled_kills_reported();
+        if reports != 1 + u64::from(stall) {
+            fail_with_hex(
+                "reason=virtio_blk_holder_kill_two_stalls_reports count",
+                reports,
+            );
+        }
+        // Complete this request with the next one's completion withheld.
+        virtio_blk::debug_set_completion_hold(false);
+        for _ in 0..200_000 {
+            virtio_blk::handle_interrupt();
+            if holder_kill::WRITES_DONE.load(Ordering::Acquire) >= stall {
+                break;
+            }
+            crate::sched::yield_now();
+            crate::sched::reap();
+        }
+        if holder_kill::WRITES_DONE.load(Ordering::Acquire) < stall {
+            fail("reason=virtio_blk_holder_kill_two_stalls_write_stuck");
+        }
+        if stall == 1 {
+            virtio_blk::debug_set_completion_hold(true);
+            holder_kill::GO.store(2, Ordering::Release);
+            for _ in 0..200_000 {
+                if virtio_blk::debug_in_flight_waiting() {
+                    break;
+                }
+                crate::sched::yield_now();
+                crate::sched::reap();
+            }
+        }
+    }
+    for _ in 0..200_000 {
+        if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) == 4 {
+            break;
+        }
+        crate::sched::yield_now();
+        crate::sched::reap();
+    }
+    if holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 4 {
+        fail("reason=virtio_blk_holder_kill_two_stalls_never_finished");
+    }
+    holder_kill_reap_all("reason=virtio_blk_holder_kill_two_stalls_zombie_not_reaped");
+    if crate::drivers::block::dma::debug_live_buffers() != live_before {
+        fail("reason=virtio_blk_holder_kill_two_stalls_dma_live_leak");
+    }
+    scheduler::STALLED_KILL_TICKS_FOR_TEST.store(0, Ordering::Release);
+    holder_kill::WRITES.store(1, Ordering::Release);
+    holder_kill::GO.store(u32::MAX, Ordering::Release);
+    serial_println!("HOLDER_KILL two_stalls reports=2 one_hold=1");
+
+    // ---- Leg 5: the control (holders unprotected, as before F3). ----
+    holder_kill::CONTROL_LEG.store(true, Ordering::Release);
+    scheduler::PARK_HOLDER_KILL_CONTROL.store(true, Ordering::Release);
+    let completions_before = virtio_blk::debug_completion_count();
+    let pid = holder_kill_park_worker("holder-kill-control");
+    let in_flight_dma = virtio_blk::debug_in_flight_dma_buffers();
     if in_flight_dma == 0 {
         fail("reason=virtio_blk_abandoned_io_no_dma_retained");
     }
 
-    let zombies_before = crate::sched::scheduler::debug_total_zombies();
+    let zombies_before = scheduler::debug_total_zombies();
     let kill_rc = process::terminate(pid);
+    holder_kill::KILLED.store(true, Ordering::Release);
     if kill_rc != 0 {
         fail_with_hex(
             "reason=virtio_blk_abandoned_io_kill_failed rc",
             kill_rc as u64,
         );
     }
-    if crate::sched::scheduler::debug_total_zombies() <= zombies_before {
+    if scheduler::debug_total_zombies() <= zombies_before {
         fail("reason=virtio_blk_abandoned_io_not_zombified");
     }
 
-    crate::drivers::block::virtio_blk::debug_set_completion_hold(false);
+    virtio_blk::debug_set_completion_hold(false);
     for _ in 0..100_000 {
-        crate::drivers::block::virtio_blk::handle_interrupt();
-        if crate::drivers::block::virtio_blk::debug_completion_count() > completions_before
-            && crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers() == 0
+        virtio_blk::handle_interrupt();
+        if virtio_blk::debug_completion_count() > completions_before
+            && virtio_blk::debug_in_flight_dma_buffers() == 0
         {
             break;
         }
         crate::sched::yield_now();
         crate::sched::reap();
     }
-    if crate::drivers::block::virtio_blk::debug_in_flight_dma_buffers() != 0 {
+    if virtio_blk::debug_in_flight_dma_buffers() != 0 {
         fail("reason=virtio_blk_abandoned_io_dma_not_drained");
     }
 
-    let late_wake = crate::drivers::block::virtio_blk::debug_last_wake_result();
-    if !crate::drivers::block::virtio_blk::debug_wake_result_gone_or_stale(late_wake) {
+    let late_wake = virtio_blk::debug_last_wake_result();
+    if !virtio_blk::debug_wake_result_gone_or_stale(late_wake) {
         fail_with_hex(
             "reason=virtio_blk_abandoned_io_late_wake_resurrected result",
             late_wake as u64,
         );
     }
 
-    for _ in 0..100_000 {
-        crate::sched::reap();
-        if crate::sched::scheduler::debug_total_zombies() == 0 {
-            break;
-        }
-        crate::sched::yield_now();
-    }
-    if crate::sched::scheduler::debug_total_zombies() != 0 {
-        fail("reason=virtio_blk_abandoned_io_zombie_not_reaped");
-    }
+    holder_kill_reap_all("reason=virtio_blk_abandoned_io_zombie_not_reaped");
     if process::get(pid).is_some() {
         fail("reason=virtio_blk_abandoned_io_process_left_registered");
     }
@@ -35594,6 +37607,21 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
         debug_exit(EXIT_FAILURE);
     }
 
+    // The reaped holder's guard never dropped: nobody can take its lock.
+    crate::sched::spawn("holder-kill-second", virtio_blk_holder_kill_second);
+    for _ in 0..50_000 {
+        crate::sched::yield_now();
+    }
+    if holder_kill::SECOND_STARTED.load(Ordering::Acquire) != 2 {
+        fail("reason=virtio_blk_holder_kill_control_second_not_started");
+    }
+    if holder_kill::SECOND_DONE.load(Ordering::Acquire) != 1
+        || holder_kill::WORKER_RESUMED.load(Ordering::Acquire) != 4
+    {
+        fail("reason=virtio_blk_holder_kill_control_did_not_strand");
+    }
+    serial_println!("HOLDER_KILL control reaped_holder=1 lock_stranded=1");
+
     serial_println!(
         "NEO_TEST/1 event=PASS name={} bdf=0x{:06x} retained_dma={} live_before={} live_after={} late_wake={} completions_delta={} F_FLUSH_offered={} F_FLUSH_negotiated=true F_CONFIG_WCE_negotiated=false",
         SCENARIO,
@@ -35602,7 +37630,7 @@ fn run_phase3_virtio_blk_abandoned_io_no_leak() -> ! {
         live_before,
         live_after,
         late_wake,
-        crate::drivers::block::virtio_blk::debug_completion_count() - completions_before,
+        virtio_blk::debug_completion_count() - completions_before,
         probe.flush_offered
     );
     debug_exit(EXIT_SUCCESS);
@@ -36561,6 +38589,255 @@ fn run_neofs_file_replace() -> ! {
 ///   superblocks.
 ///
 /// Boot 2: the tree is the one before the cut rename, and mounts.
+/// OT-101: the NeoFS namespace lock (`entries`) parks its waiters, and dirty
+/// throttling drains without it.
+///
+/// - **The held read.** A kthread creates `/neofs/p/hN.txt` on a cold cache:
+///   `create_regular` reads `p`'s inode under `entries`, and that device read
+///   is held for `HOLD_TICKS` timer ticks (a slow device). Meanwhile this
+///   thread makes a root folder, which needs `entries`. It parks (the lock's
+///   park count rises, its spin count stays 0); while parked, a force-kill
+///   scan would leave it (`park_owns_state`); and it finishes only after the
+///   held read is released.
+/// - **The fix reverted, at runtime.** The same leg with the lock switched
+///   back to spinning (test builds only): the spin count must rise and no wait
+///   parks. So the counters measure the lock, not the schedule.
+/// - **The held throttle drain.** With the writeback worker held and the cache
+///   over the dirty threshold, a kthread's mkdir throttles: its drain's first
+///   device write is held. Meanwhile a lookup on this thread takes `entries`
+///   and returns before the hold ends, and the drain began with `entries`
+///   free.
+#[cfg(feature = "neo-test-phase3-neofs-entries-park")]
+fn run_phase3_neofs_entries_park() -> ! {
+    use crate::fs::{
+        FileRights, OPEN_CREATE_REGULAR, OPEN_ROOT_TEMPORARY, debug_neofs_hold_next,
+        debug_neofs_hold_state, open_root_temporary,
+    };
+    use crate::sched::kthread::{KthreadExitState, KthreadStopToken, spawn_owned};
+    use alloc::format;
+    use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+    const HOLD_TICKS: u64 = 30;
+    const DIRTY_THROTTLE: u64 = 128;
+    const BLOCKS_PER_FILE: usize = 8;
+    const HOLDING: u8 = 1;
+    const RELEASED: u8 = 2;
+    static HOLDER_OK: AtomicBool = AtomicBool::new(false);
+    static MAIN_TID: AtomicU64 = AtomicU64::new(0);
+    static OBSERVED: AtomicU8 = AtomicU8::new(0);
+    static DONE: AtomicBool = AtomicBool::new(false);
+
+    let tick = || crate::arch::x86_64::timer::TICKS.load(Ordering::Acquire);
+    let vfs = |reason: &str, r: Result<(), crate::fs::VfsError>| {
+        if let Err(e) = r {
+            neofs_2c_fail_vfs(reason, e);
+        }
+    };
+    let wait_holding = |reason: &str| {
+        let deadline = tick() + 500;
+        while debug_neofs_hold_state().0 != HOLDING {
+            if tick() > deadline {
+                fail(reason);
+            }
+            crate::sched::yield_now();
+        }
+    };
+
+    let _report = mount_neofs_rw_or_fail();
+    vfs(
+        "reason=entries_park_mkdir_p",
+        crate::fs::debug_neofs_mkdir(None, "p"),
+    );
+
+    // One held-read leg: (parks, spin rounds, held read released before the
+    // second writer finished, kill-protected while parked: 0 unseen, 1 no,
+    // 2 yes).
+    let leg = |n: u32, spin: bool| -> (u64, u64, bool, u8) {
+        vfs(
+            "reason=entries_park_cold_cache",
+            crate::fs::debug_neofs_cold_cache(),
+        );
+        let _ = crate::fs::debug_neofs_entries_waits();
+        crate::fs::debug_neofs_entries_spin_instead(spin);
+        HOLDER_OK.store(false, Ordering::SeqCst);
+        DONE.store(false, Ordering::SeqCst);
+        OBSERVED.store(0, Ordering::SeqCst);
+        MAIN_TID.store(
+            crate::arch::x86_64::per_cpu::current_thread_id(),
+            Ordering::SeqCst,
+        );
+        debug_neofs_hold_next(true, HOLD_TICKS);
+        let holder = spawn_owned("entries-holder", move |_stop: KthreadStopToken| {
+            let path = format!("/neofs/p/h{n}.txt");
+            let rights = FileRights::from_bits(FileRights::READ.bits() | FileRights::WRITE.bits());
+            if open_root_temporary(&path, OPEN_CREATE_REGULAR, rights).is_ok() {
+                HOLDER_OK.store(true, Ordering::SeqCst);
+            }
+            KthreadExitState::Success
+        });
+        wait_holding("reason=entries_park_read_never_held");
+        // Watches for this thread in a token slot, and records whether a
+        // force-kill scan would leave it there.
+        let observer = spawn_owned("park-observer", |_stop: KthreadStopToken| {
+            while !DONE.load(Ordering::SeqCst) {
+                let tid = MAIN_TID.load(Ordering::SeqCst);
+                if let Some(protected) = crate::sched::debug_token_parked_kill_protected(tid) {
+                    let seen = if protected { 2 } else { 1 };
+                    OBSERVED.fetch_max(seen, Ordering::SeqCst);
+                    if !protected {
+                        OBSERVED.store(1, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                crate::sched::yield_now();
+            }
+            KthreadExitState::Success
+        });
+        let name = format!("w{n}");
+        let rc = crate::arch::x86_64::with_interrupts_enabled(|| {
+            crate::fs::debug_neofs_mkdir(None, &name)
+        });
+        let released_first = debug_neofs_hold_state().0 == RELEASED;
+        DONE.store(true, Ordering::SeqCst);
+        let _ = holder.join();
+        let _ = observer.join();
+        let (parks, spins) = crate::fs::debug_neofs_entries_waits();
+        crate::fs::debug_neofs_entries_spin_instead(false);
+        vfs("reason=entries_park_second_writer", rc);
+        if !HOLDER_OK.load(Ordering::SeqCst) {
+            fail("reason=entries_park_holder_create");
+        }
+        vfs(
+            "reason=entries_park_unlink_w",
+            crate::fs::debug_neofs_unlink(None, &name),
+        );
+        vfs(
+            "reason=entries_park_unlink_h",
+            crate::fs::debug_neofs_unlink(Some("p"), &format!("h{n}.txt")),
+        );
+        (
+            parks,
+            spins,
+            released_first,
+            OBSERVED.load(Ordering::SeqCst),
+        )
+    };
+
+    // The fix: the second writer parks, never spins.
+    let (parks, spins, released_first, observed) = leg(0, false);
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} leg=park parks={} spin_rounds={} waited_for_release={} kill_protected={}",
+        SCENARIO,
+        parks,
+        spins,
+        released_first,
+        observed
+    );
+    if parks == 0 {
+        fail("reason=entries_park_second_writer_never_parked");
+    }
+    if spins != 0 {
+        fail_with_hex("reason=entries_park_spun rounds", spins);
+    }
+    if !released_first {
+        fail("reason=entries_park_writer_finished_inside_held_read");
+    }
+    if observed != 2 {
+        fail_with_hex(
+            "reason=entries_park_parked_waiter_not_kill_protected seen",
+            u64::from(observed),
+        );
+    }
+
+    // The fix reverted at runtime: the same leg spins.
+    let (r_parks, r_spins, r_released_first, _) = leg(1, true);
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} leg=spin_control parks={} spin_rounds={} waited_for_release={}",
+        SCENARIO,
+        r_parks,
+        r_spins,
+        r_released_first
+    );
+    if r_spins == 0 {
+        fail("reason=entries_park_control_never_spun");
+    }
+    if r_parks != 0 {
+        fail_with_hex("reason=entries_park_control_parked", r_parks);
+    }
+    if !r_released_first {
+        fail("reason=entries_park_control_writer_finished_inside_held_read");
+    }
+
+    // The held throttle drain.
+    neofs_3d_set_writeback_hold_or_fail(true);
+    let mut file = 0usize;
+    while neofs_3d_cache_stats_or_fail().dirty_blocks < DIRTY_THROTTLE {
+        if file >= 32 {
+            fail("reason=entries_park_never_over_throttle");
+        }
+        neofs_2c_write_pattern_file(
+            &format!("/neofs/t-{file:02}.bin"),
+            BLOCKS_PER_FILE,
+            0x30 + file as u8,
+        );
+        file += 1;
+    }
+    let drains_before = debug_neofs_hold_state().2;
+    HOLDER_OK.store(false, Ordering::SeqCst);
+    debug_neofs_hold_next(false, HOLD_TICKS);
+    let throttler = spawn_owned("throttler", |_stop: KthreadStopToken| {
+        if crate::fs::debug_neofs_mkdir(None, "throttled").is_ok() {
+            HOLDER_OK.store(true, Ordering::SeqCst);
+        }
+        KthreadExitState::Success
+    });
+    wait_holding("reason=entries_park_drain_never_held");
+    let lookup = crate::arch::x86_64::with_interrupts_enabled(|| {
+        open_root_temporary("/neofs/hello.txt", OPEN_ROOT_TEMPORARY, FileRights::READ)
+    });
+    let (gate_after_lookup, entries_held_at_write, drains_after) = debug_neofs_hold_state();
+    let _ = throttler.join();
+    if let Err(e) = lookup {
+        neofs_2c_fail_vfs("reason=entries_park_lookup_during_drain", e);
+    }
+    if !HOLDER_OK.load(Ordering::SeqCst) {
+        fail("reason=entries_park_throttled_mkdir");
+    }
+    serial_println!(
+        "NEO_TEST/1 event=INFO name={} leg=throttle drains={} entries_held_at_drain_write={} lookup_inside_hold={}",
+        SCENARIO,
+        drains_after - drains_before,
+        entries_held_at_write,
+        gate_after_lookup == HOLDING
+    );
+    if drains_after == drains_before {
+        fail("reason=entries_park_mkdir_never_throttled");
+    }
+    if entries_held_at_write {
+        fail("reason=entries_park_throttle_drain_holds_entries");
+    }
+    if gate_after_lookup != HOLDING {
+        fail("reason=entries_park_lookup_waited_for_drain");
+    }
+    neofs_3d_set_writeback_hold_or_fail(false);
+    neofs_3d_wait_clean_or_fail("reason=entries_park_not_clean");
+    for f in 0..file {
+        neofs_2c_verify_pattern_file(
+            &format!("/neofs/t-{f:02}.bin"),
+            BLOCKS_PER_FILE,
+            0x30 + f as u8,
+        );
+    }
+
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} entries=parks:{}+spin_rounds:0+kill_protected spin_control=spin_rounds:{} throttle_drain=entries_free+lookup_inside_hold",
+        SCENARIO,
+        parks,
+        r_spins
+    );
+    debug_exit(EXIT_SUCCESS);
+}
+
 #[cfg(feature = "neo-test-neofs-dir-ops")]
 fn run_neofs_dir_ops() -> ! {
     use crate::arch::x86_64::syscall::debug_sys_readdir_kernel_buf_for_test;
@@ -38324,7 +40601,8 @@ fn run_phase3_neofs_mount_rejects_bad_superblock() -> ! {
     feature = "neo-test-phase3-neofs-write-readback-same-boot",
     feature = "neo-test-phase3-neofs-cache-evict",
     feature = "neo-test-phase3-neofs-cache-evict-off",
-    feature = "neo-test-phase3-neofs-allocator-reuse-guard"
+    feature = "neo-test-phase3-neofs-allocator-reuse-guard",
+    feature = "neo-test-phase3-neofs-entries-park"
 ))]
 const NEOFS_2C_DIRECT_BLOCK_BYTES: usize = 4096;
 
@@ -38620,7 +40898,8 @@ fn neofs_2c_read_literal_or_fail(path: &str, expected: &[u8]) {
     feature = "neo-test-phase3-neofs-write-readback-same-boot",
     feature = "neo-test-phase3-neofs-cache-evict",
     feature = "neo-test-phase3-neofs-cache-evict-off",
-    feature = "neo-test-phase3-neofs-allocator-reuse-guard"
+    feature = "neo-test-phase3-neofs-allocator-reuse-guard",
+    feature = "neo-test-phase3-neofs-entries-park"
 ))]
 fn neofs_2c_fill_pattern(seed: u8, block_index: usize, buf: &mut [u8]) {
     for (idx, byte) in buf.iter_mut().enumerate() {
@@ -38635,7 +40914,8 @@ fn neofs_2c_fill_pattern(seed: u8, block_index: usize, buf: &mut [u8]) {
     feature = "neo-test-phase3-neofs-write-readback-same-boot",
     feature = "neo-test-phase3-neofs-cache-evict",
     feature = "neo-test-phase3-neofs-cache-evict-off",
-    feature = "neo-test-phase3-neofs-allocator-reuse-guard"
+    feature = "neo-test-phase3-neofs-allocator-reuse-guard",
+    feature = "neo-test-phase3-neofs-entries-park"
 ))]
 fn neofs_2c_write_pattern_file(path: &str, blocks: usize, seed: u8) {
     let file = neofs_2c_create_or_fail(path);
@@ -38650,7 +40930,8 @@ fn neofs_2c_write_pattern_file(path: &str, blocks: usize, seed: u8) {
     feature = "neo-test-phase3-neofs-write-readback-same-boot",
     feature = "neo-test-phase3-neofs-cache-evict",
     feature = "neo-test-phase3-neofs-cache-evict-off",
-    feature = "neo-test-phase3-neofs-allocator-reuse-guard"
+    feature = "neo-test-phase3-neofs-allocator-reuse-guard",
+    feature = "neo-test-phase3-neofs-entries-park"
 ))]
 fn neofs_2c_verify_pattern_file(path: &str, blocks: usize, seed: u8) {
     let file = neofs_2c_open_read_or_fail(path);
@@ -46226,6 +48507,9 @@ pub(crate) fn login_cut_fired(step: u64, op: &[u8], lba: u64) -> ! {
 }
 
 fn debug_exit(code: u32) -> ! {
+    // Serial phase A: the run's print cost, before the exit.
+    #[cfg(feature = "serial-timing")]
+    crate::drivers::console::serial::timing::summary("exit");
     if code == EXIT_SUCCESS {
         crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     } else if code == EXIT_FAILURE {
@@ -47655,6 +49939,249 @@ fn irq_xmm_pattern(expected: &mut [u8; 256], round: usize, salt: u8) {
     }
 }
 
+/// `kthread_stack_overflow`: set once the stack eater has pushed into its
+/// canary, so the panic that follows is the expected one.
+#[cfg(feature = "neo-test-kthread-stack-overflow")]
+static KTHREAD_STACK_EATEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// How far above its floor the eater's stack pointer was when it stopped
+/// recursing, and the address it pushed at.
+#[cfg(feature = "neo-test-kthread-stack-overflow")]
+static KTHREAD_STACK_REACHED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+#[cfg(feature = "neo-test-kthread-stack-overflow")]
+const KTHREAD_STACK_EATER: &str = "stack-eater";
+
+/// A kernel thread runs its stack down to the last few hundred bytes by
+/// recursion, then pushes two words that land inside the canary: a real
+/// overflow of the usable stack that stops short of the heap below it, so
+/// the run is the same every time. Then it waits to be seen: by the timer
+/// interrupt, or (`-switch`) with interrupts off by its own yield.
+#[cfg(feature = "neo-test-kthread-stack-overflow")]
+fn run_kthread_stack_overflow() -> ! {
+    use crate::arch::x86_64::timer::TICKS;
+    serial_println!(
+        "kthread_stack_overflow: stack={} site={}",
+        crate::sched::thread::STACK_SIZE,
+        if cfg!(feature = "neo-test-kthread-stack-overflow-switch") {
+            "switch"
+        } else {
+            "timer"
+        }
+    );
+    crate::sched::spawn(KTHREAD_STACK_EATER, kthread_stack_eater);
+    crate::arch::x86_64::enable_interrupts();
+    let start = TICKS.load(Ordering::Acquire);
+    while TICKS.load(Ordering::Acquire).wrapping_sub(start) < 300 {
+        crate::sched::yield_now();
+        crate::arch::x86_64::enable_interrupts_and_halt();
+    }
+    // Nothing stopped the machine.
+    serial_println!(
+        "kthread_stack_overflow: eaten={} above_floor_at_stop={} pushed_at={:#x}",
+        KTHREAD_STACK_EATEN.load(Ordering::Acquire),
+        KTHREAD_STACK_REACHED[0].load(Ordering::Acquire),
+        KTHREAD_STACK_REACHED[1].load(Ordering::Acquire)
+    );
+    fail("reason=kthread_stack_overflow_not_detected");
+}
+
+#[cfg(feature = "neo-test-kthread-stack-overflow")]
+extern "C" fn kthread_stack_eater() -> ! {
+    let floor = crate::sched::current_stack_floor_for_test();
+    if floor == 0 {
+        fail("reason=stack_eater_owns_no_stack");
+    }
+    // The timer must not see a half-eaten canary before the flag is up.
+    crate::arch::x86_64::disable_interrupts();
+    #[cfg(feature = "neo-test-kthread-stack-overflow-exhausted")]
+    kthread_stack_exhaust();
+    #[cfg(not(feature = "neo-test-kthread-stack-overflow-exhausted"))]
+    kthread_stack_eat(floor);
+}
+
+/// Eat the thread's real stack down into its canary, then wait to be seen.
+#[cfg(all(
+    feature = "neo-test-kthread-stack-overflow",
+    not(feature = "neo-test-kthread-stack-overflow-exhausted")
+))]
+fn kthread_stack_eat(floor: u64) -> ! {
+    kthread_stack_descend(floor, 0);
+    KTHREAD_STACK_EATEN.store(true, Ordering::Release);
+    #[cfg(feature = "neo-test-kthread-stack-overflow-switch")]
+    {
+        // Interrupts stay off: only the switch can see it.
+        crate::sched::yield_now();
+        fail("reason=kthread_stack_overflow_survived_a_switch");
+    }
+    #[cfg(not(feature = "neo-test-kthread-stack-overflow-switch"))]
+    loop {
+        crate::arch::x86_64::enable_interrupts_and_halt();
+    }
+}
+
+/// `-exhausted`: a stack with nothing left. The thread moves to a stack the
+/// scenario owns: the upper half of a 64 KiB block, with a canary at its
+/// floor and the lower half as the memory an overflow would land in. It
+/// publishes that floor as this CPU's running stack, pushes through all
+/// four canary words so that the stack pointer IS the floor, and waits for
+/// the timer with interrupts on. The timer's frames, the check and the
+/// failure path's own frame then all sit below the stack.
+#[cfg(feature = "neo-test-kthread-stack-overflow-exhausted")]
+fn kthread_stack_exhaust() -> ! {
+    // With the kill-switch there is no canary and nothing is published:
+    // the control. The stack pointer still goes to the floor.
+    const CANARY_BYTES: u64 = 64;
+    const HALF: usize = crate::sched::thread::STACK_SIZE;
+    let layout = core::alloc::Layout::from_size_align(2 * HALF, 16).expect("layout");
+    // SAFETY: a non-zero size; the block is never freed (the machine stops).
+    let block = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    if block.is_null() {
+        fail("reason=stack_exhaust_no_memory");
+    }
+    let floor = block as u64 + HALF as u64;
+    // SAFETY: `floor` is 16-aligned inside the block, with `HALF` bytes
+    // above it; nothing else holds the block.
+    #[cfg(not(feature = "kthread-stack-unchecked"))]
+    {
+        use crate::sched::stack_canary_logic as canary;
+        const _: () = assert!(canary::WORDS as u64 * 16 == CANARY_BYTES);
+        canary::write(unsafe {
+            core::slice::from_raw_parts_mut(floor as *mut u128, canary::WORDS)
+        });
+        // Interrupts are off (the caller).
+        crate::arch::x86_64::per_cpu::set_current_stack(floor, KTHREAD_STACK_EATER);
+    }
+    KTHREAD_STACK_REACHED[0].store(0, Ordering::Release);
+    KTHREAD_STACK_REACHED[1].store(floor, Ordering::Release);
+    KTHREAD_STACK_EATEN.store(true, Ordering::Release);
+    // SAFETY: the new stack is this thread's alone; eight pushes from the
+    // canary's top end exactly at the floor; the loop never returns, and
+    // what an interrupt then pushes lands in the block's lower half.
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {top}",
+            "push {value}", "push {value}", "push {value}", "push {value}",
+            "push {value}", "push {value}", "push {value}", "push {value}",
+            "sti",
+            "2:",
+            "hlt",
+            "jmp 2b",
+            top = in(reg) floor + CANARY_BYTES,
+            value = in(reg) 0x5354_4143_4b45_4154_u64,
+            options(noreturn),
+        );
+    }
+}
+
+/// Recurse until the stack pointer is within 1 KiB of the canary's top,
+/// then lower it to 32 bytes above the floor and push two words (they land
+/// at floor+16..floor+32, canary word 1) and come back.
+#[cfg(all(
+    feature = "neo-test-kthread-stack-overflow",
+    not(feature = "neo-test-kthread-stack-overflow-exhausted")
+))]
+#[inline(never)]
+fn kthread_stack_descend(floor: u64, depth: u64) {
+    let mut pad = [0u8; 128];
+    // SAFETY: a volatile store into this frame's own array, so the frame
+    // is real in every code generation.
+    unsafe { core::ptr::write_volatile(pad.as_mut_ptr(), depth as u8) };
+    let here = pad.as_ptr() as u64;
+    if here > floor + 64 + 1024 {
+        kthread_stack_descend(floor, depth + 1);
+        // SAFETY: as above; keeps the call from becoming a jump.
+        unsafe { core::ptr::write_volatile(pad.as_mut_ptr().add(1), 1) };
+        return;
+    }
+    KTHREAD_STACK_REACHED[0].store(here - floor, Ordering::Release);
+    KTHREAD_STACK_REACHED[1].store(floor + 16, Ordering::Release);
+    // SAFETY: interrupts are off (the caller), so nothing else uses this
+    // stack while its pointer is moved; the two pushes stay inside the
+    // thread's own allocation, 16 bytes above its lowest address; the
+    // stack pointer is restored before anything else runs.
+    unsafe {
+        core::arch::asm!(
+            "mov {saved}, rsp",
+            "mov rsp, {target}",
+            "push {value}",
+            "push {value}",
+            "mov rsp, {saved}",
+            saved = out(reg) _,
+            target = in(reg) floor + 32,
+            value = in(reg) 0x5354_4143_4b45_4154_u64,
+        );
+    }
+}
+
+/// The panic after the eater pushed into its canary: the named one, from
+/// the site this scenario is for.
+#[cfg(feature = "neo-test-kthread-stack-overflow")]
+fn kthread_stack_overflow_panic(info: &PanicInfo) {
+    use core::fmt::Write;
+    struct Text {
+        bytes: [u8; 320],
+        len: usize,
+    }
+    impl Write for Text {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let room = self.bytes.len() - self.len;
+            let take = s.len().min(room);
+            self.bytes[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+            self.len += take;
+            Ok(())
+        }
+    }
+    if !KTHREAD_STACK_EATEN.load(Ordering::Acquire) {
+        return;
+    }
+    let mut text = Text {
+        bytes: [0; 320],
+        len: 0,
+    };
+    let _ = write!(text, "{}", info.message());
+    let message = core::str::from_utf8(&text.bytes[..text.len]).unwrap_or("");
+    let site = if cfg!(feature = "neo-test-kthread-stack-overflow-switch") {
+        "(seen at a context switch)"
+    } else {
+        "(seen in the timer interrupt)"
+    };
+    // `-exhausted` wrote through every word; the highest is reported.
+    let word = if cfg!(feature = "neo-test-kthread-stack-overflow-exhausted") {
+        ": canary word 3 at "
+    } else {
+        ": canary word 1 at "
+    };
+    let named = message.starts_with("kernel thread stack overflow: thread ")
+        && message.contains("'stack-eater'")
+        && message.contains(word)
+        && message.ends_with(site);
+    // The panic must be running on this CPU's timer stack, not on the
+    // stack that overflowed.
+    let rsp: u64;
+    // SAFETY: reads the stack pointer.
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
+    let top = crate::arch::x86_64::per_cpu::timer_stack_top_for_test();
+    let on_timer_stack = top != 0 && rsp < top && rsp >= top - 20 * 1024;
+    serial_println!(
+        "kthread_stack_overflow: panic named={} on_timer_stack={} above_floor_at_stop={}",
+        named,
+        on_timer_stack,
+        KTHREAD_STACK_REACHED[0].load(Ordering::Acquire)
+    );
+    if named && on_timer_stack {
+        serial_println!(
+            "NEO_TEST/1 event=PASS name={} expected_panic=kernel_thread_stack_overflow thread={} canary_word={}",
+            SCENARIO,
+            KTHREAD_STACK_EATER,
+            word.trim_start_matches(": canary word ")
+                .trim_end_matches(" at ")
+        );
+        debug_exit(EXIT_SUCCESS);
+    }
+}
+
 #[cfg(feature = "neo-test-irq-xmm-preserve")]
 fn run_irq_xmm_preserve() -> ! {
     use crate::arch::x86_64::idt::{
@@ -47665,9 +50192,54 @@ fn run_irq_xmm_preserve() -> ! {
     const TIMER_VECTOR: u8 = crate::arch::x86_64::pic::PIC_VECTOR_BASE;
     // `irq_xmm_preserve` runs under `-cpu max`; with `xsave-fpu` the stub must
     // take the real XSAVE/XRSTOR path, not the FXSAVE fallback (CP-38).
+    // `xsave_area_over_cap`: CPUID asked 16,384 bytes for x87|SSE|AVX. The
+    // boot CPU must have refused it: FXSAVE's 512-byte area, the x87|SSE
+    // mask, and AVX off in XCR0 (FXSAVE does not save the upper halves).
+    // The legs below then run on that fallback.
+    #[cfg(feature = "neo-test-xsave-area-over-cap")]
+    {
+        use crate::arch::x86_64::fpu;
+        let refused = fpu::over_cap_for_test();
+        // Every CPU must agree on OSXSAVE, in CR4 and in what CPUID tells
+        // ring 3: a thread that checks on one CPU and migrates must find
+        // the same answer (#262 review, F1). Each CPU counted itself when
+        // its FPU setup finished; the boot CPU is read again here.
+        let (cpus, cr4_on, cpuid_on) = fpu::osxsave_census_for_test();
+        let (cr4_here, cpuid_here) = fpu::osxsave_here_for_test();
+        serial_println!(
+            "xsave_area_over_cap: refused={} xsave={} area={} mask=0x{:x} cpus={} osxsave_cr4={} osxsave_cpuid={} bsp_now_cr4={} bsp_now_cpuid={}",
+            refused,
+            fpu::xsave_active(),
+            fpu::save_area_size(),
+            fpu::xstate_mask(),
+            cpus,
+            cr4_on,
+            cpuid_on,
+            cr4_here,
+            cpuid_here
+        );
+        if fpu::xsave_active() || fpu::save_area_size() != 512 {
+            fail("reason=area_over_cap_published");
+        }
+        if refused != 16_384 {
+            fail("reason=over_cap_area_not_recorded");
+        }
+        if fpu::xstate_mask() != 0x3 {
+            fail("reason=avx_left_in_the_mask_under_fxsave");
+        }
+        // An application processor must be in the census, or there is no
+        // second CPU to disagree. (The gate's oracle requires all four.)
+        if cpus < 2 {
+            fail("reason=osxsave_census_needs_an_ap (NEO_SMP>=2)");
+        }
+        if cr4_on != 0 || cpuid_on != 0 || cr4_here || cpuid_here {
+            fail("reason=osxsave_differs_between_cpus_under_fxsave");
+        }
+    }
     #[cfg(all(
         feature = "xsave-fpu",
-        not(feature = "neo-test-irq-xmm-preserve-fxsave")
+        not(feature = "neo-test-irq-xmm-preserve-fxsave"),
+        not(feature = "neo-test-xsave-area-over-cap")
     ))]
     if !crate::arch::x86_64::fpu::xsave_active() {
         serial_println!(
@@ -52205,6 +54777,7 @@ fn run_dma_isolation() -> ! {
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun",
     feature = "neo-test-audio-hda-capture-console"
 ))]
 #[allow(clippy::type_complexity)]
@@ -52252,6 +54825,7 @@ fn audio_capture_open(
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun",
     feature = "neo-test-audio-hda-capture-console"
 ))]
 fn audio_capture_await_staged(
@@ -52283,6 +54857,7 @@ fn audio_capture_await_staged(
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun",
     feature = "neo-test-audio-hda-capture-console"
 ))]
 fn audio_mic_strip_intact() -> bool {
@@ -52301,6 +54876,7 @@ fn audio_mic_strip_intact() -> bool {
     feature = "neo-test-audio-hda-capture-stopfail",
     feature = "neo-test-audio-hda-capture-scrub-revoke",
     feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun",
     feature = "neo-test-audio-hda-capture-console"
 ))]
 fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
@@ -52521,7 +55097,13 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
         hda::control(&obj, abi::ACTION_START).map_err(|_| "start")?;
         audio_capture_await_staged(&obj)?;
         let (drops_before, _, _) = hda::debug_scrub_counts();
-        hda::debug_stop_fails(1);
+        // Teardown's stop fails, and only teardown's: an overrun that comes
+        // first (nobody reads the staged samples) stops the stream for real
+        // and leaves the failure for teardown (the B-31/B-32 diagnosis,
+        // 2026-12-25: an any-caller seam let the overrun's stop take it).
+        let teardown_before = hda::debug_stop_injected(hda::StopSite::Teardown);
+        let others_before = audio_capture_injected_elsewhere(hda::StopSite::Teardown);
+        hda::debug_stop_fails_at(hda::StopSite::Teardown, 1);
         drop(obj);
         #[cfg(feature = "neo-test-audio-hda-capture-scrub-revoke")]
         crate::sched::process::revoke_handle(proc.pid, root_idx).map_err(|_| "revoke")?;
@@ -52552,6 +55134,11 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
         if hda::state() != hda::State::Quarantined {
             return Err("first_stop_did_not_fail");
         }
+        if hda::debug_stop_injected(hda::StopSite::Teardown) != teardown_before + 1
+            || audio_capture_injected_elsewhere(hda::StopSite::Teardown) != others_before
+        {
+            return Err("injected_failure_not_taken_by_teardown");
+        }
         // Quarantine's retry stopped every engine: quiet is proven, the
         // ring zeroed, and only then the indicator off.
         if !hda::mic_quiet() || !r.ring_zero || indicator::is_on() || ordering().is_err() {
@@ -52566,6 +55153,91 @@ fn audio_capture_fail_legs() -> Result<&'static str, &'static str> {
             "audio_capture_scrub_kill=ran staged=nonzero first_stop=failed slot=scrubbed indicator=off_after_quiet",
         );
     }
+
+    #[cfg(feature = "neo-test-audio-hda-capture-scrub-overrun")]
+    {
+        // The overrun's own stop fails, on purpose (PM, 2026-12-25): the path
+        // the kill cell used to hit by accident, tested as itself. Nobody
+        // reads, staging fills, the overrun's stop times out and the
+        // controller quarantines with the stream still open.
+        let (proc, _root, _idx, obj) = audio_capture_open("cap-overrun")?;
+        hda::debug_fill(true);
+        hda::control(&obj, abi::ACTION_START).map_err(|_| "start")?;
+        audio_capture_await_staged(&obj)?;
+        let (drops_before, _, _) = hda::debug_scrub_counts();
+        let overrun_before = hda::debug_stop_injected(hda::StopSite::Overrun);
+        let others_before = audio_capture_injected_elsewhere(hda::StopSite::Overrun);
+        hda::debug_stop_fails_at(hda::StopSite::Overrun, 1);
+        for _ in 0..1000 {
+            if hda::state() == hda::State::Quarantined {
+                break;
+            }
+            sleep(1);
+        }
+        let r = report();
+        if hda::state() != hda::State::Quarantined {
+            return Err("overrun_never_quarantined");
+        }
+        if hda::debug_stop_injected(hda::StopSite::Overrun) != overrun_before + 1
+            || audio_capture_injected_elsewhere(hda::StopSite::Overrun) != others_before
+        {
+            return Err("injected_failure_not_taken_by_overrun");
+        }
+        // Quarantine's retry stopped every engine: staging scrubbed, quiet
+        // proven, the ring zeroed, and only then the indicator off.
+        if hda::debug_staging_is_zero() != Some(true) {
+            return Err("staging_not_scrubbed_at_quarantine");
+        }
+        if !hda::mic_quiet() || !r.ring_zero || indicator::is_on() || ordering().is_err() {
+            return Err("quiet_or_indicator");
+        }
+        // The holder dies on the quarantined controller.
+        drop(obj);
+        if crate::sched::process::terminate(proc.pid) != 0 {
+            return Err("kill");
+        }
+        drop(proc);
+        sleep(100);
+        let r = report();
+        let (drops, _held, dirty) = hda::debug_scrub_counts();
+        // B-32, as it stands today: nothing tears a dead slot down on a
+        // quarantined controller (no service pass runs there), so the slot
+        // and its stream are held until the next bring-up; its staging was
+        // scrubbed at quarantine. When B-32 is fixed these two checks flip:
+        // the slot is gone and one more slot drop is counted.
+        if !r.open {
+            return Err("dead_slot_torn_down_b32_changed_flip_this_check");
+        }
+        if drops != drops_before {
+            return Err("dead_slot_dropped_b32_changed_flip_this_check");
+        }
+        if dirty != 0 || hda::debug_staging_is_zero() != Some(true) {
+            return Err("held_slot_staging_not_scrubbed");
+        }
+        return Ok(
+            "audio_capture_scrub_overrun=ran overrun_stop=failed quarantined=yes staging=scrubbed indicator=off_after_quiet dead_slot=held_until_bring_up(B-32)",
+        );
+    }
+}
+
+/// Injected stop failures taken by every caller but `site`.
+#[cfg(any(
+    feature = "neo-test-audio-hda-capture-scrub-revoke",
+    feature = "neo-test-audio-hda-capture-scrub-kill",
+    feature = "neo-test-audio-hda-capture-scrub-overrun"
+))]
+fn audio_capture_injected_elsewhere(site: crate::drivers::audio::hda::StopSite) -> u64 {
+    use crate::drivers::audio::hda::{StopSite, debug_stop_injected};
+    [
+        StopSite::Teardown,
+        StopSite::Control,
+        StopSite::LapLost,
+        StopSite::Overrun,
+    ]
+    .into_iter()
+    .filter(|s| *s != site)
+    .map(debug_stop_injected)
+    .sum()
 }
 
 #[cfg(feature = "neo-test-audio-hda-revoke")]
