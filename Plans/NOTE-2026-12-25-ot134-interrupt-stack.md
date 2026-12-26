@@ -1406,6 +1406,17 @@ shutdown park ahead of the terminal mark (relay 1069 item 4). The reporter does 
 and does not reuse the terminal table: that table decides log staging and has its own overflow rule; it is
 not a diagnostic record.
 
+**Where the marks' write side lives ("M1"; PM's ruling, 2026-12-26, after the build found 22.5's gap).** As
+they were written, the marks cannot be on a closed path in the gate's code generation: measured on `main`,
+`block_sink::enter_terminal_trap` reaches `panic_bounds_check` (10,712 bytes over 30 frames, not a bound).
+So the two marks' words (the held-spin state word; the terminal table and its count) and the two functions
+that write them on entry move into the reporter's crate (22.5). `held::enter_unknown_gs` and
+`log::enter_terminal_trap` become thin wrappers over those. **Nothing else changes:** every reader, the
+order of the marks, the table's overflow rule and every scenario and control of #271 and #265 are as they
+were. Leaving the marks where they were and starting the bound at the reporter call was considered and
+refused: the invariant "a fatal entry reaches no panic" would then be stated with a hole in it. With the
+kill-switch the marks are compiled exactly as before, in their own files.
+
 **Interrupts.** The reporter's first instruction is `cli` (a trap gate already has IF clear; the canary's
 software stop does not). That excludes maskable interrupts only. An NMI, a machine check or a fault in the
 reporter can still re-enter; the state machine below is for those.
@@ -1663,21 +1674,50 @@ which is only stricter.
 
 - **No call through a pointer.** The font and the hex table are `static` arrays read by index.
 - **No path to a panic**, in the record-building, slot-indexing and test-tail code as much as in the
-  emitters. In the gate's code generation the compiler adds overflow, bounds and precondition checks, each
-  of which reaches a panic. The reporter is written with wrapping arithmetic, masked indices into
-  power-of-two tables, and port and memory stores through `core::arch::asm!`. Those are candidates, not a
-  proof at opt-level 0: **the checker's rejection is the proof**, and this is the part most likely to need
-  iteration.
-- **The fallback, accepted in advance (22.10, question 3):** the primitives, the glyph store and whatever
-  else will not come out clean are assembly with a reviewed account in the checker, held by the same gate.
-  The size of that assembly is not estimated here and earns no exemption.
+  emitters.
+- **This cannot be had in the kernel crate's own code generation; the reporter is a crate of its own
+  (corrected while building; PM's ruling, 2026-12-26).** This paragraph first said the reporter would be
+  kernel Rust kept clean by wrapping arithmetic and masked indices, with assembly as the fallback, and
+  called it the main risk. Measured with the checker on `main`'s gate kernel (opt-level 0, debug
+  assertions), it is not a risk but a certainty:
+  - one atomic store (`block_sink::fatal_report_begins`) reaches `panic_fmt` through
+    `core::sync::atomic::atomic_store`'s invalid-ordering arm: 10,792 bytes over 32 frames, not a bound;
+  - one atomic load (`fatal_report_begun`) does the same through `atomic_load`;
+  - one index (`enter_terminal_trap`) reaches `panic_bounds_check`.
+
+  The reporter needs all three. So it, its per-CPU words, the published framebuffer words and the marks'
+  write side (22.3) are a small `no_std` crate, `neo-fatal`, with a **profile override of its own** in the
+  workspace `Cargo.toml` (as `core`, `alloc` and about twenty other crates already have): opt-level 3,
+  debug assertions off, overflow checks off, one codegen unit.
+  - **It is one code generation, linked into every kernel, and the gate checks it in each.** Where this
+    section says "per code generation", read: the same reporter code, checked in the gate's kernel and in
+    the product kernel, each with that kernel's own entry prefix. Measured on the spike (the marks, the
+    claim's compare-exchange, the CPUID lookup with its 64-load search, the halt): every chain is closed in
+    both kernels (the whole spike: 32 bytes over 2 frames), and the seven functions disassemble to the same
+    instructions in both, addresses aside. Without `codegen-units = 1` in the override one compare differed
+    between the two; with it, none.
+  - **The kernel hands its own words in as plain references** (the claim word, the registration table).
+    Nothing handed in is called: no function pointer, no trait object, no `fmt`.
+  - **The override must not be dropped silently.** The crate refuses to compile with debug assertions on,
+    and a host test holds the override's lines in the workspace `Cargo.toml`. A gate that passed on a
+    differently built crate would prove nothing.
+  - Still Rust a reviewer can read, which assembly would not be. Assembly stays the fallback for any piece
+    that does not come out clean, with a reviewed account in the checker and the same gate.
+- **Which paths the sum takes (path-based, as the first paragraph of this section already excludes the
+  non-fatal paths).** From an entry `E`: the hardware frame and alignment, `E`'s stub, `E`'s own frame and
+  those of the functions on the call path from `E` to the reporter's entry, then everything the reporter
+  reaches. **In:** the marks (now closed), record capture, the reporter. **Out:** every other callee of
+  `E`'s body: the ring-3 kill, the fixups, the expected test faults, the observability counters. Those have
+  returned or diverged elsewhere before the reporter is called; their depth and their panic edges are the
+  body's bound (R0 and later). F0b's PR lists, per entry, which calls are in and which are out.
 - **No recursion.** A fault in the reporter takes the nested path, which never calls the emitter.
 
 ### 22.6 Kill-switch
 
 Feature `fatal-report-via-panic`: every fatal entry takes F0a's path, and the reporter, the per-CPU words,
 the published framebuffer words and the ordinary panic's walks are compiled out. #271's and #265's entry
-marks stay either way. Equality is checked, per code generation, against **the exact baseline that holds
+marks stay either way, and with the switch they are compiled in their own files exactly as before M1
+(22.3), so the comparison below is not disturbed by where their words live. Equality is checked, per code generation, against **the exact baseline that holds
 F0a** (`main` once #273 has landed), not against a `main` without it.
 
 ### 22.7 Discriminators and controls
