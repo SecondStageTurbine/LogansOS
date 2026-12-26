@@ -5430,15 +5430,21 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     GS read, no APIC register read. Before a CPU is registered there is one shared early slot, taken by
     compare-exchange; a CPU that finds neither halts and is counted.
   - **The NMI.** It does not claim (CP-125, as built). Its record is the one an ordinary CPU later copies to
-    the log: `flush_pending` reads `READY` slots not yet logged and marks each by compare-exchange, so a record
-    is logged once, by a CPU on its own stack under its own locks.
+    the log. `flush_pending` **reserves** a `READY` slot by compare-exchange, offers the record's whole line
+    to the sink's staging buffer through a route that says whether it was accepted, and only then marks the
+    slot logged; if the line was refused (a lock held, a flush in progress, no sink yet, no room) it gives
+    the reservation back and a later drain tries again. So a record is delivered at most once, and a drain
+    that could not deliver it does not consume it (relay 1072). A reader whose CPU halts between the
+    reservation and the commit leaves that one record unlogged for good.
 - **Accepted.** The UART copy can lose bytes to the bounded poll (counted and printed) and can interleave with
   one admitted section of another writer; the band can be overdrawn by a CPU that is mid-draw. A record published
   after the owner's second walk is not printed. A machine-fatal report reaches the UART and the screen only: the
   log sink gets nothing from it. For entries on the interrupted stack the gate states the bytes needed below the
   fault's stack pointer; it does not claim they are there (that is the later rungs' guard page).
-- **Kill switch.** `fatal-report-via-panic`: every fatal entry reports as F0a did; the product kernel's text
-  equals the F0a baseline's.
+- **Kill switch.** `fatal-report-via-panic`: every fatal entry reports as F0a did. The product kernel under
+  the switch has the F0a baseline's functions, with identical bodies, and the same section sizes; it is **not**
+  byte-identical (two functions and a few constants are placed in another order). The comparison is
+  `scripts/compare-kernel-functions.py`.
 - **Discriminator.** `fatal_second_cpu` (the owner's transcript holds the other CPU's record; controls
   `fatal-walks-off`, `fatal-loser-exits`), `fatal_slot_before`, `_mid` and `_after` (an entry interrupted at
   each stage of publishing; controls `fatal-slot-store-off`, `fatal-slot-flag-only`), `fatal_reporter_fault`

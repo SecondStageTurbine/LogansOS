@@ -97,6 +97,24 @@ pub const fn guard_hit(region: u64, addr: u64) -> Option<GuardHit> {
     None
 }
 
+/// [`guard_hit`] as it was before OT-134 F0b, by comparing addresses. Its
+/// additions are overflow-checked, which is a panic edge; the kernel uses
+/// it only under the kill switch `fatal-report-via-panic`, so that kernel
+/// keeps F0a's code. A host test holds the two equal.
+pub const fn guard_hit_by_address(region: u64, addr: u64) -> Option<GuardHit> {
+    if region == 0 {
+        return None;
+    }
+    if addr >= region && addr < region + GUARD_LOW {
+        return Some(GuardHit::Low);
+    }
+    let high = region + GUARD_LOW + SIZE;
+    if addr >= high && addr < high + GUARD_HIGH {
+        return Some(GuardHit::High);
+    }
+    None
+}
+
 /// Is the canary (the lowest `CANARY_LEN` bytes of `stack`) intact?
 pub fn canary_intact(stack: &[u8]) -> bool {
     stack.len() >= CANARY_LEN && stack[..CANARY_LEN].iter().all(|&b| b == CANARY_BYTE)

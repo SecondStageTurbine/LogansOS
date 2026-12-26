@@ -614,6 +614,24 @@ mod inference_stack_tests {
         // this before it reports): a region at the top of the address space.
         assert_eq!(guard_hit(u64::MAX - 10, u64::MAX), Some(GuardHit::Low));
         assert_eq!(guard_hit(u64::MAX - 10, 5), None);
+        // The same answers as the comparison of addresses it replaced, at
+        // and around every boundary.
+        for delta in [
+            0u64, 1, 65_535, 65_536, 65_537, 327_679, 327_680, 327_681, 331_775, 331_776, 331_777,
+        ] {
+            for region in [0, REGION] {
+                let addr = REGION + delta;
+                assert_eq!(
+                    guard_hit(region, addr),
+                    guard_hit_by_address(region, addr),
+                    "region {region:#x} delta {delta}"
+                );
+            }
+        }
+        assert_eq!(
+            guard_hit(REGION, REGION - 1),
+            guard_hit_by_address(REGION, REGION - 1)
+        );
     }
 
     #[test]

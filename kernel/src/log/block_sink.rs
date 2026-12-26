@@ -1242,7 +1242,9 @@ pub fn flush_pending() {
     log_published_fatal_records();
 }
 
-/// [`flush_pending`]'s flush.
+/// [`flush_pending`]'s flush. (Inlined under the kill switch, where it is
+/// the whole of `flush_pending`, as before F0b.)
+#[cfg_attr(feature = "fatal-report-via-panic", inline(always))]
 fn flush_pending_staged() {
     if !FLUSH_PENDING.load(Ordering::Acquire) || IN_FLUSH.load(Ordering::Acquire) {
         return;

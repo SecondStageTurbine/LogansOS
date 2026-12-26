@@ -157,7 +157,15 @@ fn region_free<M: Translate>(mapper: &M, region: u64, heap_lo: u64, heap_hi: u64
 
 /// `#DF` support: does `addr` lie in one of the inference stack's guards?
 pub fn guard_hit(addr: u64) -> Option<logic::GuardHit> {
-    logic::guard_hit(REGION.load(Ordering::Acquire), addr)
+    // (The kill switch keeps F0a's comparison, checked additions and all.)
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    {
+        logic::guard_hit(REGION.load(Ordering::Acquire), addr)
+    }
+    #[cfg(feature = "fatal-report-via-panic")]
+    {
+        logic::guard_hit_by_address(REGION.load(Ordering::Acquire), addr)
+    }
 }
 
 /// The deepest use of the inference stack so far, in bytes.
