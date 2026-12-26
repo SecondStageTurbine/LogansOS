@@ -572,6 +572,9 @@ fn init_cpu_scheduler(
     assert!(idx < per_cpu::MAX_CPUS, "sched: cpu_id exceeds MAX_CPUS");
     let current = Thread::adopt_current(bootstrap_name);
     let current_thread_id = current.id.0;
+    // The adopted thread's counter, published below with its id: the Box
+    // keeps it at this address while the scheduler holds the thread.
+    let current_held: *const core::sync::atomic::AtomicU32 = &current.held_spin;
 
     // OT-49: give this CPU an idle thread — the always-available switch target
     // for a thread leaving the CPU when nothing else is runnable. Its stack and
@@ -603,6 +606,9 @@ fn init_cpu_scheduler(
         .swap(ptr.cast(), Ordering::AcqRel);
     assert!(old.is_null(), "sched: per-CPU scheduler initialized twice");
     per_cpu::set_current_thread_id(current_thread_id);
+    // SAFETY: `current_held` points into the adopted thread's slab Box, now
+    // owned by this CPU's scheduler for as long as the thread runs.
+    crate::sync::held::publish(unsafe { &*current_held });
 
     let scheduler = unsafe { &*ptr };
     serial_println!(
@@ -934,8 +940,15 @@ fn rotate_compute(
     prev.state = prev_state;
     s.current.state = ThreadState::Running;
     per_cpu::set_current_thread_id(s.current.id.0);
+    // At every switch site, the canary check (#268) comes before the
+    // held-count publish (#265), and the four other sites do the same.
+    // `at_switch` checks `prev`'s stack, and on a damaged canary it panics,
+    // taking the serial lock; this CPU still charges that lock to `prev`, the
+    // thread whose stack it runs on. Either order is correct, since the panic
+    // halts; this one keeps the count true to the stack.
     #[cfg(not(feature = "kthread-stack-unchecked"))]
     super::stack_canary::at_switch(&prev, &s.current);
+    crate::sync::held::publish(&s.current.held_spin);
     #[cfg(feature = "browser-runtime")]
     per_cpu::set_current_pid(u64::from(s.current.pid.0));
     crate::observability::record_dispatch(s.ready.len());
@@ -1234,7 +1247,10 @@ pub fn phase2_perf_proxy_counters() -> Phase2PerfProxyCounters {
 
 /// `kthread_stack_overflow`: the lowest address of the running thread's own
 /// kernel stack (0: it owns none).
-#[cfg(feature = "neo-test-kthread-stack-overflow")]
+#[cfg(any(
+    feature = "neo-test-kthread-stack-overflow",
+    feature = "neo-test-sink-gate-panic"
+))]
 pub fn current_stack_floor_for_test() -> u64 {
     without_interrupts(|| {
         let sched = current_scheduler();
@@ -1276,29 +1292,58 @@ struct SwitchParams {
     next_fpu: *mut u8,
 }
 
-unsafe fn switch_context(params: SwitchParams) {
-    #[cfg(not(feature = "xsave-fpu"))]
-    {
-        // SAFETY: caller upholds the scheduler/context_switch invariants for
-        // the captured previous RSP slot and next saved RSP.
-        unsafe { context_switch(params.prev_rsp_ptr, params.next_rsp) };
-    }
+/// B-37 / OT-134 P0: `irq_depth` belongs to the thread that runs. A switch
+/// takes this CPU's count with the outgoing thread (to 0, so the next thread,
+/// and a new one, starts from its own value) and puts it back when that thread
+/// runs again, on whichever CPU. Today's timer preemption and the exits inside
+/// the timer and the reschedule IPI switch at depth 1 by design; their thread
+/// resumes at 1 and its entry's epilogue lowers it. No "depth is zero" check
+/// here: that is a later OT-134 rung's (relay 1049). Test builds check only
+/// that the count is small (`neo-test`: an unbalanced count wraps or grows).
+#[cfg(not(any(feature = "irq-depth-off", feature = "irq-depth-carry-off")))]
+macro_rules! carry_irq_depth {
+    ($switch:block) => {{
+        let depth = crate::arch::x86_64::per_cpu::irq_depth_take();
+        #[cfg(feature = "neo-test")]
+        crate::arch::x86_64::per_cpu::irq_depth_check_small(depth, "switch");
+        $switch
+        crate::arch::x86_64::per_cpu::irq_depth_restore(depth);
+    }};
+}
+#[cfg(any(feature = "irq-depth-off", feature = "irq-depth-carry-off"))]
+macro_rules! carry_irq_depth {
+    ($switch:block) => {
+        $switch
+    };
+}
 
-    #[cfg(feature = "xsave-fpu")]
-    {
-        // SAFETY: caller upholds the scheduler/context_switch invariants. The
-        // FPU pointers are captured from live Thread boxes before ownership is
-        // moved into scheduler queues or parking holders, so the save areas
-        // remain heap-stable across the asm switch.
-        unsafe {
-            context_switch(
-                params.prev_rsp_ptr,
-                params.next_rsp,
-                params.prev_fpu,
-                params.next_fpu,
-            )
-        };
-    }
+unsafe fn switch_context(params: SwitchParams) {
+    #[cfg(feature = "neo-test-irq-sink-flush")]
+    crate::test_harness::irq_sink_flush::note_switch();
+    carry_irq_depth!({
+        #[cfg(not(feature = "xsave-fpu"))]
+        {
+            // SAFETY: caller upholds the scheduler/context_switch invariants for
+            // the captured previous RSP slot and next saved RSP.
+            unsafe { context_switch(params.prev_rsp_ptr, params.next_rsp) };
+        }
+
+        #[cfg(feature = "xsave-fpu")]
+        {
+            // SAFETY: caller upholds the scheduler/context_switch invariants. The
+            // FPU pointers are captured from live Thread boxes before ownership is
+            // moved into scheduler queues or parking holders, so the save areas
+            // remain heap-stable across the asm switch.
+            unsafe {
+                context_switch(
+                    params.prev_rsp_ptr,
+                    params.next_rsp,
+                    params.prev_fpu,
+                    params.next_fpu,
+                )
+            };
+        }
+    });
 }
 
 unsafe fn switch_context_with_release2(
@@ -1306,34 +1351,38 @@ unsafe fn switch_context_with_release2(
     channel_lock: *const AtomicBool,
     sched_lock: *const AtomicBool,
 ) {
-    #[cfg(not(feature = "xsave-fpu"))]
-    {
-        // SAFETY: caller upholds the release-on-new-stack contract.
-        unsafe {
-            context_switch_with_release2(
-                params.prev_rsp_ptr,
-                params.next_rsp,
-                channel_lock,
-                sched_lock,
-            )
-        };
-    }
+    #[cfg(feature = "neo-test-irq-sink-flush")]
+    crate::test_harness::irq_sink_flush::note_switch();
+    carry_irq_depth!({
+        #[cfg(not(feature = "xsave-fpu"))]
+        {
+            // SAFETY: caller upholds the release-on-new-stack contract.
+            unsafe {
+                context_switch_with_release2(
+                    params.prev_rsp_ptr,
+                    params.next_rsp,
+                    channel_lock,
+                    sched_lock,
+                )
+            };
+        }
 
-    #[cfg(feature = "xsave-fpu")]
-    {
-        // SAFETY: caller upholds the release-on-new-stack contract and the FPU
-        // save-area pointer lifetime described in `switch_context`.
-        unsafe {
-            context_switch_with_release2(
-                params.prev_rsp_ptr,
-                params.next_rsp,
-                params.prev_fpu,
-                params.next_fpu,
-                channel_lock,
-                sched_lock,
-            )
-        };
-    }
+        #[cfg(feature = "xsave-fpu")]
+        {
+            // SAFETY: caller upholds the release-on-new-stack contract and the FPU
+            // save-area pointer lifetime described in `switch_context`.
+            unsafe {
+                context_switch_with_release2(
+                    params.prev_rsp_ptr,
+                    params.next_rsp,
+                    params.prev_fpu,
+                    params.next_fpu,
+                    channel_lock,
+                    sched_lock,
+                )
+            };
+        }
+    });
 }
 
 /// The single-lock sibling of [`switch_context_with_release2`], used by
@@ -1342,26 +1391,32 @@ unsafe fn switch_context_with_release2(
 /// pop and `Thread::free` the zombie) cannot free a stack this CPU is still
 /// executing on. See OT-31.
 unsafe fn switch_context_with_release1(params: SwitchParams, sched_lock: *const AtomicBool) {
-    #[cfg(not(feature = "xsave-fpu"))]
-    {
-        // SAFETY: caller upholds the release-on-new-stack contract.
-        unsafe { context_switch_with_release1(params.prev_rsp_ptr, params.next_rsp, sched_lock) };
-    }
+    #[cfg(feature = "neo-test-irq-sink-flush")]
+    crate::test_harness::irq_sink_flush::note_switch();
+    carry_irq_depth!({
+        #[cfg(not(feature = "xsave-fpu"))]
+        {
+            // SAFETY: caller upholds the release-on-new-stack contract.
+            unsafe {
+                context_switch_with_release1(params.prev_rsp_ptr, params.next_rsp, sched_lock)
+            };
+        }
 
-    #[cfg(feature = "xsave-fpu")]
-    {
-        // SAFETY: caller upholds the release-on-new-stack contract and the FPU
-        // save-area pointer lifetime described in `switch_context`.
-        unsafe {
-            context_switch_with_release1(
-                params.prev_rsp_ptr,
-                params.next_rsp,
-                params.prev_fpu,
-                params.next_fpu,
-                sched_lock,
-            )
-        };
-    }
+        #[cfg(feature = "xsave-fpu")]
+        {
+            // SAFETY: caller upholds the release-on-new-stack contract and the FPU
+            // save-area pointer lifetime described in `switch_context`.
+            unsafe {
+                context_switch_with_release1(
+                    params.prev_rsp_ptr,
+                    params.next_rsp,
+                    params.prev_fpu,
+                    params.next_fpu,
+                    sched_lock,
+                )
+            };
+        }
+    });
 }
 
 enum TokenTakeResult {
@@ -1996,6 +2051,18 @@ pub fn enter_syscall() {
 /// either published `force_killed` before it (seen here) or finds the thread
 /// running and outside the syscall, and its IPI is taken in ring 3.
 pub fn leave_syscall() {
+    // Relay 973 F4: print held-spin totals found on lock-holding paths, here,
+    // where none is held.
+    crate::sync::held::report_if_due();
+    // THINK long-IF=0 §5.2: a syscall returns to ring 3 holding no spin lock,
+    // so the held-spin count is balanced on every syscall the gate runs.
+    #[cfg(debug_assertions)]
+    if let Some(n) = crate::sync::held::thread_count() {
+        assert!(
+            n == 0,
+            "leave_syscall: returning to ring 3 holding {n} spin lock(s)"
+        );
+    }
     let killed = {
         let mut s = current_scheduler().inner.lock();
         s.current.in_syscall = false;
@@ -2791,6 +2858,7 @@ where
             per_cpu::set_current_thread_id(s.current.id.0);
             #[cfg(not(feature = "kthread-stack-unchecked"))]
             super::stack_canary::at_switch(&prev, &s.current);
+            crate::sync::held::publish(&s.current.held_spin);
             #[cfg(feature = "browser-runtime")]
             per_cpu::set_current_pid(u64::from(s.current.pid.0));
             crate::observability::record_dispatch(s.ready.len());
@@ -2858,6 +2926,7 @@ where
         per_cpu::set_current_thread_id(s.current.id.0);
         #[cfg(not(feature = "kthread-stack-unchecked"))]
         super::stack_canary::at_switch(&prev, &s.current);
+        crate::sync::held::publish(&s.current.held_spin);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
         crate::observability::record_dispatch(s.ready.len());
@@ -2922,6 +2991,7 @@ where
         per_cpu::set_current_thread_id(s.current.id.0);
         #[cfg(not(feature = "kthread-stack-unchecked"))]
         super::stack_canary::at_switch(&prev, &s.current);
+        crate::sync::held::publish(&s.current.held_spin);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
         crate::observability::record_dispatch(s.ready.len());
@@ -3003,6 +3073,7 @@ where
         per_cpu::set_current_thread_id(s.current.id.0);
         #[cfg(not(feature = "kthread-stack-unchecked"))]
         super::stack_canary::at_switch(&prev, &s.current);
+        crate::sync::held::publish(&s.current.held_spin);
         #[cfg(feature = "browser-runtime")]
         per_cpu::set_current_pid(u64::from(s.current.pid.0));
         crate::observability::record_dispatch(s.ready.len());

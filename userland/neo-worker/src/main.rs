@@ -3135,12 +3135,15 @@ fn obj_quota_worker() -> i32 {
             }
             let mut pairs = 0u64;
             let mut cost = 0u64;
+            // What the account held after the last pair that was created.
+            let mut last_ok = start;
             let refused = loop {
                 match sys_chan_create() {
                     Ok(_) => {
                         pairs += 1;
+                        last_ok = used().map(|(u, _)| u).unwrap_or(0);
                         if pairs == 1 {
-                            cost = used().map(|(u, _)| u - start).unwrap_or(0);
+                            cost = last_ok - start;
                         }
                     }
                     Err(e) => break e,
@@ -3154,13 +3157,20 @@ fn obj_quota_worker() -> i32 {
                 return 3;
             };
             // Refused with ENOMEM, at the limit: within one pair of it, and
-            // never over it.
+            // never over it. Every created pair cost the same (6). The refused
+            // create may leave the table slot its first endpoint made: the
+            // endpoint is closed, but a slot stays charged while it exists
+            // (#165 F2) and the next install reuses it. That residue is less
+            // than one pair (7). (PR #265: the counted locks made a channel
+            // bigger, and the limit now falls where that slot fits.)
             let code = if refused != ENOMEM {
                 4
             } else if cost == 0 || now > limit || now + cost <= limit {
                 5
-            } else if now - start != pairs * cost {
+            } else if last_ok - start != pairs * cost {
                 6
+            } else if now < last_ok || now - last_ok >= cost {
+                7
             } else {
                 0
             };

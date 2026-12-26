@@ -275,6 +275,15 @@ pub mod mm {
     }
 }
 
+/// Shim for the kernel's counted spin primitives (`crate::sync::spin`): on
+/// the host the slab's locks are the `spin` crate's own, as before the
+/// held-spin count (nothing here opens an interrupt window).
+pub mod sync {
+    pub mod spin {
+        pub use ::spin::{Mutex, Once};
+    }
+}
+
 #[path = "../../../kernel/src/mm/slab.rs"]
 mod slab;
 

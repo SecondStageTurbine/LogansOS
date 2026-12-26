@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Minimal framebuffer-backed text console for fd=1.
 
-use spin::Mutex;
+use crate::sync::spin::Mutex;
 
 use super::console_logic::{ConsoleCursor, ConsoleSink};
 use super::font::{GLYPH_HEIGHT, GLYPH_WIDTH};

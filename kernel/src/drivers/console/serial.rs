@@ -10,6 +10,7 @@
 //! kernel debug log even after we have a graphical console, the same way
 //! Linux keeps `dmesg` going forever.
 
+use crate::sync::spin::Mutex;
 use core::fmt::{self, Write};
 #[cfg(any(
     feature = "fb-progress-console",
@@ -17,7 +18,6 @@ use core::fmt::{self, Write};
     serial_b0
 ))]
 use core::sync::atomic::{AtomicBool, Ordering};
-use spin::Mutex;
 use uart_16550::SerialPort;
 
 /// COM1 base I/O port.
