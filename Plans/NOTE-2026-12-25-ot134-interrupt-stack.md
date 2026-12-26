@@ -1396,7 +1396,17 @@ before it is enabled, and F0b's PR says so in the driver.
 - **The band can be overdrawn** by a CPU that is mid-draw, or by one that draws before it halts at its gate.
 - Neither output needs an interrupted lock holder to resume, and neither waits.
 
-The log sink gets nothing: no staging, no flush.
+The log sink gets nothing **from the reporting CPU**: no staging, no flush, and no call from a fatal
+entry into the ordinary log.
+
+**The one durable copy (PM's ruling on the NMI, 2026-12-26).** A terminal NMI halts one CPU and the machine
+goes on, so its record can still reach the log, written by a CPU that is alive. Where an ordinary CPU
+already drains pending log work (`flush_pending`), it looks for slots that are `READY` and not yet logged,
+writes the record's line through the ordinary route, on its own stack and under its own locks, and marks
+the slot logged by a compare-exchange on the slot's `logged` word, so each record is logged once. It reads
+`state` with acquire ordering and never reads a slot that is `WRITING`. A machine-fatal report (an
+exception, the canary) stops the machine, so nothing drains after it: its record is on the UART and the
+band only, as above.
 
 ### 22.3 The claim, the slot, the halt, and who may end a test run
 
@@ -1484,7 +1494,21 @@ compare-exchange and does not call the screen takeover to get it. Four outcomes,
 | `depth` was 0 and it wins the claim, or the claim is already held by **this** CPU (an ordinary panic owned it and was interrupted) | **owner path**: reports, walks the table twice, halts. The panic it interrupted never resumes |
 | `depth` was 0 and another CPU holds the claim | **loser path**: publishes its record into its slot, halts. No output, no exit write |
 
-**Publishing a slot (loser path and nested path).** No lock, no wait, no spin on `WRITING`:
+**The terminal NMI does not claim (PM's ruling C, 2026-12-26; this changes what relays 1065, 1069 and 1071
+reviewed for the NMI).** "A terminal NMI halts one CPU and the machine goes on" is settled, and a claim
+would stop every other CPU at its next print. So the NMI enters the reporter in a **non-claiming mode**:
+
+| On entry (terminal NMI, `depth` was 0) | The CPU does |
+|---|---|
+| no claim is held | prints its record with the lock-free emitter, publishes the record to its own slot, halts. It takes no claim and leaves the claim word untouched |
+| the claim is held by **this** CPU (the NMI interrupted the panic or the report that owns the output) | the owner path of the table above |
+| the claim is held by another CPU | the loser path: publishes, halts, no output |
+
+The `depth` rows of the table above apply to it unchanged. **Accepted limits, by name:** (1) the unclaimed
+NMI print can interleave on the UART with a live writer, because nothing stops that writer; (2) there is no
+call from the NMI handler into the ordinary log: the durable copy is made by another CPU (22.2).
+
+**Publishing a slot (loser path, nested path, and the non-claiming NMI after its print).** No lock, no wait, no spin on `WRITING`:
 
 1. `state.compare_exchange(EMPTY, WRITING)`.
 2. On success: copy the record into the slot with plain stores, then `state.store(READY)` with release
@@ -1549,7 +1573,9 @@ double fault and, if that cannot be delivered, a shutdown; that limit is F0a's a
 
 - the shared helper for the ring-0 exceptions and the machine check (`idt::fatal_kernel_trap`);
 - both legs of the double fault (the inference-guard leg included);
-- the terminal NMI (its line today takes `serial::print_terminal`);
+- the terminal NMI (its line today takes `serial::print_terminal`), in the non-claiming mode of 22.3: it
+  is a row of the gate's table on its own stack, and it is the one entry whose record an ordinary CPU later
+  copies to the log (22.2);
 - the stack canary's stop (`stack_canary::report`), which keeps its move to the timer stack;
 - and, as they are built, P0b's switch assertion, R0's guard classifier, R1's nesting cap and canary. Those
   rungs call the reporter from the start; none of them adds a `panic!`.
@@ -1726,7 +1752,13 @@ Each row names the control that fails when the property is removed.
 
 1. **F0a's seven scenarios, on the new path** (serial lock held; sink installed and staged; sink lock held;
    framebuffer lock held; terminal NMI with the serial lock held; terminal NMI with a sink; terminal NMI
-   with the framebuffer lock held). Their **post-report** observers are kept (22.4). Controls: under the
+   with the framebuffer lock held). Their **post-report** observers are kept (22.4). The three NMI
+   scenarios, and `fatal_report_nmi_timing`, run the non-claiming mode: the record is printed, the slot is
+   `READY`, the claim word is still free, and no flush reached the device from the NMI's CPU. The durable
+   copy has its own scenario, `sink_gate_nmi_stage` re-specified: the NMI's CPU publishes and halts with
+   the sink's buffer nearly full and no device write; an ordinary CPU's drain then logs the record once
+   (the slot's `logged` word) through the ordinary route. Control: `fatal-slot-log-off` removes the reader
+   and the scenario fails with `nmi_record_not_logged`. Controls: under the
    kill-switch each fails as F0a's own control does, and a test feature that puts the wait or the flush
    back into the reporter fails each by its observer.
 2. **Console lock and framebuffer lock held together, product order.** The report completes on the UART and
@@ -1937,9 +1969,40 @@ Each line is a difference a reader of 22.1 to 22.9 would otherwise trip on. None
     ring-3 kill) appeared to reach the reporter through it. The canary's stop is a row of its own.
   - **Re-entry** is taken in the stricter form the paper allows: one re-entry is the worst **whole** chain
     of an entry on the interrupted stack, and two are added to every row.
-  - **Measured, both generations** (17 entries, 0 failures): the reporter's chain is 1,440 bytes from
-    `entry::trap` and 1,104 from `entry::stop`, the same in the gate's kernel and the product kernel. The
-    worst row with two re-entries is 7,022 of 20,480 bytes (the canary's stop, gate's kernel).
+  - **Measured, both generations** (18 entries with the NMI's row, 0 failures): the reporter's chain is
+    1,472 bytes from `entry::trap` and 1,136 from `entry::stop`, the same in the gate's kernel and the
+    product kernel. The worst row with two re-entries is 7,118 of 20,480 bytes (the canary's stop, gate's
+    kernel). The gate fails on the kill-switch kernel ("no reporter root"), and runs in CI's build checks.
+- **22.6, the kill switch as measured.** The product kernel under `fatal-report-via-panic` against the F0a
+  baseline (main `2b9ba422a`) has the same size in every loaded section (`.text` 1,690,933 bytes) and is
+  **not byte-identical**: 423 bytes of `.text` differ. Compared function by function with symbolic operands,
+  both hold the same 1,979 functions with identical bodies; two adjacent functions sit in exchanged order and
+  five functions reference a 16-byte constant whose place in the constant pool moved. The old bodies are
+  `#[inline(always)]` under the switch; without that the text was 64 bytes larger.
+- **22.7 group 8, as built.** Two scenarios measure, each on the stack its bound is stated for:
+  `fatal_report_holding_serial` fills the thread's stack below the fault and `fatal_report_nmi` fills the
+  NMI's own stack; the reporter scans after its report and prints the figure on its verdict line; the runner
+  builds the same test kernel with frame sizes, runs the gate on it and fails if the figure exceeds that
+  entry's row. Measured: 1,906 of 2,311 bytes (`#UD`), 1,714 of 2,119 (NMI). Control
+  `fatal-measure-excess` fails both with `measured_above_bound`.
+- **22.7 group 1, one observer more.** `UNCLAIMED`: after a non-claiming report the claim word is free and
+  the entry's slot is `READY`. Control `fatal-nmi-claims` (the NMI claims like any other entry):
+  `fatal_report_nmi` fails `claimed_the_output`, and `sink_gate_nmi_stage` fails because the surviving CPU
+  is stopped.
+- **22.3, the NMI.** As ruled (the table in 22.3). In the code the mode is one field of the entry's
+  arguments (`claims: false`) and one function (`report_local`); the durable copy is
+  `slots::take_unlogged` read by `block_sink::log_published_fatal_records`, called from `flush_pending`.
+- **22.4, three more scenarios of earlier rungs are re-specified, not weakened** (each keeps its old
+  assertion under the kill-switch):
+  - `sink_gate_nmi_stage` (#271): as group 1 now says.
+  - `panic_serial_nmi_window` (serial B0): the NMI lands on the panic's CPU right after the claim. The
+    reporter prints the record with its own emitter, which takes no lock and so forces none: the transcript
+    holds the scenario's line, then exactly one NMI record, and neither a forced-write marker nor a banner.
+    Before, the NMI's print took the owner's forced route and the marker was the witness.
+  - `panic_serial_wedged_other` (serial B0): the silent holder's NMI finds the claim held by the panicking
+    CPU. It publishes its record and halts; the witness is the slot (`READY`), with no halt at the serial
+    gate and none of the record on the wire. Before, the witness was its dump halting at the gate.
+  - `irq_window_nmi_unknown_gs` only changes the line the runner looks for (the record's first line).
 - **22.7 group 5.** With the transmitter never ready the verdict line itself could not reach the runner, so
   the reporter's test tail gives the transmitter back before it prints the verdict. The report above it
   ran with every byte dropped, and the runner checks that none of the report is on the wire.
