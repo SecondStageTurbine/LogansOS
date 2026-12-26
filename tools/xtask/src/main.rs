@@ -10778,10 +10778,8 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
             // condition): in the gate's own kernels, the dev and the
             // product kernel, it must match nothing.
             if elf_given.is_none() {
-                for (handler, hook) in report.test_hooks() {
-                    println!(
-                        "  FAIL {handler}: calls the test hook {hook}, in a kernel that is not a test kernel"
-                    );
+                for failure in report.shipped_kernel_failures() {
+                    println!("  FAIL {failure}");
                     failed = true;
                 }
             }

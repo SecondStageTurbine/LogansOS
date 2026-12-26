@@ -3946,6 +3946,16 @@ impl Graph {
         // Each entry's path to a root.
         let mut held = 0;
         for entry in entries {
+            // An exclusion is a named exception with its reason; one
+            // without a reason is not accepted (relay 1075 item 1).
+            for (name, reason) in entry.excluded {
+                if reason.trim().is_empty() {
+                    report.failures.push(format!(
+                        "{}: the exclusion of {name} gives no reason",
+                        entry.handler
+                    ));
+                }
+            }
             for handler in self.named(entry.handler) {
                 held += 1;
                 if !can_reach.contains(&handler) {
@@ -4211,6 +4221,20 @@ impl FatalReport {
         hooks.sort();
         hooks.dedup();
         hooks
+    }
+
+    /// The failures of a kernel that is **not** a test kernel (the gate's
+    /// own dev and product kernels) for calling a test hook from a fatal
+    /// entry: one line per hook. Empty for a kernel with none.
+    pub fn shipped_kernel_failures(&self) -> Vec<String> {
+        self.test_hooks()
+            .into_iter()
+            .map(|(handler, hook)| {
+                format!(
+                    "{handler}: calls the test hook {hook}, in a kernel that is not a test kernel"
+                )
+            })
+            .collect()
     }
 }
 
@@ -4735,6 +4759,58 @@ mod tests {
             )]
         );
         assert!(gate(FATAL).test_hooks().is_empty());
+        // As a test kernel the report has no failure; held as the dev or
+        // the product kernel, the same report fails (relay 1075 item 3).
+        assert_eq!(
+            report.shipped_kernel_failures(),
+            vec![
+                "kernel::arch::x86_64::idt::double_fault: calls the test hook kernel::test_harness::some_trap, in a kernel that is not a test kernel"
+                    .to_string()
+            ]
+        );
+        assert!(gate(FATAL).shipped_kernel_failures().is_empty());
+    }
+
+    /// An exclusion must say why: one with an empty reason fails, though
+    /// it matches.
+    #[test]
+    fn the_fatal_gate_refuses_an_exclusion_without_a_reason() {
+        let table = |reason: &'static str| -> Vec<FatalEntry> {
+            let excluded: &'static [(&'static str, &'static str)] = Box::leak(Box::new([(
+                "kernel::arch::x86_64::idt::contain_user_fault",
+                reason,
+            )]));
+            vec![interrupted(
+                "kernel::arch::x86_64::idt::invalid_opcode",
+                TRAP,
+                excluded,
+            )]
+        };
+        let gate = |entries: &[FatalEntry]| {
+            parse_disassembly(FATAL).bound_fatal(&fatal_sizes(), entries, FATAL_OWN_STACK_BYTES)
+        };
+        assert_eq!(
+            gate(&table("the ring-3 leg")).failures,
+            Vec::<String>::new()
+        );
+        for empty in ["", "   ", "\t\n"] {
+            let report = gate(&table(empty));
+            assert!(
+                fails_with(
+                    &report,
+                    "the exclusion of kernel::arch::x86_64::idt::contain_user_fault gives no reason"
+                ),
+                "{empty:?}: {:?}",
+                report.failures
+            );
+        }
+        // The real table has a reason for every exclusion.
+        for entry in FATAL_ENTRIES {
+            for (name, reason) in entry.excluded {
+                assert!(!reason.trim().is_empty(), "{}: {name}", entry.handler);
+            }
+        }
+        assert!(!TEST_HOOK_REASON.trim().is_empty());
     }
 
     /// An exclusion of the table that matches nothing is stale: it must

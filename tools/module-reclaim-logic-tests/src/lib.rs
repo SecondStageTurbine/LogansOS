@@ -611,11 +611,16 @@ mod inference_stack_tests {
         assert_eq!(guard_hit(REGION, REGION - 1), None);
         assert_eq!(guard_hit(0, 0), None, "no stack mapped: nothing is a guard");
         // No overflow check on the way (the double fault's handler calls
-        // this before it reports): a region at the top of the address space.
+        // this before it reports): a region at the top of the address
+        // space, which the kernel never publishes. Here the two forms do
+        // NOT agree (the old one's checked addition overflows), so nothing
+        // below is a claim about every pair of `u64`.
         assert_eq!(guard_hit(u64::MAX - 10, u64::MAX), Some(GuardHit::Low));
         assert_eq!(guard_hit(u64::MAX - 10, 5), None);
-        // The same answers as the comparison of addresses it replaced, at
-        // and around every boundary.
+        // For a region the kernel can publish (`region + REGION_LEN` does
+        // not overflow) the two forms agree for every address; these are
+        // samples of that, at and around every boundary, not its proof
+        // (relay 1074 item 5 has the argument).
         for delta in [
             0u64, 1, 65_535, 65_536, 65_537, 327_679, 327_680, 327_681, 331_775, 331_776, 331_777,
         ] {

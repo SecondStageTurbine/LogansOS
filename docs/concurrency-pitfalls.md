@@ -5421,6 +5421,8 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   of their own to that stack's size. It also holds every function **between** a handler and the reporter: none
   may call through a pointer, and none may call something that reaches a panic path unless the gate's table
   names that callee for that entry as a non-fatal path (the ring-3 kill, the shutdown park), with its reason.
+  An exclusion with no reason fails, one that matches in neither kernel fails, and a test kernel's hook in a
+  fatal entry fails in the dev and the product kernel.
   CI runs it in the build-checks job.
   - **One owner.** The reporter claims the panic's claim word by compare-exchange. The winner (or a CPU that
     already holds it: a fatal trap inside a panic) prints its record to the UART through an unlocked port
@@ -5451,7 +5453,9 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   the switch has the F0a baseline's functions, with identical bodies, and the same section sizes; it is **not**
   byte-identical. `scripts/compare-kernel-functions.py` compares the code function by function and the loaded
   data by content: two functions and a few constants sit in another order, the source positions of panic
-  locations in the changed files differ, and one type-identity constant has another value.
+  locations in the changed files differ, and one type-identity constant has another value. Those last two are named
+  exceptions, not a proof of full equivalence: the type identity is the same identity under another value
+  within one image, and the source positions are diagnostic output.
 - **Discriminator.** `fatal_second_cpu` (the owner's transcript holds the other CPU's record; controls
   `fatal-walks-off`, `fatal-loser-exits`), `fatal_slot_before`, `_mid` and `_after` (an entry interrupted at
   each stage of publishing; controls `fatal-slot-store-off`, `fatal-slot-flag-only`), `fatal_reporter_fault`
