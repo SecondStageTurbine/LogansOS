@@ -15,10 +15,10 @@
 //! tearing protection beyond that; double-buffering arrives with the
 //! userspace compositor in Phase 3.
 
+use crate::sync::spin::Mutex;
 use core::ptr::NonNull;
 use core::slice;
 use limine::framebuffer::Framebuffer;
-use spin::Mutex;
 
 #[cfg(feature = "framebuffer-console")]
 pub mod console;
@@ -378,6 +378,13 @@ fn console_barrier() {
     drop(FB.lock());
 }
 
+/// `fatal_report_holding_fb`: take the framebuffer lock and keep it, as
+/// code that faults in the middle of a draw would.
+#[cfg(feature = "neo-test-fatal-report-holding-fb")]
+pub fn hold_lock_for_test() {
+    core::mem::forget(FB.lock());
+}
+
 /// Whether the framebuffer lock is held (panic takeover).
 #[cfg(feature = "fb-progress-console")]
 fn fb_locked() -> bool {
@@ -420,6 +427,11 @@ static OVERLAY_OWNER: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 
 #[cfg(feature = "fb-progress-console")]
 fn overlay_tag() -> u64 {
+    // Relay 999 F6: with GS untrusted (a fatal trap), no thread can be named,
+    // so the tag matches no owner and the drawer takes the screen.
+    if !crate::sync::held::per_cpu_is_ready() {
+        return u64::MAX;
+    }
     crate::arch::x86_64::per_cpu::current_thread_id().wrapping_add(1)
 }
 

@@ -57,6 +57,35 @@ static mut TIMER_SCRATCH: [u64; 2] = [0; 2];
 /// the anchor slot, 15 saved registers, then RIP), so it can retire a thread of
 /// a process being retired only when it interrupted ring 3. OT-93 reads it in
 /// every build (a thread of a force-killed process ends there too).
+/// B-37 / OT-134 P0: the timer body runs inside this CPU's `irq_depth`
+/// (`gs:[28]`), like the entry macro's bodies (`idt.rs`). A switch from inside
+/// it carries the count with the thread (`scheduler::carry_irq_depth`). Empty
+/// with the kill switch.
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! timer_irq_depth_raise {
+    () => {
+        "    inc dword ptr gs:[28]\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! timer_irq_depth_raise {
+    () => {
+        ""
+    };
+}
+#[cfg(not(feature = "irq-depth-off"))]
+macro_rules! timer_irq_depth_lower {
+    () => {
+        "    dec dword ptr gs:[28]\n"
+    };
+}
+#[cfg(feature = "irq-depth-off")]
+macro_rules! timer_irq_depth_lower {
+    () => {
+        ""
+    };
+}
+
 macro_rules! timer_ring3_arg {
     () => {
         "    mov rdi, [rbp + 136]\n"
@@ -158,9 +187,12 @@ timer_isr_entry:
 
 "#,
     timer_ring3_arg!(),
+    timer_irq_depth_raise!(),
     r#"
     call timer_rust_handler
-
+"#,
+    timer_irq_depth_lower!(),
+    r#"
     fxrstor [rsp]
 
     # Unwind: restore RSP from rbp anchor, pop the anchor, pop the 15 GP regs.
@@ -189,6 +221,9 @@ timer_isr_entry:
     # If source was ring 0, leave GS alone (we never swapped in).
     test byte ptr [rsp + 8], 3
     jz 3f
+"#,
+    user_return_rip_check!("rsp + 4", "user_return_rip_refused"),
+    r#"
     swapgs                             # restore user GS state
 3:
     # iretq pops the 5-qword frame. For ring-3 source the saved RSP slot
@@ -292,9 +327,12 @@ timer_isr_entry:
 
 "#,
     timer_ring3_arg!(),
+    timer_irq_depth_raise!(),
     r#"
     call timer_rust_handler
-
+"#,
+    timer_irq_depth_lower!(),
+    r#"
     mov rdi, rsp
     call fpu_restore_area_asm
 
@@ -324,6 +362,9 @@ timer_isr_entry:
     # If source was ring 0, leave GS alone (we never swapped in).
     test byte ptr [rsp + 8], 3
     jz 3f
+"#,
+    user_return_rip_check!("rsp + 4", "user_return_rip_refused"),
+    r#"
     swapgs                             # restore user GS state
 3:
     iretq
@@ -354,6 +395,10 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
         // ...and make its x87/SSE save load-bearing, as the test-vector body does.
         crate::arch::x86_64::idt::irq_test_clobber_xmm();
     }
+    // THINK long-IF=0 §5.2: a handler charges the interrupted thread's
+    // counter and must release before it may switch away.
+    #[cfg(debug_assertions)]
+    let held_on_entry = crate::sync::held::interrupted_thread_count();
     TICKS.fetch_add(1, Ordering::Relaxed);
     // OT-61 C1.1 hang discriminator: count ticks PER CPU. The expectation is
     // that every AP reads 0 — this is PIC IRQ0 (vector 32), delivered to the
@@ -415,6 +460,14 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
     // OT-93: likewise for a thread of a force-killed process.
     if interrupted_cs & 3 == 3 {
         crate::sched::exit_current_if_force_killed();
+    }
+    #[cfg(debug_assertions)]
+    {
+        let now = crate::sync::held::interrupted_thread_count();
+        assert!(
+            now == held_on_entry,
+            "timer: the handler left the held-spin count at {now:?}, entered at {held_on_entry:?}"
+        );
     }
     sched::on_tick();
 }

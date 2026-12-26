@@ -163,6 +163,10 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-122 | **Authority checked at lookup, used after the revoke returned** (OT-126 rung 1B, 2026-12-05). A syscall copies a handle's object out of the table (a transient `Arc`), then works outside the table lock; a revoke on another CPU removes the handle and returns, and the syscall then publishes through its copy. The object's lifetime is not its authority | Any handle whose object a syscall uses after dropping the table lock (streams, sockets, pipes) | **Designed out (audio streams):** table membership carries the count; the last removal clears ALIVE and waits out any publish already in its IF-off window; a publish starts only while ALIVE. No lock in the release path (CP-37), no hardware (the service stops the converter) | **Yes (`audio_hda_playback`: the stream revoked, then the cap above a second stream granted to another process: every later write and query is EBADF in both)** |
 | CP-124 | **A counter shared by an interrupt handler and thread context that brackets an MMIO write** (OT-126 codec-identity check, relay 903, 2026-12-13). Thread context bumps a counter around a register write; a handler on another CPU samples it around its own access and files an overlapped read as "raced". An overlap can also hide a real fault with the same value: a handler that never masked passed | The test kernel's HD Audio INTCTL read-back (`hda::handle_interrupt`, `intctl_enable!`); any handler that classifies its own read by a thread-side counter | **Guarded (take the check out of concurrency):** the handler's register effect is judged from a point where nothing else can run or write INTCTL (service paused, the driver lock held on the MSI CPU with interrupts off, the handler called directly); the earlier exclusion protocol (a Dekker handshake with bounded waits) was built, reviewed three rounds and retired; test kernels only | **Yes: `audio_hda_codec_identity` (INTCTL reads 0 after the direct call, `MASKS` +1) and `audio_hda_isr_unmasked` (a handler that skips the mask: INTCTL stays enabled, `MASKS` +0, caught)** |
 | CP-125 | **A non-owner CPU's one admitted UART section racing the panic owner's unlocked output** (serial phase B0, 2026-12-13). In a build without `fb-progress-console`, the panic owner never waits for `SERIAL`: one try, then a lock-free COM1 handle. Another CPU whose gate read "no panic" just before the claim can still be writing its one admitted UART section, so the two writers' bytes interleave on the wire | Serial / panic path (`serial::gate`, `uart_panicking`) | **Accepted, bounded:** every UART writer's gate is the first statement inside its IF-off section, so at most one residual section per non-owner CPU after the claim; its next section halts at the gate; the forced write is marked once (`[serial] panic: SERIAL held, unlocked writes (forced=1)`); text may garble, no software ownership cycle forms (transmit is one `outb` after an LSR read; nothing reprograms the UART). Kill-switch `serial-panic-blocking` | **Yes (`panic_serial_nested_admission`: exactly one post-claim section, then a halt at the outer print's gate; control with the gate at entry writes two; `panic_serial_other_cpu_halts`, `_isr`, `_bytes`: a live writer halts per entry point; `panic_serial_wedged_other`: a silent holder, intact text)** |
+| CP-127 | **A section guard that fails open when it can't read its own identity** (relay 1021 R3.1, 2026-12-24). A per-CPU section ("this CPU may not block or do I/O") is checked by reading this CPU's id. When that read isn't safe (GS unknown after another CPU's fatal mark, or readiness never published after a degraded AP bringup) the check answers "not in a section", so the caller takes the very path the section forbids, on a CPU that may be inside one | Any guard keyed by per-CPU identity whose answer chooses between a safe path and a forbidden one: the log sink's stage-only check (`log/block_sink.rs`, `on_stage_only_cpu`), and any later per-CPU "no-block" or "no-IRQ-window" section | **Was EXPOSED (round 3 of the IRQ-window primitive, with the primitive off) → guarded:** `log/stage_route.rs::must_stage`: with a section open anywhere and identity unknown, the line is staged (try-lock only, no flush); identity is read only when it is safe | **Yes (host: `open_section_with_gs_unknown_stages_without_reading_gs`, which fails on the round-3 expression)** |
+| CP-128 | **A kernel thread stack that overflows into the heap beside it** (PR #265's CI, 2026-12-25; B-30, B-33). Kernel thread stacks are 32 KiB heap `Vec`s with no guard page (`sched/thread.rs`), so a chain that runs past the low end writes into whatever heap object lies below, silently. The symptom shows up far from the cause: a timer interrupt's `pushfq` landed in CPU 0's `PerCpuScheduler` (its lock byte read 8, CPU 0 spun for good); a CDC-ECM hot-plug faulted in `consume_preempt_defer`, and with the canary in place in the allocator's free list | Every kernel thread stack, deepest where a class driver binds on the `usb-ports` kthread (hot-plug enumeration behind a hub); any large frame on a kthread chain | **Was EXPOSED → guarded per driver, not in general:** the class drivers' slot tables moved to the heap (`hid_keyboard` #267, `cdc_ecm` and `hid_mouse` #269), so no bind frame copies a kilobyte table by value; the canary at the stack floor (#268) catches gradual growth at a switch or tick, but not one large frame that steps past it; a guard page (OT-135) is the general fix. Product kernels (opt-level 3) have bind frames of 3-6 KB | **Yes for the measured chains: `usb_hotplug` (keyboard replug through a hub; hung 4/4 on #265 before #267) and `usb_net_hotplug` (USB-Ethernet, then a mouse, behind a hub; faults on main before #269); `kthread_stack_overflow` and its switch and exhausted legs (#268) for the canary** |
+| CP-129 | **A print inside a maskable interrupt's body flushing the log sink there** (B-37, 2026-12-25). A handler's line reached `block_sink::write_fmt` with nothing asking whether it ran in an interrupt; a full staging buffer then flushed: a block write, the log's hashing, and with a virtio-blk sink a yield or a park, inside the handler. Guard: a per-CPU `irq_depth` (`gs:[28]`) raised around every maskable body (the entry macro and the timer stub) makes the body a stage-only section; the three switch wrappers carry the count with the thread. | `irq_sink_flush` (control: `irq-depth-off`); `irq_depth_carry` (control: `irq-depth-carry-off`) |
+| CP-130 | **Block I/O for the log started while holding a block gate** (B-38, 2026-12-25). A print made while this thread held a virtio-blk `io_gate` filled the staging buffer and flushed: on the sink's own disk the flush yielded for the gate its own thread held, for good; on another disk it took a second gate at the same lock level and the lock-order check panicked. Rule: never start block I/O for the log while holding a block gate. Guard: a lock-free table of gate holders, asked without a `gs:` read; a print stages when its thread holds a gate or can't be named, `flush_pending` waits, and the panic drain skips while any gate is held or GS is unknown. | `sink_gate_flush`, `sink_gate_flush_two` (control: `sink-gate-stage-off`); `sink_gate_gs_unknown` (control: `sink-gate-gs-unchecked`); `sink_gate_canary_panic` (control: `sink-gate-panic-by-id`) |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. CP-114 was added by #115 (OT-101).
 
@@ -5195,5 +5199,245 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   two). `panic_serial_other_cpu_halts`, `_isr` and `_bytes`: a live writer halts at that entry point's
   gate. `panic_serial_wedged_other`: a silent holder; the panic text arrives whole, and an NMI to the
   holder halts at the gate. Kill-switch `serial-panic-blocking`: the holding and wedged legs time out.
+- **Limits for a trap's own lines (OT-134 F0a, relay 1069 item 3).** The gate admits; it does not exclude. A
+  fatal trap's lines (`serial::print_fatal`) and a terminal NMI's line (`serial::print_terminal`) pass it like any
+  other writer, so two cases are open, both older than F0a:
+  - **A framebuffer build has no gate.** `serial_b0` is false with `fb-progress-console` (`kernel/build.rs`), so
+    the gate is compiled out there. With CPU A's panic claimed and printing, an NMI on CPU B is not halted: the
+    screen half returns on another owner, but the UART half still writes, by a try of `SERIAL` and then the
+    lock-free handle. Both CPUs can print.
+  - **In a serial-B0 build a claim can land after the gate's load.** CPU B reads "no panic" at the gate; CPU A then
+    claims; B goes on through its one section with no second check. If B holds `SERIAL`, A writes through the
+    lock-free handle while B writes.
+
+  Neither is closed here. OT-134 F0b gives every fatal report one shared claim, and that claim owns both.
 - **Source.** Ours (B0's relays 970, 976, 982, 994). Linux's 8250 console takes the same trade on oops: with
   `oops_in_progress` it only tries the port lock and writes either way. Read for the principle only.
+
+### CP-127 — A section guard that fails open when it can't read its own identity
+
+- **Shape.** A per-CPU section forbids something on the CPU inside it: the fault-kill's stage-only log
+  section forbids waiting on the sink's inner lock and inline block I/O (CP-71). The check reads this
+  CPU's id to see whether it is inside one. Round 3 of the IRQ-window primitive (relay 999 F6) gated that
+  read on readiness, correctly, because GS may not be readable. But the gate answered "not in a
+  section", and "not in a section" picks the normal path: the blocking, flushing one.
+- **How it is reached, with the primitive off (relay 1021).** CPU 0 is in a ring-3 fault-kill's IF=0
+  stage-only section with a full staged buffer. CPU 1 takes an NMI and marks GS unknown (global). CPU 0
+  logs its next line: readiness is false, so it takes `SinkWriter`, whose `append` takes the inner lock
+  and flushes inline at IF=0. A second route needs no trap at all: an AP bringup that never publishes
+  READY leaves every later stage-only section unprotected.
+- **The rule.** When a guard can't tell whether this CPU is in a restricted section, it takes the
+  restricted (safe) path, not the normal one. The safe path here never waits and never does block I/O.
+  Its durability contract is stage-or-counted-drop, not lossless: a line is staged for a later
+  `flush_pending`, or, with the staging buffer full or a sink lock busy, dropped and counted. Taking it
+  on a CPU that wasn't in a section costs only that. The normal path taken inside a section costs the
+  contract.
+- **Guard.** `kernel/src/log/stage_route.rs::must_stage(mask, gs_ready, own_bit)`: no section open
+  anywhere → not staged, GS never read; a section open and GS unknown → staged, GS never read; GS
+  readable → staged only on a CPU in the section. Pure, so the host tests mount it unchanged.
+- **Discriminator.** `tools/irq-window-logic-tests`, `stage_route_tests`: three tests;
+  `open_section_with_gs_unknown_stages_without_reading_gs` fails when the body is replaced with the
+  round-3 expression (`mask != 0 && gs_ready && mask & own_bit() != 0`). No guest leg: the guest
+  scenarios that mark GS unknown have no block sink to observe.
+- **Source.** Ours. The principle is fail-safe defaults: a check that can't be evaluated is answered
+  with the restrictive outcome.
+
+### CP-128 — A kernel thread stack that overflows into the heap beside it
+
+- **Shape.** Kernel thread stacks are 32 KiB `Vec`s from the kernel heap, with no guard page below them
+  (`kernel/src/sched/thread.rs`). A call chain that goes past the low end doesn't fault: it writes into
+  the heap object that happens to sit below, and the damage shows up later, in that object's owner.
+- **How it was reached.**
+  - PR #265 (the held-spin count) hung `usb_hotplug` 4/4 on CI. A gdb watchpoint on CPU 0's
+    `PerCpuScheduler.cpu_id`, which nothing writes after boot, fired on a timer interrupt's `pushfq`:
+    the `usb-ports` kthread's hot-plug chain had reached 33,440 B. CPU 0's scheduler lock byte read 8,
+    and CPU 0 spun on it for good.
+  - B-33: a USB-Ethernet (CDC-ECM) adapter hot-plugged behind a hub overflowed on main with no other
+    change. `cdc_ecm::bind_inner` was entered 10,744 B deep and its own frame was 23,048 B, so its
+    locals alone ended past 32,768 B. The run took a `#PF` in `consume_preempt_defer`.
+  - The cause in both was the same shape: a driver's `Inner` held a kilobyte slot table inline, and
+    `bind_inner` moved `Inner` by value (into the struct literal, the lock, the `Arc`). At opt-level 0,
+    the scenario kernels' profile, every move is another full copy in the frame.
+- **Depths, measured with gdb in test kernels** (from `kthread_trampoline`; the deepest point is the
+  allocator leaf, `linked_list_allocator::hole::Cursor::split_current`, under `configure_endpoints`):
+
+  | Tree | Keyboard replug through the hub |
+  |---|---|
+  | main before #267 | 29,768 B (3,000 B left) |
+  | main with #267 | 21,656 B (11,112 B left) |
+  | #267 and #265 | 24,984 B (7,784 B left) |
+
+  The CDC-ECM bind with #269 reaches 21,976 B at `configure_endpoints`' entry; its callees and the
+  allocator bring it to about 26.9 KB, leaving about 5.9 KB.
+- **What each guard covers.**
+  - **Smaller frames (#267, #269):** the slot tables live on the heap, allocated before any endpoint is
+    activated. That removes the measured overflows, not the class.
+  - **The canary (#268):** 64 bytes at the stack floor, checked at every switch and timer tick. It
+    catches a stack that grows down into it. It does not catch one large frame that moves `rsp` past
+    it: run on #268's branch without the CDC-ECM fix, `usb_net_hotplug` faulted in the allocator's
+    free list (`#PF`, `cr2=0x2`) before any check ran, and no canary panic was printed.
+  - **A guard page (OT-135):** the general fix, a fault at the first byte past the stack.
+- **Exposure in the product kernel.** Computed from the optimised image's frames (prologue
+  `sub $…,%rsp`, summed along the chain), not measured: CDC-ECM bind 5,784 B, keyboard 3,144 B,
+  mouse 3,048 B, and the deepest hot-plug chain about 10 KB of 32 KiB. The test builds are the exposed
+  ones; they are also what the gate runs.
+- **Frames still over 4 KB in a test build, not changed** (computed from prologues):
+  `mt7601u::bind_inner` 11,704 B (`bring_up` 6,312, `set_channel_accounted` 5,496), `msc::bind_inner`
+  8,776 B. Both drivers bind on the same kthread when their device is plugged after boot.
+- **Discriminators.** `usb_hotplug` (keyboard replug behind a hub) hung 4/4 on #265's tree before #267
+  was merged into it; it passes on main, which was 3 KB from the end. `usb_net_hotplug` (USB-Ethernet,
+  then a mouse, both behind a hub) fails on main before #269 with `unexpected_trap`. Neither enforces a
+  byte threshold, so a frame that grows but still fits passes.
+  `kthread_stack_overflow`, `_switch` and `_exhausted` (#268) for the canary itself.
+- **Source.** Ours. The principle (a stack needs an unmapped page below it, or an overflow is silent
+  memory corruption) is the standard one; Linux's `CONFIG_VMAP_STACK` is the same answer.
+
+### CP-129 — A print inside a maskable interrupt's body flushing the log sink there
+
+- **Shape.** Every `serial_println!` also goes to the durable log (`serial.rs` → `log::write_fmt` →
+  `block_sink::write_fmt`). The sink stages bytes and flushes when its 4 KiB buffer fills. Nothing on that path
+  asked whether it ran in an interrupt, so a handler's line could be the one that filled the buffer and the flush
+  ran in the handler: a block write and the log's hashing. With a virtio-blk sink the write's submit path enables
+  interrupts, yields on the device's I/O gate and parks for the completion: a context switch inside an interrupt
+  (B-37; Seat Q and relay 1045 found it from the source, `irq_sink_flush` reproduced it on `main` 6d7fd9f91:
+  one flush and one switch inside the virtio-blk interrupt). With the AHCI or NVMe sinks of the bare-metal
+  evidence images the write polls: no switch, but a synchronous disk write and the hashing inside the handler.
+- **Guard.** `irq_depth`, a per-CPU count at `gs:[28]` (`per_cpu::IRQ_DEPTH_OFFSET`), raised and lowered around
+  the body call by the `swapgs_irq_entry` macro (every device and IPI vector) and by the timer's stub. A non-zero
+  count makes the CPU a stage-only section of the log (`on_stage_only_cpu`), so a handler's line is staged, or
+  dropped and counted when the buffer is full, and never flushed there; thread context writes it out later
+  (`flush_pending`, a later print that fills the buffer, `flush`). The timer's preemption and exits and the
+  reschedule IPI's exits switch from inside a handler today, and threads migrate between CPUs, so the count is
+  the thread's while it runs: the three switch wrappers take it (set it to 0) before the switch and put it back
+  after, so a thread resumes with its own count and a new thread starts at 0. Read from a print, the count is taken
+  only with interrupts off, after the boot CPU's GS is set, and through `IA32_GS_BASE` checked against the
+  per-CPU array, never by a `gs:` read (CP-44: a fatal trap may run on the user's GS).
+- **Kill switch.** `irq-depth-off`: none of it is built; the product kernel's `.text` equals `main`'s.
+- **Discriminator.** `irq_sink_flush`: a virtio-blk sink one line short of full; the request's submitter parked
+  with its waiter; the device's real interrupt entry run on that CPU (an IPI of its vector). Pass: the line staged
+  inside the interrupt, no flush and no switch there, written out from thread context after. Control
+  `irq-depth-off`: FAIL `flush_in_interrupt`. `irq_depth_carry`: on the boot CPU (the one whose timer preempts),
+  a voluntary yielder comes back only through the timer preempting a spinner or the busy-waiting scenario thread;
+  each of 50 such resumes reads its count 0 and is not treated as interrupt context, and a probe on every CPU reads
+  0 in thread context afterwards. Control `irq-depth-carry-off` (test-only: the count without the carry): FAIL
+  `thread_resumed_with_depth` (depth 2, CPU 0's count left at 1: the trap Seat Q named). Test builds also panic if
+  a syscall entry sees a non-zero count or a switch takes one above 8 (a wrap reads as ~4 billion), so every
+  scenario in the gate, the kill and exit ones included, checks the balance. A preempted thread doesn't move to
+  another CPU today (ready threads stay on their CPU's queue; only a blocked thread is woken elsewhere, and it
+  blocked in thread context at 0); the carry covers it if that changes. A check that no switch happens with a
+  non-zero count belongs to OT-134's interrupt-stack design, not here.
+- **Not covered.** A print made while interrupts are off in thread context is unaffected (it is not in an
+  interrupt). The stop IPI (`cpu_stop`, through an exception shim, not the macro) doesn't raise the count: it
+  parks for good. The syscall-exit window test's vector is built without the count (its defect lands it on the
+  user's GS). NMI, `#MC` and the faults are not maskable entries and don't raise it.
+- **Source.** Ours (B-37). Linux keeps the same rule as `in_interrupt()` (a preempt-count with hard-IRQ bits) and
+  its printk defers console and log work out of that context; read for the principle only.
+
+### CP-130 — Block I/O for the log started while holding a block gate
+
+- **Shape.** The virtio-blk driver serializes requests with `io_gate`, held from submit to completion. The submitter
+  often finishes its own completion (QEMU completes before it parks: `claim=irq` handed back, `wake=Inline`), and
+  the completion's trace line (the first 32 completions print one) is then printed while it holds the gate. If that
+  line fills the log's 4 KiB staging buffer the sink flushes:
+  - **sink on the same disk:** the flush submits to that disk and yields for the gate its own thread holds, for
+    good; the CPU spins in the gate's acquire loop with the sink's lock held (found building CP-129's scenario,
+    reproduced 5 of 5);
+  - **sink on another virtio-blk disk:** there is no cycle, but the flush takes a second gate at the same level
+    (`BLOCK_IO_GATE`, 5) and lockdep's acquire, which wants a level strictly above every held one, panics
+    "lock-order inversion" (debug assertions are on in the product kernel).
+- **Rule.** Never start block I/O for the log while holding a block gate. The virtio-blk `io_gate` is the only lock
+  at that level.
+- **Guard.** `IO_GATE_HOLDERS`, a static table of 32 words, one per virtio-blk device (claimed at probe; a device
+  past the 32nd is reported once and not covered). Each word is the holder's thread id plus one (0: none): set
+  right after the gate is taken, cleared by a guard declared after the gate's (so it drops first). Only the holder
+  writes its word and a reader only compares words with its own id, so no lock and no read of anyone else's state.
+  It isn't the lockdep's held-level record: that exists only with debug assertions and degrades to untracked when
+  its 64-slot table fills, which would leave the same-disk deadlock open. Cost on the block I/O path: two stores per
+  request (and the interrupts-off thread-id read). `virtio_blk::gate_state` scans the used slots and answers
+  `NotHeld`, `Held` or `Unknown`; the sink asks it only when a sink is installed.
+  - **Naming the thread without `gs:` (relay 1057 F1, CP-44).** The query reads the current thread's id through
+    `per_cpu::kernel_gs_slot`: `IA32_GS_BASE` checked against the per-CPU array (the same check B-37's reader
+    uses), never a `gs:` read. On any other base (an NMI or a machine check from ring 3: the exception shim doesn't
+    swap GS; or before the boot CPU's GS is set) the answer is `Unknown`, and `Unknown` is treated as held: never
+    start block I/O for the log then. The first version read `gs:[24]` unchecked and faulted on the low page.
+  - While the answer is not `NotHeld`, `write_fmt` stages the line (or drops it, counted, when the buffer is full),
+    and `flush_pending` returns with its flag still set.
+  - **The panic drain asks a different question (relay 1057 F2).** The scheduler publishes the incoming thread's id
+    before the stack canary checks the outgoing one (`set_current_thread_id`, then `stack_canary::at_switch`, at
+    all five switch sites). A gate holder whose canary is damaged stops there, gate held, while the published id
+    names the next thread; a check by identity then drains and waits for that gate for good. So `panic_flush`
+    skips its drain when GS is unknown or when any holder word is non-zero (`virtio_blk::any_io_gate_held`): a
+    panic can't know it isn't the holder.
+  - **Prints that can land in that window (relay 1061 open 2).** The scheduler's own code between publication and
+    the switch holds no print, and IF=0 keeps maskable interrupts out, but an NMI is not masked: its handler prints
+    its frame (`dump`) before it halts, on whatever thread id is published. A fatal kernel trap is the same shape.
+    Both call `log::enter_terminal_trap` before they print: in `fatal_kernel_trap` it is the first statement,
+    ahead of the test-build hook `ring0_fault_reached_halt` (which prints and exits), and the double fault's
+    inference-guard branch, which prints and halts without that helper, records first too (relay 1063). The CPU,
+    named by its APIC id through CPUID (no GS), goes into a table the sink's stage-only check reads, and every line
+    it logs from then on stages and never flushes. These paths never return, so nothing has to leave the table.
+    Panic prints already only stage (`print_panicking`). Ordinary prints, which the scheduler's code there doesn't
+    make, still ask by identity.
+  - **What holds, by build (relay 1066).**
+    - **Production builds:** every NMI print and every fatal-trap print comes after the CPU's record, so it
+      stages and never starts block I/O, whatever thread id is published. Panic prints only stage.
+    - **Test builds:** some verdict hooks run before their handler reaches the record, and their prints are
+      ordinary (not covered). `test_harness::syscall_msr_trap`, called first by the `#GP`, `#DF` and
+      compatibility-mode `#PF` handlers, can print an unexpected-trap FAIL and exit (its recursive-trap fallback
+      writes raw UART, not the sink). `test_harness::handle_page_fault`, called by the `#PF` handler before
+      `fatal_kernel_trap`, prints its expected-fault verdicts (`pass`, or a wrong-CR2 FAIL) and exits. None of
+      them is known to run in the publication window with a block gate held.
+    - **Not covered in either:** `#BP` (`dump`, then it returns) is an ordinary print; no `int3` sits in that
+      window.
+  - **The stage-only mask's own-bit read (relay 1061 open 1, CP-44; closed by CP-127).** With another CPU's
+    stage-only bit set, `on_stage_only_cpu` reads this CPU's bit through `gs:`. A ring-3 NMI or machine check that
+    prints there would fault. #265's route (`stage_route::must_stage`, CP-127) closes it: such a handler marks GS
+    unknown first (`held::enter_unknown_gs`), and with GS unknown the route stages without reading the bit. B-38
+    adds nothing of its own here.
+  - **A flush called on a terminal CPU (OT-134 F0a, relay 1069 item 1).** The terminal mark stages that CPU's
+    prints, but a flush is not a print. Once the terminal NMI stopped setting the machine-wide fatal flag (so that
+    another CPU can still write its line out), nothing kept its CPU from `log::flush`: the test kernels' NMI tail
+    reaches one through `scenario::phase` and through `debug_exit`, takes the sink's two waiting locks, which the
+    interrupted code may hold, and writes the disk. So every route to the device asks
+    `block_sink::terminal_cpu_never_flushes` first, before any lock: `flush` (ahead of its waiting locks),
+    `flush_pending`, `panic_flush`, `flush_locked` (the lines stay staged for another CPU) and the degradation
+    marker. `scenario::phase` draws nothing on such a CPU either (the indicator waits for the framebuffer lock). No
+    product path flushes from an NMI; the rule is there so no later caller can. Discriminators:
+    `fatal_report_nmi_sink` (a sink installed and holding lines, the NMI's test tail, then an explicit `flush` and
+    `flush_pending`; pass: no flush reached the device) and `fatal_report_nmi_holding_fb` (the framebuffer lock
+    held; pass: the tail finishes). Control `fatal-report-terminal-flushes`: the first fails
+    `reason=nmi_tail_flushed`, the second times out at the indicator. Not exercised: the tail with the sink's lock
+    held (the same early return in `flush` covers it; the first control shows that return is what stops the call).
+    One more waiting call sat in the same tail (relay 1071): with `serial-timing`, the test exit prints its timing
+    summary by an ordinary print, which waits for the serial lock the interrupted code may hold. The exit skips
+    that summary on a terminal CPU. `fatal_report_nmi_timing`: the NMI with the serial lock held and
+    `serial-timing` on must reach the exit port; under the same control it times out after its PASS line.
+- **Where the lines go.** They stay in the one staging buffer with every other line (it is not per thread) and go
+  out at the next flush after the gate is released: a print that fills the buffer, `flush_pending` (the admission
+  path, the reaper), `log::flush`, or the panic path's drain. A thread that exits loses nothing. A panic while no
+  gate is held, on a kernel GS, drains them. A panic while any gate is held, or on an unknown GS, doesn't: the lines
+  stay staged in memory and the panic's serial copy is the record; on `main` that drain would have hung, panicked
+  again, or (on the user's GS) faulted.
+- **Kill switch.** `sink-gate-stage-off`: none of it is built; the product kernel's `.text` equals `main`'s.
+- **Discriminator.** `sink_gate_flush`: a virtio-blk sink on disk 0 one completion line short of full, then a read
+  on disk 0 with the completion trace re-armed. Pass: the completion's line staged under the gate, the read
+  returned, `flush_pending` wrote it out. Control `sink-gate-stage-off`: FAIL `read_wedged_at_own_gate`, reported
+  by a CPU-1 watcher 300 ticks into the read. `sink_gate_flush_two`: the same with the read on a second virtio-blk
+  disk. Pass: staged, no lock-order panic, written out after. Control: panics "lock-order inversion: acquiring
+  level 5 while holding level 5". `sink_gate_gs_unknown`: with a sink and a claimed slot, GS marked unknown and
+  `IA32_GS_BASE` set to 0 (interrupts off), as a ring-3 NMI or machine check finds it; a print and the panic drain
+  run. Pass: the line
+  staged, the drain skipped, no fault. Control `sink-gate-gs-unchecked` (the unchecked `gs:[24]` read): `#PF` at
+  `cr2=0x18`. `sink_gate_canary_panic`: a kernel thread takes the sink disk's gate, damages its own canary and
+  parks for a held completion; the switch publishes the next thread, then the canary stops the holder. Pass: the
+  named canary panic reaches the harness with its drain skipped. Control `sink-gate-panic-by-id` (the drain gated by
+  the published id): the drain waits for the stopped holder's gate and the run times out. `sink_gate_gs_mask`: as
+  `sink_gate_gs_unknown`, with another CPU's stage-only bit set (bit 63). Pass: staged through the stage-only route,
+  no fault. It is a regression leg for the merged route; CP-127's host test is the route's discriminator. `sink_gate_nmi_stage`: a sink one
+  frame line short of full, then a real NMI to CPU 1, whose handler prints and halts. Pass: its line staged, no
+  flush while the NMI ran, then written out from CPU 0. Control `sink-gate-nmi-unstaged`: the NMI's print flushes
+  on CPU 1.
+- **Not covered.** An explicit `log::flush()` from inside a submit, or while a stopped holder's gate is held (no
+  product caller; the test harness's `debug_exit` calls it, so the canary verdict exits without it). More than 32 virtio-blk
+  devices. The AHCI and NVMe drivers have no gate at this level.
+- **Source.** Ours (B-38; the wide rule is the PM's call, relay of 2026-12-25 07:13).

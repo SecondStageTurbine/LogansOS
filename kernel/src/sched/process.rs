@@ -22,7 +22,7 @@ use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 
-use spin::{Lazy, Mutex};
+use crate::sync::spin::{Lazy, Mutex};
 use x86_64::VirtAddr;
 use x86_64::registers::control::Cr3Flags;
 use x86_64::structures::paging::PhysFrame;
@@ -4757,6 +4757,8 @@ pub fn debug_exit_state_for_test(pid: ProcessId) -> Option<u8> {
 /// Top of the user stack. Sits high in the canonical lower half so it
 /// doesn't collide with any reasonable ELF segment placement.
 const USER_STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
+// The stack lies below where user space ends, with either limit.
+const _: () = assert!(USER_STACK_TOP <= crate::mm::pmap::USER_SPACE_END);
 // Phase 4 rustls handshakes need more userspace call-stack headroom than the
 // original IPC/VFS smoke programs.
 const USER_STACK_SIZE: usize = 64 * 1024;
@@ -4989,7 +4991,8 @@ pub const OBJ_HEAP_RESERVE: usize = crate::mm::heap::HEAP_SIZE / 2;
 /// OT-61 C2.2: the unlimited root account (init's).
 #[cfg(feature = "mem-quota")]
 pub fn root_mem_account() -> Arc<crate::mm::mem_account_logic::MemAccount> {
-    static ROOT: spin::Once<Arc<crate::mm::mem_account_logic::MemAccount>> = spin::Once::new();
+    static ROOT: crate::sync::spin::Once<Arc<crate::mm::mem_account_logic::MemAccount>> =
+        crate::sync::spin::Once::new();
     #[cfg(not(feature = "obj-quota"))]
     let root = ROOT.call_once(crate::mm::mem_account_logic::MemAccount::root);
     // OT-61 C2.2b: every user object is charged under the root, whose limit

@@ -738,4 +738,183 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **B-37/B-38** (Seat J, `claude/irq-entry-stage-only`): depth count carried across the switch wrappers (Seat Q's trap), no switch assertion (relay 1049); B-38 by gate-holder record; PM ruling: widen to any block gate held (two-device lock-order panic), or the seat says why not. PR after merging main; core-SMP review.
 - Relays 1053 (checker halt rule) and 1054 (OT-134 note, third read) queued. Backlog rows B-34 to B-39 added.
 
-Next relay number: **1055**. Next backlog row: **B-40**.
+- **08:05 UTC, relay 1053 returned, NOT CLEAR:** halt rule closed; F1 and F2 open, one root: the checker never asks whether control can fall off a function's end past a final never-returning call. Seat Q fixes the root (any branch landing past the last real instruction, or a last instruction that is not a return, unconditional jump or call to a proven never-returning function, makes the function fall-through-possible: refuse). Seat Q also merged main into the 2b.3 branch (`a9dd7c263`): thread stack capacity now 32,704 B; the canary's own failure path (a run-time stack move) given a named, shape-checked account: a loosening of one refusal for one function, to be reviewed; a scenario's stack fill moved above the canary. One relay for all of it once the fix is in. This lane's checker has now bounced four rounds.
+
+- **08:25 UTC:** #269 green on `ecd1fb060` (run 51741670679, no retries); conflicts with main in `docs/BACKLOG.md` only; Seat L pushes the docs merge and its landing run starts at once. #265 pushed once, head `572cc0b86` (shell single write, merge with #268: canary then publish at five switch sites, ceiling 1,727,029); relay 1055 checks the merge. #265's last run had two guest-fail retries (`tick_preempt_ring3`, `frame_audit_dirty_exit`); Seat L is measuring 20 runs each on #265 and on main; #265 does not land if it fails more than main. #270 merged main (`3d82abcfe`, keep-both, PM-verified), run in flight. Audio stack: seven merges pushed; `audio_hda_codec_identity` on #266 raced after the merge (reads evidence before the service's first pass): test-only wait approved. 2b.3 branch merged main (`a9dd7c263`).
+
+### 2026-12-25 08:55 UTC
+
+- **PM error: #269's landing run 51754939621 was refused at the plan step**: "PR #269 (full-alone) is not green on its head 80d332517". I had started it without waiting for the PR's own run on the docs-merge head, reasoning that the trees were the same; the landing chain requires eight passing shards on the exact head, and it is right to. No harm (the run stopped in the plan job; nothing landed). #269's own run on `80d332517` is in flight; land when green. **Rule kept: own head green first, always.**
+- Relay 1055 PASS: #265's merge with the canary clear at `572cc0b86`; head `9c6a09179` adds comment lines only (PM-verified). #265 waits on its own run and on the flake-rate comparison (`tick_preempt_ring3`: 2/20 on #265, 1/20 on main, same reason line, a 60 ms gap against a 40 ms limit; 50 more each running; `frame_audit_dirty_exit` 0/40).
+- Relay 1054: OT-134 note READY TO BUILD P0a and F0; P0b's report gate, R0's page-fault entry contract and the STI gate wording to be corrected before their rungs.
+- PR #271 (Seat J, B-37 and B-38, wide rule, head `b1c5a0698`, full-alone): relay 1057. Checker root fix (Seat Q, `cf53af7ac`): relay 1056.
+- #270 on `3d82abcfe`: run in flight.
+- Landing order as runs go green: #270, #269, #265, #271 (each trial-merged; #265 and #271 meet at the switch sites: the second merges main).
+
+### 2026-12-25 09:35 UTC
+
+- Relay 1057 (#271) NOT CLEAR: F1 unchecked GS read in the gate query on NMI and panic paths from ring 3; F2 the incoming thread's id is published before the canary check, so a gate holder's canary panic drains into its own gate. Count and carry pass. To Seat J.
+- Relay 1056 (checker) NOT CLEAR, fifth round: the property is sound for modelled control flow; LOOP-family transfers are unmodelled (must be refused); the canary account checks CLI adjacency by text, not by path. To Seat Q.
+- Audio stack merged up (Seat O): heads #221 `fe5a37b1e`, #222 `76a5f1ec1`, #223 `c064238ab`, #224 `def675746`, #231 `b26649991`, #266 `b5e631453`, re-arm now **PR #272** `e0eeae2ca` (on #266). All full-alone; land in that order, one at a time, each green on its own head first. Regression set 52/52 on the top. Relay 1058 reviews the resolutions. #232 (one xtask conflict) and #246 (clean) measured, not moved.
+- Runs in flight on own heads: #270 `3d82abcfe`, #269 `80d332517`, #265 `9c6a09179`, #271 `b1c5a0698`.
+
+- **09:55 UTC:** OT-134 rung F0 is **PR #273** (Seat Q, `claude/ot134-f0-fatal-report` `b80539a9f`, full-alone): relay 1059. The seat states there is no static stack bound for the fatal report (measured about 3 KB; `core::fmt` not closed); the relay asks whether that is enough. OT-134 note third amendment `236304c76` (section 19); re-read when P0b is next. Largest-frames branch rebased, head `5b9ad73ad`.
+
+### 2026-12-25 11:20 UTC
+
+- **PR #269 (CDC-ECM and HID mouse binds off the stack) LANDED** as `3618261bd` (run 51767253105, batch-land-check exit 0, deletions 0, scan clean). Seven landed this session.
+- **#270** green on `3d82abcfe` (run 51751893135), trial merge clean: landing run dispatched after this push. **Main frozen until it ends.**
+- **#265** green on `9c6a09179` (run 51754784429, no retries), relay 1055 clear, trial merge clean: lands after #270. `tick_preempt_ring3` fails on main too (3 in 52 so far against 2 in 20 on #265; totals pending): a flaky test on main, to get a backlog row.
+- **#271** relay 1057's F1 and F2 fixed, `b1c5a0698..9abd14ebf`: relay 1061. (Corrected: it does NOT conflict with main; the first check ran without fetching the branch.)
+- **#273** (F0) green on `b80539a9f`; relay 1059 out. (Corrected: no conflict with main.)
+- Checker: mnemonic table, `cf53af7ac..6423ca4e0`: relay 1060.
+
+### 2026-12-25 12:40 UTC
+
+- **PR #270 (user top page guard) LANDED** as `44f6f15f5` (run 51777395598, batch-land-check exit 0, deletions 0, scan clean). Eight landed this session.
+- Four reviews returned and banked: **1058 audio merge-up CLEAR** (one claim to correct on #223); **1059 (#273 F0) not clear**; **1060 (checker) not clear**, round six; **1061 (#271) not clear**, two narrower items. Findings sent to Seats O, Q, J.
+- **#265**: green, review clear, trial merge onto `44f6f15f5` clean. Held only for Seat L's flake totals on `tick_preempt_ring3`.
+- **Audio stack**: resolutions clear; each PR needs a green run on its own head, then lands in order #221, #222, #223, #224, #231, #266, #272.
+
+### 2026-12-25 14:05 UTC
+
+- **PR #221 (audio, first of the stack) LANDED** as `ed60bf1e2` (run 51786788756, batch-land-check exit 0, deletions 0, scan clean). Nine landed this session. Seat O now merges main into #222 and up the stack.
+- **#265**: Seat L's totals: #265 2 fails in 30, main 3 in 52, identical failure. Not worse than main: lands now (landing run dispatched after this push; **main frozen**). Backlog row B-40 for the test's margin.
+- **#271**: relay 1061's two items fixed in `9abd14ebf..3ee00003c`: relay 1063. Merges main after #265 lands.
+- **Checker**: relay 1060's four fixed, `6423ca4e0..4ee8f88ea`: relay 1062. PM ruling: the three shapes stay checked; jump-table recognition and text-read stack effects are printed assumptions.
+- **#273** becomes **F0a** (PM ruling): no block I/O and no lock wait in the report's own calls; clears no dependent rung. **F0b** = the closed reporter (no `core::fmt`, checker-bounded, second-fatal record), before P0b; not started. Note section 20 on `claude/ot134-interrupt-stack-design` `5d427481d`. #273 head `927b791d0` (main merged), CI running; re-check `b80539a9f..0b27e07c3` queued when green.
+- Seat O corrected B-31's coverage wording on #223 (`004e4ed2b`).
+
+### 2026-12-25 15:25 UTC
+
+- **PR #265 (irq-window primitive) LANDED** as `b81c484ec` (run 51796138419, batch-land-check exit 0, deletions 0, scan clean). Ten landed this session. Main is NOT frozen: no landing run in flight.
+- **#271**: relay 1063: production closed. Two test-build paths print before the terminal record. Seat J moves the record ahead of both, merges main (#265), runs CI; PM checks the diff and lands on green. No further relay.
+- **Checker**: relay 1062 not clear, round seven, three synthetic inputs (table reader stops early; comment grammar; shape held before a later revocation). Seat Q fixes. PM position: one more round; if round eight finds only synthetic inputs again, the checker opens as a report-only PR with its limits printed.
+- **#273 (F0a)**: CI went red on `927b791d0` (shard 6, `panic_serial_wedged_other`, the seat's own change); fixed in `373f762e1`; CI running. Needs main merged after #265 if it conflicts. Re-check `b80539a9f..<green head>` is relay 1064 when green.
+- **#222**: head `a051a4c84` predates #265; Seat O merges main again; lands when green.
+
+- 15:35 UTC: checker's three fixed, `4ee8f88ea..b14ef8315`: relay 1064 (last round before the PR; any remaining hand-built-input finding becomes a printed limit and a backlog row). PR #274 (CP-128, docs) merged as `63d5ba87e`. #273's re-check is relay 1065 when its merged head is green.
+
+### PL scope, 2026-12-25 (in force until he changes it)
+
+- **Keep going on the interrupt stack (OT-134) only.** That covers #271, #273 (F0a), F0b, the later rungs, and the stack-depth checker they depend on (Seats J and Q).
+- **Seat O finishes the audio stack** (#222, #223, #224, #231, #266, #272), **then stops.** No new work for Seat O after that without his word.
+- Seat L stays idle. No other seat is woken. No other lane is started (B-36, B-39, the older audit backlog, OT-135 all wait).
+
+### 2026-12-25 18:30 UTC
+
+- **PR #222 (audio, second of the stack) LANDED** (run 51817399006). Eleven code PRs landed this session. Seat O merges main into #223 next.
+- **Checker**: relay 1064 CLEAR as a report-only tool. It is **PR #275** (`claude/stack-depth-checker`, `7078eac7e`), checker only, onto main, nothing from the parked PQ install stack; tier full-alone (xtask is gate machinery). About 400 lines unreviewed (conditional reporting, `--chain`, an `xchg` fix, the recorded list): relay 1067. Running it on main found that PR #270 left four interrupt entries without a bound: recorded with a printed reason, B-42, OT-134 note section 21 (`10dce2249`).
+- **#273 (F0a)** green on `3b81f3f8e`: relay 1065.
+- **#271** green on `5dc1e2e7f` after merging #265; the seat dropped its own checked bit reader as redundant with #265's route, so it gets a cross-family check, not a PM-only one: relay 1066.
+- Backlog rows B-41, B-42.
+
+### 2026-12-25 19:15 UTC
+
+- Three reviews back, all clear: **1065 (#273 F0a) clear to land**; **1067 (#275 checker) clear to land**; **1066 (#271)** no production blocker, one CP-130 wording item, fixed in docs after landing.
+- Trial merges onto `67aef29bf`: #271, #273, #275, #223 each clean. Pairwise: only **#271 and #273 conflict** (4 files). Landing order: **#271** (run dispatched after this push; main frozen), then **#275**, then **#223** when its run `51828725197` is green, then **#273** after Seat Q merges main and its run is green.
+- Do not edit `docs/BACKLOG.md` on main until #223 lands (it carries rows there).
+- After #273: F0b (the closed reporter) is the next OT-134 rung; not started, needs a design section review first.
+
+### 2026-12-25 20:15 UTC
+
+- **PR #271 (OT-134 P0a: interrupt and fatal paths stage only) LANDED** (run 51833675963). Twelve code PRs landed this session. Seat J follows with a docs-only CP-130 wording PR, then waits.
+- **#275** (checker) landing run dispatched after this push; main frozen. Then **#223** (green on `01016d689`). Then **#273** after Seat Q merges main (conflicts with #271).
+- **F0b design**: note section 22, `10dce2249..8b9055ca2`: relay 1068. No F0b code until it returns READY.
+
+Next relay number: **1072**. Next backlog row: **B-43**. Next backlog row: **B-40**.
+
+## 2026-12-25 21:45 UTC
+
+- **PR #275 (stack-depth checker) LANDED** as `7eb028bb3` (run 51842518624, check exit 0, deletions 0, scan clean).
+- **PR #276 (CP-130 wording, docs only) merged** by the PM. Seat J is done until the next OT-134 rung.
+- **PR #273 (F0a)**: Seat Q merged main (#271) at `b4d081180`. Not a plain merge: two of #271's scenarios failed on the
+  merged tree, and the fix changes behaviour. The terminal NMI no longer sets the machine-wide fatal flag (that CPU rests
+  on #271's per-CPU stage-only mark; its line takes the ordinary log route); the canary stop gives #271's drain-skipped
+  witness on the early return (test builds only). This departs from what relay 1065 cleared, so **relay 1069** is a full
+  review of `3b81f3f8e..b4d081180`, not a narrow check. #273 does not land before it returns clear and CI is green.
+  If it clears, the note's F0a list gets "machine-fatal entries" for the flag.
+- **PR #223 (audio)**: landing run dispatched after this push; then Seat O merges main into #224.
+- Scope unchanged: interrupt stack (Seats J, Q) and Seat O finishing audio, nothing else.
+
+## 2026-12-25 23:15 UTC
+
+- **PR #223 (audio) LANDED** as `04d762bb2` (run 51852263069, check exit 0, deletions 0, scan clean). Seat O told to
+  merge main into #224. Remaining audio: #224, #231, #266, #272; then Seat O stops.
+- **Relay 1069 (F0a after merge with #271) RETURNED: FAIL items 1, 3, 4.** PM rulings sent to Seat Q:
+  1. Real, fix it: every explicit flush (`flush`, `flush_locked`) skips on a terminal-marked CPU, with a scenario that
+     has a sink installed and takes the NMI test tail, and a control.
+  2. Item 3 is inherited, not new in this PR: record it as a stated limit in the PR and CP-125; F0b's shared claim owns it.
+  3. Item 4: do NOT move the mark above the shutdown park (parking every CPU would overflow the terminal table and stage
+     the shutting-down CPU's own log). Correct the PR wording instead: the NMI marks before any print.
+  Also open: `pipe_stdio` failed 4 of 4 on shard 5 at `b4d081180`; Seat Q's one-write fix `9500cb6a4` rests on an
+  unproven explanation. The re-check asks whether the merged tree changed when kernel log lines reach the UART.
+  Next review of #273 is its fourth round: GPT-6-Astra per the routing table.
+- **Relay 1068 (F0b design) RETURNED: NOT READY.** Seven things to change in note section 22 (see the queue line). The
+  four open questions are ruled yes, as the reviewer recommends. Seat Q revises section 22 after the F0a fix; then a
+  re-review; no F0b code before that.
+
+## 2026-12-26 00:15 UTC
+
+- **PR #273 (F0a)**: Seat Q pushed the relay-1069 fixes, head `78ff94666` (CI running). Explicit flushes now skip on a
+  terminal-marked CPU; two new scenarios and one control; the two inherited limits stated; NMI order unchanged with the
+  wording corrected. `pipe_stdio`: Q shows from source that this PR does not change the UART path on that scenario, so
+  the race, if that is what it is, is already on main; still unproven (shard 5 was green on `9500cb6a4`). **Relay 1071**
+  (narrow re-check, fourth round) queued. Lands only when it clears and CI is green on the exact head.
+- **F0b design**: section 22 rewritten at `1bc6e87c7`; **relay 1070** (re-check) queued. No F0b code.
+- Seat Q note: CP-125's Source line cites a Linux 8250 try-lock path that newer Linux has replaced; principle stands,
+  citation is of an older Linux. Fix the citation in the next docs pass.
+- **PR #224 (audio)**: Seat O merged main, head `ac550c389`, CI run 51863329895.
+
+## 2026-12-26 02:00 UTC
+
+- **PR #224 (audio) LANDED** (run 51871986992). Seat O told to merge main into #231. Remaining audio: #231, #266, #272.
+- **Relay 1071 (F0a, #273)**: one item left (the `serial-timing` exit summary waits on SERIAL in the NMI test tail).
+  PM call: if Seat Q's fix is confined to the test tail and the summary guard, the PM reads the diff and lands with no
+  fifth relay; anything wider goes back for review. CI was green on `78ff94666` before this.
+- **Relay 1070 (F0b design)**: two items left (early-boot slot lookup; group 9 control). PM call: the PM checks the two
+  paper answers against the RETURN; if they hold, Seat Q starts F0b code once #273 has landed. The F0b PR gets a full
+  cross-family review.
+
+## 2026-12-26 04:15 UTC
+
+- **PR #273 (OT-134 F0a) LANDED** as `15b784fa9` (run 51887948136, check exit 0, deletions 0, scan clean). The last fix
+  (`e1014d894`, the `serial-timing` exit summary on a terminal CPU) was read by the PM and accepted without a fifth relay:
+  test tail, scenario registration and doc lines only.
+- **F0b design accepted** at note `8d567b4e5` (PM checked the two relay-1070 items: CPUID-only slot lookup with the shared
+  early set; group 9's `geometry_read_while_publishing` witness). **Seat Q is cleared to build F0b** on a new branch from
+  main. F0b is full-alone and gets a full cross-family review.
+- OT-134 rungs: P0a (#271) landed, F0a (#273) landed; next F0b, then P0b, R0, R1, R2, R4, R5.
+- **PR #231 (audio)**: green on `d41dce296`, trial merge onto main clean; landing run dispatched after this push.
+  Remaining after it: #266, #272; then Seat O stops.
+- Open docs item: CP-125's Source line cites an older Linux; fix in the next docs pass.
+
+## 2026-12-26 05:40 UTC
+
+- **PR #231 (audio) did NOT land.** Landing run 51896077539 failed in host tests only: `shard_weights_are_measured_seconds`,
+  "only 601 of 670 suite scenarios are measured: refresh the table". #231 alone and main alone each pass; together
+  (main gained F0a's scenarios) they cross the threshold. (An earlier push of this entry said it had landed; that was
+  wrong, written before reading the lander's output.) Seat O told to merge main and refresh the shard weight table.
+  Remaining audio: #231, #266, #272. Expect the same on the next PR that adds scenarios, F0b included.
+- **F0b build, two design corrections ruled by the PM** (Seat Q stopped and asked both times):
+  1. Kernel Rust at opt-level 0 keeps a panic arm on every atomic access and index, so the closed-chain gate could never
+     pass, the #271/#265 marks included. Ruling: the reporter is its own `no_std` crate with a per-package profile
+     override (one code generation in every kernel), and the marks' write side moves into it with the old functions as
+     thin wrappers. Spike passed: chains closed in dev and product, identical instructions with `codegen-units = 1`,
+     marks queryable, 18 existing scenarios still pass.
+  2. The design had the terminal NMI claim the panic word, which would stop the whole machine. Ruling: the NMI uses the
+     reporter in a non-claiming mode (emit, publish to its slot, halt); the durable copy is made by a surviving CPU from
+     the READY slot, logged once, or becomes its own small rung after F0b if not contained. This changes what relays
+     1065, 1069 and 1071 reviewed for the NMI and leads the F0b PR's review notes.
+- F0b WIP is on `claude/ot134-f0b-fatal-reporter` (`3c3632f13`); note section 22 updated by the seat.
+
+## 2026-12-26 08:35 UTC
+
+- **PR #231 (audio) LANDED** as `4f5809dbe` (second landing run 51914385536, check exit 0, deletions 0, scan clean). It
+  carries the shard timing refresh: 670 of 670 scenarios measured. Seat O told to merge main into #266. Remaining: #266, #272.
+- **F0b**: built on `claude/ot134-f0b-fatal-reporter`; local regression clean (60 scenarios, 22 controls, 12 kill-switch
+  runs; gate 18 entries, 0 failures). Seat Q told to merge main and open the PR. Points for the review, in the PR:
+  the separate crate and the marks moved into it; the non-claiming NMI with the peer-made durable copy; six
+  re-specified scenarios; kill switch NOT byte-identical (function bodies identical by `scripts/compare-kernel-functions.py`,
+  two functions exchanged, one constant moved; 423 bytes of `.text` differ) -- flagged to the PL; a default-build
+  scenario added so `terminal_cpu_never_flushes` keeps a live control.

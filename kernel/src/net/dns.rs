@@ -8,7 +8,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 
-use spin::{Lazy, Mutex};
+use crate::sync::spin::{Lazy, Mutex};
 
 use crate::net::dhcpv4;
 use crate::net::dns_name_logic;

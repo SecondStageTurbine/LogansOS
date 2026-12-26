@@ -44,7 +44,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering, compiler_fence};
 
-use spin::Mutex;
+use crate::sync::spin::Mutex;
 use x86_64::VirtAddr;
 
 use super::ehci_logic as logic;
