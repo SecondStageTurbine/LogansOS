@@ -1894,3 +1894,54 @@ closed; two open):
 | 3. The slot lookup read the local APIC, whose base is unset between trap install and the boot CPU's APIC init | 22.3, "Which CPU this is": identity from CPUID only, a 64-load search of the registration table, and the shared early set for a CPU with no match, with its depth, its exit authority and its place inside the gate; reconciled with group 9 in "What an early CPU's report is" |
 | 6. Group 9's control made the same observation as the correct run | 22.7 group 9: the `geometry_read_while_publishing` witness, the `ScreenAbsent` observer (22.4), baseline and control assertions for 9b, and the three positive cases kept |
 | Implementation note: the halt loop | 22.3, "Halt": the jump goes back to the `cli` |
+
+### 22.12 As built: where the code differs from the paper above (2026-12-26)
+
+Each line is a difference a reader of 22.1 to 22.9 would otherwise trip on. None changes what F0b promises.
+
+- **22.1, the trap's name.** The record carries a second string, `what`: the trap's fixed name, which the
+  entry already holds as a `&'static str` (`"INVALID_OPCODE (#UD)"`). The kinds are still a closed set with
+  names of their own in the crate; `what` is read, at most 48 bytes, never called. Without it the crate
+  would need a second copy of the kernel's exception names.
+- **22.2, the mode check and the keep-out rectangle.** Publication is two calls, `publish_geometry` and
+  `publish_base`, so that a test can stop between them. The descriptor also carries the rectangle of the
+  microphone indicator's strip, which the kernel owns against every framebuffer writer (OT-126 R3): the
+  band never stores there, whether the indicator is on or off. The font is published as 96 glyphs of two
+  words each, because the kernel's font is a searched list and the reporter indexes.
+- **22.3, the marks.** The machine-fatal flag (F0a's word) lives in the crate too, with its setter, for the
+  same reason as the two marks of M1: one atomic store in the kernel crate reaches a panic path in the
+  gate's generation. Its readers are unchanged. The entry's one call into the crate (`entry::trap` or
+  `entry::stop`) makes the marks in today's order and then reports, so everything a fatal entry does from
+  that call on is in the crate.
+- **22.3, the claim in a build with no panic claim.** A kernel with neither serial B0 nor the progress
+  console (`serial-panic-blocking`, a kill-switch build) has no panic claim word; the reporter then claims a
+  word of its own.
+- **22.4, controls.** Two kernel-side controls put back, ahead of the reporter, what it replaced:
+  `fatal-report-print-first` (an ordinary print, which waits for the serial lock) and
+  `fatal-report-flush-first` (an explicit flush, which waits for the sink's locks and writes the disk). They
+  are group 1's "a test feature that puts the wait or the flush back", and group 6's control.
+- **22.4, two scenarios of earlier rungs are re-specified, not weakened.**
+  - `fb_gp_holding_serial` (hook 2 of the table): as the table says.
+  - `sink_gate_canary_panic` (#271): the canary's stop no longer panics, so there is no panic drain to
+    skip. It now holds: the holder is named at a context switch, and no flush of the log sink reaches the
+    device during the report, with the gate still held. Its old assertion and its old control
+    (`sink-gate-panic-by-id`) are what the kill-switch build runs.
+- **22.5, the gate as built** (`cargo xtask stack-depth --bound-fatal`):
+  - **Roots.** `neo_fatal::entry::trap` and `neo_fatal::entry::stop`. From a root everything must be closed:
+    no pointer, cycle, missing frame, unread code or panic path, and it must reach the halt, whose shape is
+    checked.
+  - **The way to a root** is the deepest call path from the handler through functions that can reach a
+    root, and it **does not run through another fatal entry or through a function that leaves its stack**.
+    Found on the first run of the gate: the canary's stop is reached from every context switch by a
+    transfer to the timer stack, so without that rule every handler that can reach the scheduler (the
+    ring-3 kill) appeared to reach the reporter through it. The canary's stop is a row of its own.
+  - **Re-entry** is taken in the stricter form the paper allows: one re-entry is the worst **whole** chain
+    of an entry on the interrupted stack, and two are added to every row.
+  - **Measured, both generations** (17 entries, 0 failures): the reporter's chain is 1,440 bytes from
+    `entry::trap` and 1,104 from `entry::stop`, the same in the gate's kernel and the product kernel. The
+    worst row with two re-entries is 7,022 of 20,480 bytes (the canary's stop, gate's kernel).
+- **22.7 group 5.** With the transmitter never ready the verdict line itself could not reach the runner, so
+  the reporter's test tail gives the transmitter back before it prints the verdict. The report above it
+  ran with every byte dropped, and the runner checks that none of the report is on the wire.
+- **22.7 group 9b.** In a build without the progress console the framebuffer is initialised after the boot
+  CPU is registered, so 9b does not use the early set; 9a does (it faults right after trap install).
