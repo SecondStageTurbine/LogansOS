@@ -2340,6 +2340,7 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-usb-ehci-iommu",
     feature = "neo-test-kthread-stack-overflow",
     feature = "neo-test-fatal-report-holding-serial",
+    feature = "neo-test-fatal-f0b",
     feature = "neo-test-user-top-page-refused"
 )))]
 compile_error!("feature `neo-test` requires exactly one scenario feature");
@@ -16403,10 +16404,17 @@ fn fatal_f0b_start_peer() {
 pub fn fatal_f0b_early() -> ! {
     use neo_fatal::test_tail as tail;
     serial_println!("NEO_TEST/1 event=BEGIN name={} phase=early", SCENARIO);
+    // 9a is before the boot CPU's registration: the early set. 9b is where
+    // the framebuffer is initialised, which in most builds is after it.
+    let early = if cfg!(feature = "neo-test-fatal-early") {
+        tail::OBSERVE_EARLY_SET
+    } else {
+        0
+    };
     tail::arm(
         crate::fatal::Kind::Exception,
         6,
-        tail::OBSERVE_SCREEN_ABSENT | tail::OBSERVE_EARLY_SET,
+        tail::OBSERVE_SCREEN_ABSENT | early,
     );
     // SAFETY: the fault is the scenario.
     unsafe { core::arch::asm!("ud2", options(noreturn)) }
@@ -16415,6 +16423,7 @@ pub fn fatal_f0b_early() -> ! {
 /// OT-134 F0b's scenarios that fault from the test thread (note 22.7).
 #[cfg(feature = "neo-test-fatal-f0b")]
 fn run_fatal_f0b() -> ! {
+    #[cfg(not(feature = "neo-test-fatal-during-panic"))]
     use neo_fatal::test_tail as tail;
     #[cfg(feature = "neo-test-fatal-peer-in-sink")]
     {

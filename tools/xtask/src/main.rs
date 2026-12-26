@@ -28522,7 +28522,7 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             ],
             "an ordinary panic that owns the output must print another CPU's fatal record after its own lines",
         )),
-        "fatal_early" | "fatal_fb_mid_publication" => Some((
+        "fatal_early" => Some((
             vec![
                 ud.to_string(),
                 "event=PASS".to_string(),
