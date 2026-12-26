@@ -68,6 +68,10 @@ const SMP_CORE_PATHS: &[&str] = &[
     "kernel/src/arch/",
     "kernel/src/main.rs",
     "kernel/src/panic.rs",
+    // The fatal reporter (OT-134 F0b): every fatal entry's path, the claim
+    // shared with the panic, the per-CPU slots; and the kernel's side of it.
+    "kernel/fatal/",
+    "kernel/src/fatal.rs",
     // 5. Cross-CPU work in other directories.
     "kernel/src/ai/par_matmul.rs",
     "kernel/src/ipc/",

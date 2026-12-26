@@ -174,6 +174,7 @@ extern "C" fn report(
 
 /// F0a's path (the kill-switch `fatal-report-via-panic`).
 #[cfg(feature = "fatal-report-via-panic")]
+#[inline(always)]
 fn report_via_panic(
     packed: u64,
     floor: u64,

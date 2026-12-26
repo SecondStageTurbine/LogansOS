@@ -887,6 +887,7 @@ fn fatal_kernel_trap(
 
 /// F0a's path (the kill-switch `fatal-report-via-panic`).
 #[cfg(feature = "fatal-report-via-panic")]
+#[inline(always)]
 fn fatal_kernel_trap_via_panic(
     vector: Option<Vector>,
     trap: FatalTrap<'_>,
@@ -1669,6 +1670,7 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     feature = "fatal-report-via-panic",
     feature = "neo-test-serial-b0-nmi-window-control"
 ))]
+#[inline(always)]
 fn nmi_via_print(sf: InterruptStackFrame) {
     #[cfg(not(feature = "sink-gate-stage-off"))]
     crate::log::enter_terminal_trap();
