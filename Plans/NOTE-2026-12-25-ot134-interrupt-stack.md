@@ -2002,8 +2002,13 @@ Each line is a difference a reader of 22.1 to 22.9 would otherwise trip on. None
     NMI (the shutdown park; product kernel only).
   - **What the rule found:** in the product kernel the double fault's handler held overflow-checked
     additions, from the inference guard classification inlined into it: a panic edge ahead of the report.
-    The classification now compares offsets with wrapping subtractions (the same answer for a region that
-    does not wrap; a host test holds the two forms equal); the kill switch keeps the old form.
+    The classification now compares offsets with wrapping subtractions. It agrees with the old form for
+    every address with a region the kernel can publish (`region + REGION_LEN` does not overflow; relay 1074
+    item 5 has the argument), **not** for every pair of `u64`: for `region = MAX-10`, `addr = MAX` the new
+    form answers and the old one's checked addition overflows. The host test samples the boundaries; it is
+    not a proof. The kill switch keeps the old form.
+  - **After the re-checks (relays 1074, 1075):** an exclusion with an empty reason fails; and the test-hook
+    prefix must match nothing in the gate's own dev and product kernels, or the gate fails.
   - **Re-entry is per entry and per stack.** Each own-stack entry has a stack to itself (the double
     fault's, the NMI's, the timer stack the canary's stop moves to). What can arrive there while its report
     is live is that entry again, taken as if it stacked below the live frames, or an entry that takes the
@@ -2019,7 +2024,9 @@ Each line is a difference a reader of 22.1 to 22.9 would otherwise trip on. None
   contents but for two named differences, **109 source positions of panic locations** in twelve files this
   rung changes, and **one type-identity constant** (`TypeId` of `atrium::buffer::SharedPixelBuffer`, a hash
   that includes the crate's identity and so changes with its feature set), whose new value also moves four
-  neighbours in the value-ordered constant pool. The old bodies are `#[inline(always)]` under the switch,
+  neighbours in the value-ordered constant pool. These two are **named exceptions, not a proof of full
+  equivalence**: the type-identity constant is observable only as another value of the same identity
+  within one image, and the source positions are diagnostic output. The old bodies are `#[inline(always)]` under the switch,
   and the switch also keeps F0a's guard arithmetic and inlines `flush_pending`'s flush.
 - **22.7 group 8, as built.** Two scenarios measure, each on the stack its bound is stated for:
   `fatal_report_holding_serial` fills the thread's stack below the fault and `fatal_report_nmi` fills the
