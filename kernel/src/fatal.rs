@@ -58,6 +58,7 @@ pub fn env() -> neo_fatal::Env<'static> {
 
 /// A fatal CPU trap. Never returns.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)] // the fields of one record
 pub fn trap(
     kind: Kind,
     what: &'static str,
@@ -66,6 +67,7 @@ pub fn trap(
     error_code: Option<u64>,
     cr2: Option<u64>,
     marks: u8,
+    claims: bool,
 ) -> ! {
     neo_fatal::trap(
         &neo_fatal::Trap {
@@ -76,6 +78,7 @@ pub fn trap(
             error_code,
             cr2,
             marks,
+            claims,
         },
         &env(),
     )

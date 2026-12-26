@@ -16607,6 +16607,21 @@ extern "C" fn fatal_report_thread() -> ! {
     }
     #[cfg(feature = "neo-test-fatal-report-nmi")]
     {
+        // OT-134 F0b: the reporter's verdict for the NMI. It claims
+        // nothing; with a sink installed, no flush may reach the device
+        // from this CPU during or after its report.
+        #[cfg(not(feature = "fatal-report-via-panic"))]
+        {
+            use neo_fatal::test_tail as tail;
+            #[cfg(feature = "neo-test-fatal-report-nmi-sink")]
+            tail::observe_flushes(crate::log::block_sink::device_flushes_for_test());
+            let flushes = if cfg!(feature = "neo-test-fatal-report-nmi-sink") {
+                tail::OBSERVE_DEVICE_FLUSHES_UNCHANGED
+            } else {
+                0
+            };
+            tail::arm(crate::fatal::Kind::Nmi, 2, flushes);
+        }
         // The NMI is taken on its own stack (IST 1): nothing of it is on
         // this one.
         crate::arch::x86_64::apic::send_nmi_ipi(crate::arch::x86_64::per_cpu::current_cpu_id());
@@ -25847,6 +25862,56 @@ fn run_sink_gate_nmi_stage() -> ! {
     if free > 40 {
         serial_println!("sink_gate_nmi fill {:x<1$}", "", free - 40);
     }
+    // OT-134 F0b: the NMI's CPU no longer logs a line at all. It prints
+    // through the reporter, publishes its record to its slot and halts;
+    // nothing may reach the device while it runs. This CPU then makes the
+    // durable copy from the slot (`flush_pending`'s reader) and finishes.
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    {
+        ARMED.store(true, Ordering::Release);
+        crate::arch::x86_64::apic::send_nmi_ipi(1);
+        let start = TICKS.load(Ordering::Acquire);
+        while neo_fatal::slots::state(1) != neo_fatal::slots::READY {
+            if TICKS.load(Ordering::Acquire).wrapping_sub(start) > 300 {
+                ARMED.store(false, Ordering::Release);
+                fail("reason=nmi_record_never_published");
+            }
+            crate::sched::yield_now();
+        }
+        ARMED.store(false, Ordering::Release);
+        let flushes = FLUSHES.load(Ordering::Acquire);
+        serial_println!(
+            "sink_gate_nmi: record=published flushes_during_nmi={}",
+            flushes
+        );
+        if flushes != 0 {
+            fail("reason=nmi_flushed");
+        }
+        if neo_fatal::slots::logged(1) {
+            fail("reason=nmi_record_logged_before_the_drain");
+        }
+        crate::log::flush_pending();
+        if !neo_fatal::slots::logged(1) {
+            fail("reason=nmi_record_not_logged");
+        }
+        // The record's line went through the ordinary route on this CPU:
+        // into the nearly full buffer, which it filled and flushed.
+        crate::log::flush();
+        let after = crate::log::block_sink::debug_staging_free().unwrap_or(0);
+        if after < 4096 - 64 {
+            fail("reason=nmi_record_line_not_flushed_after");
+        }
+        pass("nmi_record=published_then_logged_by_cpu0 flushes_during_nmi=0");
+    }
+    #[cfg(feature = "fatal-report-via-panic")]
+    run_sink_gate_nmi_stage_via_print()
+}
+
+/// F0a's form of the scenario (the kill-switch `fatal-report-via-panic`).
+#[cfg(all(feature = "neo-test-sink-gate-nmi", feature = "fatal-report-via-panic"))]
+fn run_sink_gate_nmi_stage_via_print() -> ! {
+    use crate::arch::x86_64::timer::TICKS;
+    use sink_gate_nmi::*;
     ARMED.store(true, Ordering::Release);
     crate::arch::x86_64::apic::send_nmi_ipi(1);
     let start = TICKS.load(Ordering::Acquire);
@@ -26278,6 +26343,14 @@ pub fn serial_b0_nmi_window_hook() {
     if !SERIAL_B0_ARMED.load(Ordering::Acquire) {
         return;
     }
+    // OT-134 F0b: the NMI lands on the CPU that owns the panic's claim, so
+    // the reporter reports as the owner, with no lock, and gives the
+    // verdict. (The window control keeps the old, waiting print.)
+    #[cfg(not(any(
+        feature = "fatal-report-via-panic",
+        feature = "neo-test-serial-b0-nmi-window-control"
+    )))]
+    neo_fatal::test_tail::arm(crate::fatal::Kind::Nmi, 2, 0);
     crate::arch::x86_64::apic::send_nmi_ipi(crate::arch::x86_64::per_cpu::current_cpu_id());
     for _ in 0..200_000_000u64 {
         core::hint::spin_loop();

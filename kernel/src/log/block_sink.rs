@@ -1104,6 +1104,31 @@ fn write_fmt_staged(args: fmt::Arguments<'_>) {
     crate::test_harness::irq_sink_flush::note_staged();
 }
 
+/// See [`flush_pending`]. Not on a fatal path: this is ordinary kernel code
+/// and may format, lock and flush like any other log line.
+#[cfg(all(
+    not(feature = "fatal-report-via-panic"),
+    not(feature = "fatal-slot-log-off")
+))]
+fn log_published_fatal_records() {
+    if !neo_fatal::slots::any_unlogged() {
+        return;
+    }
+    // A CPU in a terminal trap, or after a fatal report began, writes
+    // nothing; the record stays for a CPU that may.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if fatal_report_begun() || terminal_cpu_never_flushes() {
+        return;
+    }
+    while let Some((slot, record)) = neo_fatal::slots::take_unlogged() {
+        let mut line = [0u8; 224];
+        let len = neo_fatal::report::line_into(&record, slot, &mut line);
+        if let Ok(text) = core::str::from_utf8(&line[..len]) {
+            write_fmt(format_args!("{}\n", text));
+        }
+    }
+}
+
 /// Normal context: write out lines a stage-only section left staged. Never
 /// waits — if either sink lock is held the flag stays set for the next call (the holder
 /// is running and will itself flush when its staging fills).
@@ -1111,6 +1136,17 @@ pub fn flush_pending() {
     if closed() {
         return;
     }
+    // OT-134 F0b: the durable copy of a fatal record another CPU published
+    // (a terminal NMI's, or a CPU that lost the claim). That CPU has halted
+    // and reached no device; this one, in ordinary context on its own stack
+    // and locks, writes the record's line to the log by the ordinary route.
+    // Each record is taken once (a compare-exchange in the reporter's crate)
+    // and only when its slot reads READY.
+    #[cfg(all(
+        not(feature = "fatal-report-via-panic"),
+        not(feature = "fatal-slot-log-off")
+    ))]
+    log_published_fatal_records();
     if !FLUSH_PENDING.load(Ordering::Acquire) || IN_FLUSH.load(Ordering::Acquire) {
         return;
     }

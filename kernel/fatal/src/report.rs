@@ -293,9 +293,99 @@ fn interrupts_off() {
 #[cfg(not(target_arch = "x86_64"))]
 fn interrupts_off() {}
 
+/// One line of a record, as text, for the kernel's durable copy (an
+/// ordinary CPU writes it to the log by the ordinary route; this is not on
+/// a fatal path). Returns the bytes written to `buf`.
+pub fn line_into(record: &Record, slot: usize, buf: &mut [u8]) -> usize {
+    struct Line<'a> {
+        buf: &'a mut [u8],
+        len: usize,
+    }
+    impl Line<'_> {
+        fn byte(&mut self, byte: u8) {
+            if let Some(at) = self.buf.get_mut(self.len) {
+                *at = byte;
+                self.len += 1;
+            }
+        }
+        fn str(&mut self, s: &[u8]) {
+            for byte in s {
+                self.byte(*byte);
+            }
+        }
+        fn hex(&mut self, value: u64) {
+            const DIGITS: [u8; 16] = *b"0123456789abcdef";
+            let mut shift = 64;
+            while shift != 0 {
+                shift -= 4;
+                self.byte(DIGITS[((value >> shift) & 15) as usize]);
+            }
+        }
+    }
+    let w = &record.words;
+    let head = w[record::W_HEAD];
+    let mut line = Line { buf, len: 0 };
+    line.str(b"[ fatal ] logged from slot ");
+    line.hex(slot as u64);
+    line.str(b": ");
+    if w[record::W_WHAT_LEN] != 0 {
+        let len = (w[record::W_WHAT_LEN] as usize).min(record::MAX_STRING);
+        let mut i = 0;
+        while i < len {
+            // SAFETY: one `&'static str` (`Record::with_what`); `i < len`.
+            let byte = unsafe { *(w[record::W_WHAT_PTR] as *const u8).add(i) };
+            line.byte(if (0x20..0x7f).contains(&byte) {
+                byte
+            } else {
+                b'?'
+            });
+            i += 1;
+        }
+    } else {
+        line.str(record::kind_name(head as u8));
+    }
+    line.str(b" cpu=");
+    line.hex(w[record::W_CPU]);
+    if head & record::FLAG_VECTOR != 0 {
+        line.str(b" vector=");
+        line.hex((head >> 16) & 0xff);
+    }
+    if head & record::FLAG_FRAME != 0 {
+        line.str(b" rip=");
+        line.hex(w[record::W_RIP]);
+        line.str(b" rsp=");
+        line.hex(w[record::W_RSP]);
+    }
+    if head & record::FLAG_LINK_RIP != 0 {
+        line.str(b" link_rip=");
+        line.hex(w[record::W_LINK_RIP]);
+    }
+    line.len
+}
+
 /// A fatal entry's one call. Never returns.
 #[inline(never)]
 pub fn report(record: &Record, env: &Env<'_>) -> ! {
+    report_as(record, env, true)
+}
+
+/// The terminal NMI's call (note 22.3): **it halts one CPU and the machine
+/// goes on**, so it does not claim the output. With no claim held it prints
+/// its record through the lock-free outputs, publishes it to its own slot
+/// (an owner that comes later prints it under "second fatal"; an ordinary
+/// CPU copies it to the log) and halts. If another CPU already holds the
+/// claim it publishes and halts without output, like any loser; if this CPU
+/// holds it (an NMI on the panic's own CPU), it reports as the owner.
+///
+/// Stated limit: an unclaimed print can interleave on the UART with a live
+/// writer on another CPU (CP-125's accepted shape, as F0a's NMI print had).
+#[inline(never)]
+pub fn report_local(record: &Record, env: &Env<'_>) -> ! {
+    report_as(record, env, false)
+}
+
+#[inline(never)]
+fn report_as(record: &Record, env: &Env<'_>, claims: bool) -> ! {
     interrupts_off();
     let id = cpu::apic_id();
     let Some(slot) = slots::slot_for(cpu::lookup(env.table, id), id) else {
@@ -327,7 +417,23 @@ pub fn report(record: &Record, env: &Env<'_>) -> ! {
         test_tail::reporter_fault(env, id, slot);
         crate::halt();
     }
-    match crate::claim(env.claim, id) {
+    let claim = if claims {
+        crate::claim(env.claim, id)
+    } else {
+        match env.claim.load(core::sync::atomic::Ordering::Acquire) {
+            crate::NO_OWNER => {
+                // Nobody owns the output and this entry does not take it.
+                let mut out = Out::new();
+                print_record(&mut out, &record, depth);
+                slots::publish(slot, &record, nested_rip);
+                test_tail::local_verdict(&mut out, &record, slot);
+                crate::halt()
+            }
+            owner if owner == id => Claim::Held,
+            _ => Claim::Lost,
+        }
+    };
+    match claim {
         Claim::Won | Claim::Held => {
             let mut out = Out::new();
             print_record(&mut out, &record, depth);

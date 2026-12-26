@@ -31,6 +31,8 @@ mod imp {
     pub(crate) fn loser_published() {}
     #[inline(always)]
     pub(crate) fn verdict(_out: &mut Out, _record: &Record, _slot: usize) {}
+    #[inline(always)]
+    pub(crate) fn local_verdict(_out: &mut Out, _record: &Record, _slot: usize) {}
     #[allow(dead_code)]
     fn _unused(_: &AtomicU32) {}
 }
@@ -300,6 +302,16 @@ mod imp {
         }
     }
 
+    /// A non-claiming entry (the terminal NMI) that printed with nobody
+    /// owning the output. It gives the verdict only when the scenario armed
+    /// an expectation for exactly this kind; otherwise the CPU halts and the
+    /// machine, and the scenario, go on.
+    pub(crate) fn local_verdict(out: &mut Out, record: &Record, slot: usize) {
+        if ARMED.load(Ordering::Acquire) && KIND.load(Ordering::Relaxed) == record.kind() {
+            verdict(out, record, slot);
+        }
+    }
+
     /// The owner's last step: compare the record with the expectation, run
     /// the armed observers (fixed, direct, bounded reads made after the
     /// report), print the verdict and end the run.
@@ -421,4 +433,6 @@ pub use imp::{
     OBSERVE_UART_DROPPED, arm, fault_after_first_line, fault_at_stage, losers, observe_canary,
     observe_flushes, observe_forced, observe_guard, observe_on_stack, observe_stack, set_scenario,
 };
-pub(crate) use imp::{after_first_line, at_stage, loser_published, reporter_fault, verdict};
+pub(crate) use imp::{
+    after_first_line, at_stage, local_verdict, loser_published, reporter_fault, verdict,
+};

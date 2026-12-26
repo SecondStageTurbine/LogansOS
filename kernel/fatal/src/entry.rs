@@ -58,6 +58,9 @@ pub struct Trap {
     /// Which of the `MARK_*` to make. Bits the kernel build has compiled
     /// out, or that the handler has already made, are left clear.
     pub marks: u8,
+    /// Whether this entry stops the machine and so claims the output. False
+    /// for the terminal NMI alone, which halts one CPU.
+    pub claims: bool,
 }
 
 /// The marks, in the order every fatal entry makes them.
@@ -93,7 +96,11 @@ pub fn trap(trap: &Trap, env: &Env<'_>) -> ! {
     if let Some(cr2) = trap.cr2 {
         record = record.with_cr2(cr2);
     }
-    crate::report::report(&record, env)
+    if trap.claims {
+        crate::report::report(&record, env)
+    } else {
+        crate::report::report_local(&record, env)
+    }
 }
 
 /// `record` with the CPU's frame at `frame` and its `link_rip`.

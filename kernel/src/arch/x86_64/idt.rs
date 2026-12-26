@@ -878,6 +878,7 @@ fn fatal_kernel_trap(
             trap.err,
             trap.cr2,
             crate::fatal::MARKS_ALL,
+            true,
         )
     }
     #[cfg(feature = "fatal-report-via-panic")]
@@ -1628,13 +1629,23 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     // them could fill the terminal table, past which every CPU, the one
     // shutting down included, only stages and never flushes.
     // OT-134 F0b: the closed reporter makes that mark and reports from a
-    // record: no `fmt`, no lock, and a CPU that does not own the output
-    // publishes its record for the owner and halts. Serial B0's window
-    // control keeps the old print, which is what it is there to show
-    // hanging.
-    // WIP: off until the ruling on how a terminal NMI (which halts one
-    // CPU, not the machine) uses the reporter.
-    #[cfg(any())]
+    // record: no `fmt`, no lock. **A terminal NMI halts one CPU and the
+    // machine goes on, so it does not claim the output** (`claims: false`):
+    // it prints, publishes its record to its own slot and halts; an
+    // ordinary CPU copies the record to the log (`block_sink`), and no call
+    // goes from here into the ordinary log. If another CPU already owns
+    // the output it publishes and halts without printing. Serial B0's
+    // window control keeps the old print, which is what it is there to
+    // show hanging.
+    // (The same two controls as the shared helper's.)
+    #[cfg(feature = "fatal-report-print-first")]
+    serial_println!("[ trap  ] NMI (control: an ordinary print first)");
+    #[cfg(feature = "fatal-report-flush-first")]
+    crate::log::block_sink::flush();
+    #[cfg(not(any(
+        feature = "fatal-report-via-panic",
+        feature = "neo-test-serial-b0-nmi-window-control"
+    )))]
     crate::fatal::trap(
         crate::fatal::Kind::Nmi,
         "NMI",
@@ -1643,12 +1654,21 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
         None,
         None,
         crate::fatal::MARKS_TERMINAL,
+        false,
     );
+    #[cfg(any(
+        feature = "fatal-report-via-panic",
+        feature = "neo-test-serial-b0-nmi-window-control"
+    ))]
     nmi_via_print(sf)
 }
 
 /// F0a's path for the terminal NMI (the kill-switch, and serial B0's window
 /// control).
+#[cfg(any(
+    feature = "fatal-report-via-panic",
+    feature = "neo-test-serial-b0-nmi-window-control"
+))]
 fn nmi_via_print(sf: InterruptStackFrame) {
     #[cfg(not(feature = "sink-gate-stage-off"))]
     crate::log::enter_terminal_trap();

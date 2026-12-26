@@ -40,6 +40,13 @@ static NESTED: [AtomicU64; LEN] = [const { AtomicU64::new(0) }; LEN];
 static NESTED_MORE: [AtomicU32; LEN] = [const { AtomicU32::new(0) }; LEN];
 static RECORDS: [[AtomicU64; WORDS]; LEN] = [const { [const { AtomicU64::new(0) }; WORDS] }; LEN];
 
+/// Whether an ordinary CPU has copied this slot's record to the log
+/// (0: no). Taken by compare-exchange, so a record is logged once.
+static LOGGED: [AtomicU8; LEN] = [const { AtomicU8::new(0) }; LEN];
+/// Records published (`READY` stores), and records taken for the log.
+static PUBLISHED: AtomicU32 = AtomicU32::new(0);
+static TAKEN: AtomicU32 = AtomicU32::new(0);
+
 /// The identity plus one of the unregistered CPU that holds the early set,
 /// or zero.
 static EARLY_OWNER: AtomicU32 = AtomicU32::new(0);
@@ -151,6 +158,7 @@ pub fn publish(slot: usize, record: &Record, nested_rip: u64) {
             i += 1;
         }
         state.store(READY, Ordering::Release);
+        PUBLISHED.fetch_add(1, Ordering::AcqRel);
         crate::test_tail::at_stage(Stage::AfterReady);
         return;
     }
@@ -161,6 +169,38 @@ pub fn publish(slot: usize, record: &Record, nested_rip: u64) {
     {
         NESTED_MORE[slot & MASK].fetch_add(1, Ordering::AcqRel);
     }
+}
+
+/// Whether a published record has not been taken for the log yet. One
+/// load each of two counters: the fast path of the kernel's reader.
+pub fn any_unlogged() -> bool {
+    PUBLISHED.load(Ordering::Acquire) != TAKEN.load(Ordering::Acquire)
+}
+
+/// For the kernel's durable copy (an ordinary CPU, in ordinary context, on
+/// its own stack; not part of the closed chain): the next `READY` slot no
+/// CPU has logged yet, claimed for this caller by compare-exchange. The
+/// record of a slot that is not `READY` is never read; a slot still being
+/// written is left for a later call.
+pub fn take_unlogged() -> Option<(usize, Record)> {
+    let mut slot = 0;
+    while slot < SLOTS {
+        if STATE[slot & MASK].load(Ordering::Acquire) == READY
+            && LOGGED[slot & MASK]
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            TAKEN.fetch_add(1, Ordering::AcqRel);
+            return Some((slot, read(slot)));
+        }
+        slot += 1;
+    }
+    None
+}
+
+/// Whether `slot`'s record has been taken for the log.
+pub fn logged(slot: usize) -> bool {
+    LOGGED[slot & MASK].load(Ordering::Acquire) != 0
 }
 
 /// A `READY` slot's record. Only call after [`state`] read `READY`.
@@ -251,6 +291,29 @@ mod tests {
         let before = unrecorded();
         assert_eq!(slot_for(MAX_CPUS, 41), None, "another unregistered CPU");
         assert_eq!(unrecorded(), before + 1);
+    }
+
+    #[test]
+    fn a_ready_record_is_taken_for_the_log_once_and_a_writing_one_never() {
+        // Slots 20 (READY) and 21 (left WRITING, as an interrupted copy).
+        let record = Record::new(Kind::Nmi).with_vector(2);
+        publish(20, &record, 0);
+        STATE[21].store(WRITING, Ordering::Release);
+        let mut taken = [false; SLOTS];
+        while let Some((slot, got)) = take_unlogged() {
+            assert!(!taken[slot], "slot {slot} taken twice");
+            taken[slot] = true;
+            assert_eq!(state(slot), READY);
+            if slot == 20 {
+                assert_eq!(got.words, record.words);
+            }
+        }
+        assert!(taken[20] && logged(20));
+        assert!(
+            !taken[21] && !logged(21),
+            "a slot being written is never read"
+        );
+        assert_eq!(take_unlogged().map(|(slot, _)| slot), None);
     }
 
     #[test]
