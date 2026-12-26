@@ -292,7 +292,8 @@ impl BlockDeviceLogSink {
         }
         #[cfg(any(
             feature = "neo-test-fatal-report-no-flush",
-            feature = "neo-test-fatal-report-nmi-sink"
+            feature = "neo-test-fatal-report-nmi-sink",
+            feature = "neo-test-sink-gate-panic"
         ))]
         FLUSHES.fetch_add(1, Ordering::AcqRel);
 
@@ -741,7 +742,8 @@ static PANIC_FLUSHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// for `fatal_report_no_flush` and `fatal_report_nmi_sink`.
 #[cfg(any(
     feature = "neo-test-fatal-report-no-flush",
-    feature = "neo-test-fatal-report-nmi-sink"
+    feature = "neo-test-fatal-report-nmi-sink",
+    feature = "neo-test-sink-gate-panic"
 ))]
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 
@@ -801,6 +803,16 @@ pub fn terminal_cpu_never_flushes() -> bool {
 
 /// `fatal_report_no_flush`, `fatal_report_nmi_sink`: (panic flushes skipped,
 /// flushes that reached the device).
+#[cfg(any(
+    feature = "neo-test-fatal-report-no-flush",
+    feature = "neo-test-fatal-report-nmi-sink",
+    feature = "neo-test-sink-gate-panic"
+))]
+pub fn device_flushes_for_test() -> &'static AtomicU64 {
+    &FLUSHES
+}
+
+/// As above, with the count of panic flushes skipped.
 #[cfg(any(
     feature = "neo-test-fatal-report-no-flush",
     feature = "neo-test-fatal-report-nmi-sink"

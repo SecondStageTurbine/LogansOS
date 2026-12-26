@@ -62,6 +62,8 @@ mod imp {
     pub const OBSERVE_BAND_PIXELS: u32 = 1 << 4;
     pub const OBSERVE_SCREEN_ABSENT: u32 = 1 << 5;
     pub const OBSERVE_UART_DROPPED: u32 = 1 << 6;
+    pub const OBSERVE_CANARY: u32 = 1 << 7;
+    pub const OBSERVE_ON_STACK: u32 = 1 << 8;
 
     /// "Any vector" for an expectation.
     pub const ANY_VECTOR: u32 = 0x100;
@@ -88,6 +90,14 @@ mod imp {
     static STACK_BOUND: AtomicU64 = AtomicU64::new(0);
     /// `InferenceGuard`: the guard expected in `extra[0]`.
     static GUARD: AtomicU64 = AtomicU64::new(0);
+    /// `Canary`: the thread name, the site and the damaged word's index
+    /// the record must carry.
+    static CANARY_NAME_PTR: AtomicUsize = AtomicUsize::new(0);
+    static CANARY_NAME_LEN: AtomicUsize = AtomicUsize::new(0);
+    static CANARY_SITE_WORD: AtomicU64 = AtomicU64::new(0);
+    /// `OnStack`: the range `[low, top)` the reporter must be running in.
+    static ON_STACK_LOW: AtomicU64 = AtomicU64::new(0);
+    static ON_STACK_TOP: AtomicU64 = AtomicU64::new(0);
 
     /// The stage at which the next publication raises `#UD` (0: none), and
     /// the same for the owner's first line.
@@ -143,6 +153,43 @@ mod imp {
     /// `InferenceGuard`: the guard the record must name.
     pub fn observe_guard(guard: u64) {
         GUARD.store(guard, Ordering::Release);
+    }
+
+    /// `Canary`: the record must name thread `name`, detection site `site`
+    /// (0: at a context switch, 1: in the timer interrupt) and canary word
+    /// `word`.
+    pub fn observe_canary(name: &'static str, site: u8, word: u8) {
+        CANARY_NAME_PTR.store(name.as_ptr() as usize, Ordering::Relaxed);
+        CANARY_NAME_LEN.store(name.len(), Ordering::Relaxed);
+        CANARY_SITE_WORD.store(site as u64 | (word as u64) << 8, Ordering::Release);
+    }
+
+    /// `OnStack`: the report must run on the stack `[low, top)` (the
+    /// canary's stop reports from the timer stack, not from the stack that
+    /// overflowed).
+    pub fn observe_on_stack(low: u64, top: u64) {
+        ON_STACK_LOW.store(low, Ordering::Relaxed);
+        ON_STACK_TOP.store(top, Ordering::Release);
+    }
+
+    /// Whether the record's name is the expected one.
+    #[inline(never)]
+    fn name_matches(record: &Record) -> bool {
+        let len = CANARY_NAME_LEN.load(Ordering::Relaxed);
+        let want = CANARY_NAME_PTR.load(Ordering::Relaxed) as *const u8;
+        if record.words[record::W_NAME_LEN] != len as u64 || len > record::MAX_STRING {
+            return false;
+        }
+        let got = record.words[record::W_NAME_PTR] as *const u8;
+        let mut i = 0;
+        while i < len {
+            // SAFETY: both are `&'static str`s of length `len`.
+            if unsafe { *got.add(i) != *want.add(i) } {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// The next slot publication raises `#UD` at `stage`.
@@ -306,6 +353,22 @@ mod imp {
         {
             return fail(out, b"guard_mismatch");
         }
+        if observers & OBSERVE_CANARY != 0
+            && (record.words[record::W_DETAIL] & 0xffff != CANARY_SITE_WORD.load(Ordering::Acquire)
+                || !name_matches(record))
+        {
+            return fail(out, b"canary_record_mismatch");
+        }
+        if observers & OBSERVE_ON_STACK != 0 {
+            let rsp: u64;
+            // SAFETY: reads the stack pointer.
+            unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
+            if rsp < ON_STACK_LOW.load(Ordering::Relaxed)
+                || rsp >= ON_STACK_TOP.load(Ordering::Acquire)
+            {
+                return fail(out, b"not_on_the_expected_stack");
+            }
+        }
         let (stores, skips, early_read) = screen::witness();
         if observers & OBSERVE_BAND_PIXELS != 0 && stores == 0 {
             return fail(out, b"band_not_drawn");
@@ -339,9 +402,9 @@ mod imp {
 #[cfg(feature = "test-tail")]
 pub use imp::{
     ANY_VECTOR, EXIT_FAILURE, EXIT_REPORTER_FAULT, EXIT_SUCCESS, OBSERVE_BAND_PIXELS,
-    OBSERVE_DEVICE_FLUSHES_UNCHANGED, OBSERVE_INFERENCE_GUARD, OBSERVE_OWNER_ROUTE,
-    OBSERVE_SCREEN_ABSENT, OBSERVE_STACK_WRITTEN, OBSERVE_UART_DROPPED, arm,
-    fault_after_first_line, fault_at_stage, losers, observe_flushes, observe_forced, observe_guard,
-    observe_stack, set_scenario,
+    OBSERVE_CANARY, OBSERVE_DEVICE_FLUSHES_UNCHANGED, OBSERVE_INFERENCE_GUARD, OBSERVE_ON_STACK,
+    OBSERVE_OWNER_ROUTE, OBSERVE_SCREEN_ABSENT, OBSERVE_STACK_WRITTEN, OBSERVE_UART_DROPPED, arm,
+    fault_after_first_line, fault_at_stage, losers, observe_canary, observe_flushes,
+    observe_forced, observe_guard, observe_on_stack, observe_stack, set_scenario,
 };
 pub(crate) use imp::{after_first_line, at_stage, loser_published, reporter_fault, verdict};

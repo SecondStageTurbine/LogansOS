@@ -16274,6 +16274,7 @@ static RING0_FAULT_ARMED: core::sync::atomic::AtomicBool =
 /// OT-83 control: called by `idt::halt_kernel_fault` on the ring-0 halt path.
 /// PASS only for the armed ring-0 #UD; anything else fails by name.
 #[cfg(feature = "neo-test-ring0-fault-halts")]
+#[cfg_attr(not(feature = "fatal-report-via-panic"), allow(dead_code))]
 pub fn ring0_fault_reached_halt(vector: crate::user_fault_logic::Vector) {
     if RING0_FAULT_ARMED.load(Ordering::Acquire)
         && vector == crate::user_fault_logic::Vector::InvalidOpcode
@@ -16381,6 +16382,31 @@ extern "C" fn fatal_report_thread() -> ! {
         unsafe { core::ptr::write_bytes(low as *mut u8, FATAL_REPORT_FILL, (high - low) as usize) };
         FATAL_REPORT_FILLED.store(low, Ordering::Release);
         FATAL_REPORT_FAULT_RSP.store(rsp, Ordering::Release);
+        // OT-134 F0b: the reporter measures what it wrote of this fill,
+        // after its report.
+        #[cfg(not(feature = "fatal-report-via-panic"))]
+        neo_fatal::test_tail::observe_stack(low, rsp, FATAL_REPORT_FILL, FATAL_REPORT_STACK);
+    }
+    // OT-134 F0b: the reporter's verdict for the `#UD` below (the NMI
+    // variants arm theirs where they send the NMI).
+    #[cfg(all(
+        not(feature = "fatal-report-via-panic"),
+        not(feature = "neo-test-fatal-report-nmi")
+    ))]
+    {
+        use neo_fatal::test_tail as tail;
+        #[cfg(feature = "neo-test-fatal-report-no-flush")]
+        tail::observe_flushes(crate::log::block_sink::device_flushes_for_test());
+        let flushes = if cfg!(feature = "neo-test-fatal-report-no-flush") {
+            tail::OBSERVE_DEVICE_FLUSHES_UNCHANGED
+        } else {
+            0
+        };
+        tail::arm(
+            crate::fatal::Kind::Exception,
+            6,
+            tail::OBSERVE_STACK_WRITTEN | flushes,
+        );
     }
     #[cfg(feature = "neo-test-fatal-report-nmi")]
     {
@@ -16441,6 +16467,7 @@ fn fatal_report_stack_written() -> u64 {
 /// right after them). The verdict goes out the same way: the lock is still
 /// held.
 #[cfg(feature = "neo-test-fatal-report-holding-serial")]
+#[cfg_attr(not(feature = "fatal-report-via-panic"), allow(dead_code))]
 pub fn fatal_report_printed() {
     if cfg!(feature = "neo-test-fatal-report-no-flush") {
         return;
@@ -25696,6 +25723,21 @@ const SINK_GATE_HOLDER: &str = "sink-gate-holder";
 extern "C" fn sink_gate_holder() -> ! {
     use sink_gate_panic::*;
     crate::arch::x86_64::disable_interrupts();
+    // OT-134 F0b: the canary's stop no longer panics, so there is no panic
+    // drain to skip. What the reporter must find: this thread named at a
+    // context switch, and no flush of the log sink reaching the device
+    // during the report (the stopped holder still holds the gate).
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    {
+        use neo_fatal::test_tail as tail;
+        tail::observe_canary(SINK_GATE_HOLDER, 0, 1);
+        tail::observe_flushes(crate::log::block_sink::device_flushes_for_test());
+        tail::arm(
+            crate::fatal::Kind::ThreadStackOverflow,
+            tail::ANY_VECTOR,
+            tail::OBSERVE_CANARY | tail::OBSERVE_DEVICE_FLUSHES_UNCHANGED,
+        );
+    }
     HOLDER.store(
         crate::arch::x86_64::per_cpu::current_thread_id().wrapping_add(1),
         Ordering::Release,
@@ -51929,6 +51971,36 @@ static KTHREAD_STACK_REACHED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::ne
 #[cfg(feature = "neo-test-kthread-stack-overflow")]
 const KTHREAD_STACK_EATER: &str = "stack-eater";
 
+/// OT-134 F0b: what the fatal reporter must find when the canary stops the
+/// eater: this thread's name, the site and the damaged word, and itself
+/// running on this CPU's timer stack (not on the stack that overflowed).
+#[cfg(all(
+    feature = "neo-test-kthread-stack-overflow",
+    not(feature = "fatal-report-via-panic")
+))]
+fn kthread_stack_overflow_arm() {
+    use neo_fatal::test_tail as tail;
+    let site = if cfg!(feature = "neo-test-kthread-stack-overflow-switch") {
+        0
+    } else {
+        1
+    };
+    // `-exhausted` wrote through every word; the highest is reported.
+    let word = if cfg!(feature = "neo-test-kthread-stack-overflow-exhausted") {
+        3
+    } else {
+        1
+    };
+    tail::observe_canary(KTHREAD_STACK_EATER, site, word);
+    let top = crate::arch::x86_64::per_cpu::timer_stack_top_for_test();
+    tail::observe_on_stack(top.wrapping_sub(20 * 1024), top);
+    tail::arm(
+        crate::fatal::Kind::ThreadStackOverflow,
+        tail::ANY_VECTOR,
+        tail::OBSERVE_CANARY | tail::OBSERVE_ON_STACK,
+    );
+}
+
 /// A kernel thread runs its stack down to the last few hundred bytes by
 /// recursion, then pushes two words that land inside the canary: a real
 /// overflow of the usable stack that stops short of the heap below it, so
@@ -51984,6 +52056,8 @@ extern "C" fn kthread_stack_eater() -> ! {
 ))]
 fn kthread_stack_eat(floor: u64) -> ! {
     kthread_stack_descend(floor, 0);
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    kthread_stack_overflow_arm();
     KTHREAD_STACK_EATEN.store(true, Ordering::Release);
     #[cfg(feature = "neo-test-kthread-stack-overflow-switch")]
     {
@@ -52031,6 +52105,8 @@ fn kthread_stack_exhaust() -> ! {
     }
     KTHREAD_STACK_REACHED[0].store(0, Ordering::Release);
     KTHREAD_STACK_REACHED[1].store(floor, Ordering::Release);
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    kthread_stack_overflow_arm();
     KTHREAD_STACK_EATEN.store(true, Ordering::Release);
     // SAFETY: the new stack is this thread's alone; eight pushes from the
     // canary's top end exactly at the floor; the loop never returns, and
@@ -53227,6 +53303,18 @@ fn run_inference_stack_overflow() -> ! {
     // (3) The overflow: 100 frames (>= 400 KiB) on a 256 KiB stack.
     let overflow_frames = 100usize;
     INFERENCE_STACK_OVERFLOW_ARMED.store(true, Ordering::Release);
+    // OT-134 F0b: the reporter's verdict: a double fault named as an
+    // inference stack overflow, on the low guard.
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    {
+        use neo_fatal::test_tail as tail;
+        tail::observe_guard(0);
+        tail::arm(
+            crate::fatal::Kind::InferenceStackOverflow,
+            8,
+            tail::OBSERVE_INFERENCE_GUARD,
+        );
+    }
     serial_println!(
         "inference_stack overflow armed frames={} bytes>={}",
         overflow_frames,
@@ -53733,6 +53821,7 @@ fn run_inference_stack_kill() -> ! {
 
 /// Called by the `#DF` handler when the fault is in an inference-stack guard.
 #[cfg(feature = "neo-test-inference-stack-overflow")]
+#[cfg_attr(not(feature = "fatal-report-via-panic"), allow(dead_code))]
 pub fn inference_stack_overflow_trap(
     hit: crate::mm::inference_stack_logic::GuardHit,
     cr2: u64,
