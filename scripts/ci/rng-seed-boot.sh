@@ -70,6 +70,8 @@ run_case() { # name features cpu expect(seeded|fail-closed) [extra grep]
         if [ "$expect" = seeded ]; then
             if grep -qF "$failed_closed" "$log" 2>/dev/null; then reason='failed closed'; break; fi
             if grep -q -e 'KERNEL PANIC' -e 'panicked at' "$log" 2>/dev/null; then reason='kernel panic'; break; fi
+            # OT-134 F0b: a fatal trap reports by record, with no panic banner.
+            if grep -qF '[ fatal ] ' "$log" 2>/dev/null; then reason='fatal trap'; break; fi
             if grep -qF "$ready" "$log" 2>/dev/null; then verdict=PASS; reason='DRBG seeded'; break; fi
         else
             if grep -qF "$ready" "$log" 2>/dev/null; then reason='seeded, but must fail closed'; break; fi

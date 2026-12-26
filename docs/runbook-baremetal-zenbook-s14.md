@@ -75,7 +75,11 @@ What to photograph:
 1. **The screen when the run stops**, whether it passes, fails or hangs. Take a sharp, straight-on photo
    of the whole panel. If the text is small in the photo, take a second, closer photo of the area around
    the blank row.
-2. **Any panic or fault screen.**
+2. **Any panic or fault screen.** Since OT-134 F0b a fatal CPU trap (an exception in kernel mode, a
+   double fault, a kernel stack overflow) does not show the panic bar: it draws a band of text over the
+   top rows of the screen, lines starting `[ fatal ]`, with the trap's name, its addresses and the CPU.
+   Photograph the whole band; every line of it matters. An ordinary kernel panic still shows the panic
+   text and the bar.
 3. For Image A, **the desktop** once it is up (the compositor owns the screen from then on; the boot log
    above was mirrored until that moment).
 
