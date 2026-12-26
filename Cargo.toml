@@ -3,6 +3,7 @@
 resolver = "2"
 members = [
     "kernel",
+    "kernel/fatal",
     "userland/libneo",
     "userland/neo-init",
     "userland/neo-worker",
@@ -280,6 +281,19 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sponge-cursor]
 opt-level = 3
+# OT-134 F0b: the closed fatal reporter. In the kernel crate's dev code
+# generation (opt-level 0, debug assertions) one atomic load reaches
+# `panic_fmt` through `core::sync::atomic::atomic_load`'s invalid-ordering
+# arm, and every index reaches `panic_bounds_check`, so no fatal path
+# written there can pass the stack-depth gate. This crate is therefore one
+# code generation in every kernel. It refuses to compile with debug
+# assertions on; an xtask host test holds the other two lines.
+[profile.dev.package.neo-fatal]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+# One unit, as the product image builds everything: the same code in both.
+codegen-units = 1
 [profile.dev.package.core]
 opt-level = 3
 [profile.dev.package.alloc]

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MPL-2.0
+# OT-134 F0b: the closed fatal reporter and the entry marks' write side.
+#
+# This crate is built with a profile override of its own (the workspace
+# Cargo.toml, `[profile.dev.package.neo-fatal]`): opt-level 3, debug
+# assertions off, overflow checks off. In the kernel crate's own dev code
+# generation (opt-level 0) every atomic access and every index reaches a
+# panic path, so nothing written there can pass the stack-depth gate. Built
+# this way the crate has one code generation, linked into every kernel, and
+# the gate checks it in each. `src/lib.rs` refuses to compile without the
+# override.
+[package]
+name = "neo-fatal"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]

@@ -85,3 +85,11 @@ pub fn terminal_cpu_never_flushes() -> bool {
 pub fn panic_flush() {
     block_sink::panic_flush();
 }
+
+/// WIP (OT-134 F0b spike, removed when the reporter lands): keeps the spike
+/// in the image so the stack-depth gate can be run on it. Never called.
+#[used]
+static F0B_SPIKE: extern "C" fn(
+    &core::sync::atomic::AtomicU32,
+    &[core::sync::atomic::AtomicU32; neo_fatal::cpu::MAX_CPUS],
+) -> ! = neo_fatal::neo_fatal_spike;

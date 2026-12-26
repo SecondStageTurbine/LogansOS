@@ -21,9 +21,14 @@ static BOOT: AtomicU32 = AtomicU32::new(0);
 /// handler bumps it first thing, so from then on every CPU charges the boot
 /// counter and records no lock owner, and every window refuses. Those
 /// handlers end in a halt, so the bump is never undone: fail closed.
-static STATE: AtomicU32 = AtomicU32::new(0);
+///
+/// OT-134 F0b: the word itself lives in `neo_fatal::marks`, with the bump
+/// ([`enter_unknown_gs`]), so that a fatal entry's path holds no panic edge
+/// in any code generation. Every other access is here, as before.
+use neo_fatal::marks::HELD_STATE as STATE;
 const READY: u32 = 1;
-const UNKNOWN_GS: u32 = 2;
+#[cfg(feature = "neo-test-sink-gate-gs")]
+use neo_fatal::marks::UNKNOWN_GS;
 
 /// Counters poisoned (an overflow or underflow). Counted, never printed on
 /// the path that found it (it may hold the serial lock); `report` prints.
@@ -210,7 +215,7 @@ pub fn per_cpu_ready() {
 /// undone.
 #[inline(always)]
 pub fn enter_unknown_gs() {
-    STATE.fetch_add(UNKNOWN_GS, Ordering::AcqRel);
+    neo_fatal::marks::enter_unknown_gs();
 }
 
 /// B-38 test legs (`sink_gate_gs_unknown`, `sink_gate_gs_mask`): undo one

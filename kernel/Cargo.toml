@@ -13,6 +13,8 @@ test = false
 bench = false
 
 [dependencies]
+# OT-134 F0b: the closed fatal reporter and the entry marks' write side.
+neo-fatal = { path = "fatal" }
 # Limine bootloader protocol bindings.
 # Pinned to 0.6: 0.2 / 0.4.0 are yanked, and the API was significantly
 # rewritten between 0.5 and 0.6. Our main.rs targets the 0.6 surface:
