@@ -212,9 +212,48 @@ pub unsafe fn init(framebuffer: &Framebuffer) {
         state.height,
         state.pitch_bytes,
     );
+    // OT-134 F0b: publish the framebuffer for the fatal reporter, which
+    // draws its band with no lock. **The published mapping and geometry
+    // never change**: this is called once, the mapping lives for the
+    // kernel's lifetime (the safety contract above), and there is no
+    // run-time mode change. One that unmapped this base would need a
+    // publication protocol of its own before it could be enabled.
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    publish_for_fatal_report(&state);
     *FB.lock() = Some(state);
 
     clear_screen(Color::BLACK);
+}
+
+/// OT-134 F0b (note 22.2): the font, the geometry and the rectangle the
+/// band must never store in, then the base **last**: the base is the
+/// reporter's ready flag. A mode the band cannot draw in is not published.
+#[cfg(not(feature = "fatal-report-via-panic"))]
+fn publish_for_fatal_report(state: &FbState) {
+    use neo_fatal::screen;
+    const _: () = assert!(screen::GLYPH_WIDTH == font::GLYPH_WIDTH);
+    const _: () = assert!(screen::GLYPH_HEIGHT == font::GLYPH_HEIGHT);
+    for index in 0..screen::GLYPHS {
+        screen::set_glyph(index, font::glyph((0x20 + index as u8) as char));
+    }
+    // The microphone indicator's strip is the kernel's against every
+    // framebuffer writer (OT-126 R3). The band never stores there, on or
+    // off.
+    #[cfg(feature = "audio-capture")]
+    let keep = crate::drivers::audio::indicator_logic::strip(state.width, state.height);
+    #[cfg(not(feature = "audio-capture"))]
+    let keep = None;
+    if !screen::publish_geometry(
+        state.base.as_ptr() as usize,
+        state.width,
+        state.height,
+        state.pitch_bytes,
+        state.bpp,
+        keep,
+    ) {
+        return;
+    }
+    screen::publish_base();
 }
 
 // Every function in the kernel that stores to the framebuffer (OT-126 R3,
@@ -235,6 +274,13 @@ pub unsafe fn init(framebuffer: &Framebuffer) {
 // capture-off build, unchanged). A text scan: it catches a raw store in a
 // new function, a new file or a `keep` writer, not a primitive whose own
 // check is broken; the primitives' arithmetic has its own host tests.
+//
+// One writer is outside these two files and outside this scan: the fatal
+// reporter's band (`neo-fatal`, `screen.rs`; OT-134 F0b). It runs only on a
+// CPU that is reporting a fatal entry and never returns. `init` hands it
+// the strip's rectangle, and its one store is behind `may_store`, which
+// refuses that rectangle whether the indicator is on or off (host-tested
+// in that crate).
 //
 // fb-store: drivers/fb/mod.rs | unsafe fn show_refusal( | boot
 // fb-store: drivers/fb/mod.rs | pub unsafe fn init( | boot

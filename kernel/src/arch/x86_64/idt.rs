@@ -1623,10 +1623,9 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     // publishes its record for the owner and halts. Serial B0's window
     // control keeps the old print, which is what it is there to show
     // hanging.
-    #[cfg(not(any(
-        feature = "fatal-report-via-panic",
-        feature = "neo-test-serial-b0-nmi-window-control"
-    )))]
+    // WIP: off until the ruling on how a terminal NMI (which halts one
+    // CPU, not the machine) uses the reporter.
+    #[cfg(any())]
     crate::fatal::trap(
         crate::fatal::Kind::Nmi,
         "NMI",
@@ -1636,19 +1635,11 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
         None,
         crate::fatal::MARKS_TERMINAL,
     );
-    #[cfg(any(
-        feature = "fatal-report-via-panic",
-        feature = "neo-test-serial-b0-nmi-window-control"
-    ))]
     nmi_via_print(sf)
 }
 
 /// F0a's path for the terminal NMI (the kill-switch, and serial B0's window
 /// control).
-#[cfg(any(
-    feature = "fatal-report-via-panic",
-    feature = "neo-test-serial-b0-nmi-window-control"
-))]
 fn nmi_via_print(sf: InterruptStackFrame) {
     #[cfg(not(feature = "sink-gate-stage-off"))]
     crate::log::enter_terminal_trap();
