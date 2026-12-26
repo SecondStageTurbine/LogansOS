@@ -10685,7 +10685,7 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
 fn bound_fatal_lines(label: &str, report: &stack_depth::FatalReport) -> Vec<String> {
     let mut lines = Vec::new();
     for row in &report.rows {
-        let composed = row.total() + 2 * report.reentry;
+        let composed = row.composed();
         let fits = match row.stack {
             stack_depth::FatalStack::Own => {
                 format!("of its {}-byte stack", stack_depth::FATAL_OWN_STACK_BYTES)
@@ -10695,20 +10695,26 @@ fn bound_fatal_lines(label: &str, report: &stack_depth::FatalReport) -> Vec<Stri
             }
         };
         lines.push(format!(
-            "stack-depth [{label}] --bound-fatal {}: {} bytes = cpu {} + stub {} + path {} + reporter {}; with two re-entries {composed} {fits}",
+            "stack-depth [{label}] --bound-fatal {}: {} bytes = cpu {} + stub {} + path {} + reporter {}; with two re-entries of {} on its stack {composed} {fits}",
             row.handler,
             row.total(),
             row.hardware,
             row.stub,
             row.path_bytes,
-            row.reporter
+            row.reporter,
+            row.tail
         ));
         for (name, frame) in &row.path {
             lines.push(format!("  {frame:>6} B  {name}"));
         }
+        for (function, callee, panic, reason) in &row.excluded {
+            lines.push(format!(
+                "  excluded: {function} calls {callee} (reaches {panic}): {reason}"
+            ));
+        }
     }
     lines.push(format!(
-        "stack-depth [{label}] --bound-fatal: {} entries; one re-entry is taken as {} bytes (the worst whole chain of an entry on the interrupted stack); failures: {}",
+        "stack-depth [{label}] --bound-fatal: {} entries; a re-entry is the worst whole chain that can arrive on the row's stack (on the interrupted stack: {} bytes; on a stack of the entry's own: that or the entry again, whichever is larger); failures: {}",
         report.rows.len(),
         report.reentry,
         report.failures.len()
@@ -10743,6 +10749,7 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
             other => return Err(format!("stack-depth: unknown option `{other}`")),
         }
     }
+    let whole_pair = elf.is_none() && (codes.is_empty() || codes == ["dev", "product"]);
     let mut kernels: Vec<(String, PathBuf)> = Vec::new();
     if let Some(elf) = elf {
         kernels.push((elf.clone(), PathBuf::from(elf)));
@@ -10759,12 +10766,30 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
         // halt is closed and, composed with two re-entries, fits the stack
         // it runs on. Fails on anything else.
         let mut failed = false;
+        let mut reports = Vec::new();
         for (label, elf) in &kernels {
             let report = stack_depth::bound_fatal_elf(elf)?;
             for line in bound_fatal_lines(label, &report) {
                 println!("{line}");
             }
             failed |= !report.failures.is_empty();
+            reports.push(report);
+        }
+        // An exclusion of the table that matched in no kernel is stale.
+        // Only the gate's own pair (the dev and the product kernel) can say
+        // so: one kernel alone, or a test kernel, holds fewer of the paths.
+        if whole_pair {
+            let all: Vec<&stack_depth::FatalReport> = reports.iter().collect();
+            for (handler, callee) in stack_depth::stale_exclusions(&all) {
+                println!(
+                    "  FAIL {handler}: the excluded callee {callee} matched in no kernel: a stale exclusion"
+                );
+                failed = true;
+            }
+        } else {
+            println!(
+                "stack-depth --bound-fatal: stale exclusions are checked only on the dev and product kernels together"
+            );
         }
         if failed {
             return Err(

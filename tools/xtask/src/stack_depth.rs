@@ -3626,6 +3626,12 @@ pub struct FatalEntry {
     pub handler: &'static str,
     pub stack: FatalStack,
     pub hardware: u64,
+    /// Callees of the functions between the handler and the reporter that
+    /// may reach a panic path, by whole name, each with its reason: they
+    /// are the handler's non-fatal paths (a ring-3 kill, a fixup), not a
+    /// step of the fatal report. A panic-reaching callee that is not named
+    /// here fails the gate, and so does a name here that matches nothing.
+    pub excluded: &'static [(&'static str, &'static str)],
 }
 
 /// What the CPU pushes: five words, an error code for some, and up to
@@ -3633,13 +3639,32 @@ pub struct FatalEntry {
 const TRAP: u64 = 40 + 8;
 const TRAP_WITH_CODE: u64 = 48 + 8;
 
-const fn interrupted(handler: &'static str, hardware: u64) -> FatalEntry {
+const fn interrupted(
+    handler: &'static str,
+    hardware: u64,
+    excluded: &'static [(&'static str, &'static str)],
+) -> FatalEntry {
     FatalEntry {
         handler,
         stack: FatalStack::Interrupted,
         hardware,
+        excluded,
     }
 }
+
+/// The exceptions' ring-3 leg, the one exclusion most entries have.
+const RING3_LEG: &[(&str, &str)] = &[(
+    "kernel::arch::x86_64::idt::contain_user_fault",
+    "the ring-3 leg: the faulting process is killed and the kernel goes on; for a trap in kernel mode it returns at once, before the report",
+)];
+
+/// A test kernel's hooks in a handler (`kernel::test_harness::...`): what a
+/// scenario runs in place of, or ahead of, the report. They are in no
+/// shipped kernel, so the table cannot name them per entry without every
+/// such name being stale in the two kernels the gate holds; they are
+/// excluded by this prefix, and the report lists each one it met.
+const TEST_HOOKS: &str = "kernel::test_harness::";
+const TEST_HOOK_REASON: &str = "a test kernel's hook; in no shipped kernel";
 
 /// The fatal entries (OT-134 note 22.4). A handler in this table that the
 /// kernel holds must reach a root; one the kernel does not hold (a build
@@ -3649,11 +3674,13 @@ pub const FATAL_ENTRIES: &[FatalEntry] = &[
         handler: "kernel::arch::x86_64::idt::double_fault",
         stack: FatalStack::Own,
         hardware: TRAP_WITH_CODE,
+        excluded: &[],
     },
     FatalEntry {
         handler: "kernel::sched::stack_canary::report",
         stack: FatalStack::Own,
         hardware: 0,
+        excluded: &[],
     },
     // The NMI runs on its own IST stack. Its terminal path reports without
     // claiming (note 22.3); the path to the root is the same call.
@@ -3661,31 +3688,65 @@ pub const FATAL_ENTRIES: &[FatalEntry] = &[
         handler: "kernel::arch::x86_64::idt::nmi",
         stack: FatalStack::Own,
         hardware: TRAP,
+        excluded: &[(
+            "kernel::arch::x86_64::cpu_stop::park_from_nmi",
+            "the shutdown park: during a shutdown this CPU halts there quietly; otherwise it returns at once, before the report (only in kernels with the shutdown path)",
+        )],
     },
-    interrupted("kernel::arch::x86_64::idt::machine_check", TRAP),
-    interrupted("kernel::arch::x86_64::idt::divide_error", TRAP),
-    interrupted("kernel::arch::x86_64::idt::debug", TRAP),
-    interrupted("kernel::arch::x86_64::idt::overflow", TRAP),
-    interrupted("kernel::arch::x86_64::idt::bound_range", TRAP),
-    interrupted("kernel::arch::x86_64::idt::invalid_opcode", TRAP),
-    interrupted("kernel::arch::x86_64::idt::device_not_available", TRAP),
-    interrupted("kernel::arch::x86_64::idt::invalid_tss", TRAP_WITH_CODE),
+    interrupted("kernel::arch::x86_64::idt::machine_check", TRAP, &[]),
+    interrupted("kernel::arch::x86_64::idt::divide_error", TRAP, RING3_LEG),
+    interrupted("kernel::arch::x86_64::idt::debug", TRAP, RING3_LEG),
+    interrupted("kernel::arch::x86_64::idt::overflow", TRAP, RING3_LEG),
+    interrupted("kernel::arch::x86_64::idt::bound_range", TRAP, RING3_LEG),
+    interrupted("kernel::arch::x86_64::idt::invalid_opcode", TRAP, RING3_LEG),
+    interrupted(
+        "kernel::arch::x86_64::idt::device_not_available",
+        TRAP,
+        RING3_LEG,
+    ),
+    interrupted(
+        "kernel::arch::x86_64::idt::invalid_tss",
+        TRAP_WITH_CODE,
+        &[],
+    ),
     interrupted(
         "kernel::arch::x86_64::idt::segment_not_present",
         TRAP_WITH_CODE,
+        RING3_LEG,
     ),
     interrupted(
         "kernel::arch::x86_64::idt::stack_segment_fault",
         TRAP_WITH_CODE,
+        RING3_LEG,
     ),
     interrupted(
         "kernel::arch::x86_64::idt::general_protection_fault",
         TRAP_WITH_CODE,
+        RING3_LEG,
     ),
-    interrupted("kernel::arch::x86_64::idt::page_fault", TRAP_WITH_CODE),
-    interrupted("kernel::arch::x86_64::idt::x87_floating_point", TRAP),
-    interrupted("kernel::arch::x86_64::idt::alignment_check", TRAP_WITH_CODE),
-    interrupted("kernel::arch::x86_64::idt::simd_floating_point", TRAP),
+    interrupted(
+        "kernel::arch::x86_64::idt::page_fault",
+        TRAP_WITH_CODE,
+        &[(
+            "kernel::sched::process::fault_kill_current_user",
+            "the ring-3 leg: the faulting process is killed and the kernel goes on; never taken for a fault in kernel mode",
+        )],
+    ),
+    interrupted(
+        "kernel::arch::x86_64::idt::x87_floating_point",
+        TRAP,
+        RING3_LEG,
+    ),
+    interrupted(
+        "kernel::arch::x86_64::idt::alignment_check",
+        TRAP_WITH_CODE,
+        RING3_LEG,
+    ),
+    interrupted(
+        "kernel::arch::x86_64::idt::simd_floating_point",
+        TRAP,
+        RING3_LEG,
+    ),
 ];
 
 /// One entry's sum.
@@ -3704,12 +3765,28 @@ pub struct FatalBound {
     pub path_bytes: u64,
     /// Everything the root reaches, to the halt.
     pub reporter: u64,
+    /// The entry's exclusions that matched in this kernel: the function on
+    /// the way, its callee, the panic path that callee reaches, the reason.
+    pub excluded: Vec<(String, String, String, String)>,
+    /// One re-entry **on this entry's stack** (relay 1073 item 3): the
+    /// worst whole chain of anything that can arrive there while this
+    /// entry's report is live. On the interrupted stack that is an entry
+    /// that itself arrives on the interrupted stack. On a stack of the
+    /// entry's own it is also this entry again, taken as if it stacked
+    /// below the live frames. Each chain counts what the CPU pushes for it,
+    /// alignment included, once.
+    pub tail: u64,
 }
 
 impl FatalBound {
     /// `P(E)`: the owner's chain from this entry.
     pub fn total(&self) -> u64 {
         self.hardware + self.stub + self.path_bytes + self.reporter
+    }
+
+    /// The live chain and two re-entries on the same stack.
+    pub fn composed(&self) -> u64 {
+        self.total() + 2 * self.tail
     }
 }
 
@@ -3718,12 +3795,17 @@ impl FatalBound {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FatalReport {
     pub rows: Vec<FatalBound>,
-    /// One re-entry on the same stack: the worst whole chain of an entry
-    /// that arrives on the interrupted stack. The nested path and the
-    /// minimal tail are each shorter than that chain, so taking it for
-    /// both (`P + 2 * reentry`) is only stricter.
+    /// The worst whole chain of an entry that arrives on the interrupted
+    /// stack: what one re-entry costs on any stack, at the least (each
+    /// row's own figure is [`FatalBound::tail`]). The nested path and the
+    /// minimal tail are each shorter than a whole chain, so taking a whole
+    /// chain for both re-entries is only stricter.
     pub reentry: u64,
     pub failures: Vec<String>,
+    /// Exclusions of the table that matched nothing in this kernel, as
+    /// (handler, callee). The dev and the product kernel inline differently,
+    /// so the gate fails on one that matched in **no** kernel it was given.
+    pub unused_exclusions: Vec<(String, String)>,
 }
 
 /// What [`Graph::fatal_path`] carries down its recursion.
@@ -3891,6 +3973,73 @@ impl Graph {
                 };
                 let found = self.fatal_path(handler, &mut walk);
                 report.failures.append(&mut walk.failures);
+                // Relay 1073 item 1: every function between the handler and
+                // a root is part of the fatal path, whichever of its calls
+                // the deepest path takes. None may transfer through a
+                // pointer. None may call something that reaches a panic
+                // path, unless the table names that callee as one of this
+                // entry's non-fatal paths.
+                let mut excluded = Vec::new();
+                let mut matched: BTreeSet<&str> = BTreeSet::new();
+                let mut prefix = vec![handler];
+                let mut seen = BTreeSet::from([handler]);
+                while let Some(addr) = prefix.pop() {
+                    let function = &self.functions[&addr];
+                    for site in &function.indirect {
+                        report.failures.push(format!(
+                            "{}: {} is on the way to the reporter and transfers through a pointer: {site}",
+                            entry.handler, function.name
+                        ));
+                    }
+                    for callee in &function.callees {
+                        if roots.contains(callee) {
+                            continue;
+                        }
+                        if on_the_way.contains(callee) {
+                            if seen.insert(*callee) {
+                                prefix.push(*callee);
+                            }
+                            continue;
+                        }
+                        let Some(panic) = self.reaches_panic(*callee) else {
+                            continue;
+                        };
+                        let name = self.name(*callee);
+                        if name.starts_with(TEST_HOOKS) {
+                            excluded.push((
+                                function.name.clone(),
+                                name,
+                                panic,
+                                TEST_HOOK_REASON.to_string(),
+                            ));
+                            continue;
+                        }
+                        match entry.excluded.iter().find(|(n, _)| *n == name) {
+                            Some((n, reason)) => {
+                                matched.insert(n);
+                                excluded.push((
+                                    function.name.clone(),
+                                    name,
+                                    panic,
+                                    reason.to_string(),
+                                ));
+                            }
+                            None => report.failures.push(format!(
+                                "{}: {} is on the way to the reporter and calls {name}, which reaches a panic path ({panic}); it is not one of the entry's excluded non-fatal paths",
+                                entry.handler, function.name
+                            )),
+                        }
+                    }
+                }
+                excluded.sort();
+                excluded.dedup();
+                for (name, _) in entry.excluded {
+                    if !matched.contains(name) {
+                        report
+                            .unused_exclusions
+                            .push((entry.handler.to_string(), name.to_string()));
+                    }
+                }
                 let Some((bytes, path)) = found else {
                     continue;
                 };
@@ -3918,6 +4067,8 @@ impl Graph {
                         .collect(),
                     path_bytes: bytes - reporter_bytes,
                     reporter: reporter_bytes,
+                    excluded,
+                    tail: 0,
                 });
             }
         }
@@ -3935,18 +4086,50 @@ impl Graph {
             .map(FatalBound::total)
             .max()
             .unwrap_or(0);
+        // Per entry and per stack. Each own-stack entry of the table has a
+        // stack to itself (the double fault's, the NMI's, the timer stack
+        // the canary's stop moves to), so what can arrive on it while its
+        // report is live is that entry again, or an entry that takes the
+        // interrupted stack.
+        let interrupted = report.reentry;
+        for row in &mut report.rows {
+            row.tail = match row.stack {
+                FatalStack::Own => interrupted.max(row.total()),
+                FatalStack::Interrupted => interrupted,
+            };
+        }
         for row in &report.rows {
-            let composed = row.total() + 2 * report.reentry;
+            let composed = row.composed();
             if row.stack == FatalStack::Own && composed > capacity {
                 report.failures.push(format!(
-                    "{}: {composed} bytes with two re-entries ({} + 2 x {}) do not fit its {capacity}-byte stack",
+                    "{}: {composed} bytes with two re-entries on its stack ({} + 2 x {}) do not fit its {capacity}-byte stack",
                     row.handler,
                     row.total(),
-                    report.reentry
+                    row.tail
                 ));
             }
         }
         report
+    }
+
+    /// The first panic path `addr` is or reaches by direct calls, by name.
+    fn reaches_panic(&self, addr: u64) -> Option<String> {
+        let mut seen = BTreeSet::from([addr]);
+        let mut queue = vec![addr];
+        while let Some(at) = queue.pop() {
+            let Some(function) = self.functions.get(&at) else {
+                continue;
+            };
+            if PANIC_PATHS.iter().any(|p| function.name.contains(p)) {
+                return Some(function.name.clone());
+            }
+            for callee in &function.callees {
+                if seen.insert(*callee) {
+                    queue.push(*callee);
+                }
+            }
+        }
+        None
     }
 
     /// The deepest path from `addr` to a root through functions that can
@@ -4010,6 +4193,22 @@ impl Graph {
     }
 }
 
+/// Exclusions that matched in none of `reports`: stale entries of the
+/// table. The dev and the product kernel inline differently and hold
+/// different features, so an exclusion need only match in one of the
+/// kernels the gate holds; one that matches in none names nothing.
+pub fn stale_exclusions(reports: &[&FatalReport]) -> Vec<(String, String)> {
+    let Some((first, rest)) = reports.split_first() else {
+        return Vec::new();
+    };
+    first
+        .unused_exclusions
+        .iter()
+        .filter(|unused| rest.iter().all(|r| r.unused_exclusions.contains(unused)))
+        .cloned()
+        .collect()
+}
+
 /// [`Graph::bound_fatal`] on a built kernel, with the real table and the
 /// real stack size.
 pub fn bound_fatal_elf(elf: &Path) -> Result<FatalReport, String> {
@@ -4067,7 +4266,7 @@ mod tests {
     /// reporter.
     const FATAL: &str = "\
 0000000000001000 <kernel::arch::x86_64::idt::invalid_opcode>:
-    1000:\tcallq\t0x9000 <other>
+    1000:\tcallq\t0x9000 <kernel::arch::x86_64::idt::contain_user_fault>
     1005:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>
     100a:\tretq
 
@@ -4097,7 +4296,7 @@ mod tests {
     8000:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>
     8005:\tud2
 
-0000000000009000 <other>:
+0000000000009000 <kernel::arch::x86_64::idt::contain_user_fault>:
     9000:\tcallq\t0xa000 <core::panicking::panic_fmt>
     9005:\tretq
 
@@ -4165,9 +4364,26 @@ mod tests {
         assert_eq!(df.total(), 56 + 0x300 + 8 + 0x40 + 8 + reporter);
         // One re-entry: the worst entry on the interrupted stack.
         assert_eq!(report.reentry, ud.total());
-        // `other`'s panic is not on the way to the reporter: no failure,
-        // and its frame is in no sum.
+        // The ring-3 leg's panic is not on the way to the reporter, and
+        // the table names that callee for this entry: no failure, its frame
+        // is in no sum, and the row says which exclusion it used.
         assert_eq!(report.rows.len(), 2);
+        assert_eq!(ud.excluded.len(), 1);
+        assert_eq!(
+            (ud.excluded[0].0.as_str(), ud.excluded[0].1.as_str()),
+            (
+                "kernel::arch::x86_64::idt::invalid_opcode",
+                "kernel::arch::x86_64::idt::contain_user_fault"
+            )
+        );
+        assert_eq!(ud.excluded[0].2, "core::panicking::panic_fmt");
+        assert!(df.excluded.is_empty());
+        // Per stack: on the interrupted stack a re-entry is the worst
+        // interrupted entry; on the double fault's own stack it is the
+        // double fault again, which is larger here.
+        assert_eq!(ud.tail, ud.total());
+        assert_eq!(df.tail, df.total());
+        assert_eq!(df.composed(), 3 * df.total());
     }
 
     /// The canary's stop is reached from every context switch by a stack
@@ -4177,7 +4393,7 @@ mod tests {
     fn the_fatal_gate_does_not_walk_through_another_entry_or_a_stack_transfer() {
         let text = FATAL.replace(
             "    9000:\tcallq\t0xa000 <core::panicking::panic_fmt>\n",
-            "    9000:\tcallq\t0xa000 <core::panicking::panic_fmt>\n    9003:\tcallq\t0xb000 <kernel::sched::stack_canary::overflowed>\n    9004:\tcallq\t0x9000 <other>\n",
+            "    9000:\tcallq\t0xa000 <core::panicking::panic_fmt>\n    9003:\tcallq\t0xb000 <kernel::sched::stack_canary::overflowed>\n    9004:\tcallq\t0x9000 <kernel::arch::x86_64::idt::contain_user_fault>\n",
         ) + "
 000000000000b000 <kernel::sched::stack_canary::overflowed>:
     b000:\tcallq\t0xc000 <kernel::sched::stack_canary::report>
@@ -4192,7 +4408,7 @@ mod tests {
         sizes.insert(0xc000, 0x400);
         let report = fatal_gate(&text, &sizes, FATAL_OWN_STACK_BYTES);
         assert_eq!(report.failures, Vec::<String>::new());
-        // `other` recurses and reaches the canary's stop; neither is on
+        // The ring-3 leg recurses and reaches the canary's stop; neither is on
         // `invalid_opcode`'s way to the reporter.
         let ud = report
             .rows
@@ -4218,7 +4434,8 @@ mod tests {
             .iter()
             .find(|r| r.handler.ends_with("::double_fault"))
             .unwrap();
-        let composed = df.total() + 2 * all.reentry;
+        let composed = df.composed();
+        assert_eq!(composed, df.total() + 2 * df.tail);
         // Each chain fits a stack of this size by itself; together with two
         // re-entries they need `composed`.
         assert!(df.total() < composed - 1 && all.reentry < composed - 1);
@@ -4318,7 +4535,7 @@ mod tests {
         // One entry that goes elsewhere.
         let misses = FATAL.replace(
             "    8000:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>\n",
-            "    8000:\tcallq\t0x9000 <other>\n",
+            "    8000:\tcallq\t0x9000 <kernel::arch::x86_64::idt::contain_user_fault>\n",
         );
         let report = gate(&misses);
         assert!(fails_with(
@@ -4345,6 +4562,173 @@ mod tests {
             &gate(&unread),
             "is on the way to the reporter and holds code the check cannot read"
         ));
+    }
+
+    /// Relay 1073 item 3: a re-entry is taken per entry and per stack. An
+    /// entry on a stack of its own can arrive there again, so its row is
+    /// held to its own chain three times over, however small the entries
+    /// on the interrupted stack are.
+    #[test]
+    fn the_fatal_gate_takes_re_entry_per_stack() {
+        // The NMI on its own stack with a large frame; `#UD` is small.
+        let text = FATAL.replace(
+            "0000000000008000 <kernel::arch::x86_64::idt::double_fault>:",
+            "0000000000008000 <kernel::arch::x86_64::idt::nmi>:",
+        );
+        let all = fatal_gate(&text, &fatal_sizes(), FATAL_OWN_STACK_BYTES);
+        assert_eq!(all.failures, Vec::<String>::new());
+        let nmi = all
+            .rows
+            .iter()
+            .find(|r| r.handler.ends_with("::nmi"))
+            .unwrap();
+        let ud = all
+            .rows
+            .iter()
+            .find(|r| r.handler.ends_with("::invalid_opcode"))
+            .unwrap();
+        assert!(nmi.total() > ud.total());
+        // The old rule's sum (the live chain and two interrupted entries)
+        // is not enough: the same input must fail at that capacity.
+        let old_rule = nmi.total() + 2 * ud.total();
+        assert!(old_rule < 3 * nmi.total());
+        let report = fatal_gate(&text, &fatal_sizes(), old_rule);
+        assert!(fails_with(&report, "do not fit"), "{:?}", report.failures);
+        // The rule: the live chain and two more of the same.
+        assert_eq!(
+            fatal_gate(&text, &fatal_sizes(), 3 * nmi.total()).failures,
+            Vec::<String>::new()
+        );
+        assert!(fails_with(
+            &fatal_gate(&text, &fatal_sizes(), 3 * nmi.total() - 1),
+            "do not fit"
+        ));
+        // When the interrupted entries are the larger, they are the tail.
+        let mut sizes = fatal_sizes();
+        sizes.insert(0x8000, 0x10);
+        let small = fatal_gate(&text, &sizes, FATAL_OWN_STACK_BYTES);
+        let nmi = small
+            .rows
+            .iter()
+            .find(|r| r.handler.ends_with("::nmi"))
+            .unwrap();
+        assert!(nmi.total() < small.reentry);
+        assert_eq!(nmi.composed(), nmi.total() + 2 * small.reentry);
+    }
+
+    /// Relay 1073 item 1: every function between a handler and the reporter
+    /// is held, not only the deepest path through it.
+    #[test]
+    fn the_fatal_gate_refuses_a_pointer_or_a_panic_on_the_way_to_the_reporter() {
+        let sizes = fatal_sizes();
+        let gate = |text: &str| fatal_gate(text, &sizes, FATAL_OWN_STACK_BYTES);
+        // A pointer call in the handler, beside its direct call.
+        let pointer = FATAL.replace(
+            "    1005:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>\n",
+            "    1002:\tcallq\t*%rax\n    1005:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>\n",
+        );
+        let report = gate(&pointer);
+        assert!(
+            fails_with(
+                &report,
+                "kernel::arch::x86_64::idt::invalid_opcode is on the way to the reporter and transfers through a pointer"
+            ),
+            "{:?}",
+            report.failures
+        );
+        // The shared helper calls a panic path, then the root.
+        let panics = FATAL.replace(
+            "    2000:\tcallq\t0x3000 <neo_fatal::entry::trap>\n",
+            "    1ffb:\tcallq\t0xa000 <core::panicking::panic_fmt>\n    2000:\tcallq\t0x3000 <neo_fatal::entry::trap>\n",
+        );
+        let report = gate(&panics);
+        assert!(
+            fails_with(
+                &report,
+                "kernel::arch::x86_64::idt::fatal_kernel_trap is on the way to the reporter and calls core::panicking::panic_fmt, which reaches a panic path"
+            ),
+            "{:?}",
+            report.failures
+        );
+        // Both entries that use the helper fail.
+        assert_eq!(report.failures.len(), 2);
+        // A callee that only reaches a panic further down, not named for
+        // the entry.
+        let deeper = FATAL.replace(
+            "    1005:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>\n",
+            "    1003:\tcallq\t0xd000 <helper>\n    1005:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>\n",
+        ) + "
+000000000000d000 <helper>:
+    d000:\tcallq\t0xe000 <deeper>
+    d005:\tretq
+
+000000000000e000 <deeper>:
+    e000:\tcallq\t0xa000 <core::panicking::panic_fmt>
+    e005:\tretq
+";
+        let report = gate(&deeper);
+        assert!(
+            fails_with(&report, "calls helper, which reaches a panic path"),
+            "{:?}",
+            report.failures
+        );
+        // The same callee excluded for another entry does not excuse this
+        // one: `double_fault` has no exclusion for the ring-3 leg.
+        let wrong_entry = FATAL.replace(
+            "    8000:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>\n",
+            "    7ffb:\tcallq\t0x9000 <kernel::arch::x86_64::idt::contain_user_fault>\n    8000:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>\n",
+        );
+        let report = gate(&wrong_entry);
+        assert!(
+            fails_with(
+                &report,
+                "kernel::arch::x86_64::idt::double_fault: kernel::arch::x86_64::idt::double_fault is on the way to the reporter and calls kernel::arch::x86_64::idt::contain_user_fault"
+            ),
+            "{:?}",
+            report.failures
+        );
+        // A test kernel's hook is excluded by its prefix, and listed.
+        let hook = FATAL.replace(
+            "    8000:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>\n",
+            "    7ffb:\tcallq\t0xd000 <kernel::test_harness::some_trap>\n    8000:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>\n",
+        ) + "
+000000000000d000 <kernel::test_harness::some_trap>:
+    d000:\tcallq\t0xa000 <core::panicking::panic_fmt>
+    d005:\tretq
+";
+        let report = gate(&hook);
+        assert_eq!(report.failures, Vec::<String>::new());
+        let df = report
+            .rows
+            .iter()
+            .find(|r| r.handler.ends_with("::double_fault"))
+            .unwrap();
+        assert_eq!(df.excluded[0].1, "kernel::test_harness::some_trap");
+    }
+
+    /// An exclusion of the table that matches nothing is stale: it must
+    /// match in at least one of the kernels the gate holds.
+    #[test]
+    fn the_fatal_gate_finds_a_stale_exclusion() {
+        let used = fatal_gate(FATAL, &fatal_sizes(), FATAL_OWN_STACK_BYTES);
+        let ring3 = (
+            "kernel::arch::x86_64::idt::invalid_opcode".to_string(),
+            "kernel::arch::x86_64::idt::contain_user_fault".to_string(),
+        );
+        assert!(!used.unused_exclusions.contains(&ring3));
+        // The same kernel without the handler's call to the ring-3 leg.
+        let text = FATAL.replace(
+            "    1000:\tcallq\t0x9000 <kernel::arch::x86_64::idt::contain_user_fault>\n",
+            "    1000:\tnop\n",
+        );
+        let unused = fatal_gate(&text, &fatal_sizes(), FATAL_OWN_STACK_BYTES);
+        assert_eq!(unused.failures, Vec::<String>::new());
+        assert_eq!(unused.unused_exclusions, vec![ring3.clone()]);
+        // Matched in one kernel of the pair: not stale. In neither: stale.
+        assert_eq!(stale_exclusions(&[&used, &unused]), Vec::new());
+        assert_eq!(stale_exclusions(&[&unused, &used]), Vec::new());
+        assert_eq!(stale_exclusions(&[&unused, &unused]), vec![ring3]);
+        assert_eq!(stale_exclusions(&[]), Vec::new());
     }
 
     fn small_sizes() -> BTreeMap<u64, u64> {

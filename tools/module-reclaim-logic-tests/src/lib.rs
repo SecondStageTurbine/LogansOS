@@ -610,6 +610,10 @@ mod inference_stack_tests {
         assert_eq!(guard_hit(REGION, stack_top(REGION) + 4096), None);
         assert_eq!(guard_hit(REGION, REGION - 1), None);
         assert_eq!(guard_hit(0, 0), None, "no stack mapped: nothing is a guard");
+        // No overflow check on the way (the double fault's handler calls
+        // this before it reports): a region at the top of the address space.
+        assert_eq!(guard_hit(u64::MAX - 10, u64::MAX), Some(GuardHit::Low));
+        assert_eq!(guard_hit(u64::MAX - 10, 5), None);
     }
 
     #[test]
