@@ -1421,6 +1421,14 @@ jobs:
         if: success() || failure()
         run: cargo run -p xtask -- stack-depth --body-window
 
+      # OT-134 P0b (PM, 2026-12-26): the interrupt arrivals' stack bounds, as
+      # a gate. Exits 1 if a bound the check makes does not hold, and 2 if an
+      # arrival has no bound and is not on the recorded list (the four since
+      # #270 stay on it until R5 bounds `sched::exit`'s chain; a fifth fails).
+      - name: xtask stack-depth (dev and product kernels, blocking)
+        if: success() || failure()
+        run: cargo run -p xtask -- stack-depth
+
       # L7.2: subtraction as a gate. Two numbers image A must pay for — the
       # shipped kernel's `.text` and the assembled (model-less) ISO. The
       # ceilings live in tools/size-budget.toml; crossing one fails here with

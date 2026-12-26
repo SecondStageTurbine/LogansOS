@@ -6719,7 +6719,19 @@ mod tests {
         assert!(RECORDED_UNBOUNDED.contains(&"kernel::arch::x86_64::idt::machine_check"));
         assert!(!RECORDED_UNBOUNDED.iter().any(|r| r.ends_with("stop_ipi")));
         assert!(!RECORDED_UNBOUNDED.contains(&"machine_check"));
-        // The four recorded since #270 say why, and only they do.
+        // The four recorded since #270 say why, and only they do. The list
+        // is exactly those four (PM, 2026-12-26): their kill runs at
+        // irq_depth 0 since OT-134 P0b, and its chain's bound is R5's.
+        assert_eq!(
+            RECORDED_SINCE_270,
+            [
+                "tlb_shootdown_ipi_entry",
+                "nvme_msi_interrupt_entry",
+                "spurious_interrupt_entry",
+                "i8042_interrupt_entry",
+            ]
+        );
+        assert_eq!(RECORDED_UNBOUNDED.len(), 6 + RECORDED_SINCE_270.len());
         for which in RECORDED_SINCE_270 {
             assert!(RECORDED_UNBOUNDED.contains(which), "{which}");
             assert!(recorded_reason(which).contains("PR #270"), "{which}");
