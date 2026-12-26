@@ -554,9 +554,65 @@ macro_rules! irq_depth_lower {
     };
 }
 
+/// The macro's body call. `tail=1` (the reschedule IPI, OT-134 P0b): the
+/// body returns a request and the shared tail (`irq_tail_asm`) decides.
+/// Otherwise, and with `irq-tail-off`: raise, call, lower, as P0a; test
+/// kernels check the body returned with IF = 0 (note 19.3 item 5).
+#[cfg(not(feature = "irq-tail-off"))]
+macro_rules! irq_body_call {
+    () => {
+        concat!(
+            "    .if \\tail\n",
+            irq_tail_asm!("[rbp + 128]", "\\body"),
+            "    .else\n",
+            "    mov rdi, [rbp + 128]\n",
+            irq_depth_raise!(),
+            "    call \\body\n",
+            irq_body_if_check!(),
+            irq_depth_lower!(),
+            "    .endif\n",
+        )
+    };
+}
+#[cfg(feature = "irq-tail-off")]
+macro_rules! irq_body_call {
+    () => {
+        concat!(
+            "    mov rdi, [rbp + 128]\n",
+            irq_depth_raise!(),
+            "    call \\body\n",
+            irq_depth_lower!(),
+        )
+    };
+}
+#[cfg(not(feature = "irq-tail-off"))]
+macro_rules! irq_tail_late_lower_macro {
+    () => {
+        concat!("    .if \\tail\n", irq_tail_late_lower!(), "    .endif\n")
+    };
+}
+#[cfg(feature = "irq-tail-off")]
+macro_rules! irq_tail_late_lower_macro {
+    () => {
+        ""
+    };
+}
+#[cfg(not(feature = "irq-tail-off"))]
+macro_rules! reschedule_ipi_instance {
+    () => {
+        "swapgs_irq_entry reschedule_ipi_entry, reschedule_ipi_body, 1, 1\n"
+    };
+}
+#[cfg(feature = "irq-tail-off")]
+macro_rules! reschedule_ipi_instance {
+    () => {
+        "swapgs_irq_entry reschedule_ipi_entry, reschedule_ipi_body\n"
+    };
+}
+
 global_asm!(concat!(
     r#"
-.macro swapgs_irq_entry entry, body, count=1
+.macro swapgs_irq_entry entry, body, count=1, tail=0
 .global \entry
 .type \entry, @function
 \entry:
@@ -607,13 +663,8 @@ global_asm!(concat!(
     r#"
     # ALIGNMENT INVARIANT (do not insert any push between here and `call`):
     # the save area leaves RSP 16-aligned, so the body enters at RSP = 8 mod 16.
-    mov rdi, [rbp + 128]
 "#,
-    irq_depth_raise!(),
-    r#"
-    call \body
-"#,
-    irq_depth_lower!(),
+    irq_body_call!(),
     irq_fpu_restore!(),
     r#"
     mov rsp, rbp
@@ -641,6 +692,7 @@ global_asm!(concat!(
     je 3f
 "#,
     user_return_rip_check!("rsp + 12", "user_return_rip_refused_skip8"),
+    irq_tail_late_lower_macro!(),
     r#"
     swapgs
 3:
@@ -650,7 +702,9 @@ global_asm!(concat!(
 .endm
 
 swapgs_irq_entry tlb_shootdown_ipi_entry, tlb_shootdown_ipi_body
-swapgs_irq_entry reschedule_ipi_entry, reschedule_ipi_body
+"#,
+    reschedule_ipi_instance!(),
+    r#"
 swapgs_irq_entry ahci_msi_interrupt_entry, ahci_msi_interrupt_body
 swapgs_irq_entry nvme_msi_interrupt_entry, nvme_msi_interrupt_body
 swapgs_irq_entry virtio_blk_msi_interrupt_entry, virtio_blk_msi_interrupt_body
@@ -1367,6 +1421,7 @@ extern "x86-interrupt" fn machine_check(sf: InterruptStackFrame) -> ! {
 }
 
 #[unsafe(no_mangle)]
+#[cfg(feature = "irq-tail-off")]
 extern "C" fn reschedule_ipi_body(from_ring3: u64) {
     record_irq_entry(IRQ_RING3_RESCHEDULE, from_ring3);
     // OT-61 C1.1 hang discriminator: per-CPU receive count for the reschedule
@@ -1391,6 +1446,30 @@ extern "C" fn reschedule_ipi_body(from_ring3: u64) {
     // syscall return checks.
     if from_ring3 != 0 {
         crate::sched::exit_current_if_force_killed();
+    }
+}
+
+/// OT-134 P0b: the reschedule IPI's body returns its request. From ring 3 it
+/// asks for the exit check (a retire or a force-kill on another CPU sent the
+/// IPI, OT-61 C1.3b and OT-93), which the stub's tail takes at `irq_depth` 0;
+/// from ring 0 the thread is inside a syscall, whose return path checks.
+#[unsafe(no_mangle)]
+#[cfg(not(feature = "irq-tail-off"))]
+extern "C" fn reschedule_ipi_body(from_ring3: u64) -> u64 {
+    record_irq_entry(IRQ_RING3_RESCHEDULE, from_ring3);
+    // OT-61 C1.1 hang discriminator: per-CPU receive count for the reschedule
+    // IPI, regardless of the interrupted ring. `record_irq_entry` above is
+    // global AND ring-3-only, so it cannot answer "did CPU 2 actually receive
+    // the IPI CPU 0 sent it?" — the first question a stranded-wake hunt must
+    // settle. Deliberately still EOI-only otherwise (CP-15: the reschedule is
+    // implicit, taken on the target's next scheduler entry).
+    #[cfg(feature = "neo-test")]
+    crate::sched::wake_trace::note_ipi_recv();
+    apic::end_of_interrupt();
+    if from_ring3 != 0 {
+        crate::sched::irq_tail::REQ_EXIT_CHECK
+    } else {
+        0
     }
 }
 

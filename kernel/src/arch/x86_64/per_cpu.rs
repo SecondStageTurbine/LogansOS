@@ -239,9 +239,13 @@ pub fn kernel_gs_slot() -> Option<&'static PerCpu> {
     Some(&PER_CPU[((base - first) / size) as usize])
 }
 
-/// B-37: this CPU's `irq_depth`, read through `gs:` (kernel GS only). Test
-/// builds only: the syscall-entry check and the scenarios.
-#[cfg(all(feature = "neo-test", not(feature = "irq-depth-off")))]
+/// B-37: this CPU's `irq_depth`, read through `gs:` (kernel GS only). The
+/// switch wrappers' assertion (OT-134 P0b), and in test builds the
+/// syscall-entry check and the scenarios.
+#[cfg(all(
+    not(feature = "irq-depth-off"),
+    any(feature = "neo-test", not(feature = "irq-tail-off"))
+))]
 #[inline(always)]
 pub fn irq_depth() -> u32 {
     let depth: u32;
@@ -258,7 +262,11 @@ pub fn irq_depth() -> u32 {
 
 /// B-37 test builds: an interrupt nests at most a few levels, so a larger
 /// count is an unbalanced raise or lower (a wrap past 0 reads as ~4 billion).
-#[cfg(all(feature = "neo-test", not(feature = "irq-depth-off")))]
+#[cfg(all(
+    feature = "neo-test",
+    feature = "irq-tail-off",
+    not(feature = "irq-depth-off")
+))]
 pub fn irq_depth_check_small(depth: u32, at: &str) {
     if depth > 8 {
         panic!("irq_depth={} at {}: the count is unbalanced", depth, at);
@@ -285,7 +293,8 @@ pub fn in_interrupt() -> bool {
 
 /// B-37: a context switch takes this CPU's count with the outgoing thread
 /// (`scheduler::carry_irq_depth`): returns it and leaves 0 for the next.
-#[cfg(not(feature = "irq-depth-off"))]
+/// Only with OT-134 P0b's kill switch, which brings the carry back.
+#[cfg(all(feature = "irq-tail-off", not(feature = "irq-depth-off")))]
 #[inline(always)]
 pub fn irq_depth_take() -> u32 {
     let depth: u32;
@@ -302,7 +311,7 @@ pub fn irq_depth_take() -> u32 {
 }
 
 /// B-37: the thread runs again (on whatever CPU): its count comes back.
-#[cfg(not(feature = "irq-depth-off"))]
+#[cfg(all(feature = "irq-tail-off", not(feature = "irq-depth-off")))]
 #[inline(always)]
 pub fn irq_depth_restore(depth: u32) {
     // SAFETY: kernel GS; this CPU's word, with interrupts off.

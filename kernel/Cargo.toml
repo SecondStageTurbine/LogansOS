@@ -254,12 +254,23 @@ serial-panic-blocking = []
 # B-37 (CP-129) kill switch: no `irq_depth`. Maskable-interrupt bodies are
 # then not a stage-only section of the log (a handler's print can flush the
 # block sink inside the handler, main's behaviour) and the switch wrappers
-# don't carry the count. Product `.text` equals main's.
-irq-depth-off = []
+# don't carry the count. Product `.text` equals main's. Implies OT-134 P0b's
+# kill switch (no count, no tail).
+irq-depth-off = ["irq-tail-off"]
 # B-37 test-only control: the count is kept but the switch wrappers don't
 # carry it with the thread (a thread switched to from inside a handler then
-# resumes at the handler's depth). `irq_depth_carry` must fail with it.
-irq-depth-carry-off = []
+# resumes at the handler's depth). `irq_depth_carry` must fail with it. The
+# carry exists only under `irq-tail-off`, which it implies.
+irq-depth-carry-off = ["irq-tail-off"]
+# OT-134 P0b kill switch: the timer's and the reschedule IPI's bodies decide
+# and switch inside themselves (P0a's code: the count carried across the
+# switch, no "depth is 0 at every switch" assertion, no interrupt tail).
+# Product `.text` equals P0a's (main before P0b).
+irq-tail-off = []
+# OT-134 P0b test-only control (note 21, negative): an entry from ring 3
+# lowers the count only after its return-address check, so a refusal's kill
+# runs at depth 1 and the exit's wrapper assertion stops it by name.
+neo-test-irq-tail-lower-late = ["neo-test"]
 # B-37: a thread switched to from inside the timer (a preemption) resumes with
 # its own count, 0. Needs NEO_SMP>=2.
 neo-test-irq-depth-carry = ["neo-test"]

@@ -1137,6 +1137,10 @@ name = "interface-identity-logic-tests"
 version = "0.0.1"
 
 [[package]]
+name = "irq-tail-logic-tests"
+version = "0.0.1"
+
+[[package]]
 name = "irq-window-logic-tests"
 version = "0.0.1"
 

@@ -29,6 +29,11 @@ pub enum Kind {
     IrqStackUnderflow = 7,
     FaultInIrqStack = 8,
     NestingCap = 9,
+    /// OT-134 P0b: an interrupt tail read an action tag outside 0 to 4.
+    BadTailAction = 10,
+    /// OT-134 P0b (note 19.3): the interrupt flag was set inside a
+    /// handler's body window; `what` says where it was seen.
+    InterruptFlagInBody = 11,
 }
 
 /// The fixed label of each `extra` word, by kind. An empty label ends the
@@ -41,6 +46,8 @@ const EXTRA_LABELS: [[&[u8]; 4]; 16] = {
     t[Kind::InferenceStackOverflow as usize] = [b" guard=", b"", b"", b""];
     t[Kind::SwitchAtDepth as usize] = [b" depth=", b"", b"", b""];
     t[Kind::NestingCap as usize] = [b" depth=", b"", b"", b""];
+    t[Kind::BadTailAction as usize] = [b" action=", b"", b"", b""];
+    t[Kind::InterruptFlagInBody as usize] = [b" depth=", b"", b"", b""];
     t
 };
 
@@ -56,8 +63,8 @@ const KIND_NAMES: [&[u8]; 16] = [
     b"interrupt stack underflow",
     b"fault inside the interrupt stack",
     b"interrupt nesting cap",
-    b"?",
-    b"?",
+    b"bad interrupt tail action",
+    b"interrupt flag set in a handler body",
     b"?",
     b"?",
     b"?",

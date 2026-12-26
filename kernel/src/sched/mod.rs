@@ -25,6 +25,11 @@ pub mod gpu_submit_cap_logic;
     feature = "installer"
 ))]
 pub mod handle_info_logic;
+/// OT-134 P0b: bodies return requests; the outermost tail decides.
+#[cfg(not(feature = "irq-tail-off"))]
+pub mod irq_tail;
+#[cfg(not(feature = "irq-tail-off"))]
+pub mod irq_tail_logic;
 pub mod kthread;
 pub mod net_dial_cap_logic;
 pub mod process;
@@ -64,11 +69,13 @@ pub use scheduler::debug_token_parked_kill_protected;
 pub use scheduler::{
     ThreadWakeToken, WakeTokenResult, block_current_into_with_guard,
     block_current_with_token_and_guard, current_pid, defer_current_preempt_for_handoff,
-    enter_syscall, exit, exit_current_if_force_killed, init_bsp, leave_syscall, on_tick, reap,
-    reap_and_drain, reap_nested, run_ap_bootstrap, set_current_park_owns_state, spawn,
-    try_block_current_with_token_and_guard, wake_thread, wake_thread_on_current_cpu,
-    wake_thread_token, with_channel_anchor, yield_now, zombify_thread,
+    enter_syscall, exit, init_bsp, leave_syscall, reap, reap_and_drain, reap_nested,
+    run_ap_bootstrap, set_current_park_owns_state, spawn, try_block_current_with_token_and_guard,
+    wake_thread, wake_thread_on_current_cpu, wake_thread_token, with_channel_anchor, yield_now,
+    zombify_thread,
 };
+#[cfg(feature = "irq-tail-off")]
+pub use scheduler::{exit_current_if_force_killed, on_tick};
 
 // === Smoke test: ping/pong (cooperative) + compute_hog (preempted) ===
 

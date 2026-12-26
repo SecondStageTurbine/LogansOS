@@ -44,6 +44,104 @@ macro_rules! user_return_rip_check {
     };
 }
 
+/// OT-134 P0b (note 17.1, 19.1, 21): a converted entry's body call and its
+/// tail, on the stack the stub runs on (no hop yet). `$arg` is where the
+/// stub keeps what tells ring 3 from ring 0 (the timer: the saved CS; the
+/// macro: its from-ring-3 flag), `$body` the body. The body returns its
+/// request in `rax`. Ends with `rsp` as it was before; clobbers the
+/// caller-saved registers, which the stubs have saved.
+#[cfg(not(feature = "irq-tail-off"))]
+macro_rules! irq_tail_asm {
+    ($arg:literal, $body:literal) => {
+        concat!(
+            "    sub rsp, 64\n",
+            "    mov qword ptr [rsp], 0\n",
+            "    mov rdi, ",
+            $arg,
+            "\n",
+            "    inc dword ptr gs:[28]\n",
+            "    call ",
+            $body,
+            "\n",
+            irq_body_if_check!(),
+            "    cli\n",
+            "    cmp dword ptr gs:[28], 1\n",
+            "    jne 8f\n",
+            "    mov rdi, rax\n",
+            "    mov rsi, ",
+            $arg,
+            "\n",
+            "    mov rdx, rsp\n",
+            "    call irq_tail_decide\n",
+            "    dec dword ptr gs:[28]\n",
+            "    mov rdi, rsp\n",
+            "    call irq_tail_act\n",
+            irq_tail_late_raise!($arg),
+            "    jmp 9f\n",
+            "8:\n",
+            "    mov rdi, rax\n",
+            "    call irq_tail_defer\n",
+            "    dec dword ptr gs:[28]\n",
+            "9:\n",
+            "    add rsp, 64\n",
+        )
+    };
+}
+
+/// OT-134 P0b, test kernels (note 19.3 item 5): a body must return with
+/// IF = 0. `rax` (the request) is kept; `rsp` is 16-aligned here.
+#[cfg(all(feature = "neo-test", not(feature = "irq-tail-off")))]
+macro_rules! irq_body_if_check {
+    () => {
+        "    pushfq\n    pop rcx\n    test ecx, 0x200\n    jz 7f\n    call irq_body_returned_with_if\n7:\n"
+    };
+}
+#[cfg(not(all(feature = "neo-test", not(feature = "irq-tail-off"))))]
+#[allow(unused_macros)]
+macro_rules! irq_body_if_check {
+    () => {
+        ""
+    };
+}
+
+/// OT-134 P0b's negative control for note 21 (`neo-test-irq-tail-lower-late`):
+/// an entry from ring 3 raises the count again after its tail and lowers it
+/// only after the return-address check ([`irq_tail_late_lower`]), so a
+/// refusal's kill runs at depth 1 and the exit's wrapper stops it by name.
+#[cfg(feature = "neo-test-irq-tail-lower-late")]
+macro_rules! irq_tail_late_raise {
+    ($arg:literal) => {
+        concat!(
+            "    test byte ptr ",
+            $arg,
+            ", 3\n",
+            "    jz 6f\n",
+            "    inc dword ptr gs:[28]\n",
+            "6:\n",
+        )
+    };
+}
+#[cfg(not(feature = "neo-test-irq-tail-lower-late"))]
+#[allow(unused_macros)]
+macro_rules! irq_tail_late_raise {
+    ($arg:literal) => {
+        ""
+    };
+}
+#[cfg(feature = "neo-test-irq-tail-lower-late")]
+macro_rules! irq_tail_late_lower {
+    () => {
+        "    dec dword ptr gs:[28]\n"
+    };
+}
+#[cfg(not(feature = "neo-test-irq-tail-lower-late"))]
+#[allow(unused_macros)]
+macro_rules! irq_tail_late_lower {
+    () => {
+        ""
+    };
+}
+
 pub mod apic;
 pub mod apic_logic;
 pub mod context;

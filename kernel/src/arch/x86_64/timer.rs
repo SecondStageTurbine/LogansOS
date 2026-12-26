@@ -41,6 +41,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 #[cfg_attr(feature = "lapic-timer", allow(unused_imports))]
 // the PIC EOI is in `lapic_timer::eoi`
 use crate::arch::x86_64::pic;
+#[cfg(feature = "irq-tail-off")]
 use crate::sched;
 
 /// Tick counter, incremented once per timer interrupt. 100 Hz nominal.
@@ -62,30 +63,67 @@ static mut TIMER_SCRATCH: [u64; 2] = [0; 2];
 /// it carries the count with the thread (`scheduler::carry_irq_depth`). Empty
 /// with the kill switch.
 #[cfg(not(feature = "irq-depth-off"))]
+#[allow(unused_macros)]
 macro_rules! timer_irq_depth_raise {
     () => {
         "    inc dword ptr gs:[28]\n"
     };
 }
 #[cfg(feature = "irq-depth-off")]
+#[allow(unused_macros)]
 macro_rules! timer_irq_depth_raise {
     () => {
         ""
     };
 }
 #[cfg(not(feature = "irq-depth-off"))]
+#[allow(unused_macros)]
 macro_rules! timer_irq_depth_lower {
     () => {
         "    dec dword ptr gs:[28]\n"
     };
 }
 #[cfg(feature = "irq-depth-off")]
+#[allow(unused_macros)]
 macro_rules! timer_irq_depth_lower {
     () => {
         ""
     };
 }
 
+/// OT-134 P0b: the body's call, and with the tail on, the tail
+/// (`irq_tail_asm`, `arch/x86_64/mod.rs`).
+#[cfg(feature = "irq-tail-off")]
+macro_rules! timer_body_call {
+    () => {
+        concat!(
+            timer_ring3_arg!(),
+            timer_irq_depth_raise!(),
+            "    call timer_rust_handler\n",
+            timer_irq_depth_lower!(),
+        )
+    };
+}
+#[cfg(not(feature = "irq-tail-off"))]
+macro_rules! timer_body_call {
+    () => {
+        irq_tail_asm!("[rbp + 136]", "timer_rust_handler")
+    };
+}
+#[cfg(not(feature = "irq-tail-off"))]
+macro_rules! timer_late_lower {
+    () => {
+        irq_tail_late_lower!()
+    };
+}
+#[cfg(feature = "irq-tail-off")]
+macro_rules! timer_late_lower {
+    () => {
+        ""
+    };
+}
+
+#[allow(unused_macros)]
 macro_rules! timer_ring3_arg {
     () => {
         "    mov rdi, [rbp + 136]\n"
@@ -186,12 +224,7 @@ timer_isr_entry:
     ldmxcsr [rip + KERNEL_DEFAULT_MXCSR]
 
 "#,
-    timer_ring3_arg!(),
-    timer_irq_depth_raise!(),
-    r#"
-    call timer_rust_handler
-"#,
-    timer_irq_depth_lower!(),
+    timer_body_call!(),
     r#"
     fxrstor [rsp]
 
@@ -223,6 +256,7 @@ timer_isr_entry:
     jz 3f
 "#,
     user_return_rip_check!("rsp + 4", "user_return_rip_refused"),
+    timer_late_lower!(),
     r#"
     swapgs                             # restore user GS state
 3:
@@ -326,12 +360,7 @@ timer_isr_entry:
     ldmxcsr [rip + KERNEL_DEFAULT_MXCSR]
 
 "#,
-    timer_ring3_arg!(),
-    timer_irq_depth_raise!(),
-    r#"
-    call timer_rust_handler
-"#,
-    timer_irq_depth_lower!(),
+    timer_body_call!(),
     r#"
     mov rdi, rsp
     call fpu_restore_area_asm
@@ -364,6 +393,7 @@ timer_isr_entry:
     jz 3f
 "#,
     user_return_rip_check!("rsp + 4", "user_return_rip_refused"),
+    timer_late_lower!(),
     r#"
     swapgs                             # restore user GS state
 3:
@@ -378,12 +408,11 @@ unsafe extern "C" {
     pub fn timer_isr_entry();
 }
 
-/// Called from the asm wrapper between FPU save and restore. RSP is 16-aligned
-/// here per SysV; safe to call other Rust fns. RBP holds the pre-align RSP
-/// anchor — we must not clobber it (Rust's epilogue won't, since rbp is
-/// callee-saved and we don't take its address).
-#[unsafe(no_mangle)]
-extern "C" fn timer_rust_handler(interrupted_cs: u64) {
+/// The timer's body: everything but the decision. With `irq-tail-off` the
+/// two ring-3 exit producers run here, as on main before P0b.
+macro_rules! timer_body {
+    ($interrupted_cs:ident) => {{
+    let interrupted_cs: u64 = $interrupted_cs;
     // The running thread's stack canary, before anything else runs on that
     // stack (`sched::stack_canary`): no lock, and silent unless damaged.
     #[cfg(not(feature = "kthread-stack-unchecked"))]
@@ -453,14 +482,17 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
     // here instead of being preempted back into a ready queue (it holds no
     // kernel lock: it was in ring 3). Before the EOI'd `on_tick`, which may
     // switch away.
-    #[cfg(feature = "browser-runtime")]
+    #[cfg(all(feature = "browser-runtime", feature = "irq-tail-off"))]
     if interrupted_cs & 3 == 3 {
         crate::sched::process::retire_current_if_dying();
     }
     // OT-93: likewise for a thread of a force-killed process.
+    #[cfg(feature = "irq-tail-off")]
     if interrupted_cs & 3 == 3 {
         crate::sched::exit_current_if_force_killed();
     }
+    #[cfg(not(feature = "irq-tail-off"))]
+    let _ = interrupted_cs;
     #[cfg(debug_assertions)]
     {
         let now = crate::sync::held::interrupted_thread_count();
@@ -469,5 +501,30 @@ extern "C" fn timer_rust_handler(interrupted_cs: u64) {
             "timer: the handler left the held-spin count at {now:?}, entered at {held_on_entry:?}"
         );
     }
+    }};
+}
+
+/// Called from the asm wrapper between FPU save and restore. RSP is 16-aligned
+/// here per SysV; safe to call other Rust fns. RBP holds the pre-align RSP
+/// anchor — we must not clobber it (Rust's epilogue won't, since rbp is
+/// callee-saved and we don't take its address).
+#[unsafe(no_mangle)]
+#[cfg(feature = "irq-tail-off")]
+extern "C" fn timer_rust_handler(interrupted_cs: u64) {
+    timer_body!(interrupted_cs);
     sched::on_tick();
+}
+
+/// OT-134 P0b: the timer's body returns its request; the stub's tail
+/// decides (`sched::irq_tail`). A preemption and the two ring-3 exits are no
+/// longer taken here.
+#[unsafe(no_mangle)]
+#[cfg(not(feature = "irq-tail-off"))]
+extern "C" fn timer_rust_handler(interrupted_cs: u64) -> u64 {
+    timer_body!(interrupted_cs);
+    let mut request = crate::sched::irq_tail::REQ_TICK;
+    if interrupted_cs & 3 == 3 {
+        request |= crate::sched::irq_tail::REQ_EXIT_CHECK;
+    }
+    request
 }

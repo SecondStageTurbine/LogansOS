@@ -6271,6 +6271,28 @@ fn retire_current_if_dying_slow() {
     }
 }
 
+/// OT-134 P0b: [`retire_current_if_dying`] as a question, for the interrupt
+/// tail, which decides the exit and takes it only after `irq_depth` is 0.
+#[cfg(all(feature = "browser-runtime", not(feature = "irq-tail-off")))]
+#[inline]
+pub fn current_is_dying() -> bool {
+    if RETIRING.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    current_is_dying_slow()
+}
+
+#[cfg(all(feature = "browser-runtime", not(feature = "irq-tail-off")))]
+#[inline(never)]
+fn current_is_dying_slow() -> bool {
+    let pid = scheduler::current_pid();
+    if pid == KERNEL_PID {
+        return false;
+    }
+    // The Arc is dropped before the tail's exit (CP-30).
+    get(pid).is_some_and(|proc_arc| proc_arc.is_retiring())
+}
+
 #[cfg(feature = "browser-runtime")]
 impl Process {
     /// OT-61 C1.3b (CP-86): a fault kill or an exit group has begun for this

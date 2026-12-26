@@ -1301,7 +1301,10 @@ struct SwitchParams {
 /// resumes at 1 and its entry's epilogue lowers it. No "depth is zero" check
 /// here: that is a later OT-134 rung's (relay 1049). Test builds check only
 /// that the count is small (`neo-test`: an unbalanced count wraps or grows).
-#[cfg(not(any(feature = "irq-depth-off", feature = "irq-depth-carry-off")))]
+#[cfg(all(
+    feature = "irq-tail-off",
+    not(any(feature = "irq-depth-off", feature = "irq-depth-carry-off"))
+))]
 macro_rules! carry_irq_depth {
     ($switch:block) => {{
         let depth = crate::arch::x86_64::per_cpu::irq_depth_take();
@@ -1311,17 +1314,41 @@ macro_rules! carry_irq_depth {
         crate::arch::x86_64::per_cpu::irq_depth_restore(depth);
     }};
 }
-#[cfg(any(feature = "irq-depth-off", feature = "irq-depth-carry-off"))]
+#[cfg(all(
+    feature = "irq-tail-off",
+    any(feature = "irq-depth-off", feature = "irq-depth-carry-off")
+))]
 macro_rules! carry_irq_depth {
     ($switch:block) => {
         $switch
     };
 }
 
+/// OT-134 P0b (note 17.3): `irq_depth` is 0 at every context switch. Every
+/// interrupt tail lowers it before it switches or exits, so a switch at
+/// non-zero depth is a body that reached a switch: it stops by name, in every
+/// build. With `irq-tail-off` this is P0a's carry instead.
+#[cfg(not(feature = "irq-tail-off"))]
+macro_rules! switch_at_depth_zero {
+    ($wrapper:literal, $switch:block) => {{
+        let depth = crate::arch::x86_64::per_cpu::irq_depth();
+        if depth != 0 {
+            super::irq_tail::switch_at_depth(depth, $wrapper);
+        }
+        $switch
+    }};
+}
+#[cfg(feature = "irq-tail-off")]
+macro_rules! switch_at_depth_zero {
+    ($wrapper:literal, $switch:block) => {
+        carry_irq_depth!($switch)
+    };
+}
+
 unsafe fn switch_context(params: SwitchParams) {
     #[cfg(feature = "neo-test-irq-sink-flush")]
     crate::test_harness::irq_sink_flush::note_switch();
-    carry_irq_depth!({
+    switch_at_depth_zero!("switch_context", {
         #[cfg(not(feature = "xsave-fpu"))]
         {
             // SAFETY: caller upholds the scheduler/context_switch invariants for
@@ -1354,7 +1381,7 @@ unsafe fn switch_context_with_release2(
 ) {
     #[cfg(feature = "neo-test-irq-sink-flush")]
     crate::test_harness::irq_sink_flush::note_switch();
-    carry_irq_depth!({
+    switch_at_depth_zero!("switch_context_with_release2", {
         #[cfg(not(feature = "xsave-fpu"))]
         {
             // SAFETY: caller upholds the release-on-new-stack contract.
@@ -1394,7 +1421,7 @@ unsafe fn switch_context_with_release2(
 unsafe fn switch_context_with_release1(params: SwitchParams, sched_lock: *const AtomicBool) {
     #[cfg(feature = "neo-test-irq-sink-flush")]
     crate::test_harness::irq_sink_flush::note_switch();
-    carry_irq_depth!({
+    switch_at_depth_zero!("switch_context_with_release1", {
         #[cfg(not(feature = "xsave-fpu"))]
         {
             // SAFETY: caller upholds the release-on-new-stack contract.
@@ -1527,44 +1554,120 @@ fn yield_now_recording(kind: YieldKind) {
     });
 }
 
+/// `on_tick`'s gates, in order: its counters and test hooks, then its early
+/// returns (preemption disabled on this CPU, a deferred preemption, the slow
+/// control). Shared by `on_tick` (OT-134 P0b's kill switch) and the interrupt
+/// tail's tick, so the two cannot drift.
+macro_rules! tick_gates {
+    () => {
+        crate::observability::record_scheduler_tick();
+        // `tick_preempt_ring3`: every BSP tick delivered inside the declared
+        // window, before the early returns below (relay 960 item 2).
+        #[cfg(feature = "neo-test-tick-preempt-ring3")]
+        if per_cpu::current_cpu_id() == 0 {
+            tick_preempt_phase::on_bsp_tick();
+        }
+        #[cfg(feature = "neo-test")]
+        if current_is_idle() {
+            IDLE_TICKS[per_cpu::current_cpu_id() as usize].fetch_add(1, Ordering::Relaxed);
+        }
+        // OT-49 (AAG B4): deterministic idle-entry probe wake. Test-only — the cfg
+        // removes this call entirely from a production kernel, so the timer hot path
+        // is bit-for-bit unchanged (ISC-3).
+        #[cfg(feature = "neo-test-ot49-idle-entry-wake")]
+        idle_probe_tick_wake();
+        if PREEMPT_DISABLE_DEPTH[per_cpu::current_cpu_id() as usize].load(Ordering::Acquire) != 0 {
+            return;
+        }
+        if consume_preempt_defer() {
+            return;
+        }
+        // `tick_preempt_ring3`'s slow-preemption control: a ring-3 thread is
+        // preempted on every second tick only, so each slice doubles.
+        #[cfg(feature = "neo-test-tick-preempt-ring3-slow-preempt")]
+        {
+            static SKIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            if current_pid().0 != 0 && SKIP.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
+                return;
+            }
+        }
+    };
+}
+
 /// Called from the timer ISR's Rust handler. Phase 1.3 always preempts when
 /// the ready queue is non-empty. The `yield_now` call is a no-op when the
 /// queue is empty, so we don't bother with a pre-check. We're already inside
 /// the timer asm wrapper, which entered with IF=0 (interrupt gate) — but
 /// `yield_now` wraps in `without_interrupts` defensively.
+#[cfg(feature = "irq-tail-off")]
 pub fn on_tick() {
-    crate::observability::record_scheduler_tick();
-    // `tick_preempt_ring3`: every BSP tick delivered inside the declared
-    // window, before the early returns below (relay 960 item 2).
-    #[cfg(feature = "neo-test-tick-preempt-ring3")]
-    if per_cpu::current_cpu_id() == 0 {
-        tick_preempt_phase::on_bsp_tick();
+    tick_gates!();
+    yield_now_recording(YieldKind::TimerPreemption);
+}
+
+/// OT-134 P0b: the timer's request, decided in the outermost tail with
+/// interrupts off: `on_tick`'s gates unchanged, then `rotate` and the same
+/// counters as a timer preemption. The switch itself is the tail's
+/// (`irq_tail_act`), after `irq_depth` is lowered to 0.
+#[cfg(not(feature = "irq-tail-off"))]
+pub(crate) fn tail_tick(slot: &mut super::irq_tail::TailSlot) {
+    tick_gates!();
+    if let Some(p) = rotate(ThreadState::Ready, WhichQueue::Ready) {
+        crate::observability::record_timer_preemption();
+        record_context_switch();
+        slot.prev_rsp_ptr = p.prev_rsp_ptr as u64;
+        slot.next_rsp = p.next_rsp;
+        #[cfg(feature = "xsave-fpu")]
+        {
+            slot.prev_fpu = p.prev_fpu as u64;
+            slot.next_fpu = p.next_fpu as u64;
+        }
+        slot.action = super::irq_tail::ACTION_SWITCH;
     }
-    #[cfg(feature = "neo-test")]
-    if current_is_idle() {
-        IDLE_TICKS[per_cpu::current_cpu_id() as usize].fetch_add(1, Ordering::Relaxed);
-    }
-    // OT-49 (AAG B4): deterministic idle-entry probe wake. Test-only — the cfg
-    // removes this call entirely from a production kernel, so the timer hot path
-    // is bit-for-bit unchanged (ISC-3).
-    #[cfg(feature = "neo-test-ot49-idle-entry-wake")]
-    idle_probe_tick_wake();
-    if PREEMPT_DISABLE_DEPTH[per_cpu::current_cpu_id() as usize].load(Ordering::Acquire) != 0 {
-        return;
-    }
-    if consume_preempt_defer() {
-        return;
-    }
-    // `tick_preempt_ring3`'s slow-preemption control: a ring-3 thread is
-    // preempted on every second tick only, so each slice doubles.
-    #[cfg(feature = "neo-test-tick-preempt-ring3-slow-preempt")]
-    {
-        static SKIP: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-        if current_pid().0 != 0 && SKIP.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
-            return;
+}
+
+/// OT-134 P0b: the tail's switch, at `irq_depth` 0.
+///
+/// # Safety
+/// `slot` was written by [`tail_tick`] (or a later rung's producer of the
+/// release actions), with interrupts off since.
+#[cfg(not(feature = "irq-tail-off"))]
+pub(crate) unsafe fn tail_switch(slot: &super::irq_tail::TailSlot) {
+    let params = SwitchParams {
+        prev_rsp_ptr: slot.prev_rsp_ptr as *mut u64,
+        next_rsp: slot.next_rsp,
+        #[cfg(feature = "xsave-fpu")]
+        prev_fpu: slot.prev_fpu as *mut u8,
+        #[cfg(feature = "xsave-fpu")]
+        next_fpu: slot.next_fpu as *mut u8,
+    };
+    // SAFETY: the caller's; the parameters are `rotate`'s, unchanged.
+    unsafe {
+        match slot.action {
+            super::irq_tail::ACTION_SWITCH_RELEASE1 => {
+                switch_context_with_release1(params, slot.release[0] as *const AtomicBool)
+            }
+            super::irq_tail::ACTION_SWITCH_RELEASE2 => switch_context_with_release2(
+                params,
+                slot.release[0] as *const AtomicBool,
+                slot.release[1] as *const AtomicBool,
+            ),
+            _ => switch_context(params),
         }
     }
-    yield_now_recording(YieldKind::TimerPreemption);
+}
+
+/// OT-134 P0b: whether the interrupted ring-3 thread must end (its process is
+/// being retired, or was force-killed): the two exit producers of the timer
+/// and the reschedule IPI, as a question. The tail then calls [`exit`].
+#[cfg(not(feature = "irq-tail-off"))]
+pub(crate) fn tail_exit_wanted() -> bool {
+    #[cfg(feature = "browser-runtime")]
+    if process::current_is_dying() {
+        return true;
+    }
+    process::forced_kill_in_flight()
+        && without_interrupts(|| current_force_killed(&current_scheduler().inner.lock()))
 }
 
 /// OT-tick-1 step 1 (relay 381, test only): where every thread the
@@ -2077,7 +2180,9 @@ pub fn leave_syscall() {
 /// OT-93: the timer and reschedule-IPI handlers, when they interrupted
 /// CPL 3: a thread whose process was force-killed ends there. In ring 3 it
 /// holds no kernel lock and owns no kernel frame (CP-37, CP-86). One load
-/// while no force-killed process exists.
+/// while no force-killed process exists. With OT-134 P0b the tail asks
+/// [`tail_exit_wanted`] instead.
+#[cfg(feature = "irq-tail-off")]
 pub fn exit_current_if_force_killed() {
     if !process::forced_kill_in_flight() {
         return;

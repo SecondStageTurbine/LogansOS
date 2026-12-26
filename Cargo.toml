@@ -71,6 +71,7 @@ members = [
     "tools/apic-logic-tests",
     "tools/fpu-logic-tests",
     "tools/kthread-stack-logic-tests",
+    "tools/irq-tail-logic-tests",
     "tools/rng-logic-tests",
     "tools/boot-identity-logic-tests",
     "tools/ehci-logic-tests",
