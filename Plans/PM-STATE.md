@@ -891,7 +891,11 @@ Next relay number: **1072**. Next backlog row: **B-43**. Next backlog row: **B-4
 
 ## 2026-12-26 05:40 UTC
 
-- **PR #231 (audio) LANDED** (run 51896077539). Seat O told to merge main into #266. Remaining audio: #266, #272.
+- **PR #231 (audio) did NOT land.** Landing run 51896077539 failed in host tests only: `shard_weights_are_measured_seconds`,
+  "only 601 of 670 suite scenarios are measured: refresh the table". #231 alone and main alone each pass; together
+  (main gained F0a's scenarios) they cross the threshold. (An earlier push of this entry said it had landed; that was
+  wrong, written before reading the lander's output.) Seat O told to merge main and refresh the shard weight table.
+  Remaining audio: #231, #266, #272. Expect the same on the next PR that adds scenarios, F0b included.
 - **F0b build, two design corrections ruled by the PM** (Seat Q stopped and asked both times):
   1. Kernel Rust at opt-level 0 keeps a panic arm on every atomic access and index, so the closed-chain gate could never
      pass, the #271/#265 marks included. Ruling: the reporter is its own `no_std` crate with a per-package profile
