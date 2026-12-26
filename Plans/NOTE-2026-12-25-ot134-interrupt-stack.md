@@ -2057,3 +2057,72 @@ Each line is a difference a reader of 22.1 to 22.9 would otherwise trip on. None
   ran with every byte dropped, and the runner checks that none of the report is on the wire.
 - **22.7 group 9b.** In a build without the progress console the framebuffer is initialised after the boot
   CPU is registered, so 9b does not use the early set; 9a does (it faults right after trap install).
+
+## 23. Sixth amendment: P0b as built, and what R1 inherits (Seat J, 2026-12-26)
+
+P0b is on `claude/ot134-p0b`. This section records the PM's two rulings on P0b's first act (2026-12-26),
+the lists R1 inherits from them, and where the build differs from sections 18.1, 19.1, 19.3 and 21.
+
+### 23.1 The first act's figures, and the two rulings
+
+Before the conversion, the walk from `timer_rust_handler` and `reschedule_ipi_body` on `main` reached:
+- in the dev kernel, about 2,060 functions, 70 indirect sites, and one interrupt-flag site,
+  `x86_64::instructions::interrupts::enable` (out of line);
+- in the product kernel, about 140 functions, 20 indirect sites, and `sti` sites in the timer's body (inlined
+  guard drops), a guard's `drop_in_place`, `serial::_print`, `print_stopped`, `virtio_blk::gate_state`, and,
+  through the panic path's drain, `DmaBuffer::alloc_zeroed` and `Arc<DmaBuffer>::drop_slow`;
+- and, in both, the forbidden set itself: `rotate`, the wrappers and the primitives, `yield_now`, `exit`.
+
+The PM ruled:
+1. **(a): a panic inside a body does not drain the block log.** `panic_flush` returns when `in_interrupt()`.
+   It removes a write and adds none; `GuardedDevice` and the write guard are untouched. Named loss (CP-133):
+   the staged lines stay in RAM, and on one CPU, or when the others halt at their next print first, they are
+   never written; on the Zenbook the screen band is then the only record.
+2. **The recorded-pair list includes the console's and the gate's pairs**, and DmaBuffer's only if it is
+   still reachable after 1. It is not: with the drain's edge exempt (23.2) no body reaches it in either
+   kernel. For P0b the indirect sites are disclosure; "unresolved means not cleared" stays R1's gate.
+
+### 23.2 What R1 inherits
+
+**The recorded pairs** (`RECORDED_PAIRS` in `tools/xtask/src/stack_depth.rs`, by whole-name prefix, each with
+its reason):
+- an `IrqSafeGuard`'s drop, both as `drop_in_place::<IrqSafeGuard<..>>` and as the `Drop` impl;
+- `x86_64::instructions::interrupts::without_interrupts::<..>`;
+- `serial::_print` and `serial::print_stopped` (`without_interrupts` inlined around the port write);
+- `virtio_blk::gate_state` (likewise, around the gate read);
+- `timer_rust_handler` and `reschedule_ipi_body` themselves, in the product kernel, where the tick's expiry
+  scans' guards are inlined. That entry is a record by function with its written reason. It is not a proof
+  by shape, and R1 should replace it with one.
+
+**The dev kernel's rule:** its one flag site is the out-of-line `x86_64::instructions::interrupts::enable`,
+and that pair is judged **at each call**: every caller of `enable` in the window must itself be a recorded
+pair. The report names the caller that is not.
+
+**The exempt edges** (`BODY_EXEMPT_EDGES`, by name, each with its invariant and witness):
+- 18.4's log edge, `block_sink::write_fmt` to the `SinkWriter`'s `write_fmt` (and the inlined
+  `spec_write_fmt`): `on_stage_only_cpu()` whenever `irq_depth` is non-zero; witness `irq_sink_flush`;
+- the panic drain, `panic_flush` to `flush_locked` (and `rust_begin_unwind` to `flush_locked` where it is
+  inlined): ruling 1; witness `irq_tail_panic`.
+
+**The indirect sites after P0b:** 3 in each of the four windows (two bodies, two kernels), all in
+`core::fmt::write`. R1 clears them or records their targets.
+
+### 23.3 Where the build differs from the paper
+
+- **19.3 item 5.** `enable_interrupts` does not stop the run itself. In test kernels it records a call at
+  non-zero depth, and the stub's check on the body's return stops it, naming the enable. A stop from every
+  enable site put each of their callers on the fatal path, and the test kernels' `--bound-fatal` then failed
+  on cycles through the scheduler. The control `irq-tail-enable-unchecked` turns the record off; the same
+  check then stops the run without the name.
+- **18.1, the decision function.** `on_tick`'s gates are one macro used by both `on_tick` (under the kill
+  switch) and the tail's `tail_tick`, so the two cannot drift. The exit question is `tail_exit_wanted`. It
+  asks the same two things as the old producers, in the same order: the process is retiring, then it was
+  force-killed.
+- **19.1.** The slot's layout is asserted at compile time in every kernel build (it has no configured field),
+  and by host tests in `tools/irq-tail-logic-tests`. Actions 2 and 3 have no P0b producer.
+- **Nested arrivals under device entries.** The macro's device entries are not converted. A request deferred
+  under one waits for the next timer or reschedule tail. No P0b body enables interrupts, so nothing produces
+  that case.
+- **21 and B-42.** The kill runs at depth 0, and the checker now follows an exit as an exit with a depth.
+  `sched::exit`'s own chain has no bound (recursion, indirect calls, the log's hashing), so the four entries
+  stay recorded with a corrected reason. The static bound is R5's.
