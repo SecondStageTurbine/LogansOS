@@ -25383,6 +25383,52 @@ fn check_fatal_measured_against_bound(
     fatal_measured_within(measured, row.total()).map_err(|e| format!("`{}`: {e}", scenario.name))
 }
 
+/// The durable copy of a fatal record (OT-134 F0b, relay 1072 item 11):
+/// the line an ordinary CPU wrote to the log sink for `slot`'s record must be
+/// on the sink's disk **exactly once**, and must be the record that CPU's own
+/// report printed on the transcript: the same kind, CPU, vector, `rip`,
+/// `rsp` and `link_rip`.
+fn check_fatal_durable_copy(serial: &str, disk: &[u8], slot: u64) -> Result<(), String> {
+    let field = |line: &str, name: &str| -> Option<String> {
+        let at = line.find(name)? + name.len();
+        Some(line[at..].split_whitespace().next()?.to_string())
+    };
+    let cpu = format!("{slot:016x}");
+    let first = format!("[ fatal ] NMI cpu={cpu} ");
+    let lines: Vec<&str> = serial.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains(&first))
+        .ok_or("the transcript has no record printed by the NMI's CPU")?;
+    let frame = lines[at..]
+        .iter()
+        .find(|l| l.contains("[ fatal ] rip="))
+        .ok_or("the printed record has no frame line")?;
+    let vector = lines[at..]
+        .iter()
+        .find(|l| l.contains("[ fatal ] vector="))
+        .and_then(|l| field(l, "vector="))
+        .ok_or("the printed record has no vector line")?;
+    let (rip, rsp, link) = (
+        field(frame, " rip=").ok_or("no rip")?,
+        field(frame, " rsp=").ok_or("no rsp")?,
+        field(frame, "link_rip=").ok_or("no link_rip")?,
+    );
+    let want = format!(
+        "[ fatal ] logged from slot {cpu}: NMI cpu={cpu} vector={vector} rip={rip} rsp={rsp} link_rip={link}\n"
+    );
+    let count = |needle: &[u8]| disk.windows(needle.len()).filter(|w| *w == needle).count();
+    let any = count(format!("[ fatal ] logged from slot {cpu}: ").as_bytes());
+    let exact = count(want.as_bytes());
+    if any != 1 || exact != 1 {
+        return Err(format!(
+            "the sink's disk holds {any} line(s) for slot {slot}, {exact} equal to the printed record (want exactly 1 of each): `{}`",
+            want.trim_end()
+        ));
+    }
+    Ok(())
+}
+
 /// The comparison itself.
 fn fatal_measured_within(measured: u64, bound: u64) -> Result<(), String> {
     if measured == 0 {
@@ -28824,6 +28870,23 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "every spin lock must count once per holder, and a window must open only at count 0",
             )?;
         }
+    }
+    // OT-134 F0b (relay 1072 item 11): the NMI's record is on the sink's
+    // disk exactly once, and it is the record the NMI's CPU printed.
+    if scenario.name == "sink_gate_nmi_stage" && !fatal_report_via_panic() {
+        let serial = read_serial(observed)?;
+        let disk_path = workspace_root()
+            .join(TEST_OUTPUT_REL)
+            .join(format!("{}.sink.raw", scenario.name));
+        let disk =
+            fs::read(&disk_path).map_err(|e| format!("read {}: {e}", disk_path.display()))?;
+        check_fatal_durable_copy(&serial, &disk, 1).map_err(|e| {
+            format!(
+                "`{}`: {e}; sink disk {}",
+                scenario.name,
+                disk_path.display()
+            )
+        })?;
     }
     if scenario.name == "irq_window_nmi_unknown_gs" {
         let record = if fatal_report_via_panic() {
@@ -35437,6 +35500,35 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
             );
         }
         assert!(check_fatal_record_transcript("something_else", "").is_err());
+    }
+
+    #[test]
+    fn the_durable_copy_is_on_the_disk_once_and_is_the_printed_record() {
+        let serial = "x\n[ fatal ] NMI cpu=0000000000000001 depth=0000000000000000\n\
+[ fatal ] vector=0000000000000002\n\
+[ fatal ] rip=ffffffff80001234 link_rip=ffffffff80000234 rsp=ffff800000005678\n";
+        let line = "[ fatal ] logged from slot 0000000000000001: NMI cpu=0000000000000001 vector=0000000000000002 rip=ffffffff80001234 rsp=ffff800000005678 link_rip=ffffffff80000234\n";
+        let disk = |text: &str| {
+            let mut bytes = vec![0u8; 512];
+            bytes.extend_from_slice(b"an earlier line\n");
+            bytes.extend_from_slice(text.as_bytes());
+            bytes.extend_from_slice(&[0u8; 512]);
+            bytes
+        };
+        assert_eq!(check_fatal_durable_copy(serial, &disk(line), 1), Ok(()));
+        // Never written (a reader that only marks the slot).
+        assert!(check_fatal_durable_copy(serial, &disk(""), 1).is_err());
+        // Written twice.
+        assert!(check_fatal_durable_copy(serial, &disk(&format!("{line}{line}")), 1).is_err());
+        // Another record's frame.
+        let other = line.replace("80001234", "80001238");
+        assert!(check_fatal_durable_copy(serial, &disk(&other), 1).is_err());
+        // Cut short.
+        assert!(check_fatal_durable_copy(serial, &disk(&line[..line.len() - 20]), 1).is_err());
+        // Another slot's line does not count.
+        assert!(check_fatal_durable_copy(serial, &disk(line), 2).is_err());
+        // No printed record to compare with.
+        assert!(check_fatal_durable_copy("x\n", &disk(line), 1).is_err());
     }
 
     #[test]

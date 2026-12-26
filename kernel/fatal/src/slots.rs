@@ -40,10 +40,16 @@ static NESTED: [AtomicU64; LEN] = [const { AtomicU64::new(0) }; LEN];
 static NESTED_MORE: [AtomicU32; LEN] = [const { AtomicU32::new(0) }; LEN];
 static RECORDS: [[AtomicU64; WORDS]; LEN] = [const { [const { AtomicU64::new(0) }; WORDS] }; LEN];
 
-/// Whether an ordinary CPU has copied this slot's record to the log
-/// (0: no). Taken by compare-exchange, so a record is logged once.
+/// The durable copy's state for this slot's record: [`UNLOGGED`], reserved
+/// by one reader ([`RESERVED`]), or accepted by the log ([`LOGGED_DONE`]).
+/// A reader reserves by compare-exchange, so two never deliver the same
+/// record; it commits only after the log accepted the whole line, and
+/// gives the reservation back if the log refused it.
 static LOGGED: [AtomicU8; LEN] = [const { AtomicU8::new(0) }; LEN];
-/// Records published (`READY` stores), and records taken for the log.
+const UNLOGGED: u8 = 0;
+const RESERVED: u8 = 1;
+const LOGGED_DONE: u8 = 2;
+/// Records published (`READY` stores), and records the log has accepted.
 static PUBLISHED: AtomicU32 = AtomicU32::new(0);
 static TAKEN: AtomicU32 = AtomicU32::new(0);
 
@@ -171,26 +177,35 @@ pub fn publish(slot: usize, record: &Record, nested_rip: u64) {
     }
 }
 
-/// Whether a published record has not been taken for the log yet. One
+/// Whether a published record has not been accepted by the log yet. One
 /// load each of two counters: the fast path of the kernel's reader.
 pub fn any_unlogged() -> bool {
     PUBLISHED.load(Ordering::Acquire) != TAKEN.load(Ordering::Acquire)
 }
 
 /// For the kernel's durable copy (an ordinary CPU, in ordinary context, on
-/// its own stack; not part of the closed chain): the next `READY` slot no
-/// CPU has logged yet, claimed for this caller by compare-exchange. The
-/// record of a slot that is not `READY` is never read; a slot still being
-/// written is left for a later call.
-pub fn take_unlogged() -> Option<(usize, Record)> {
+/// its own stack; not part of the closed chain): the next `READY` slot
+/// whose record the log has not accepted and no other reader holds,
+/// **reserved** for this caller by compare-exchange. The record of a slot
+/// that is not `READY` is never read; a slot still being written is left
+/// for a later call.
+///
+/// The caller must then call exactly one of [`commit_logged`] (the log
+/// accepted the whole line) or [`release_unlogged`] (it did not: a later
+/// call reserves the slot again). Until then no other reader gets the slot,
+/// so the record is never delivered twice.
+///
+/// Stated limit: a reader that never returns (its CPU halts between the
+/// reservation and the commit) leaves the slot reserved for good, and that
+/// record is not logged.
+pub fn reserve_unlogged() -> Option<(usize, Record)> {
     let mut slot = 0;
     while slot < SLOTS {
         if STATE[slot & MASK].load(Ordering::Acquire) == READY
             && LOGGED[slot & MASK]
-                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(UNLOGGED, RESERVED, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
         {
-            TAKEN.fetch_add(1, Ordering::AcqRel);
             return Some((slot, read(slot)));
         }
         slot += 1;
@@ -198,9 +213,30 @@ pub fn take_unlogged() -> Option<(usize, Record)> {
     None
 }
 
-/// Whether `slot`'s record has been taken for the log.
+/// The log accepted the reserved slot's whole line. Only the reserver.
+pub fn commit_logged(slot: usize) {
+    if LOGGED[slot & MASK]
+        .compare_exchange(RESERVED, LOGGED_DONE, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        TAKEN.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The log refused the reserved slot's line: give the reservation back, so
+/// a later drain tries again. Only the reserver.
+pub fn release_unlogged(slot: usize) {
+    let _ = LOGGED[slot & MASK].compare_exchange(
+        RESERVED,
+        UNLOGGED,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+}
+
+/// Whether the log has accepted `slot`'s record.
 pub fn logged(slot: usize) -> bool {
-    LOGGED[slot & MASK].load(Ordering::Acquire) != 0
+    LOGGED[slot & MASK].load(Ordering::Acquire) == LOGGED_DONE
 }
 
 /// A `READY` slot's record. Only call after [`state`] read `READY`.
@@ -294,26 +330,58 @@ mod tests {
     }
 
     #[test]
-    fn a_ready_record_is_taken_for_the_log_once_and_a_writing_one_never() {
+    fn a_ready_record_is_reserved_by_one_reader_and_logged_only_on_commit() {
         // Slots 20 (READY) and 21 (left WRITING, as an interrupted copy).
+        // (Other tests publish other slots; this one only looks at its own.)
         let record = Record::new(Kind::Nmi).with_vector(2);
         publish(20, &record, 0);
         STATE[21].store(WRITING, Ordering::Release);
-        let mut taken = [false; SLOTS];
-        while let Some((slot, got)) = take_unlogged() {
-            assert!(!taken[slot], "slot {slot} taken twice");
-            taken[slot] = true;
-            assert_eq!(state(slot), READY);
-            if slot == 20 {
-                assert_eq!(got.words, record.words);
+        let reserve_20 = || {
+            let mut held = [false; SLOTS];
+            let mut found = None;
+            while let Some((slot, got)) = reserve_unlogged() {
+                assert_eq!(state(slot), READY, "only a READY slot is read");
+                assert_ne!(slot, 21, "a slot being written is never read");
+                if slot == 20 {
+                    assert_eq!(got.words, record.words);
+                    found = Some(slot);
+                    break;
+                }
+                held[slot] = true;
             }
-        }
-        assert!(taken[20] && logged(20));
-        assert!(
-            !taken[21] && !logged(21),
-            "a slot being written is never read"
+            // Give back what belongs to other tests.
+            for (slot, held) in held.iter().enumerate() {
+                if *held {
+                    release_unlogged(slot);
+                }
+            }
+            found
+        };
+        // Reserved: no second reader gets it, and it is not logged yet.
+        assert_eq!(reserve_20(), Some(20));
+        assert_eq!(
+            reserve_20(),
+            None,
+            "a reserved slot is not handed out again"
         );
-        assert_eq!(take_unlogged().map(|(slot, _)| slot), None);
+        assert!(!logged(20), "a reservation is not a logged record");
+        assert!(any_unlogged());
+        // The log refused the line: the slot comes back for a later drain.
+        release_unlogged(20);
+        assert!(!logged(20));
+        assert_eq!(reserve_20(), Some(20), "a released slot is retried");
+        // The log accepted it: logged, once, for good.
+        commit_logged(20);
+        assert!(logged(20));
+        assert_eq!(
+            reserve_20(),
+            None,
+            "a logged slot is never handed out again"
+        );
+        release_unlogged(20);
+        commit_logged(20);
+        assert!(logged(20), "a late release or commit changes nothing");
+        assert!(!logged(21));
     }
 
     #[test]

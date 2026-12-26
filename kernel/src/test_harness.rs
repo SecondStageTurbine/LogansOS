@@ -26174,18 +26174,67 @@ fn run_sink_gate_nmi_stage() -> ! {
         if neo_fatal::slots::logged(1) {
             fail("reason=nmi_record_logged_before_the_drain");
         }
+        // Relay 1072 items 7 and 11. A transient refusal first: with the
+        // sink's lock held (as a printer on another CPU holds it) a drain
+        // can deliver nothing, and must not consume the record.
+        crate::log::block_sink::with_sink_held_for_test(crate::log::flush_pending);
+        let (accepted, refused) = crate::log::block_sink::fatal_line_counts_for_test();
+        if cfg!(not(feature = "fatal-slot-log-off"))
+            && cfg!(not(feature = "fatal-slot-log-drops"))
+            && (accepted != 0 || refused == 0)
+        {
+            fail("reason=refused_drain_was_not_refused");
+        }
+        if cfg!(not(feature = "fatal-slot-log-drops")) && neo_fatal::slots::logged(1) {
+            fail("reason=nmi_record_consumed_by_a_refused_drain");
+        }
+        // Recovery, with competing drains: two more threads and this one
+        // each drain many times. The buffer is nearly full, so the first
+        // offer is refused for room, a flush makes room, and one later
+        // offer is accepted.
+        static DRAINERS_DONE: AtomicU64 = AtomicU64::new(0);
+        const DRAINS: usize = 2_000;
+        for name in ["nmi-drain-a", "nmi-drain-b"] {
+            crate::sched::kthread::spawn_detached(name, move |_stop| {
+                for _ in 0..DRAINS {
+                    crate::log::flush_pending();
+                }
+                DRAINERS_DONE.fetch_add(1, Ordering::AcqRel);
+                crate::sched::kthread::KthreadExitState::Success
+            });
+        }
+        for _ in 0..DRAINS {
+            crate::log::flush_pending();
+        }
+        let start = TICKS.load(Ordering::Acquire);
+        while DRAINERS_DONE.load(Ordering::Acquire) != 2 {
+            if TICKS.load(Ordering::Acquire).wrapping_sub(start) > 600 {
+                fail("reason=competing_drains_never_finished");
+            }
+            crate::sched::yield_now();
+        }
         crate::log::flush_pending();
         if !neo_fatal::slots::logged(1) {
             fail("reason=nmi_record_not_logged");
         }
-        // The record's line went through the ordinary route on this CPU:
-        // into the nearly full buffer, which it filled and flushed.
+        // The log accepted the record's whole line exactly once, however
+        // many drains ran; the runner then counts the line on the disk and
+        // compares its fields with the NMI's own printed record.
+        let (accepted, refused) = crate::log::block_sink::fatal_line_counts_for_test();
+        serial_println!(
+            "sink_gate_nmi: fatal_lines accepted={} refused={}",
+            accepted,
+            refused
+        );
+        if accepted != 1 {
+            fail("reason=nmi_record_not_accepted");
+        }
         crate::log::flush();
         let after = crate::log::block_sink::debug_staging_free().unwrap_or(0);
         if after < 4096 - 64 {
             fail("reason=nmi_record_line_not_flushed_after");
         }
-        pass("nmi_record=published_then_logged_by_cpu0 flushes_during_nmi=0");
+        pass("nmi_record=published_then_accepted_once flushes_during_nmi=0");
     }
     #[cfg(feature = "fatal-report-via-panic")]
     run_sink_gate_nmi_stage_via_print()

@@ -1107,8 +1107,78 @@ fn write_fmt_staged(args: fmt::Arguments<'_>) {
     crate::test_harness::irq_sink_flush::note_staged();
 }
 
+/// The durable copy's one route into the log (OT-134 F0b; relay 1072 item
+/// 7): put a published fatal record's **whole** line into the staging
+/// buffer, or put nothing and say so. Unlike [`write_fmt`], which may drop a
+/// line it cannot take, this reports whether the line was accepted, so the
+/// reader commits a record only when it was.
+///
+/// It never waits and never starts block I/O: both locks are tried once,
+/// and the line only stages (the flush that writes it out is
+/// [`flush_pending`]'s own). Refused, with nothing staged: the sink is
+/// closed or not installed, a flush is in progress on this CPU's path
+/// (`IN_FLUSH`), either lock is held, the sink is degraded, or the buffer
+/// has no room for the whole line (the flush flag is set so room is made).
+/// After acceptance the line is an ordinary staged line: a device failure
+/// at its flush is the sink's ordinary limit.
+#[cfg(not(feature = "fatal-report-via-panic"))]
+fn accept_fatal_record_line(line: &[u8]) -> bool {
+    if closed() || IN_FLUSH.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(guard) = SINK.try_lock() else {
+        return false;
+    };
+    let Some(sink) = guard.as_ref() else {
+        return false;
+    };
+    let Some(mut inner) = sink.inner.try_lock() else {
+        return false;
+    };
+    if inner.degraded {
+        return false;
+    }
+    if STAGING_SIZE - inner.staged < line.len() {
+        FLUSH_PENDING.store(true, Ordering::Release);
+        return false;
+    }
+    let at = inner.staged;
+    inner.staging[at..at + line.len()].copy_from_slice(line);
+    inner.staged += line.len();
+    FLUSH_PENDING.store(true, Ordering::Release);
+    true
+}
+
+/// `sink_gate_nmi_stage`: lines of published fatal records the log
+/// accepted, and refused.
+#[cfg(feature = "neo-test-sink-gate-nmi")]
+static FATAL_LINES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// `(accepted, refused)`.
+#[cfg(feature = "neo-test-sink-gate-nmi")]
+pub fn fatal_line_counts_for_test() -> (u64, u64) {
+    (
+        FATAL_LINES[0].load(Ordering::Acquire),
+        FATAL_LINES[1].load(Ordering::Acquire),
+    )
+}
+
+/// `sink_gate_nmi_stage`: run `f` with the sink's outer lock held, as a
+/// printer on another CPU would hold it, and give it back.
+#[cfg(feature = "neo-test-sink-gate-nmi")]
+pub fn with_sink_held_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = SINK.lock();
+    f()
+}
+
 /// See [`flush_pending`]. Not on a fatal path: this is ordinary kernel code
-/// and may format, lock and flush like any other log line.
+/// and may lock like any other log line.
+///
+/// Each record is **reserved** by one reader (a compare-exchange in the
+/// reporter's crate), offered to the log whole, and marked logged only when
+/// the log accepted it. If the log refused it the reservation is given back
+/// and the loop stops: a later drain tries again. So a record is delivered
+/// at most once, and is not consumed by a drain that could not deliver it.
 #[cfg(all(
     not(feature = "fatal-report-via-panic"),
     not(feature = "fatal-slot-log-off")
@@ -1123,11 +1193,23 @@ fn log_published_fatal_records() {
     if fatal_report_begun() || terminal_cpu_never_flushes() {
         return;
     }
-    while let Some((slot, record)) = neo_fatal::slots::take_unlogged() {
+    while let Some((slot, record)) = neo_fatal::slots::reserve_unlogged() {
         let mut line = [0u8; 224];
-        let len = neo_fatal::report::line_into(&record, slot, &mut line);
-        if let Ok(text) = core::str::from_utf8(&line[..len]) {
-            write_fmt(format_args!("{}\n", text));
+        let len = neo_fatal::report::line_into(&record, slot, &mut line[..223]);
+        line[len] = b'\n';
+        // (`fatal-slot-log-drops` is the control relay 1072 asked for: the
+        // record is marked logged and its line is never delivered.)
+        let accepted =
+            cfg!(feature = "fatal-slot-log-drops") || accept_fatal_record_line(&line[..len + 1]);
+        #[cfg(feature = "neo-test-sink-gate-nmi")]
+        if !cfg!(feature = "fatal-slot-log-drops") {
+            FATAL_LINES[if accepted { 0 } else { 1 }].fetch_add(1, Ordering::AcqRel);
+        }
+        if accepted {
+            neo_fatal::slots::commit_logged(slot);
+        } else {
+            neo_fatal::slots::release_unlogged(slot);
+            break;
         }
     }
 }
@@ -1142,14 +1224,26 @@ pub fn flush_pending() {
     // OT-134 F0b: the durable copy of a fatal record another CPU published
     // (a terminal NMI's, or a CPU that lost the claim). That CPU has halted
     // and reached no device; this one, in ordinary context on its own stack
-    // and locks, writes the record's line to the log by the ordinary route.
-    // Each record is taken once (a compare-exchange in the reporter's crate)
-    // and only when its slot reads READY.
+    // and locks, stages the record's line in the log, and the flush below
+    // writes it out. A record is marked logged only when the log accepted
+    // its whole line, and only a slot that reads READY is read.
     #[cfg(all(
         not(feature = "fatal-report-via-panic"),
         not(feature = "fatal-slot-log-off")
     ))]
     log_published_fatal_records();
+    flush_pending_staged();
+    // A record the buffer had no room for is offered again now that the
+    // flush made room; its line goes out at the next call.
+    #[cfg(all(
+        not(feature = "fatal-report-via-panic"),
+        not(feature = "fatal-slot-log-off")
+    ))]
+    log_published_fatal_records();
+}
+
+/// [`flush_pending`]'s flush.
+fn flush_pending_staged() {
     if !FLUSH_PENDING.load(Ordering::Acquire) || IN_FLUSH.load(Ordering::Acquire) {
         return;
     }
