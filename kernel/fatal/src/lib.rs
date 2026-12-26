@@ -24,6 +24,15 @@ compile_error!(
 
 pub mod cpu;
 pub mod marks;
+pub mod record;
+pub mod report;
+pub mod screen;
+pub mod slots;
+pub mod test_tail;
+pub mod uart;
+
+pub use record::{Kind, Record};
+pub use report::{Env, panic_walks, report};
 
 use core::sync::atomic::{AtomicU32, Ordering};
 

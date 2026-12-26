@@ -21,4 +21,16 @@ path = "src/lib.rs"
 # rustdoc builds doctests without the profile override; there are none.
 doctest = false
 
+[features]
+# Test kernels: the expectation, the observers, the verdict line and the
+# exit port (OT-134 note 22.4).
+test-tail = []
+# Controls (test kernels only), each restoring something F0b removed:
+# 22.7 group 9: the framebuffer's base stored first and its pitch last.
+publish-base-first = []
+# 22.7 group 4: a slot with a flag stored last and no reservation.
+slot-flag-only = []
+# 22.7 group 4e: a loser writes the exit port.
+loser-exits = ["test-tail"]
+
 [dependencies]
