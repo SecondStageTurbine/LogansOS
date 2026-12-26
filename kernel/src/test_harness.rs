@@ -16620,10 +16620,21 @@ extern "C" fn fatal_report_thread() -> ! {
             } else {
                 0
             };
+            // What the report writes of the NMI's own stack, by a fill and
+            // a scan: the stack its bound is stated for (22.7 group 8).
+            let me = crate::arch::x86_64::per_cpu::current_cpu_id();
+            let (low, top) = crate::arch::x86_64::gdt::nmi_stack_for_test(me);
+            // SAFETY: this CPU's NMI stack, whole; no NMI is running on it
+            // (this is thread context with interrupts off, and the NMI
+            // below is the first this CPU takes).
+            unsafe {
+                core::ptr::write_bytes(low as *mut u8, FATAL_REPORT_FILL, (top - low) as usize)
+            };
+            tail::observe_stack(low, top, FATAL_REPORT_FILL, top - low);
             tail::arm(
                 crate::fatal::Kind::Nmi,
                 2,
-                tail::OBSERVE_UNCLAIMED | flushes,
+                tail::OBSERVE_UNCLAIMED | tail::OBSERVE_STACK_WRITTEN | flushes,
             );
         }
         // The NMI is taken on its own stack (IST 1): nothing of it is on

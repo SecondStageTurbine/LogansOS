@@ -25267,6 +25267,7 @@ fn fatal_stack_written(serial: &str) -> Option<u64> {
 fn check_fatal_measured_against_bound(
     scenario: TestScenario,
     observed: &ObservedTest,
+    handler: &str,
 ) -> Result<(), String> {
     let serial = read_serial(observed)?;
     let measured = fatal_stack_written(&serial).ok_or_else(|| {
@@ -25288,10 +25289,10 @@ fn check_fatal_measured_against_bound(
     let row = report
         .rows
         .iter()
-        .find(|row| row.handler == "kernel::arch::x86_64::idt::invalid_opcode")
-        .ok_or_else(|| format!("`{}`: the gate has no row for `#UD`", scenario.name))?;
+        .find(|row| row.handler == handler)
+        .ok_or_else(|| format!("`{}`: the gate has no row for `{handler}`", scenario.name))?;
     eprintln!(
-        "[xtask] neo-test: `{}` fatal report measured {measured} bytes; the gate's bound for `#UD` in this kernel is {}",
+        "[xtask] neo-test: `{}` fatal report measured {measured} bytes; the gate's bound for `{handler}` in this kernel is {}",
         scenario.name,
         row.total()
     );
@@ -25894,8 +25895,17 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
     // OT-134 F0b (note 22.7 group 8): what the report wrote of the stack,
     // as the guest measured it, against the gate's bound for the same entry
     // in the same kernel.
-    if scenario.name == "fatal_report_holding_serial" && !fatal_report_via_panic() {
-        check_fatal_measured_against_bound(scenario, observed)?;
+    // Each on the stack its bound is stated for: the `#UD` on the thread's
+    // stack, the NMI on its own.
+    if !fatal_report_via_panic() {
+        let handler = match scenario.name {
+            "fatal_report_holding_serial" => Some("kernel::arch::x86_64::idt::invalid_opcode"),
+            "fatal_report_nmi" => Some("kernel::arch::x86_64::idt::nmi"),
+            _ => None,
+        };
+        if let Some(handler) = handler {
+            check_fatal_measured_against_bound(scenario, observed, handler)?;
+        }
     }
     // Serial phase B0: what the panic put on the transcript.
     if serial_b0_scenario(scenario.name) {
