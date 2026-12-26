@@ -182,26 +182,28 @@ fn bad_action(action: u64) -> ! {
     halt!(BadTailAction, "bad interrupt tail action", action)
 }
 
+/// Test kernels (note 19.3 item 5): `enable_interrupts` ran inside a
+/// handler body. Recorded, not stopped there: a stop from every enable site
+/// would put each of their callers on the fatal path. The stub's check on
+/// the body's return stops the run and names it.
+#[cfg(feature = "neo-test")]
+static ENABLED_IN_BODY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `enable_interrupts` found `irq_depth` non-zero (test kernels).
+#[cfg(feature = "neo-test")]
+pub fn note_enable_in_body() {
+    ENABLED_IN_BODY.store(true, Ordering::Release);
+}
+
 /// Test kernels (note 19.3 item 5): a body returned with IF set. Called by
 /// the stubs.
 #[cfg(feature = "neo-test")]
 #[unsafe(no_mangle)]
 extern "C" fn irq_body_returned_with_if() -> ! {
-    halt!(
-        InterruptFlagInBody,
-        "a handler body returned with interrupts enabled",
-        u64::from(per_cpu::irq_depth())
-    )
-}
-
-/// Test kernels (note 19.3 item 5): `enable_interrupts` at non-zero depth.
-#[cfg(feature = "neo-test")]
-#[inline(never)]
-#[cold]
-pub fn enable_in_body() -> ! {
-    halt!(
-        InterruptFlagInBody,
-        "interrupts enabled inside a handler body",
-        u64::from(per_cpu::irq_depth())
-    )
+    let what = if ENABLED_IN_BODY.swap(false, Ordering::AcqRel) {
+        "interrupts enabled inside a handler body"
+    } else {
+        "a handler body returned with interrupts enabled"
+    };
+    halt!(InterruptFlagInBody, what, u64::from(per_cpu::irq_depth()))
 }

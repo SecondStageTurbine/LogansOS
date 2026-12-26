@@ -9,8 +9,11 @@
 //!   exits or parks stops at the switch wrapper's assertion, by name. Control
 //!   `irq-tail-off`: no assertion; the body's switch goes through.
 //! - `irq_tail_if`: a guard whose saved flag is forced to 1, dropped inside a
-//!   handler body, stops at `enable_interrupts`'s check; with that check off
-//!   (`irq-tail-enable-unchecked`) at the stub's check on the body's return.
+//!   handler body, executes an enable; the stub's check on the body's return
+//!   stops the run, naming `enable_interrupts`'s record of it ("interrupts
+//!   enabled inside a handler body"); with that record off
+//!   (`irq-tail-enable-unchecked`) the same check stops it unnamed ("a
+//!   handler body returned with interrupts enabled").
 //!   Control `irq-tail-off`: neither check exists; the enable goes through.
 //! - `irq_tail_panic`: a panic inside a handler body with a block log sink
 //!   holding staged lines does not drain it. Control

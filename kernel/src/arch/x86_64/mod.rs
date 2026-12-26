@@ -603,16 +603,17 @@ pub fn init_traps() {
 pub fn enable_interrupts() {
     // OT-134 P0b (note 19.3 item 5), test kernels: never inside a handler
     // body. Every recorded restore of the flag (an `IrqSafeMutex` guard's
-    // drop, `with_interrupts_enabled`) comes here; `without_interrupts`'s own
-    // restore is the `x86_64` crate's and is caught by the stub's check on
-    // the body's return instead.
+    // drop, `with_interrupts_enabled`) comes here. One here is recorded, and
+    // the stub's check on the body's return stops the run, naming it;
+    // `without_interrupts`'s own restore is the `x86_64` crate's and is
+    // caught by that check alone.
     #[cfg(all(
         feature = "neo-test",
         not(feature = "irq-tail-off"),
         not(feature = "irq-tail-enable-unchecked")
     ))]
     if per_cpu::in_interrupt() {
-        crate::sched::irq_tail::enable_in_body();
+        crate::sched::irq_tail::note_enable_in_body();
     }
     interrupts::enable();
 }

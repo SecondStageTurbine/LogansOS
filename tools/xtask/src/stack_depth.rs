@@ -3769,11 +3769,10 @@ pub const FATAL_ENTRIES: &[FatalEntry] = &[
     interrupted("kernel::arch::x86_64::idt::machine_check", TRAP, &[]),
     // OT-134 P0b: the interrupt tail's halts, software stops on the stack
     // they were reached on (a switch wrapper's depth assertion; a bad
-    // action tag), and the test kernels' two interrupt-flag stops.
+    // action tag), and the test kernels' interrupt-flag stop.
     interrupted("kernel::sched::irq_tail::switch_at_depth", 0, &[]),
     interrupted("kernel::sched::irq_tail::bad_action", 0, &[]),
     interrupted("irq_body_returned_with_if", 0, &[]),
-    interrupted("kernel::sched::irq_tail::enable_in_body", 0, &[]),
     interrupted("kernel::arch::x86_64::idt::divide_error", TRAP, RING3_LEG),
     interrupted("kernel::arch::x86_64::idt::debug", TRAP, RING3_LEG),
     interrupted("kernel::arch::x86_64::idt::overflow", TRAP, RING3_LEG),
