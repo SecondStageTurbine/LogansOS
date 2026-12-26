@@ -25065,6 +25065,18 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// OT-134 F0b: whether this run was built with the fatal reporter's
+/// kill-switch (`fatal-report-via-panic`, or F0a's `fatal-report-flushes`,
+/// which implies it): the fatal entries then print F0a's lines, and the
+/// transcript checks below read those.
+fn fatal_report_via_panic() -> bool {
+    env::var(NEO_TEST_EXTRA_FEATURES_ENV).is_ok_and(|extra| {
+        extra
+            .split(',')
+            .any(|f| matches!(f.trim(), "fatal-report-via-panic" | "fatal-report-flushes"))
+    })
+}
+
 /// OT-134 F0: what a fatal report must have put on the transcript before
 /// the scenario's PASS line. The guest's verdict only says its print calls
 /// returned; this says the lines arrived.
@@ -25074,6 +25086,55 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
 /// - the panic-first scenarios: the panic's message, under exactly one
 ///   banner.
 fn check_fatal_report_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    check_fatal_report_transcript_for(scenario, serial, fatal_report_via_panic())
+}
+
+/// OT-134 F0b: the reporter's fixed record lines. Before the verdict there
+/// must be exactly one report's first line for the expected trap (a second
+/// would be a restarted report), with its frame line, and no panic banner:
+/// a fatal entry does not enter the panic handler.
+fn check_fatal_record_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    let lines: Vec<&str> = serial.lines().collect();
+    let pass = lines
+        .iter()
+        .position(|l| l.contains("event=PASS") && l.contains(scenario))
+        .ok_or("no PASS line")?;
+    let before = &lines[..pass];
+    let count = |needle: &str| before.iter().filter(|l| l.contains(needle)).count();
+    let what = match scenario {
+        "fatal_report_holding_serial"
+        | "fatal_report_holding_fb"
+        | "fatal_report_no_flush"
+        | "fatal_report_holding_sink" => "[ fatal ] INVALID_OPCODE (#UD) cpu=",
+        "fatal_report_nmi"
+        | "fatal_report_nmi_sink"
+        | "fatal_report_nmi_holding_fb"
+        | "fatal_report_nmi_timing" => "[ fatal ] NMI cpu=",
+        other => return Err(format!("`{other}` is not a fatal-report scenario")),
+    };
+    if count(what) != 1 {
+        return Err(format!(
+            "{} `{what}` lines before the verdict (want 1)",
+            count(what)
+        ));
+    }
+    if count("[ fatal ] rip=") != 1 {
+        return Err("the report's frame line is not before the verdict".to_string());
+    }
+    if count(SERIAL_B0_BANNER) != 0 {
+        return Err("a panic banner before the verdict: a fatal entry must not panic".to_string());
+    }
+    Ok(())
+}
+
+fn check_fatal_report_transcript_for(
+    scenario: &str,
+    serial: &str,
+    via_panic: bool,
+) -> Result<(), String> {
+    if !via_panic {
+        return check_fatal_record_transcript(scenario, serial);
+    }
     let lines: Vec<&str> = serial.lines().collect();
     let pass = lines
         .iter()
@@ -28119,23 +28180,56 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         || scenario.name == "kthread_stack_overflow_switch"
         || scenario.name == "kthread_stack_overflow_exhausted"
     {
-        let site = if scenario.name == "kthread_stack_overflow_switch" {
-            "(seen at a context switch)"
+        let via_panic = fatal_report_via_panic();
+        let (site, word) = if via_panic {
+            (
+                if scenario.name == "kthread_stack_overflow_switch" {
+                    "(seen at a context switch)"
+                } else {
+                    "(seen in the timer interrupt)"
+                },
+                if scenario.name == "kthread_stack_overflow_exhausted" {
+                    ": canary word 3 at 0x"
+                } else {
+                    ": canary word 1 at 0x"
+                },
+            )
         } else {
-            "(seen in the timer interrupt)"
+            // OT-134 F0b: the reporter's record. Site 0 is a context switch,
+            // 1 the timer interrupt; the word is the damaged canary word.
+            (
+                if scenario.name == "kthread_stack_overflow_switch" {
+                    " site=0000000000000000 "
+                } else {
+                    " site=0000000000000001 "
+                },
+                if scenario.name == "kthread_stack_overflow_exhausted" {
+                    " word=0000000000000003 "
+                } else {
+                    " word=0000000000000001 "
+                },
+            )
         };
-        let word = if scenario.name == "kthread_stack_overflow_exhausted" {
-            ": canary word 3 at 0x"
+        let needles: [&str; 5] = if via_panic {
+            [
+                "kernel thread stack overflow: thread ",
+                " 'stack-eater' stack 0x",
+                word,
+                site,
+                "kthread_stack_overflow: panic named=true on_timer_stack=true",
+            ]
         } else {
-            ": canary word 1 at 0x"
+            [
+                "[ fatal ] kernel thread stack overflow cpu=",
+                "[ fatal ] name=stack-eater",
+                word,
+                site,
+                // The reporter checked the name, the site, the word and that
+                // it ran on the timer stack (observers 0x180).
+                "fatal=reported observers=0000000000000180",
+            ]
         };
-        for needle in [
-            "kernel thread stack overflow: thread ",
-            " 'stack-eater' stack 0x",
-            word,
-            site,
-            "kthread_stack_overflow: panic named=true on_timer_stack=true",
-        ] {
+        for needle in needles {
             require_serial_contains(
                 scenario,
                 observed,
@@ -28164,8 +28258,18 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
             "canary=intact",
             "inference_stack canary_control=detected",
             "inference_stack overflow armed frames=100",
-            "[ trap  ] inference stack overflow guard=Low",
-            "trap=double_fault guard=low",
+            if fatal_report_via_panic() {
+                "[ trap  ] inference stack overflow guard=Low"
+            } else {
+                "[ fatal ] DOUBLE_FAULT (#DF) inference stack overflow cpu="
+            },
+            if fatal_report_via_panic() {
+                "trap=double_fault guard=low"
+            } else {
+                // The reporter's record names the low guard, and its
+                // observer checked it (observers 0x8).
+                "[ fatal ] guard=0000000000000000"
+            },
         ] {
             require_serial_contains(
                 scenario,
@@ -34653,16 +34757,20 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
         let pass = |name: &str| format!("NEO_TEST/1 event=PASS name={name} x=1\n");
         for name in ["fatal_report_holding_serial", "fatal_report_holding_fb"] {
             assert_eq!(
-                check_fatal_report_transcript(name, &format!("{trap}{}", pass(name))),
+                check_fatal_report_transcript_for(name, &format!("{trap}{}", pass(name)), true),
                 Ok(())
             );
             // One line only; the lines after the verdict; no verdict.
             let one = trap.lines().next().unwrap();
             assert!(
-                check_fatal_report_transcript(name, &format!("{one}\n{}", pass(name))).is_err()
+                check_fatal_report_transcript_for(name, &format!("{one}\n{}", pass(name)), true)
+                    .is_err()
             );
-            assert!(check_fatal_report_transcript(name, &format!("{}{trap}", pass(name))).is_err());
-            assert!(check_fatal_report_transcript(name, trap).is_err());
+            assert!(
+                check_fatal_report_transcript_for(name, &format!("{}{trap}", pass(name)), true)
+                    .is_err()
+            );
+            assert!(check_fatal_report_transcript_for(name, trap, true).is_err());
         }
         let nmi = "[ trap  ] NMI InterruptStackFrame {}\n";
         for name in [
@@ -34672,29 +34780,86 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
             "fatal_report_nmi_timing",
         ] {
             assert_eq!(
-                check_fatal_report_transcript(name, &format!("{nmi}{}", pass(name))),
+                check_fatal_report_transcript_for(name, &format!("{nmi}{}", pass(name)), true),
                 Ok(())
             );
-            assert!(check_fatal_report_transcript(name, &pass(name)).is_err());
+            assert!(check_fatal_report_transcript_for(name, &pass(name), true).is_err());
         }
         let panic = format!(
             "{SERIAL_B0_BANNER}\nfatal CPU exception in kernel mode: INVALID_OPCODE (#UD) rip=0x1\n"
         );
         for name in ["fatal_report_no_flush", "fatal_report_holding_sink"] {
             assert_eq!(
-                check_fatal_report_transcript(name, &format!("{panic}{}", pass(name))),
+                check_fatal_report_transcript_for(name, &format!("{panic}{}", pass(name)), true),
                 Ok(())
             );
             assert!(
-                check_fatal_report_transcript(name, &format!("{panic}{panic}{}", pass(name)))
-                    .is_err()
+                check_fatal_report_transcript_for(
+                    name,
+                    &format!("{panic}{panic}{}", pass(name)),
+                    true
+                )
+                .is_err()
             );
             assert!(
-                check_fatal_report_transcript(name, &format!("{SERIAL_B0_BANNER}\n{}", pass(name)))
-                    .is_err()
+                check_fatal_report_transcript_for(
+                    name,
+                    &format!("{SERIAL_B0_BANNER}\n{}", pass(name)),
+                    true
+                )
+                .is_err()
             );
         }
-        assert!(check_fatal_report_transcript("something_else", "").is_err());
+        assert!(check_fatal_report_transcript_for("something_else", "", true).is_err());
+    }
+
+    /// OT-134 F0b: the reporter's fixed record lines.
+    #[test]
+    fn a_fatal_record_must_be_whole_and_single_before_its_verdict() {
+        let pass = |name: &str| format!("NEO_TEST/1 event=PASS name={name} fatal=reported\n");
+        let ud = "[ fatal ] INVALID_OPCODE (#UD) cpu=0000000000000000 depth=0000000000000000\n[ fatal ] vector=0000000000000006\n[ fatal ] rip=0000000000000001 link_rip=0000000000000001 rsp=0000000000000002\n";
+        for name in [
+            "fatal_report_holding_serial",
+            "fatal_report_holding_fb",
+            "fatal_report_no_flush",
+            "fatal_report_holding_sink",
+        ] {
+            assert_eq!(
+                check_fatal_record_transcript(name, &format!("{ud}{}", pass(name))),
+                Ok(())
+            );
+            // No record; the record after the verdict; a restarted report;
+            // the first line without its frame; a panic banner.
+            assert!(check_fatal_record_transcript(name, &pass(name)).is_err());
+            assert!(check_fatal_record_transcript(name, &format!("{}{ud}", pass(name))).is_err());
+            assert!(
+                check_fatal_record_transcript(name, &format!("{ud}{ud}{}", pass(name))).is_err()
+            );
+            let first = ud.lines().next().unwrap();
+            assert!(
+                check_fatal_record_transcript(name, &format!("{first}\n{}", pass(name))).is_err()
+            );
+            assert!(
+                check_fatal_record_transcript(
+                    name,
+                    &format!("{SERIAL_B0_BANNER}\n{ud}{}", pass(name))
+                )
+                .is_err()
+            );
+            // The wrong trap's record.
+            assert!(
+                check_fatal_record_transcript(
+                    name,
+                    &format!(
+                        "{}{}",
+                        ud.replace("INVALID_OPCODE (#UD)", "NMI"),
+                        pass(name)
+                    )
+                )
+                .is_err()
+            );
+        }
+        assert!(check_fatal_record_transcript("something_else", "").is_err());
     }
 
     #[test]
