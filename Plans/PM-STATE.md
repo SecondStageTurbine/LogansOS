@@ -951,3 +951,14 @@ Next relay number: **1076**. Next backlog row: **B-43**. Next backlog row: **B-4
     shifts; 109 panic-location line numbers in files the PR changes). Not byte identity. Flagged to the PL.
   - PM accepted: test-kernel hooks in a handler are excluded from the entry-prefix panic rule by the
     `kernel::test_harness::` prefix and listed; relay 1075 checks the prefix matches nothing in the product kernel.
+
+## 2026-12-26 12:55 UTC
+
+- **PR #277 (F0b)**: CI green on `1bb047ed2` (run 51940644114). **Relay 1074 CLEAR** (kernel). **Relay 1075**: two
+  small host-only items left (non-empty exclusion reasons; the product gate must fail on a test-hook prefix match, which
+  Seat Q already built at `1f2dfd6b4`, held). PM call: Seat Q pushes both plus the wording fix ("every address with a
+  valid published region"); if the delta from `1bb047ed2` is `tools/xtask` and docs only, the PM reads it and lands when
+  CI is green on the exact head, with no further relay.
+- Kill switch, final statement: function bodies identical; two named data classes differ (a TypeId constant, panic
+  line numbers). Both reviewers accept it as stated; neither calls it full equivalence. PL was told; no objection yet.
+- **PR #272 (audio)**: Seat O's CI nearly complete on `d88f8bfd4`.
