@@ -907,3 +907,14 @@ Next relay number: **1072**. Next backlog row: **B-43**. Next backlog row: **B-4
      the READY slot, logged once, or becomes its own small rung after F0b if not contained. This changes what relays
      1065, 1069 and 1071 reviewed for the NMI and leads the F0b PR's review notes.
 - F0b WIP is on `claude/ot134-f0b-fatal-reporter` (`3c3632f13`); note section 22 updated by the seat.
+
+## 2026-12-26 08:35 UTC
+
+- **PR #231 (audio) LANDED** as `4f5809dbe` (second landing run 51914385536, check exit 0, deletions 0, scan clean). It
+  carries the shard timing refresh: 670 of 670 scenarios measured. Seat O told to merge main into #266. Remaining: #266, #272.
+- **F0b**: built on `claude/ot134-f0b-fatal-reporter`; local regression clean (60 scenarios, 22 controls, 12 kill-switch
+  runs; gate 18 entries, 0 failures). Seat Q told to merge main and open the PR. Points for the review, in the PR:
+  the separate crate and the marks moved into it; the non-claiming NMI with the peer-made durable copy; six
+  re-specified scenarios; kill switch NOT byte-identical (function bodies identical by `scripts/compare-kernel-functions.py`,
+  two functions exchanged, one constant moved; 423 bytes of `.text` differ) -- flagged to the PL; a default-build
+  scenario added so `terminal_cpu_never_flushes` keeps a live control.
