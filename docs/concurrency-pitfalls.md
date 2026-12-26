@@ -5394,8 +5394,11 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   are what the kill switch `fatal-report-via-panic` runs. `sink_gate_canary_panic`: the canary's stop no longer
   panics, so there is no drain to skip. Pass: the holder is named, and no flush of the sink reaches the device
   during the report, with the gate still held. `sink_gate_nmi_stage`: the NMI's CPU publishes its record and
-  halts, with the sink's buffer nearly full and no device write; CPU 0's `flush_pending` then writes the record
-  to the log once. Control `fatal-slot-log-off`: `nmi_record_not_logged`.
+  halts, with the sink's buffer nearly full and no device write. A drain with the sink's lock held is refused
+  and leaves the record unlogged; then three threads drain two thousand times each and the log accepts the
+  record's whole line exactly once; the runner finds that line once on the sink's disk, with the printed
+  record's fields. Controls `fatal-slot-log-off` (`nmi_record_not_logged`) and `fatal-slot-log-drops`
+  (`nmi_record_not_accepted`).
 - **Not covered.** An explicit `log::flush()` from inside a submit, or while a stopped holder's gate is held (no
   product caller; the test harness's `debug_exit` calls it, so the canary verdict exits without it). More than 32 virtio-blk
   devices. The AHCI and NVMe drivers have no gate at this level.
@@ -5414,8 +5417,11 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   if the override is dropped). A fatal entry builds a fixed record of twenty words and makes one call into it.
   From that call to the halt there is no lock, no pointer call, no cycle and no panic path:
   `cargo xtask stack-depth --bound-fatal` proves that on the built dev and product kernels for every fatal
-  entry, sums each entry's chain, adds two re-entries, and holds entries on a stack of their own to that
-  stack's size. CI runs it in the build-checks job.
+  entry, sums each entry's chain, adds two re-entries on the entry's own stack, and holds entries on a stack
+  of their own to that stack's size. It also holds every function **between** a handler and the reporter: none
+  may call through a pointer, and none may call something that reaches a panic path unless the gate's table
+  names that callee for that entry as a non-fatal path (the ring-3 kill, the shutdown park), with its reason.
+  CI runs it in the build-checks job.
   - **One owner.** The reporter claims the panic's claim word by compare-exchange. The winner (or a CPU that
     already holds it: a fatal trap inside a panic) prints its record to the UART through an unlocked port
     handle with a bounded poll per byte, draws a band on the screen from a published descriptor, walks the
@@ -5443,8 +5449,9 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   fault's stack pointer; it does not claim they are there (that is the later rungs' guard page).
 - **Kill switch.** `fatal-report-via-panic`: every fatal entry reports as F0a did. The product kernel under
   the switch has the F0a baseline's functions, with identical bodies, and the same section sizes; it is **not**
-  byte-identical (two functions and a few constants are placed in another order). The comparison is
-  `scripts/compare-kernel-functions.py`.
+  byte-identical. `scripts/compare-kernel-functions.py` compares the code function by function and the loaded
+  data by content: two functions and a few constants sit in another order, the source positions of panic
+  locations in the changed files differ, and one type-identity constant has another value.
 - **Discriminator.** `fatal_second_cpu` (the owner's transcript holds the other CPU's record; controls
   `fatal-walks-off`, `fatal-loser-exits`), `fatal_slot_before`, `_mid` and `_after` (an entry interrupted at
   each stage of publishing; controls `fatal-slot-store-off`, `fatal-slot-flag-only`), `fatal_reporter_fault`
@@ -5452,7 +5459,7 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   `fatal_peer_in_sink`, `fatal_early`, `fatal_fb_mid_publication` (control `fatal-publish-base-first`),
   `fatal_fb_small_mode` (control `fatal-publish-small-anyway`), `fatal_during_panic` (control
   `panic-walks-off`), `fatal_holding_console_fb` (control `fatal-report-takes-fb`), `fatal_report_nmi` (control
-  `fatal-nmi-claims`), `sink_gate_nmi_stage` (control `fatal-slot-log-off`), and the gate's negative fixtures
+  `fatal-nmi-claims`), `sink_gate_nmi_stage` (controls `fatal-slot-log-off`, `fatal-slot-log-drops`), and the gate's negative fixtures
   in `tools/xtask` (a pointer call, a cycle, a panic path, a missing frame, a chain that misses the reporter, a
   sum over the stack).
 - **The terminal-CPU flush rule after F0b.** F0a's rule (`block_sink::terminal_cpu_never_flushes`, CP-129) is
