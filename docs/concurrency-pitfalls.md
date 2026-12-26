@@ -5390,6 +5390,12 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   frame line short of full, then a real NMI to CPU 1, whose handler prints and halts. Pass: its line staged, no
   flush while the NMI ran, then written out from CPU 0. Control `sink-gate-nmi-unstaged`: the NMI's print flushes
   on CPU 1.
+- **After OT-134 F0b (CP-131).** Two of these scenarios now assert the reporter's behaviour; their old forms
+  are what the kill switch `fatal-report-via-panic` runs. `sink_gate_canary_panic`: the canary's stop no longer
+  panics, so there is no drain to skip. Pass: the holder is named, and no flush of the sink reaches the device
+  during the report, with the gate still held. `sink_gate_nmi_stage`: the NMI's CPU publishes its record and
+  halts, with the sink's buffer nearly full and no device write; CPU 0's `flush_pending` then writes the record
+  to the log once. Control `fatal-slot-log-off`: `nmi_record_not_logged`.
 - **Not covered.** An explicit `log::flush()` from inside a submit, or while a stopped holder's gate is held (no
   product caller; the test harness's `debug_exit` calls it, so the canary verdict exits without it). More than 32 virtio-blk
   devices. The AHCI and NVMe drivers have no gate at this level.
