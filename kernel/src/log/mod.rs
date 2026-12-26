@@ -61,6 +61,25 @@ pub fn write_fmt_panicking(args: fmt::Arguments<'_>) {
     block_sink::write_fmt_panicking(args);
 }
 
+/// OT-134 F0: a fatal report begins; it does no block I/O (`block_sink`).
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn fatal_report_begins() {
+    block_sink::fatal_report_begins();
+}
+
+/// Whether a fatal report has begun.
+#[cfg(all(feature = "neo-test", not(feature = "fatal-report-flushes")))]
+pub fn fatal_report_begun() -> bool {
+    block_sink::fatal_report_begun()
+}
+
+/// Whether this CPU is in a terminal trap and so starts no flush
+/// (`block_sink::terminal_cpu_never_flushes`).
+#[cfg(all(feature = "neo-test", not(feature = "fatal-report-flushes")))]
+pub fn terminal_cpu_never_flushes() -> bool {
+    block_sink::terminal_cpu_never_flushes()
+}
+
 /// Panic path: one bounded attempt to write the staged lines out.
 #[cfg(any(feature = "fb-progress-console", serial_b0))]
 pub fn panic_flush() {

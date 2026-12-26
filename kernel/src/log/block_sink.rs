@@ -275,6 +275,26 @@ impl BlockDeviceLogSink {
             inner.staged = 0;
             return None;
         }
+        // OT-134 F0: after a fatal report begins nothing here reaches the
+        // device, by any route (a full staging buffer on another CPU, a
+        // test's exit flush). The staged lines are given up, so a caller
+        // that flushes to make room still gets its room.
+        #[cfg(not(feature = "fatal-report-flushes"))]
+        if fatal_report_begun() {
+            inner.staged = 0;
+            return None;
+        }
+        // Relay 1069 item 1: nor from a CPU in a terminal trap, whoever
+        // called. The lines stay staged for another CPU to write out.
+        #[cfg(not(feature = "fatal-report-flushes"))]
+        if terminal_cpu_never_flushes() {
+            return None;
+        }
+        #[cfg(any(
+            feature = "neo-test-fatal-report-no-flush",
+            feature = "neo-test-fatal-report-nmi-sink"
+        ))]
+        FLUSHES.fetch_add(1, Ordering::AcqRel);
 
         let cursor = self.write_cursor.load(Ordering::Acquire);
         let payload_limit = self.region_size.saturating_sub(HEADER_SIZE as u64);
@@ -396,6 +416,12 @@ impl BlockDeviceLogSink {
     }
 
     fn write_degradation_marker(&self, marker: DegradationMarker) -> BlockResult<()> {
+        // OT-134 F0: a caller that left `flush_locked` with a marker to
+        // write and then saw a fatal report begin writes nothing.
+        #[cfg(not(feature = "fatal-report-flushes"))]
+        if fatal_report_begun() || terminal_cpu_never_flushes() {
+            return Ok(());
+        }
         let block_size = self.device.geometry().logical_block_size as usize;
         if block_size == 0
             || !HEADER_SIZE.is_multiple_of(block_size)
@@ -692,6 +718,89 @@ impl Write for StageOnly<'_> {
     }
 }
 
+/// OT-134 F0: a fatal report has begun (a ring-0 trap, a stack canary).
+/// Whatever was interrupted may hold an allocator or a driver lock, or be
+/// in the middle of a request, so this report does no block I/O at all:
+/// [`panic_flush`] is skipped. The panic's lines are on the serial port and
+/// the screen; this one panic's durable copy is given up.
+#[cfg(not(feature = "fatal-report-flushes"))]
+static FATAL_REPORT: AtomicBool = AtomicBool::new(false);
+/// Panic flushes skipped because of [`FATAL_REPORT`].
+#[cfg(not(feature = "fatal-report-flushes"))]
+static PANIC_FLUSHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
+/// Flushes that reached the device ([`BlockDeviceLogSink::flush_locked`]),
+/// for `fatal_report_no_flush` and `fatal_report_nmi_sink`.
+#[cfg(any(
+    feature = "neo-test-fatal-report-no-flush",
+    feature = "neo-test-fatal-report-nmi-sink"
+))]
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// A fatal report begins on this machine. One store; no lock, no per-CPU
+/// state (the caller may be on any stack, with any GS base).
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn fatal_report_begins() {
+    FATAL_REPORT.store(true, Ordering::Release);
+}
+
+/// `fatal_report_holding_sink`: take the sink's lock and never give it
+/// back, as code that faults inside a print's sink section leaves it.
+#[cfg(feature = "neo-test-fatal-report-holding-sink")]
+pub fn hold_sink_lock_for_test() {
+    core::mem::forget(SINK.lock());
+}
+
+/// Whether a fatal report has begun.
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn fatal_report_begun() -> bool {
+    FATAL_REPORT.load(Ordering::Acquire)
+}
+
+/// OT-134 F0a (relay 1069 item 1): this CPU is in a terminal trap (an NMI,
+/// a fatal kernel trap), so no flush may start from it: not an explicit
+/// one (a test kernel's exit, a scenario's phase), not the panic's, not a
+/// deferred one. #271 made such a CPU's prints stage; this is the same rule
+/// for the calls that are not prints. The terminal NMI no longer sets the
+/// machine-wide flag, so without this its CPU could still flush. Atomics
+/// and CPUID only: no lock, no GS.
+///
+/// Off with #271's own switches, which make a terminal CPU unremarkable
+/// (`sink-gate-stage-off`, `sink-gate-nmi-unstaged`), and with this rule's
+/// control, `fatal-report-terminal-flushes`.
+#[cfg(not(feature = "fatal-report-flushes"))]
+pub fn terminal_cpu_never_flushes() -> bool {
+    #[cfg(all(
+        not(feature = "sink-gate-stage-off"),
+        not(feature = "sink-gate-nmi-unstaged"),
+        not(feature = "fatal-report-terminal-flushes")
+    ))]
+    {
+        in_terminal_trap()
+    }
+    #[cfg(not(all(
+        not(feature = "sink-gate-stage-off"),
+        not(feature = "sink-gate-nmi-unstaged"),
+        not(feature = "fatal-report-terminal-flushes")
+    )))]
+    {
+        false
+    }
+}
+
+/// `fatal_report_no_flush`, `fatal_report_nmi_sink`: (panic flushes skipped,
+/// flushes that reached the device).
+#[cfg(any(
+    feature = "neo-test-fatal-report-no-flush",
+    feature = "neo-test-fatal-report-nmi-sink"
+))]
+pub fn fatal_report_counts_for_test() -> (u64, u64) {
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    let skipped = PANIC_FLUSHES_SKIPPED.load(Ordering::Acquire);
+    #[cfg(feature = "fatal-report-flushes")]
+    let skipped = 0;
+    (skipped, FLUSHES.load(Ordering::Acquire))
+}
+
 /// Panic path: one attempt to write the staged lines out, taking each lock
 /// only by a bounded try. Skipped if the panic came from inside a flush
 /// (its device I/O may be what failed, or hold the driver's lock). No
@@ -699,6 +808,36 @@ impl Write for StageOnly<'_> {
 #[cfg(any(feature = "fb-progress-console", serial_b0))]
 pub fn panic_flush() {
     if closed() {
+        return;
+    }
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if fatal_report_begun() {
+        PANIC_FLUSHES_SKIPPED.fetch_add(1, Ordering::AcqRel);
+        // B-38's scenarios witness that the drain was skipped where its
+        // own rule (below) forbids it. This return is earlier and skips
+        // more; where that rule holds too, its witness is still given.
+        #[cfg(all(
+            not(feature = "sink-gate-stage-off"),
+            not(feature = "sink-gate-panic-by-id"),
+            any(
+                feature = "neo-test-sink-gate-panic",
+                feature = "neo-test-sink-gate-gs"
+            )
+        ))]
+        if crate::arch::x86_64::per_cpu::kernel_gs_slot().is_none()
+            || crate::drivers::block::virtio_blk::any_io_gate_held()
+        {
+            #[cfg(feature = "neo-test-sink-gate-panic")]
+            crate::test_harness::sink_gate_panic::note_drain_skipped();
+            #[cfg(feature = "neo-test-sink-gate-gs")]
+            crate::test_harness::sink_gate_gs::note_drain_skipped();
+        }
+        return;
+    }
+    // Relay 1069 item 1: a panic on a CPU in a terminal trap that did not
+    // set the flag (the NMI) does not drain either.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if terminal_cpu_never_flushes() {
         return;
     }
     if IN_FLUSH.load(Ordering::Acquire) {
@@ -920,6 +1059,12 @@ pub fn flush_pending() {
     if !FLUSH_PENDING.load(Ordering::Acquire) || IN_FLUSH.load(Ordering::Acquire) {
         return;
     }
+    // Relay 1069 item 1: not from a CPU in a terminal trap; the flag stays
+    // set for a CPU that may.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if terminal_cpu_never_flushes() {
+        return;
+    }
     let Some(guard) = SINK.try_lock() else {
         return;
     };
@@ -954,6 +1099,19 @@ pub fn hold_sink_for_test() -> crate::sync::spin::MutexGuard<'static, Option<Blo
 
 pub fn flush() {
     if closed() {
+        return;
+    }
+    // OT-134 F0: no wait for the sink's locks, and no write, once a fatal
+    // report has begun (a test kernel's exit flushes; so may another CPU).
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if fatal_report_begun() {
+        return;
+    }
+    // Relay 1069 item 1: nor from a CPU in a terminal trap (the NMI sets no
+    // flag; its test tail and the test exit call this). Before the waiting
+    // locks: the interrupted code may hold either.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    if terminal_cpu_never_flushes() {
         return;
     }
     if IN_FLUSH.load(Ordering::Acquire) {

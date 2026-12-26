@@ -818,6 +818,7 @@ impl core::fmt::Display for FatalTrap<'_> {
 /// the product order; its `-control` restores print-first (must time out).
 const FATAL_TRAP_PANICS_FIRST: bool = cfg!(any(
     not(feature = "neo-test"),
+    feature = "neo-test-fatal-report-no-flush",
     all(
         feature = "neo-test-fb-gp-holding-serial",
         not(feature = "neo-test-fb-gp-holding-serial-control")
@@ -848,6 +849,12 @@ fn fatal_kernel_trap(
     // and GS-free, like the mark below.
     #[cfg(not(feature = "sink-gate-stage-off"))]
     crate::log::enter_terminal_trap();
+    // OT-134 F0: and from here this is a fatal report, before any print
+    // (a test hook below prints and exits). The code that faulted may hold
+    // any lock: no block I/O (the panic's flush is skipped), and no print
+    // below waits for the serial lock.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    crate::log::fatal_report_begins();
     // Relay 973 F6: a kernel-mode trap may have hit a swapgs transition (a
     // fault on SYSRET runs at CPL 0 on the user's GS), so before the print
     // takes the serial lock: no lock reads GS from here on. This halts.
@@ -869,8 +876,10 @@ fn fatal_kernel_trap(
     }
     // Test harness: one line at a time, so a fault mid-print of the frame
     // still leaves the first line.
-    serial_println!("[ trap  ] {}", trap);
-    serial_println!("[ trap  ] {} {:?}", trap.name, trap.sf);
+    crate::fatal_println!("[ trap  ] {}", trap);
+    crate::fatal_println!("[ trap  ] {} {:?}", trap.name, trap.sf);
+    #[cfg(feature = "neo-test-fatal-report-holding-serial")]
+    crate::test_harness::fatal_report_printed();
     #[cfg(feature = "neo-test")]
     if let Some(kind) = test_trap {
         crate::test_harness::unexpected_trap(kind);
@@ -1189,6 +1198,10 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
             // B-38: before the print below (this branch never returns).
             #[cfg(not(feature = "sink-gate-stage-off"))]
             crate::log::enter_terminal_trap();
+            // OT-134 F0: this leg reports and stops without the shared
+            // helper; it is a fatal report all the same.
+            #[cfg(not(feature = "fatal-report-flushes"))]
+            crate::log::fatal_report_begins();
             if FATAL_TRAP_PANICS_FIRST {
                 panic!(
                     "fatal CPU exception in kernel mode: DOUBLE_FAULT (#DF) inference stack overflow guard={:?} cr2={:#x} rsp={:#x} rip={:#x}",
@@ -1198,7 +1211,7 @@ extern "C" fn double_fault(f: &ErrorCodeFrame) -> ! {
                     f.frame.instruction_pointer.as_u64()
                 );
             }
-            serial_println!(
+            crate::fatal_println!(
                 "[ trap  ] inference stack overflow guard={:?} cr2={:#x} rsp={:#x} rip={:#x} — halting",
                 hit,
                 cr2,
@@ -1496,9 +1509,36 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
     // B-38: from here this CPU's log lines only stage (it never returns, and
     // it may have arrived between the scheduler's publication of the next
     // thread and the switch).
+    // Order (relay 1069 item 4): the mark is before any print, and after
+    // the unknown-GS mark and the shutdown park above, neither of which
+    // prints or does block I/O. It is not first on purpose: a shutdown
+    // parks through here each CPU that missed its stop IPI, and marking
+    // them could fill the terminal table, past which every CPU, the one
+    // shutting down included, only stages and never flushes.
     #[cfg(not(feature = "sink-gate-stage-off"))]
     crate::log::enter_terminal_trap();
+    // OT-134 F0a: this NMI is terminal for this CPU (it halts below), and
+    // it may have interrupted the holder of the serial lock: its line does
+    // not wait for that lock. It is **not** marked a fatal report: the
+    // machine goes on, and B-38's mark above already keeps this CPU from
+    // block I/O and leaves the line staged for another CPU to write. Serial
+    // B0's window control keeps the old print, which is what that control
+    // is there to show hanging.
+    #[cfg(any(
+        feature = "fatal-report-flushes",
+        feature = "neo-test-serial-b0-nmi-window-control"
+    ))]
     dump("NMI", &sf);
+    #[cfg(not(any(
+        feature = "fatal-report-flushes",
+        feature = "neo-test-serial-b0-nmi-window-control"
+    )))]
+    crate::drivers::console::serial::print_terminal(format_args!(
+        "[ trap  ] {} {:?}\n",
+        "NMI", &sf
+    ));
+    #[cfg(feature = "neo-test-fatal-report-nmi")]
+    crate::test_harness::fatal_report_printed();
     // Serial B0's NMI legs: the dump reached here without deadlocking.
     #[cfg(feature = "neo-test-serial-b0-nmi-window")]
     crate::test_harness::serial_b0_nmi_verdict();

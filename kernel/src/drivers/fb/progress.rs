@@ -164,6 +164,20 @@ pub unsafe fn panic_takeover() -> bool {
         }
         super::steal_fb();
     }
+    // OT-134 F0: not a wait. A CPU that took the lock after the check
+    // above and then stopped for good (its own fault) would hold it for
+    // ever; after a bounded try the panic goes on without the screen.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    for _ in 0..LOCK_WAIT_SPINS {
+        if let Some(console) = CONSOLE.try_lock() {
+            if console.is_some() {
+                ACTIVE.store(true, Ordering::Release);
+            }
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    #[cfg(feature = "fatal-report-flushes")]
     if CONSOLE.lock().is_some() {
         ACTIVE.store(true, Ordering::Release);
     }

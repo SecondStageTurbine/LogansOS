@@ -514,7 +514,8 @@ impl Thread {
     /// canary is; `None` for the adopted boot thread, which owns none.
     #[cfg(any(
         not(feature = "kthread-stack-unchecked"),
-        feature = "neo-test-kthread-stack-overflow"
+        feature = "neo-test-kthread-stack-overflow",
+        feature = "neo-test-fatal-report-holding-serial"
     ))]
     pub(super) fn stack_floor(&self) -> Option<u64> {
         self.stack.as_ref().map(|stack| stack.as_ptr() as u64)

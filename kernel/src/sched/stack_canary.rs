@@ -158,6 +158,10 @@ extern "C" fn report(
     // SAFETY: `name` and `len` are one `&'static str`, taken apart by
     // `pack` and its caller.
     let name = unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(name, len)) };
+    // OT-134 F0: a stack has overflowed, in a switch or in the timer, with
+    // whatever locks that code holds: the panic does no block I/O.
+    #[cfg(not(feature = "fatal-report-flushes"))]
+    crate::log::fatal_report_begins();
     let value = (value_high as u128) << 64 | value_low as u128;
     panic!(
         "kernel thread stack overflow: thread {} '{}' stack {:#x}..{:#x}: canary word {} at {:#x} holds {:#034x} (seen {})",
