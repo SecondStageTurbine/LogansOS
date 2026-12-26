@@ -3594,6 +3594,403 @@ pub fn check_elf(elf: &Path) -> Result<Report, String> {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// OT-134 F0b: the fatal reporter's bound (`--bound-fatal`).
+// ---------------------------------------------------------------------------
+
+/// The reporter's roots: the functions a fatal entry calls into `neo-fatal`
+/// with. From a root to the halt, everything must be closed.
+pub const FATAL_ROOTS: &[&str] = &["neo_fatal::entry::trap", "neo_fatal::entry::stop"];
+/// The reporter's halt.
+pub const FATAL_HALT: &str = "neo_fatal::halt";
+/// Every stack `gdt.rs` gives an entry of its own (double fault, NMI,
+/// timer): 20 KiB each.
+pub const FATAL_OWN_STACK_BYTES: u64 = 20 * 1024;
+
+/// The stack a fatal entry reports on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FatalStack {
+    /// A stack of its own (`gdt.rs`): the double fault's, or the timer's
+    /// (where the canary's stop moves to). The composed sum must fit it.
+    Own,
+    /// Whatever stack was interrupted (a ring-0 exception with no stack of
+    /// its own). The sum is reported as bytes needed below the fault's
+    /// stack pointer; that they are there is not this gate's claim.
+    Interrupted,
+}
+
+/// One fatal entry: the handler by its whole name, the stack it reports on,
+/// and what the CPU pushes for it (0 for a software stop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FatalEntry {
+    pub handler: &'static str,
+    pub stack: FatalStack,
+    pub hardware: u64,
+}
+
+/// What the CPU pushes: five words, an error code for some, and up to
+/// eight bytes of alignment.
+const TRAP: u64 = 40 + 8;
+const TRAP_WITH_CODE: u64 = 48 + 8;
+
+const fn interrupted(handler: &'static str, hardware: u64) -> FatalEntry {
+    FatalEntry {
+        handler,
+        stack: FatalStack::Interrupted,
+        hardware,
+    }
+}
+
+/// The fatal entries (OT-134 note 22.4). A handler in this table that the
+/// kernel holds must reach a root; one the kernel does not hold (a build
+/// without it) is skipped; a kernel in which none is held fails.
+pub const FATAL_ENTRIES: &[FatalEntry] = &[
+    FatalEntry {
+        handler: "kernel::arch::x86_64::idt::double_fault",
+        stack: FatalStack::Own,
+        hardware: TRAP_WITH_CODE,
+    },
+    FatalEntry {
+        handler: "kernel::sched::stack_canary::report",
+        stack: FatalStack::Own,
+        hardware: 0,
+    },
+    interrupted("kernel::arch::x86_64::idt::machine_check", TRAP),
+    interrupted("kernel::arch::x86_64::idt::divide_error", TRAP),
+    interrupted("kernel::arch::x86_64::idt::debug", TRAP),
+    interrupted("kernel::arch::x86_64::idt::overflow", TRAP),
+    interrupted("kernel::arch::x86_64::idt::bound_range", TRAP),
+    interrupted("kernel::arch::x86_64::idt::invalid_opcode", TRAP),
+    interrupted("kernel::arch::x86_64::idt::device_not_available", TRAP),
+    interrupted("kernel::arch::x86_64::idt::invalid_tss", TRAP_WITH_CODE),
+    interrupted(
+        "kernel::arch::x86_64::idt::segment_not_present",
+        TRAP_WITH_CODE,
+    ),
+    interrupted(
+        "kernel::arch::x86_64::idt::stack_segment_fault",
+        TRAP_WITH_CODE,
+    ),
+    interrupted(
+        "kernel::arch::x86_64::idt::general_protection_fault",
+        TRAP_WITH_CODE,
+    ),
+    interrupted("kernel::arch::x86_64::idt::page_fault", TRAP_WITH_CODE),
+    interrupted("kernel::arch::x86_64::idt::x87_floating_point", TRAP),
+    interrupted("kernel::arch::x86_64::idt::alignment_check", TRAP_WITH_CODE),
+    interrupted("kernel::arch::x86_64::idt::simd_floating_point", TRAP),
+];
+
+/// One entry's sum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FatalBound {
+    pub handler: String,
+    pub stack: FatalStack,
+    /// What the CPU pushes, alignment included.
+    pub hardware: u64,
+    /// The entry's assembly, when the handler is reached through a shim.
+    pub stub: u64,
+    /// The deepest call path from the handler to a root: each function on
+    /// it, the root excluded, and its frame.
+    pub path: Vec<(String, u64)>,
+    /// The path's frames and return addresses.
+    pub path_bytes: u64,
+    /// Everything the root reaches, to the halt.
+    pub reporter: u64,
+}
+
+impl FatalBound {
+    /// `P(E)`: the owner's chain from this entry.
+    pub fn total(&self) -> u64 {
+        self.hardware + self.stub + self.path_bytes + self.reporter
+    }
+}
+
+/// The gate's result. `failures` empty: every chain is closed and every
+/// own-stack row fits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FatalReport {
+    pub rows: Vec<FatalBound>,
+    /// One re-entry on the same stack: the worst whole chain of an entry
+    /// that arrives on the interrupted stack. The nested path and the
+    /// minimal tail are each shorter than that chain, so taking it for
+    /// both (`P + 2 * reentry`) is only stricter.
+    pub reentry: u64,
+    pub failures: Vec<String>,
+}
+
+/// What [`Graph::fatal_path`] carries down its recursion.
+struct FatalWalk<'a> {
+    sizes: &'a BTreeMap<u64, u64>,
+    roots: &'a [u64],
+    reporter: &'a BTreeMap<u64, u64>,
+    can_reach: &'a BTreeSet<u64>,
+    memo: BTreeMap<u64, Option<(u64, Vec<u64>)>>,
+    open: BTreeSet<u64>,
+    failures: Vec<String>,
+}
+
+impl Graph {
+    fn named(&self, name: &str) -> Vec<u64> {
+        self.functions
+            .iter()
+            .filter(|(_, f)| f.name == name)
+            .map(|(addr, _)| *addr)
+            .collect()
+    }
+
+    /// OT-134 F0b (note 22.5): hold every fatal entry's chain. See
+    /// [`FatalReport`]. Nothing is pruned.
+    pub fn bound_fatal(
+        &self,
+        sizes: &BTreeMap<u64, u64>,
+        entries: &[FatalEntry],
+        capacity: u64,
+    ) -> FatalReport {
+        let mut report = FatalReport::default();
+        let roots: Vec<u64> = FATAL_ROOTS
+            .iter()
+            .flat_map(|name| self.named(name))
+            .collect();
+        if roots.is_empty() {
+            report.failures.push(format!(
+                "no reporter root in this kernel ({}): its fatal entries do not use the closed reporter",
+                FATAL_ROOTS.join(", ")
+            ));
+            return report;
+        }
+        // The halt has the accepted shape.
+        let halts = self.named(FATAL_HALT);
+        if halts.is_empty() {
+            report
+                .failures
+                .push(format!("no `{FATAL_HALT}` in this kernel"));
+        }
+        for halt in &halts {
+            if !self.functions[halt].ends_in_a_halt_loop() {
+                report.failures.push(format!(
+                    "{FATAL_HALT} does not end in the accepted halt loop (an unconditional jump back over a `cli` and a `hlt`, with no call and no stack growth inside)"
+                ));
+            }
+        }
+        // Each root: closed, to the halt.
+        let mut reporter: BTreeMap<u64, u64> = BTreeMap::new();
+        for root in &roots {
+            let whole = self.whole_chain(*root, sizes, &[]);
+            let name = self.name(*root);
+            for site in &whole.indirect {
+                report
+                    .failures
+                    .push(format!("{name}: a transfer through a pointer: {site}"));
+            }
+            for cycle in &whole.cycles {
+                report
+                    .failures
+                    .push(format!("{name}: a cycle through {cycle}"));
+            }
+            for why in &whole.no_frame {
+                report.failures.push(format!("{name}: {why}"));
+            }
+            // What `whole_chain` does not collect: code the check could not
+            // read, and panic paths, in every function the root reaches.
+            let mut seen = BTreeSet::from([*root]);
+            let mut queue = vec![*root];
+            let mut reaches_halt = false;
+            while let Some(addr) = queue.pop() {
+                let Some(function) = self.functions.get(&addr) else {
+                    continue;
+                };
+                if function.name == FATAL_HALT {
+                    reaches_halt = true;
+                }
+                for what in &function.unread {
+                    report.failures.push(format!(
+                        "{name}: {} holds code the check cannot read: {what}",
+                        function.name
+                    ));
+                }
+                if PANIC_PATHS.iter().any(|p| function.name.contains(p)) {
+                    report
+                        .failures
+                        .push(format!("{name}: reaches a panic path, {}", function.name));
+                }
+                for callee in &function.callees {
+                    if seen.insert(*callee) {
+                        queue.push(*callee);
+                    }
+                }
+            }
+            if !reaches_halt {
+                report
+                    .failures
+                    .push(format!("{name} does not reach {FATAL_HALT}"));
+            }
+            reporter.insert(*root, whole.depth);
+        }
+        // Functions from which a root is reachable.
+        let mut callers: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        for (addr, function) in &self.functions {
+            for callee in &function.callees {
+                callers.entry(*callee).or_default().push(*addr);
+            }
+        }
+        let mut can_reach: BTreeSet<u64> = roots.iter().copied().collect();
+        let mut queue: Vec<u64> = roots.clone();
+        while let Some(addr) = queue.pop() {
+            for caller in callers.get(&addr).into_iter().flatten() {
+                if can_reach.insert(*caller) {
+                    queue.push(*caller);
+                }
+            }
+        }
+        // Each entry's path to a root.
+        let mut held = 0;
+        for entry in entries {
+            for handler in self.named(entry.handler) {
+                held += 1;
+                if !can_reach.contains(&handler) {
+                    report.failures.push(format!(
+                        "{} does not reach the closed reporter",
+                        entry.handler
+                    ));
+                    continue;
+                }
+                let mut walk = FatalWalk {
+                    sizes,
+                    roots: &roots,
+                    reporter: &reporter,
+                    can_reach: &can_reach,
+                    memo: BTreeMap::new(),
+                    open: BTreeSet::new(),
+                    failures: Vec::new(),
+                };
+                let found = self.fatal_path(handler, &mut walk);
+                report.failures.append(&mut walk.failures);
+                let Some((bytes, path)) = found else {
+                    continue;
+                };
+                // The root's own chain is at the end of the path's sum.
+                let root = *path.last().unwrap_or(&handler);
+                let reporter_bytes = reporter.get(&root).copied().unwrap_or(0);
+                let mut stub = 0;
+                for caller in callers.get(&handler).into_iter().flatten() {
+                    if !self.name(*caller).ends_with("::shim") {
+                        continue;
+                    }
+                    match self.frame(*caller, sizes) {
+                        Ok(frame) => stub = stub.max(frame + 8),
+                        Err(why) => report.failures.push(format!("{}: {why}", entry.handler)),
+                    }
+                }
+                report.rows.push(FatalBound {
+                    handler: entry.handler.to_string(),
+                    stack: entry.stack,
+                    hardware: entry.hardware,
+                    stub,
+                    path: path[..path.len().saturating_sub(1)]
+                        .iter()
+                        .map(|addr| (self.name(*addr), self.frame(*addr, sizes).unwrap_or(0)))
+                        .collect(),
+                    path_bytes: bytes - reporter_bytes,
+                    reporter: reporter_bytes,
+                });
+            }
+        }
+        if held == 0 {
+            report
+                .failures
+                .push("no fatal entry of the table is in this kernel".to_string());
+        }
+        report.reentry = report
+            .rows
+            .iter()
+            .filter(|row| row.stack == FatalStack::Interrupted)
+            .map(FatalBound::total)
+            .max()
+            .unwrap_or(0);
+        for row in &report.rows {
+            let composed = row.total() + 2 * report.reentry;
+            if row.stack == FatalStack::Own && composed > capacity {
+                report.failures.push(format!(
+                    "{}: {composed} bytes with two re-entries ({} + 2 x {}) do not fit its {capacity}-byte stack",
+                    row.handler,
+                    row.total(),
+                    report.reentry
+                ));
+            }
+        }
+        report
+    }
+
+    /// The deepest path from `addr` to a root through functions that can
+    /// reach one, as (bytes from `addr`'s frame down to the halt, the
+    /// path's addresses ending at the root). A cycle among those functions,
+    /// unread code on the way, or a frame the check cannot state, is a
+    /// failure.
+    fn fatal_path(&self, addr: u64, walk: &mut FatalWalk<'_>) -> Option<(u64, Vec<u64>)> {
+        if walk.roots.contains(&addr) {
+            return Some((walk.reporter.get(&addr).copied().unwrap_or(0), vec![addr]));
+        }
+        if let Some(known) = walk.memo.get(&addr) {
+            return known.clone();
+        }
+        if !walk.open.insert(addr) {
+            walk.failures.push(format!(
+                "a cycle on the way to the reporter, through {}",
+                self.name(addr)
+            ));
+            return None;
+        }
+        let own = match self.frame(addr, walk.sizes) {
+            Ok(frame) => frame,
+            Err(why) => {
+                walk.failures.push(why);
+                walk.open.remove(&addr);
+                walk.memo.insert(addr, None);
+                return None;
+            }
+        };
+        for site in &self.functions[&addr].unread {
+            walk.failures.push(format!(
+                "{} is on the way to the reporter and holds code the check cannot read: {site}",
+                self.name(addr)
+            ));
+        }
+        let mut best: Option<(u64, Vec<u64>)> = None;
+        let mut failed = false;
+        let callees: Vec<u64> = self.functions[&addr]
+            .callees
+            .iter()
+            .copied()
+            .filter(|callee| walk.can_reach.contains(callee))
+            .collect();
+        for callee in callees {
+            match self.fatal_path(callee, walk) {
+                Some((below, mut path)) => {
+                    let through = own + 8 + below;
+                    if best.as_ref().is_none_or(|(most, _)| through > *most) {
+                        path.insert(0, addr);
+                        best = Some((through, path));
+                    }
+                }
+                None => failed = true,
+            }
+        }
+        walk.open.remove(&addr);
+        let result = if failed { None } else { best };
+        walk.memo.insert(addr, result.clone());
+        result
+    }
+}
+
+/// [`Graph::bound_fatal`] on a built kernel, with the real table and the
+/// real stack size.
+pub fn bound_fatal_elf(elf: &Path) -> Result<FatalReport, String> {
+    let (graph, bytes) = graph_of_elf(elf)?;
+    let sizes = parse_stack_sizes(elf_section(&bytes, ".stack_sizes")?)?;
+    Ok(graph.bound_fatal(&sizes, FATAL_ENTRIES, FATAL_OWN_STACK_BYTES))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3634,6 +4031,253 @@ mod tests {
 
     fn sizes(pairs: &[(u64, u64)]) -> BTreeMap<u64, u64> {
         pairs.iter().copied().collect()
+    }
+
+    /// OT-134 F0b's gate, on a kernel by hand: `invalid_opcode` (on the
+    /// interrupted stack) and `double_fault` (on its own) reach the
+    /// reporter's root through `fatal_kernel_trap`; `invalid_opcode` also
+    /// calls a function that panics, which is not on the way to the
+    /// reporter.
+    const FATAL: &str = "\
+0000000000001000 <kernel::arch::x86_64::idt::invalid_opcode>:
+    1000:\tcallq\t0x9000 <other>
+    1005:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>
+    100a:\tretq
+
+0000000000002000 <kernel::arch::x86_64::idt::fatal_kernel_trap>:
+    2000:\tcallq\t0x3000 <neo_fatal::entry::trap>
+    2005:\tud2
+
+0000000000003000 <neo_fatal::entry::trap>:
+    3000:\tcallq\t0x4000 <neo_fatal::report::report>
+    3005:\tud2
+
+0000000000004000 <neo_fatal::report::report>:
+    4000:\tcallq\t0x6000 <neo_fatal::uart::put_byte>
+    4005:\tcallq\t0x5000 <neo_fatal::halt>
+    400a:\tud2
+
+0000000000005000 <neo_fatal::halt>:
+    5000:\tcli
+    5001:\thlt
+    5002:\tjmp\t0x5000 <neo_fatal::halt>
+
+0000000000006000 <neo_fatal::uart::put_byte>:
+    6000:\tnop
+    6001:\tretq
+
+0000000000008000 <kernel::arch::x86_64::idt::double_fault>:
+    8000:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>
+    8005:\tud2
+
+0000000000009000 <other>:
+    9000:\tcallq\t0xa000 <core::panicking::panic_fmt>
+    9005:\tretq
+
+000000000000a000 <core::panicking::panic_fmt>:
+    a000:\tud2
+";
+
+    fn fatal_sizes() -> BTreeMap<u64, u64> {
+        sizes(&[
+            (0x1000, 0x100),
+            (0x2000, 0x40),
+            (0x3000, 0x80),
+            (0x4000, 0x200),
+            (0x5000, 0),
+            (0x6000, 0x10),
+            (0x8000, 0x300),
+            (0x9000, 0x20),
+            (0xa000, 0x28),
+        ])
+    }
+
+    fn fatal_gate(text: &str, sizes: &BTreeMap<u64, u64>, capacity: u64) -> FatalReport {
+        parse_disassembly(text).bound_fatal(sizes, FATAL_ENTRIES, capacity)
+    }
+
+    fn fails_with(report: &FatalReport, needle: &str) -> bool {
+        report.failures.iter().any(|f| f.contains(needle))
+    }
+
+    #[test]
+    fn the_fatal_gate_sums_each_entry_to_the_halt() {
+        let report = fatal_gate(FATAL, &fatal_sizes(), FATAL_OWN_STACK_BYTES);
+        assert_eq!(report.failures, Vec::<String>::new());
+        // The reporter: report (0x200) + its deepest callee's return
+        // address and frame (put_byte, 8 + 0x10), under trap (0x80 + 8).
+        let reporter = 0x80 + 8 + 0x200 + 8 + 0x10;
+        // The path: the handler's frame, its call, the helper's, its call.
+        let ud = report
+            .rows
+            .iter()
+            .find(|r| r.handler.ends_with("::invalid_opcode"))
+            .unwrap();
+        assert_eq!(ud.stack, FatalStack::Interrupted);
+        assert_eq!((ud.hardware, ud.stub, ud.reporter), (48, 0, reporter));
+        assert_eq!(ud.path_bytes, 0x100 + 8 + 0x40 + 8);
+        assert_eq!(
+            ud.path,
+            vec![
+                (
+                    "kernel::arch::x86_64::idt::invalid_opcode".to_string(),
+                    0x100
+                ),
+                (
+                    "kernel::arch::x86_64::idt::fatal_kernel_trap".to_string(),
+                    0x40
+                ),
+            ]
+        );
+        let df = report
+            .rows
+            .iter()
+            .find(|r| r.handler.ends_with("::double_fault"))
+            .unwrap();
+        assert_eq!(df.stack, FatalStack::Own);
+        assert_eq!(df.total(), 56 + 0x300 + 8 + 0x40 + 8 + reporter);
+        // One re-entry: the worst entry on the interrupted stack.
+        assert_eq!(report.reentry, ud.total());
+        // `other`'s panic is not on the way to the reporter: no failure,
+        // and its frame is in no sum.
+        assert_eq!(report.rows.len(), 2);
+    }
+
+    #[test]
+    fn the_fatal_gate_holds_the_composed_sum_to_the_stack() {
+        let all = fatal_gate(FATAL, &fatal_sizes(), FATAL_OWN_STACK_BYTES);
+        let df = all
+            .rows
+            .iter()
+            .find(|r| r.handler.ends_with("::double_fault"))
+            .unwrap();
+        let composed = df.total() + 2 * all.reentry;
+        // Each chain fits a stack of this size by itself; together with two
+        // re-entries they need `composed`.
+        assert!(df.total() < composed - 1 && all.reentry < composed - 1);
+        assert_eq!(
+            fatal_gate(FATAL, &fatal_sizes(), composed).failures,
+            Vec::<String>::new()
+        );
+        let over = fatal_gate(FATAL, &fatal_sizes(), composed - 1);
+        assert!(fails_with(&over, "do not fit"), "{:?}", over.failures);
+        // The entry on the interrupted stack is reported, not held.
+        assert_eq!(over.failures.len(), 1);
+    }
+
+    #[test]
+    fn the_fatal_gate_refuses_a_chain_that_is_not_closed() {
+        let sizes = fatal_sizes();
+        let gate = |text: &str| fatal_gate(text, &sizes, FATAL_OWN_STACK_BYTES);
+        // A transfer through a pointer under the root.
+        let pointer = FATAL.replace(
+            "    4000:\tcallq\t0x6000 <neo_fatal::uart::put_byte>\n",
+            "    4000:\tcallq\t*%rax\n",
+        );
+        assert!(fails_with(&gate(&pointer), "through a pointer"));
+        // A cycle under the root.
+        let cycle = FATAL.replace(
+            "    6000:\tnop\n",
+            "    6000:\tcallq\t0x4000 <neo_fatal::report::report>\n",
+        );
+        assert!(fails_with(&gate(&cycle), "a cycle through"));
+        // A panic path reached from the root.
+        let panic = FATAL.replace(
+            "    6000:\tnop\n",
+            "    6000:\tcallq\t0xa000 <core::panicking::panic_fmt>\n",
+        );
+        assert!(fails_with(&gate(&panic), "reaches a panic path"));
+        // A function under the root with no frame recorded.
+        let mut no_frame = sizes.clone();
+        no_frame.remove(&0x6000);
+        assert!(fails_with(
+            &fatal_gate(FATAL, &no_frame, FATAL_OWN_STACK_BYTES),
+            NO_ACCOUNT
+        ));
+        // A leaf with a known frame and an instruction the check cannot
+        // read: no pointer, no cycle, no missing frame, and still refused.
+        let unread = FATAL.replace("    6000:\tnop\n", "    6000:\tfrobnicate\t%rax\n");
+        let report = gate(&unread);
+        assert!(fails_with(&report, "holds code the check cannot read"));
+        assert!(!fails_with(&report, "through a pointer"));
+        assert!(!fails_with(&report, "a cycle"));
+        assert!(!fails_with(&report, NO_ACCOUNT));
+    }
+
+    #[test]
+    fn the_fatal_gate_refuses_a_malformed_halt() {
+        let sizes = fatal_sizes();
+        let gate = |text: &str| fatal_gate(text, &sizes, FATAL_OWN_STACK_BYTES);
+        // A call inside the loop.
+        let calls = FATAL
+            .replace(
+                "    5001:\thlt\n",
+                "    5001:\thlt\n    5002:\tcallq\t0x6000 <neo_fatal::uart::put_byte>\n",
+            )
+            .replace(
+                "    5002:\tjmp\t0x5000 <neo_fatal::halt>",
+                "    5007:\tjmp\t0x5000 <neo_fatal::halt>",
+            );
+        assert!(fails_with(&gate(&calls), "accepted halt loop"));
+        // No `cli` inside the jump's span.
+        let no_cli = FATAL.replace("    5000:\tcli\n", "    5000:\tnop\n");
+        assert!(fails_with(&gate(&no_cli), "accepted halt loop"));
+        // A jump back to the `hlt`, past the `cli`.
+        let past_cli = FATAL.replace(
+            "    5002:\tjmp\t0x5000 <neo_fatal::halt>",
+            "    5002:\tjmp\t0x5001 <neo_fatal::halt+0x1>",
+        );
+        assert!(fails_with(&gate(&past_cli), "accepted halt loop"));
+        // The reporter not reaching the halt at all.
+        let no_halt = FATAL.replace(
+            "    4005:\tcallq\t0x5000 <neo_fatal::halt>\n",
+            "    4005:\tnop\n",
+        );
+        assert!(fails_with(
+            &gate(&no_halt),
+            "does not reach neo_fatal::halt"
+        ));
+    }
+
+    #[test]
+    fn the_fatal_gate_refuses_an_entry_that_misses_the_reporter() {
+        let sizes = fatal_sizes();
+        let gate = |text: &str| fatal_gate(text, &sizes, FATAL_OWN_STACK_BYTES);
+        // F0a's kernel: no reporter at all.
+        let via_panic = FATAL
+            .replace("neo_fatal::entry::trap", "kernel::panic_path")
+            .replace("neo_fatal::halt", "kernel::arch::halt_forever");
+        assert!(fails_with(&gate(&via_panic), "no reporter root"));
+        // One entry that goes elsewhere.
+        let misses = FATAL.replace(
+            "    8000:\tcallq\t0x2000 <kernel::arch::x86_64::idt::fatal_kernel_trap>\n",
+            "    8000:\tcallq\t0x9000 <other>\n",
+        );
+        let report = gate(&misses);
+        assert!(fails_with(
+            &report,
+            "kernel::arch::x86_64::idt::double_fault does not reach the closed reporter"
+        ));
+        // A cycle on the way to the reporter.
+        let cycle = FATAL.replace(
+            "    2000:\tcallq\t0x3000 <neo_fatal::entry::trap>\n",
+            "    2000:\tcallq\t0x3000 <neo_fatal::entry::trap>\n    2005:\tcallq\t0x1000 <kernel::arch::x86_64::idt::invalid_opcode>\n",
+        ).replace("    2005:\tud2", "    200a:\tud2");
+        assert!(fails_with(
+            &gate(&cycle),
+            "a cycle on the way to the reporter"
+        ));
+        // Code the check cannot read on the way.
+        let unread = FATAL
+            .replace(
+                "    2000:\tcallq\t0x3000 <neo_fatal::entry::trap>\n",
+                "    2000:\tcallq\t0x3000 <neo_fatal::entry::trap>\n    2005:\tfrobnicate\t%rax\n",
+            )
+            .replace("    2005:\tud2", "    2006:\tud2");
+        assert!(fails_with(
+            &gate(&unread),
+            "is on the way to the reporter and holds code the check cannot read"
+        ));
     }
 
     fn small_sizes() -> BTreeMap<u64, u64> {

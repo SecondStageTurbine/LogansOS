@@ -10495,11 +10495,50 @@ fn build_product_image_kernel_with(extra: &[String]) -> Result<(), String> {
 /// target directory of its own (`target/stack-depth/<code>`), for each
 /// code generation named (both by default): the gate's (`dev`) and the
 /// product image's (its features, optimisation level and flags).
+/// `--bound-fatal`'s lines for one kernel.
+fn bound_fatal_lines(label: &str, report: &stack_depth::FatalReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    for row in &report.rows {
+        let composed = row.total() + 2 * report.reentry;
+        let fits = match row.stack {
+            stack_depth::FatalStack::Own => {
+                format!("of its {}-byte stack", stack_depth::FATAL_OWN_STACK_BYTES)
+            }
+            stack_depth::FatalStack::Interrupted => {
+                "needed below the fault's stack pointer (not claimed to be there)".to_string()
+            }
+        };
+        lines.push(format!(
+            "stack-depth [{label}] --bound-fatal {}: {} bytes = cpu {} + stub {} + path {} + reporter {}; with two re-entries {composed} {fits}",
+            row.handler,
+            row.total(),
+            row.hardware,
+            row.stub,
+            row.path_bytes,
+            row.reporter
+        ));
+        for (name, frame) in &row.path {
+            lines.push(format!("  {frame:>6} B  {name}"));
+        }
+    }
+    lines.push(format!(
+        "stack-depth [{label}] --bound-fatal: {} entries; one re-entry is taken as {} bytes (the worst whole chain of an entry on the interrupted stack); failures: {}",
+        report.rows.len(),
+        report.reentry,
+        report.failures.len()
+    ));
+    for failure in &report.failures {
+        lines.push(format!("  FAIL {failure}"));
+    }
+    lines
+}
+
 fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
     let mut elf = None;
     let mut strict = false;
     let mut why = None;
     let mut chains: Vec<String> = Vec::new();
+    let mut bound_fatal = false;
     let mut without: Vec<String> = Vec::new();
     let mut codes: Vec<&str> = Vec::new();
     let mut iter = args.iter();
@@ -10507,6 +10546,7 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
         match arg.as_str() {
             "--elf" => elf = Some(iter.next().ok_or("--elf needs a path")?.clone()),
             "--strict" => strict = true,
+            "--bound-fatal" => bound_fatal = true,
             "--why" => why = Some(iter.next().ok_or("--why needs part of a name")?.clone()),
             "--without" => without.push(iter.next().ok_or("--without needs a whole name")?.clone()),
             "--chain" => chains.push(iter.next().ok_or("--chain needs a whole name")?.clone()),
@@ -10527,6 +10567,26 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
         for code in codes {
             kernels.push((code.to_string(), build_stack_depth_kernel(code)?));
         }
+    }
+    if bound_fatal {
+        // OT-134 F0b: a gate. Every fatal entry's chain to the reporter's
+        // halt is closed and, composed with two re-entries, fits the stack
+        // it runs on. Fails on anything else.
+        let mut failed = false;
+        for (label, elf) in &kernels {
+            let report = stack_depth::bound_fatal_elf(elf)?;
+            for line in bound_fatal_lines(label, &report) {
+                println!("{line}");
+            }
+            failed |= !report.failures.is_empty();
+        }
+        if failed {
+            return Err(
+                "stack-depth --bound-fatal: a fatal entry's chain is not closed, or does not fit"
+                    .to_string(),
+            );
+        }
+        return Ok(());
     }
     if let Some(part) = why {
         // A diagnostic: which functions are proven never to return, and
