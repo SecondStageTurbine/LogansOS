@@ -2119,7 +2119,9 @@ pair. The report names the caller that is not.
   non-zero depth, and the stub's check on the body's return stops it, naming the enable. A stop from every
   enable site put each of their callers on the fatal path, and the test kernels' `--bound-fatal` then failed
   on cycles through the scheduler. The control `irq-tail-enable-unchecked` turns the record off; the same
-  check then stops the run without the name.
+  check then stops the run without the name. The record is built only in the `irq_tail` scenarios'
+  kernels. It reads the GS base on every enable, and in every test kernel that moved
+  `syscall_exit_irq_window`'s instruction-counted window. Every test kernel keeps the stub's check.
 - **18.1, the decision function.** `on_tick`'s gates are one macro used by both `on_tick` (under the kill
   switch) and the tail's `tail_tick`, so the two cannot drift. The exit question is `tail_exit_wanted`. It
   asks the same two things as the old producers, in the same order: the process is retiring, then it was
