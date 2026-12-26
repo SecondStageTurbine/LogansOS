@@ -9826,6 +9826,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-134 F0b: the terminal-CPU flush rule with a live control in the default build
+    // (a test-only caller; no product path flushes on a terminal CPU). Control:
+    // fatal-report-terminal-flushes (must FAIL reason=terminal_cpu_flushed).
+    TestScenario {
+        name: "fatal_terminal_flush",
+        feature: "neo-test-fatal-terminal-flush",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // OT-134 F0b, 22.7 group 9a: a fatal before the framebuffer is published and before
     // the boot CPU is registered: the early set, the UART, no screen store.
     TestScenario {
@@ -21652,6 +21662,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "fatal_report_holding_sink"
         || scenario.name == "fatal_report_nmi_sink"
         || scenario.name == "fatal_peer_in_sink"
+        || scenario.name == "fatal_terminal_flush"
         || scenario.name == "irq_sink_flush"
         || scenario.name == "sink_gate_flush"
         || scenario.name == "sink_gate_flush_two"
@@ -21918,6 +21929,7 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "fatal_report_holding_sink"
         || scenario_name == "fatal_report_nmi_sink"
         || scenario_name == "fatal_peer_in_sink"
+        || scenario_name == "fatal_terminal_flush"
         || scenario_name == "irq_sink_flush"
         || scenario_name == "sink_gate_flush"
         || scenario_name == "sink_gate_gs_unknown"

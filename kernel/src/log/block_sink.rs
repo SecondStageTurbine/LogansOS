@@ -294,7 +294,8 @@ impl BlockDeviceLogSink {
             feature = "neo-test-fatal-report-no-flush",
             feature = "neo-test-fatal-report-nmi-sink",
             feature = "neo-test-sink-gate-panic",
-            feature = "neo-test-fatal-peer-in-sink"
+            feature = "neo-test-fatal-peer-in-sink",
+            feature = "neo-test-fatal-terminal-flush"
         ))]
         FLUSHES.fetch_add(1, Ordering::AcqRel);
 
@@ -745,7 +746,8 @@ static PANIC_FLUSHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
     feature = "neo-test-fatal-report-no-flush",
     feature = "neo-test-fatal-report-nmi-sink",
     feature = "neo-test-sink-gate-panic",
-    feature = "neo-test-fatal-peer-in-sink"
+    feature = "neo-test-fatal-peer-in-sink",
+    feature = "neo-test-fatal-terminal-flush"
 ))]
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 
@@ -812,7 +814,8 @@ pub fn terminal_cpu_never_flushes() -> bool {
     feature = "neo-test-fatal-report-no-flush",
     feature = "neo-test-fatal-report-nmi-sink",
     feature = "neo-test-sink-gate-panic",
-    feature = "neo-test-fatal-peer-in-sink"
+    feature = "neo-test-fatal-peer-in-sink",
+    feature = "neo-test-fatal-terminal-flush"
 ))]
 pub fn device_flushes_for_test() -> &'static AtomicU64 {
     &FLUSHES

@@ -332,6 +332,8 @@ const SCENARIO: &str = "fatal_reporter_fault";
 const SCENARIO: &str = "fatal_uart_never_ready";
 #[cfg(feature = "neo-test-fatal-peer-in-sink")]
 const SCENARIO: &str = "fatal_peer_in_sink";
+#[cfg(feature = "neo-test-fatal-terminal-flush")]
+const SCENARIO: &str = "fatal_terminal_flush";
 #[cfg(feature = "neo-test-fatal-early")]
 const SCENARIO: &str = "fatal_early";
 #[cfg(feature = "neo-test-fatal-fb-mid-publication")]
@@ -16420,9 +16422,68 @@ pub fn fatal_f0b_early() -> ! {
     unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
 
+/// `fatal_terminal_flush`: a CPU marked terminal never flushes the log sink
+/// (`block_sink::terminal_cpu_never_flushes`, OT-134 F0a).
+///
+/// **No product path does this today.** With the closed reporter a terminal
+/// CPU makes no call into the log at all, so nothing else in the default
+/// build reaches the rule. The rule is kept for a later caller that might,
+/// and this test-only caller keeps its control live: it marks its own CPU
+/// terminal and calls the explicit `flush` and `flush_pending` with a sink
+/// installed and a line staged. Pass: the count of flushes that reached the
+/// device does not move. Control `fatal-report-terminal-flushes`: it moves
+/// (`reason=terminal_cpu_flushed`).
+#[cfg(feature = "neo-test-fatal-terminal-flush")]
+fn run_fatal_terminal_flush() -> ! {
+    use crate::log::block_sink::{BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE};
+    let Some(device) = crate::drivers::block::get_device(0) else {
+        fail("reason=no_sink_disk");
+    };
+    let sink = BlockDeviceLogSink::new(device, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+        .unwrap_or_else(|_| fail("reason=sink_geometry"));
+    if sink.install().is_err() {
+        fail("reason=sink_install");
+    }
+    let flushes = crate::log::block_sink::device_flushes_for_test();
+    // Not vacuous: on an ordinary CPU the same call reaches the device.
+    let before = flushes.load(Ordering::Acquire);
+    serial_println!("fatal_terminal_flush: a line for an ordinary flush");
+    crate::log::flush();
+    let ordinary = flushes.load(Ordering::Acquire);
+    if ordinary == before {
+        fail("reason=ordinary_flush_never_reached_the_device");
+    }
+    crate::arch::x86_64::disable_interrupts();
+    crate::log::enter_terminal_trap();
+    serial_println!("fatal_terminal_flush: a line staged on a terminal cpu");
+    crate::log::flush();
+    crate::log::flush_pending();
+    let after = flushes.load(Ordering::Acquire);
+    serial_println!(
+        "fatal_terminal_flush: device_flushes ordinary={} terminal={}",
+        ordinary - before,
+        after - ordinary
+    );
+    if after != ordinary {
+        fail("reason=terminal_cpu_flushed");
+    }
+    pass("terminal_cpu=never_flushed")
+}
+
 /// OT-134 F0b's scenarios that fault from the test thread (note 22.7).
 #[cfg(feature = "neo-test-fatal-f0b")]
 fn run_fatal_f0b() -> ! {
+    #[cfg(feature = "neo-test-fatal-terminal-flush")]
+    run_fatal_terminal_flush();
+    #[cfg(not(feature = "neo-test-fatal-terminal-flush"))]
+    run_fatal_f0b_fault()
+}
+
+#[cfg(all(
+    feature = "neo-test-fatal-f0b",
+    not(feature = "neo-test-fatal-terminal-flush")
+))]
+fn run_fatal_f0b_fault() -> ! {
     #[cfg(not(feature = "neo-test-fatal-during-panic"))]
     use neo_fatal::test_tail as tail;
     #[cfg(feature = "neo-test-fatal-peer-in-sink")]

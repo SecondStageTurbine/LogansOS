@@ -5449,6 +5449,11 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   `fatal-nmi-claims`), `sink_gate_nmi_stage` (control `fatal-slot-log-off`), and the gate's negative fixtures
   in `tools/xtask` (a pointer call, a cycle, a panic path, a missing frame, a chain that misses the reporter, a
   sum over the stack).
+- **The terminal-CPU flush rule after F0b.** F0a's rule (`block_sink::terminal_cpu_never_flushes`, CP-129) is
+  kept, but with the reporter no terminal CPU calls into the log, so nothing in the default build reaches it.
+  `fatal_terminal_flush` keeps its control live: a test-only caller marks its CPU terminal and calls `flush`
+  and `flush_pending` with a sink installed and a line staged; the device-flush count must not move. Control
+  `fatal-report-terminal-flushes`: `terminal_cpu_flushed`. No product path does this today.
 - **Source.** Ours (OT-134 note, section 22; relays 1068 and 1070). Linux's `panic_smp_self_stop` and NMI
   backtrace buffers, FreeBSD's `stoppcbs`, seL4's halt path and Redox's and Hermit's exception handlers were
   read for the principle only; no code copied.

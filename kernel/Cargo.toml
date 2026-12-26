@@ -965,6 +965,12 @@ neo-test-fatal-uart-never-ready = ["neo-test-fatal-f0b"]
 # Group 6: another CPU sits inside a sink write, holding the sink's lock,
 # when the fatal begins. Control: fatal-report-flush-first (timeout).
 neo-test-fatal-peer-in-sink = ["neo-test-fatal-f0b"]
+# The rule that a terminal CPU never flushes the log sink, with a live
+# control in the default build: a test-only caller marks its CPU terminal
+# and calls `flush` and `flush_pending`. No product path does this today.
+# Control: fatal-report-terminal-flushes (must FAIL
+# reason=terminal_cpu_flushed).
+neo-test-fatal-terminal-flush = ["neo-test-fatal-f0b"]
 # Group 9a: a fatal before the framebuffer is published and before the
 # boot CPU is registered (the early set). 9b: between the geometry and the
 # base (control: fatal-publish-base-first, must FAIL
