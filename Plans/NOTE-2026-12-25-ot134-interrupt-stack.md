@@ -1306,7 +1306,7 @@ to the stack it runs on.
 Relay 1068 (`Plans/RETURN-2026-12-25-ot134-f0b-design-janus.md` on `main`) read the first version of this
 section and held it **not ready**. This version answers its "must change first" list; 22.11 maps each item
 to where it is answered. The four open questions are ruled yes (22.10). **No F0b code is written until this
-section is re-reviewed.**
+section is re-reviewed.** Relay 1070 re-read it and left two items, answered in place (22.11, second table).
 
 Source references below: "F0a" is PR #273's branch at `78ff94666`; "main" is `origin/main` at `6aced8180`
 (it holds #271, #265 and the checker, #275).
@@ -1410,10 +1410,47 @@ not a diagnostic record.
 software stop does not). That excludes maskable interrupts only. An NMI, a machine check or a fault in the
 reporter can still re-enter; the state machine below is for those.
 
-**Which CPU this is.** The slot index is `apic::cpu_from_own_lapic_id()`'s answer: this CPU's own local APIC
-id looked up in the registered-CPU table, no GS. (It is behind `power-stop-cpus` today; F0b makes it
-unconditional.) An APIC id is not a dense index, and a CPU that is not registered has **no slot**: it adds
-one to a global `UNRECORDED` count and halts. The owner prints that count after its walks.
+**Which CPU this is (relay 1070, item 3).** The first version of this paragraph named
+`apic::cpu_from_own_lapic_id()`. That helper reads the local APIC before it searches, and the APIC's base is
+unset from trap install (`main.rs`, `arch::init_traps`) until the boot CPU's APIC init: a fatal in that
+window would hit the helper's assertion, or read an address derived from physical zero. It is not used.
+The lookup is:
+
+1. **Identity from CPUID only.** The x2APIC id from leaf `0xB` when that leaf exists and is populated,
+   otherwise the initial APIC id from leaf 1: the derivation the panic's claim already uses
+   (`serial::cpu_apic_id`, `progress_logic::panic_cpu_id`), so "the claim is held by this CPU" compares like
+   with like. CPUID is always executable in long mode; it touches no LAPIC register, no MSR and no GS. The
+   reporter executes the instruction through `asm!` and derives the id with shifts and masks of its own; a
+   host test holds that derivation equal to `panic_cpu_id`'s.
+2. **A bounded search of the registration table.** `apic::LAPIC_IDS` is 64 atomic words (one per possible
+   CPU, "invalid" until that CPU is registered). The reporter loads each once, in order, with a masked
+   index: at most 64 loads, no lock, no call. The first word equal to the identity gives the slot index.
+3. **No match: the early or unregistered outcome.** That is the boot CPU before its registration (the
+   window above, and everything earlier once traps are installed), an AP before its own registration, or a
+   CPU the table does not hold. Such a CPU uses **one shared early set** of the per-CPU words below. It takes
+   the set by a compare-exchange of `early_owner` from zero to its identity plus one:
+   - it wins, or the word already holds its own identity (the same CPU, re-entered): the early set is its
+     slot, with the same `depth`, `state`, `record` and `nested` rules as any other slot. Before the boot
+     CPU registers, only the boot CPU runs, so in that window the early set is the boot CPU's;
+   - another unregistered CPU holds it: this CPU adds one to a global `UNRECORDED` count and halts, with no
+     store and no output (the minimal tail's depth).
+
+   The owner's walks include the early set, printed as `second fatal, cpu unregistered id=<identity>:`, and
+   print the `UNRECORDED` count after the second walk.
+
+**What an early CPU's report is.** Nothing else changes for it: it runs the same four outcomes on the early
+set's `depth`, claims the same word, and as owner it reports. The UART half needs `serial::init` to have
+run, which is before trap install, so a fatal anywhere a trap can be taken has the UART (the reporter still
+checks the port's ready and present words first and skips the UART, counted, when they are clear). The
+screen half follows 22.2: no published base, no screen store. So group 9's "a fatal before the framebuffer
+is published reports on the UART" holds in the early window too, and its scenario for that case is placed
+there (22.7, group 9a). **Exit authority is unchanged:** an early CPU that owns writes the verdict exit
+after its walks; a reporter fault on it writes `EXIT_REPORTER_FAULT` with the early set's state; an early
+CPU that loses, or that finds the early set taken, writes nothing.
+
+**The lookup is inside the gate.** It is part of every reporter chain 22.5 bounds: the CPUID instruction,
+the derivation, the 64-load search and the `early_owner` exchange are in `P`, `T1` and `T2`, with no call
+through a pointer and no path to a panic (no assertion, no bounds check: the index is masked).
 
 **Per-CPU reporter words** (statics in `.bss`, mapped from boot and never unmapped; indexed as above):
 
@@ -1473,7 +1510,8 @@ it is behind the kill-switch. Its limits, stated with it:
   the panic's remaining tail (its flush, its bar) never runs;
 - an ordinary panic can still stop in its existing unbounded tail after the walks.
 
-**Halt.** `cli; hlt; jmp` back to the `hlt`, in the reporter's own last function, with no call and no stack
+**Halt.** `cli; hlt; jmp` back to the **`cli`**, in the reporter's own last function (the checker's accepted
+shape needs the `cli` inside the span of the backward jump; the checker is not relaxed to accept less), with no call and no stack
 movement inside: the shape the checker accepts as a halt with a depth (`ends_in_a_halt_loop`). The checker
 is run on the **emitted** body in each code generation; a Rust `loop` is not taken as proof of the shape.
 
@@ -1530,6 +1568,7 @@ flush, the stack the report wrote, the route an NMI took). The rule now:
 | `OwnerRoute` | serial B0's "the write was forced" word (the NMI took the owner's route after the claim) | one load |
 | `InferenceGuard` | the guard that was hit, and the inference stack's high-water mark (printed) | two loads |
 | `BandPixels` | a fixed set of framebuffer pixels in the band, against the glyphs the line must have drawn | a fixed count of reads |
+| `ScreenAbsent` | three words the reporter's screen step leaves: the count of glyph stores (must be 0), the count of "no base, skipped" decisions (must be 1), and the test witness `geometry_read_while_publishing` (must be clear; 22.7, group 9) | three loads |
 
 **The hooks in `idt.rs`, one by one** (F0a, `kernel/src/arch/x86_64/idt.rs` at `78ff94666`; relay 1068 counted
 thirteen at `3b81f3f8e`, and the list is the same, with the `FATAL_GP_SEEN` store counted as the
@@ -1584,6 +1623,9 @@ later), not this one.
 - `T1`: the worst nested or loser path, from the worst entry that arrives **on the current stack** (a
   ring-0 exception with no IST slot), with its own hardware frame, alignment and stub;
 - `T2`: the minimal tail, from the same worst entry.
+
+Each figure includes the CPU lookup of 22.3 (the CPUID derivation, the table search, the early set's
+exchange), which every outcome runs first.
 
 **The composed requirement (relay 1068, 22.5).** A fault in the reporter is in scope, and a ring-0
 exception without an IST slot arrives on the stack the reporter is using. Two independent bounds that each
@@ -1688,11 +1730,29 @@ Each row names the control that fails when the property is removed.
    (`measured_above_bound`). **Control (new):** a test feature gives the scenario a bound below its own
    measurement; it must fail with that reason. Without that control a missing comparison would pass every
    ordinary run.
-9. **Framebuffer publication (new, for 22.2).** (a) A fatal before `fb::init` has published: the report
-   completes on the UART and makes no screen store (a count of glyph stores is zero). (b) A fatal between
-   the geometry stores and the base store (a test hook stops `init` there): the same. Control: the first
-   version's order (base first, pitch last) with the fatal in between: the reporter reads a zero pitch;
-   `BandPixels` fails. (c) A mode too small for one glyph is not published: as (a).
+9. **Framebuffer publication (new, for 22.2; control corrected after relay 1070, item 6).** The first
+   version's control did not discriminate: with the base stored and the pitch still zero, the clipping rule
+   (`x + 4 <= pitch`) refuses every store, so the broken order also makes zero glyph stores. The control now
+   observes **that the descriptor was consumed before it was ready**, which the correct order cannot do.
+   - **The witness (test kernels only).** `fb::init`'s publication sets a test word `publishing` before its
+     first geometry store and clears it after the base store. The reporter's screen step, **only on the
+     branch where it has loaded a non-zero base and goes on to read the geometry**, copies `publishing`
+     into `geometry_read_while_publishing`. One load and one store; bounded; in the closed account.
+   - **9a, a fatal before `fb::init` publishes** (placed in the early window of 22.3, before the boot CPU's
+     APIC init, so it also witnesses the early lookup). Assertions: the report's lines are on the UART; the
+     slot printed is the early set's; observer `ScreenAbsent` (0 glyph stores, 1 skip, witness clear).
+   - **9b, a fatal between the geometry stores and the base store** (a test hook raises it there, with
+     `publishing` set). **Baseline assertions:** the reporter loads a zero base and skips: `ScreenAbsent`
+     passes (0 stores, 1 skip, witness **clear**, because the geometry was never read).
+     **Control `fatal-fb-publish-base-first`** (the first version's order: base first, pitch last, the same
+     hook before the pitch store): the reporter loads a non-zero base and reads the geometry while
+     `publishing` is set. **Control assertions:** the guest must FAIL with
+     `reason=geometry_read_before_ready` (witness **set**, skips 0); the runner rejects any other outcome
+     of the control, a PASS included. The glyph-store count is 0 in both runs and is not what tells them
+     apart.
+   - **9c, a mode too small for one glyph is not published.** As 9a's screen assertions, after `fb::init`
+     has returned: `ScreenAbsent` passes. Control: a test feature that publishes the small mode anyway: the
+     skip count is 0 and the observer fails.
 10. **A fatal on another CPU while an ordinary panic owns the claim (new, for 22.10 question 1).** CPU 0
     panics; CPU 1 takes a fatal trap and publishes. The transcript holds the panic's banner and message and
     then `second fatal, cpu 1:`. Control: the panic's walks compiled out: the line is absent.
@@ -1702,7 +1762,7 @@ Each row names the control that fails when the property is removed.
 | F0a limit (20.1) | After F0b |
 |---|---|
 | No stack bound | Bounded per entry, stack and code generation, with one nested re-entry and the minimal tail composed in, enforced by the tool. **Except:** an entry that arrives on the interrupted stack is reported as bytes needed below the fault's stack pointer, and that they are there is not claimed; a fatal that interrupts an ordinary panic is not bounded |
-| A second CPU's fatal report is lost | Published per CPU without waiting, by the state machine of 22.3. **Printed only** if it is `READY` when the owner's walk looks at it; published later, it is in memory and off the wire. If the owner itself faults, nothing more is printed. If the fatal is on the panic owner's own CPU, the reporter takes over and the panic's tail does not run. A CPU that is not registered has no slot (counted) |
+| A second CPU's fatal report is lost | Published per CPU without waiting, by the state machine of 22.3. **Printed only** if it is `READY` when the owner's walk looks at it; published later, it is in memory and off the wire. If the owner itself faults, nothing more is printed. If the fatal is on the panic owner's own CPU, the reporter takes over and the panic's tail does not run. A CPU with no entry in the registration table uses the shared early set; a second such CPU has no slot and is only counted |
 | The product panic's bar can wait on the framebuffer lock | No bar on a fatal report; the band is drawn without a lock. An ordinary panic keeps its bar and that wait |
 | The UART's readiness poll is unbounded | Bounded, with drops counted. A writer admitted before the claim can still interleave one section (CP-125) |
 | The screen copy can be lost to a held console lock | The band takes no lock; a live CPU can overdraw it |
@@ -1785,3 +1845,12 @@ they were read only far enough to see that.
 | Same-stack reporter re-entry composed into the bound | 22.5 (`P + T1 + T2`, the IST cases, the nesting limit from `depth`); fixture in 22.7 group 7 |
 | The missing discriminators for groups 4, 6, 7, 8 and the two added witnesses | 22.7 groups 4, 6, 7, 8, 9 and 10 |
 | The reporter prior-art table with sources, revisions, licences and read dates | 22.9 |
+
+**After relay 1070** (`Plans/RETURN-2026-12-26-ot134-f0b-design-recheck-janus.md`; items 1, 2, 4, 5 and 7
+closed; two open):
+
+| Item | Where |
+|---|---|
+| 3. The slot lookup read the local APIC, whose base is unset between trap install and the boot CPU's APIC init | 22.3, "Which CPU this is": identity from CPUID only, a 64-load search of the registration table, and the shared early set for a CPU with no match, with its depth, its exit authority and its place inside the gate; reconciled with group 9 in "What an early CPU's report is" |
+| 6. Group 9's control made the same observation as the correct run | 22.7 group 9: the `geometry_read_while_publishing` witness, the `ScreenAbsent` observer (22.4), baseline and control assertions for 9b, and the three positive cases kept |
+| Implementation note: the halt loop | 22.3, "Halt": the jump goes back to the `cli` |
