@@ -9,7 +9,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::Once;
+use crate::sync::spin::Once;
 
 use crate::boot_time_logic::{self, BootTimes, FirmwareBoot, FpdtError};
 

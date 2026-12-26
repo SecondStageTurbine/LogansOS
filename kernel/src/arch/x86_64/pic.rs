@@ -106,3 +106,16 @@ pub fn end_of_interrupt(irq: u8) {
         PortWriteOnly::<u8>::new(MASTER_CMD).write(EOI);
     }
 }
+
+/// Test hook (`irq_window_primitive`): whether IRQ0 is pending at the master
+/// PIC (its interrupt request register, read with OCW3 `0x0A`), i.e. a timer
+/// tick is waiting for interrupts to come on.
+#[cfg(feature = "neo-test-irq-window")]
+pub fn irq0_pending_for_test() -> bool {
+    // SAFETY: OCW3 to the master PIC's command port selects the IRR for the
+    // next read; reading it has no side effect on pending interrupts.
+    unsafe {
+        PortWriteOnly::<u8>::new(0x20).write(0x0A);
+        Port::<u8>::new(0x20).read() & 1 != 0
+    }
+}
