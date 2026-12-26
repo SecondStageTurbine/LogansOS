@@ -822,7 +822,7 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **#275** (checker) landing run dispatched after this push; main frozen. Then **#223** (green on `01016d689`). Then **#273** after Seat Q merges main (conflicts with #271).
 - **F0b design**: note section 22, `10dce2249..8b9055ca2`: relay 1068. No F0b code until it returns READY.
 
-Next relay number: **1070**. Next backlog row: **B-43**. Next backlog row: **B-40**.
+Next relay number: **1072**. Next backlog row: **B-43**. Next backlog row: **B-40**.
 
 ## 2026-12-25 21:45 UTC
 
@@ -853,3 +853,15 @@ Next relay number: **1070**. Next backlog row: **B-43**. Next backlog row: **B-4
 - **Relay 1068 (F0b design) RETURNED: NOT READY.** Seven things to change in note section 22 (see the queue line). The
   four open questions are ruled yes, as the reviewer recommends. Seat Q revises section 22 after the F0a fix; then a
   re-review; no F0b code before that.
+
+## 2026-12-26 00:15 UTC
+
+- **PR #273 (F0a)**: Seat Q pushed the relay-1069 fixes, head `78ff94666` (CI running). Explicit flushes now skip on a
+  terminal-marked CPU; two new scenarios and one control; the two inherited limits stated; NMI order unchanged with the
+  wording corrected. `pipe_stdio`: Q shows from source that this PR does not change the UART path on that scenario, so
+  the race, if that is what it is, is already on main; still unproven (shard 5 was green on `9500cb6a4`). **Relay 1071**
+  (narrow re-check, fourth round) queued. Lands only when it clears and CI is green on the exact head.
+- **F0b design**: section 22 rewritten at `1bc6e87c7`; **relay 1070** (re-check) queued. No F0b code.
+- Seat Q note: CP-125's Source line cites a Linux 8250 try-lock path that newer Linux has replaced; principle stands,
+  citation is of an older Linux. Fix the citation in the next docs pass.
+- **PR #224 (audio)**: Seat O merged main, head `ac550c389`, CI run 51863329895.
