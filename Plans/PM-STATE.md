@@ -865,3 +865,13 @@ Next relay number: **1072**. Next backlog row: **B-43**. Next backlog row: **B-4
 - Seat Q note: CP-125's Source line cites a Linux 8250 try-lock path that newer Linux has replaced; principle stands,
   citation is of an older Linux. Fix the citation in the next docs pass.
 - **PR #224 (audio)**: Seat O merged main, head `ac550c389`, CI run 51863329895.
+
+## 2026-12-26 02:00 UTC
+
+- **PR #224 (audio) LANDED** (run 51871986992). Seat O told to merge main into #231. Remaining audio: #231, #266, #272.
+- **Relay 1071 (F0a, #273)**: one item left (the `serial-timing` exit summary waits on SERIAL in the NMI test tail).
+  PM call: if Seat Q's fix is confined to the test tail and the summary guard, the PM reads the diff and lands with no
+  fifth relay; anything wider goes back for review. CI was green on `78ff94666` before this.
+- **Relay 1070 (F0b design)**: two items left (early-boot slot lookup; group 9 control). PM call: the PM checks the two
+  paper answers against the RETURN; if they hold, Seat Q starts F0b code once #273 has landed. The F0b PR gets a full
+  cross-family review.
