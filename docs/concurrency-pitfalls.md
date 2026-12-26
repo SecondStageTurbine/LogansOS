@@ -168,6 +168,10 @@ it is never pruned). The one-line CLAUDE.md rule this doc proposes:
 | CP-129 | **A print inside a maskable interrupt's body flushing the log sink there** (B-37, 2026-12-25). A handler's line reached `block_sink::write_fmt` with nothing asking whether it ran in an interrupt; a full staging buffer then flushed: a block write, the log's hashing, and with a virtio-blk sink a yield or a park, inside the handler. Guard: a per-CPU `irq_depth` (`gs:[28]`) raised around every maskable body (the entry macro and the timer stub) makes the body a stage-only section; the three switch wrappers carry the count with the thread. | `irq_sink_flush` (control: `irq-depth-off`); `irq_depth_carry` (control: `irq-depth-carry-off`) |
 | CP-130 | **Block I/O for the log started while holding a block gate** (B-38, 2026-12-25). A print made while this thread held a virtio-blk `io_gate` filled the staging buffer and flushed: on the sink's own disk the flush yielded for the gate its own thread held, for good; on another disk it took a second gate at the same lock level and the lock-order check panicked. Rule: never start block I/O for the log while holding a block gate. Guard: a lock-free table of gate holders, asked without a `gs:` read; a print stages when its thread holds a gate or can't be named, `flush_pending` waits, and the panic drain skips while any gate is held or GS is unknown. | `sink_gate_flush`, `sink_gate_flush_two` (control: `sink-gate-stage-off`); `sink_gate_gs_unknown` (control: `sink-gate-gs-unchecked`); `sink_gate_canary_panic` (control: `sink-gate-panic-by-id`) |
 | CP-131 | **A fatal report that needs a lock, a format call or another CPU's cooperation** (OT-134 F0b, 2026-12-26). A CPU that takes a fatal trap may have interrupted the holder of any lock, may be out of stack, and may not be the only CPU dying. Rule: from the entry to the halt a fatal report takes no lock, calls nothing through a pointer, reaches no panic path, and waits for no other CPU; one CPU owns the output, every other CPU publishes a fixed record to its own slot and halts. Guard: the reporter is a crate of its own (`neo-fatal`), closed and bounded by `cargo xtask stack-depth --bound-fatal`; a per-CPU slot with a three-state word that only its own CPU writes and a reader that reads only `READY`. | `fatal_second_cpu` (controls: `fatal-walks-off`, `fatal-loser-exits`); `fatal_slot_before`/`_mid`/`_after` (controls: `fatal-slot-store-off`, `fatal-slot-flag-only`); `fatal_reporter_fault` (control: `fatal-no-depth-check`); `fatal_report_nmi` and `sink_gate_nmi_stage` (controls: `fatal-nmi-claims`, `fatal-slot-log-off`); the gate's negative fixtures |
+| CP-132 | **A switch or an exit decided inside a handler body** (OT-134 P0b, 2026-12-26). The timer's body preempted and the timer's and reschedule IPI's bodies ended ring-3 threads from inside themselves, at `irq_depth` 1; a nested arrival that ran `rotate` and dropped the result would leave the scheduler describing a thread that is not running. Rule: a body returns a request; only the outermost entry's tail decides, once, with interrupts off, choosing an exit before any rotation; it lowers the count to 0 before it switches or exits. Guard: the interrupt tail (`sched::irq_tail`), the 56-byte result slot with its action tag, and "irq_depth is 0" asserted at the top of all three switch wrappers in every build. | `irq_tail_nested`, `irq_tail_switch_yield`/`_exit`/`_park`, `irq_tail_exits` (control: `irq-tail-off`); `irq_tail_logic` host tests |
+| CP-133 | **A panic inside a handler body draining the block log** (OT-134 P0b, PM ruling 2026-12-26). The panic's one bounded drain ran wherever the panic did, so a panic in a body started a block write and the log's hashing in the interrupt. Rule: no block I/O from a handler body, including the panic's. Guard: `panic_flush` returns when `in_interrupt()`. Named loss: the staged lines stay in RAM. | `irq_tail_panic` (control: `panic-flush-in-interrupt`) |
+| CP-134 | **A process kill reached from an interrupt's return path at non-zero depth** (B-42, OT-134 note 21). The refusal of a non-canonical ring-3 return address kills the process and never returns; reached before the count is lowered it would run the kill, and in later rungs leave a dead thread, on the interrupt's stack. Rule: the refusal is an exit of the outermost tail, taken after the count is lowered (and, from R1, after the hop back). Guard: the stubs keep the check after the tail; a kill at non-zero depth stops at the exit's wrapper assertion. | `irq_tail_refuse` (control: `neo-test-irq-tail-lower-late`) |
+| CP-135 | **An interrupt-flag restore that enables inside a handler body** (OT-134 note 19.3). A guard taken outside the body window and dropped inside it, or an unconditional enable, sets IF in the body. Rule: no unconditional enable in a body window; a conditional restore only as a recorded pair whose save is in the same window. Guard: `cargo xtask stack-depth --body-window` classifies every `sti`/`popf` a body reaches (forbidden, recorded pair, unrecorded) on both kernels; test kernels record an `enable_interrupts` at non-zero depth and the stub stops a body that returns with IF set. | `irq_tail_if` (controls: `irq-tail-enable-unchecked`, `irq-tail-off`); the checker's body-window fixtures |
 
 **Index notes (2026-11-18 audit):** CP-102 has this index row but no full entry below. CP-110's full entry is titled "An asm output that aliases the register the asm saves". "CP-3x" (the wake-count barrier) is an unnumbered entry with no index row. CP-114 was added by #115 (OT-101).
 
@@ -5335,6 +5339,9 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   another CPU today (ready threads stay on their CPU's queue; only a blocked thread is woken elsewhere, and it
   blocked in thread context at 0); the carry covers it if that changes. A check that no switch happens with a
   non-zero count belongs to OT-134's interrupt-stack design, not here.
+  **Since OT-134 P0b (CP-132):** the timer's and the reschedule IPI's bodies no longer switch or exit; their
+  tail does, after lowering the count to 0, so the carry is gone and every switch wrapper asserts the count is
+  0. The carry and `irq-depth-carry-off` exist only under P0b's kill switch, `irq-tail-off`.
 - **Not covered.** A print made while interrupts are off in thread context is unaffected (it is not in an
   interrupt). The stop IPI (`cpu_stop`, through an exception shim, not the macro) doesn't raise the count: it
   parks for good. The syscall-exit window test's vector is built without the count (its defect lands it on the
@@ -5530,3 +5537,99 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
 - **Source.** Ours (OT-134 note, section 22; relays 1068 and 1070). Linux's `panic_smp_self_stop` and NMI
   backtrace buffers, FreeBSD's `stoppcbs`, seL4's halt path and Redox's and Hermit's exception handlers were
   read for the principle only; no code copied.
+
+### CP-132 — A switch or an exit decided inside a handler body
+
+- **Shape.** Before OT-134 P0b the timer's body ran `on_tick`, which rotated and switched from inside the
+  timer, and the timer's and the reschedule IPI's bodies ended a ring-3 thread of a retiring or force-killed
+  process (`retire_current_if_dying`, `exit_current_if_force_killed`) from inside themselves. Both happened at
+  `irq_depth` 1, so P0a had to carry the count with the thread across the switch. Worse, a nested arrival that
+  ran `rotate` and then discarded its result (relay 1045, F1) would have made another thread current, changed
+  the TSS and CR3, and switched to nothing.
+- **Guard.** `sched::irq_tail`. A converted body returns a request (`REQ_TICK`, `REQ_EXIT_CHECK`). The stub
+  reserves a 64-byte frame for the result slot (`TailSlot`, 56 bytes, note 19.1), writes `action = 0`, raises the
+  count and calls the body. After the body it does `cli`. A nested entry (count above 1) ORs its request into
+  this CPU's pending word, lowers the count and returns to the body it interrupted: it decides nothing. The
+  outermost entry folds its request with the pending word and calls `irq_tail_decide` once: an exit only if
+  ring 3 was interrupted, and then before any rotation (the two are exclusive); otherwise `on_tick`'s gates,
+  unchanged (one macro serves both), and `rotate`. It lowers the count to 0, then `irq_tail_act` reads the tag:
+  none, a switch through a wrapper, or `sched::exit`; any other tag halts by name. Every switch wrapper asserts
+  the count is 0 and halts through the closed reporter (`Kind::SwitchAtDepth`, the wrapper's name, the depth),
+  in every build. P0a's carry is gone.
+- **Kill switch.** `irq-tail-off` (implied by `irq-depth-off` and by `irq-depth-carry-off`): the bodies decide
+  inside themselves again, P0a's carry is back, no assertion and no tail are built.
+- **Discriminator.** `irq_tail_nested`: a test thread raises the reschedule vector; its body raises the timer's
+  vector inside it. The nested timer defers its tick; the current thread, CR3 and ring-0 stack are unchanged
+  across it, IF is off; the outer tail folds the request exactly once and switches. Control `irq-tail-off`:
+  `nested_fault value=1` (the other thread ran inside the nested arrival). `irq_tail_switch_yield`, `_exit`,
+  `_park`: a yield, an exit and a park inside a body each stop at their own wrapper's assertion by name
+  (`switch_context`, `switch_context_with_release1`, `switch_context_with_release2`); control `irq-tail-off`:
+  the switch goes through. `irq_tail_exits`: a ring-3 spinner ended by each of timer and reschedule IPI, for a
+  retiring process and for a force-killed one (a test-only filter makes each leg's named entry the one that may
+  take the exit); at the exit `irq_depth` is 0 and the stack pointer is on the thread's own stack; control
+  `irq-tail-off`: `exit_at_depth value=1`. Host: `irq_tail_logic` (the slot's offsets and size, the tags, the
+  choice's order).
+- **Not covered.** The device entries of the macro are not converted (they have no request to make). A request
+  a nested arrival defers inside one of them waits for the next timer or reschedule tail; no P0b body enables
+  interrupts, so nothing produces that case. Actions 2 and 3 (a switch that releases locks) are in the layout
+  for the hopping rungs and have no producer yet.
+- **Source.** Ours (OT-134 note sections 17.1, 18.1, 19.1). Linux's `irq_exit` / `preempt_schedule_irq`
+  (decide on the way out, at the outermost level, with interrupts off) read for the principle only.
+
+### CP-133 — A panic inside a handler body draining the block log
+
+- **Shape.** `panic_flush` makes one bounded attempt to write the staged lines. It checked for a fatal report,
+  a terminal CPU, a held block gate and an unknown GS, but not for interrupt context: a panic inside a body
+  started a block write and the hashing there. With a virtio-blk sink the write enables interrupts (shown by
+  `irq_tail_panic`'s control, which stops at the interrupt-flag check).
+- **Guard.** `panic_flush` returns when `in_interrupt()` (the PM's ruling 1a of 2026-12-26). It only removes a
+  write; the block write guard and `GuardedDevice` are untouched.
+- **Named loss.** The staged lines, and the panic's own lines (a body's prints stage), stay in RAM. No CPU is
+  required to write them: after a panic every other CPU halts at its next print (serial phase B0), and one may
+  or may not reach `flush_pending` first. On one CPU, or when they all halt first, they are never written to
+  the block log. The panic's serial and screen copies are the record; on the Zenbook, which has no serial
+  port, that is the screen band alone.
+- **Discriminator.** `irq_tail_panic`: a virtio-blk sink with lines staged, then a panic inside the reschedule
+  IPI's body. Pass (in the panic path): the drain refused once, the device's flush count unchanged. Control
+  `panic-flush-in-interrupt`: fails.
+- **Source.** Ours (OT-134 P0b; Seat J's figures, 2026-12-26).
+
+### CP-134 — A process kill reached from an interrupt's return path at non-zero depth
+
+- **Shape.** Since PR #270 every stub's ring-3 return path refuses a non-canonical saved return address and kills
+  the process (`user_return_rip_refused` → `fault_kill_current_user_exception` → `sched::exit`), which never
+  returns (B-42). Taken before the count is lowered it would run at non-zero depth; in the hopping rungs it would
+  run on, and leave a dead thread on, the per-CPU interrupt stack.
+- **Guard.** The check stays where it is, in the restore path after the tail, so the count is already 0 there;
+  the exit's switch wrapper asserts it. R1 and R2 re-prove the placement for the stubs they change.
+- **Discriminator.** `irq_tail_refuse`: a ring-3 spinner whose interrupt's saved return address a test hook makes
+  non-canonical; the process is killed (139) with `irq_depth` 0 read at the kill, and a second process runs to
+  its exit. Control `neo-test-irq-tail-lower-late` (the count raised again after the tail and lowered after the
+  check): the kill stops at `switch_context_with_release1` with depth 1.
+- **Not covered.** The kill's depth has no static bound yet: the checker now follows an exit as an exit with a
+  depth, and `sched::exit`'s own chain has recursion, indirect calls and the log's hashing, so the four entries
+  recorded since #270 stay recorded, with the reason corrected (R5's accounts).
+- **Source.** Ours (OT-134 note section 21).
+
+### CP-135 — An interrupt-flag restore that enables inside a handler body
+
+- **Shape.** A body is entered with IF = 0. An unconditional enable in it (`enable_interrupts`, `sti`), or a
+  conditional restore whose save was made outside the body (a guard passed in or kept in a static), sets IF
+  there: a nested interrupt can then arrive in the middle of the body's work.
+- **Guard.** Note 19.3's rule. Statically, `cargo xtask stack-depth --body-window` (a blocking CI step) walks
+  both converted bodies in the dev and the product kernel: no forbidden function is reachable (the switch
+  wrappers and primitives, the yields, the blocking calls, `exit`, `rotate`, `rotate_compute`, the enables),
+  and every `sti`/`popf` is a recorded pair from a reviewed list, with the dev kernel's out-of-line
+  `interrupts::enable` judged at each caller. Two edges are exempt by name with their invariant and witness:
+  note 18.4's log edge (`block_sink::write_fmt`'s `SinkWriter` branch) and the panic drain (CP-133). Indirect
+  transfers are listed (3 in each window, all `core::fmt::write`), not cleared: that is R1's gate. At run time,
+  in test kernels: `enable_interrupts` records a call at non-zero depth, and the stub stops a body that returns
+  with IF set (`Kind::InterruptFlagInBody`), naming the enable when it was recorded.
+- **Discriminator.** `irq_tail_if`: a guard whose saved flag is forced to 1, dropped inside the reschedule IPI's
+  body, executes an enable; the run stops with "interrupts enabled inside a handler body". With the record off
+  (`irq-tail-enable-unchecked`) the same stop says "a handler body returned with interrupts enabled". Control
+  `irq-tail-off`: neither check exists and the enable goes through. Static: the checker's body-window fixtures
+  (a forbidden callee, an unrecorded `sti`, a recorded pair, an exempt edge).
+- **Not covered.** The product kernel's inlined pairs are recorded by the function they are inlined into
+  (the timer's body, the console's print), with the written reason, not proven by shape.
+- **Source.** Ours (OT-134 note sections 18.4, 19.3; the PM's list of 2026-12-26).
