@@ -962,3 +962,14 @@ Next relay number: **1076**. Next backlog row: **B-43**. Next backlog row: **B-4
 - Kill switch, final statement: function bodies identical; two named data classes differ (a TypeId constant, panic
   line numbers). Both reviewers accept it as stated; neither calls it full equivalence. PL was told; no objection yet.
 - **PR #272 (audio)**: Seat O's CI nearly complete on `d88f8bfd4`.
+
+## 2026-12-26 15:25 UTC
+
+- **LANDED #272 (audio, last of the stack)** as `cec2da247` (landing run 51950478647). Audio stack complete. Seat O told
+  to stop; no new work for Seat O (PL instruction).
+- **LANDED #277 (OT-134 F0b, fatal reporter)** as `80872fc52` (landing run 51959549200), head `76ff2b6ae`. Relay 1074
+  clear; relay 1075's two host items closed by a `tools/xtask`-and-docs-only push the PM read (no further relay, #273
+  precedent). Kill switch: function bodies identical, two named data classes differ; named exceptions, not full equivalence.
+- OT-134 rungs done: P0a, F0a, F0b. **Next: P0b** (owns B-42), then R0, R1, R2, R4, R5. OT-135 after OT-134.
+- Scope (PL): interrupt stack only (Seats J, Q). Seat L idle, Seat O stopped. Next relay number: **1076**.
+- Owed docs: CP-125 Source line; stale comment above `on_stage_only_cpu` in `block_sink.rs` (next code PR there).
