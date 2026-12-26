@@ -1401,10 +1401,21 @@ entry into the ordinary log.
 
 **The one durable copy (PM's ruling on the NMI, 2026-12-26).** A terminal NMI halts one CPU and the machine
 goes on, so its record can still reach the log, written by a CPU that is alive. Where an ordinary CPU
-already drains pending log work (`flush_pending`), it looks for slots that are `READY` and not yet logged,
-writes the record's line through the ordinary route, on its own stack and under its own locks, and marks
-the slot logged by a compare-exchange on the slot's `logged` word, so each record is logged once. It reads
-`state` with acquire ordering and never reads a slot that is `WRITING`. A machine-fatal report (an
+already drains pending log work (`flush_pending`), it looks for slots that are `READY` and not yet logged.
+It reads `state` with acquire ordering and never reads a slot that is `WRITING`.
+
+**Reserve, offer, commit (relay 1072 item 7).** The slot's `logged` word has three values: not logged,
+reserved by one reader, logged. The reader reserves by compare-exchange, so two drains never deliver the
+same record. It then offers the record's **whole** line to the sink's staging buffer through a route of its
+own that says whether the line was accepted (`accept_fatal_record_line`; the ordinary `write_fmt` drops a
+line it cannot take and says nothing, and is unchanged for every other caller). Accepted: the reader
+commits the slot as logged, and the flush that follows writes the line out. Refused (either sink lock held,
+a flush in progress, no sink installed yet, a degraded sink, no room for the whole line): nothing is
+staged, the reservation is given back, and a later drain offers it again. So a record is delivered at most
+once, and a drain that could not deliver it does not consume it. The route never waits and never starts
+block I/O. **Stated limits:** after acceptance the line is an ordinary staged line, so a device failure at
+its flush is the sink's ordinary limit; and a reader whose CPU halts between the reservation and the commit
+leaves that one record unlogged for good. A machine-fatal report (an
 exception, the canary) stops the machine, so nothing drains after it: its record is on the UART and the
 band only, as above.
 
@@ -1755,10 +1766,14 @@ Each row names the control that fails when the property is removed.
    with the framebuffer lock held). Their **post-report** observers are kept (22.4). The three NMI
    scenarios, and `fatal_report_nmi_timing`, run the non-claiming mode: the record is printed, the slot is
    `READY`, the claim word is still free, and no flush reached the device from the NMI's CPU. The durable
-   copy has its own scenario, `sink_gate_nmi_stage` re-specified: the NMI's CPU publishes and halts with
-   the sink's buffer nearly full and no device write; an ordinary CPU's drain then logs the record once
-   (the slot's `logged` word) through the ordinary route. Control: `fatal-slot-log-off` removes the reader
-   and the scenario fails with `nmi_record_not_logged`. Controls: under the
+   copy has its own scenario, `sink_gate_nmi_stage` re-specified (and again after relay 1072 item 11):
+   the NMI's CPU publishes and halts with the sink's buffer nearly full and no device write. Then a drain
+   with the sink's lock held must be refused and must leave the record unlogged; then three threads drain
+   two thousand times each, and the log must have accepted the record's whole line exactly once. The
+   runner reads the sink's disk: exactly one line for that slot, with the kind, CPU, vector, `rip`, `rsp`
+   and `link_rip` of the record the NMI's CPU printed. Controls: `fatal-slot-log-off` removes the reader
+   (`nmi_record_not_logged`); `fatal-slot-log-drops` marks the slot logged and delivers nothing
+   (`nmi_record_not_accepted`). Controls: under the
    kill-switch each fails as F0a's own control does, and a test feature that puts the wait or the flush
    back into the reporter fails each by its observer.
 2. **Console lock and framebuffer lock held together, product order.** The report completes on the UART and
@@ -1971,14 +1986,41 @@ Each line is a difference a reader of 22.1 to 22.9 would otherwise trip on. None
     of an entry on the interrupted stack, and two are added to every row.
   - **Measured, both generations** (18 entries with the NMI's row, 0 failures): the reporter's chain is
     1,472 bytes from `entry::trap` and 1,136 from `entry::stop`, the same in the gate's kernel and the
-    product kernel. The worst row with two re-entries is 7,118 of 20,480 bytes (the canary's stop, gate's
-    kernel). The gate fails on the kill-switch kernel ("no reporter root"), and runs in CI's build checks.
-- **22.6, the kill switch as measured.** The product kernel under `fatal-report-via-panic` against the F0a
-  baseline (main `2b9ba422a`) has the same size in every loaded section (`.text` 1,690,933 bytes) and is
-  **not byte-identical**: 423 bytes of `.text` differ. Compared function by function with symbolic operands,
-  both hold the same 1,979 functions with identical bodies; two adjacent functions sit in exchanged order and
-  five functions reference a 16-byte constant whose place in the constant pool moved. The old bodies are
-  `#[inline(always)]` under the switch; without that the text was 64 bytes larger.
+    product kernel. The worst row with two re-entries on its own stack is 7,488 of 20,480 bytes (the
+    canary's stop, gate's kernel: three times its own 2,496). The gate fails on the kill-switch kernel ("no reporter root"), and runs in CI's build checks.
+- **22.5, the gate after relay 1073.** Two rules were missing and are now held:
+  - **Every function between a handler and a root is part of the fatal path**, whichever of its calls the
+    deepest path takes. A transfer through a pointer in any of them fails, with no exception. A callee of
+    one of them that reaches a panic path fails **unless the table names that callee for that entry**, with
+    a one-line reason: these are the handler's non-fatal paths. The gate prints each entry's exclusions.
+    One that matches in neither the dev nor the product kernel fails as stale (the two inline differently
+    and hold different features, so it need only match in one). A test kernel's hooks
+    (`kernel::test_harness::...`) are excluded by that prefix and listed, because no per-entry name for
+    them could match in a shipped kernel.
+  - **The table's exclusions:** `idt::contain_user_fault` for the thirteen exceptions that have a ring-3
+    leg; `sched::process::fault_kill_current_user` for the page fault; `cpu_stop::park_from_nmi` for the
+    NMI (the shutdown park; product kernel only).
+  - **What the rule found:** in the product kernel the double fault's handler held overflow-checked
+    additions, from the inference guard classification inlined into it: a panic edge ahead of the report.
+    The classification now compares offsets with wrapping subtractions (the same answer for a region that
+    does not wrap; a host test holds the two forms equal); the kill switch keeps the old form.
+  - **Re-entry is per entry and per stack.** Each own-stack entry has a stack to itself (the double
+    fault's, the NMI's, the timer stack the canary's stop moves to). What can arrive there while its report
+    is live is that entry again, taken as if it stacked below the live frames, or an entry that takes the
+    interrupted stack; the row's re-entry is the larger of the two, and two are added. On the interrupted
+    stack a re-entry is the worst entry that itself arrives there. Each chain counts what the CPU pushes
+    for it, alignment included, once.
+- **22.6, the kill switch as measured** (restated after relay 1073 item 9). The product kernel under
+  `fatal-report-via-panic` against the F0a baseline (main `88f0c0b39`) has the same size in every loaded
+  section (`.text` 1,690,933 bytes) and is **not byte-identical**: 427 bytes of `.text`, 80 of `.rodata` and
+  118 of `.data` differ. `scripts/compare-kernel-functions.py` compares the code function by function and
+  the loaded data by content, after applying the image's relative relocations. Its result for this pair:
+  the same 1,979 functions with identical bodies (two adjacent functions in exchanged order); the same data
+  contents but for two named differences, **109 source positions of panic locations** in twelve files this
+  rung changes, and **one type-identity constant** (`TypeId` of `atrium::buffer::SharedPixelBuffer`, a hash
+  that includes the crate's identity and so changes with its feature set), whose new value also moves four
+  neighbours in the value-ordered constant pool. The old bodies are `#[inline(always)]` under the switch,
+  and the switch also keeps F0a's guard arithmetic and inlines `flush_pending`'s flush.
 - **22.7 group 8, as built.** Two scenarios measure, each on the stack its bound is stated for:
   `fatal_report_holding_serial` fills the thread's stack below the fault and `fatal_report_nmi` fills the
   NMI's own stack; the reporter scans after its report and prints the figure on its verdict line; the runner
