@@ -875,3 +875,16 @@ Next relay number: **1072**. Next backlog row: **B-43**. Next backlog row: **B-4
 - **Relay 1070 (F0b design)**: two items left (early-boot slot lookup; group 9 control). PM call: the PM checks the two
   paper answers against the RETURN; if they hold, Seat Q starts F0b code once #273 has landed. The F0b PR gets a full
   cross-family review.
+
+## 2026-12-26 04:15 UTC
+
+- **PR #273 (OT-134 F0a) LANDED** as `15b784fa9` (run 51887948136, check exit 0, deletions 0, scan clean). The last fix
+  (`e1014d894`, the `serial-timing` exit summary on a terminal CPU) was read by the PM and accepted without a fifth relay:
+  test tail, scenario registration and doc lines only.
+- **F0b design accepted** at note `8d567b4e5` (PM checked the two relay-1070 items: CPUID-only slot lookup with the shared
+  early set; group 9's `geometry_read_while_publishing` witness). **Seat Q is cleared to build F0b** on a new branch from
+  main. F0b is full-alone and gets a full cross-family review.
+- OT-134 rungs: P0a (#271) landed, F0a (#273) landed; next F0b, then P0b, R0, R1, R2, R4, R5.
+- **PR #231 (audio)**: green on `d41dce296`, trial merge onto main clean; landing run dispatched after this push.
+  Remaining after it: #266, #272; then Seat O stops.
+- Open docs item: CP-125's Source line cites an older Linux; fix in the next docs pass.
