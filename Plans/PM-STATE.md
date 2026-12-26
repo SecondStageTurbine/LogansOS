@@ -924,3 +924,17 @@ Next relay number: **1074**. Next backlog row: **B-43**. Next backlog row: **B-4
 - **PR #277 (OT-134 F0b) open**, head `00e034b76`, 36 files, about 5,000 lines, full-alone. Two reviews queued in
   parallel: **relay 1072** (kernel and the new `kernel/fatal` crate) and **relay 1073** (the checker's bound mode,
   xtask, CI step, compare script). It lands only when both clear and CI is green on the exact head.
+
+## 2026-12-26 11:10 UTC
+
+- **PR #266 (audio) LANDED** as `c1d8bd4ad` (run 51931415692, check exit 0, deletions 0, scan clean). Seat O told to
+  merge main into #272, the last audio PR; after it lands Seat O stops.
+- **PR #277 (F0b)**: relays 1072 and 1073 both NOT CLEAR, five fixes sent to Seat Q with rulings: K1 logged only after
+  the line is accepted, retry otherwise; K2 `sink_gate_nmi_stage` observes the real record, with a drop control; H1 a
+  pointer call in an entry-prefix function fails the gate, a panic callee fails unless on a printed per-entry exclusion
+  list; H2 re-entry composed per entry and per stack; H3 the compare script covers loaded data sections, claim stated
+  as code-body and data-content equivalence. Head `d36c1c073` fixes two red jobs from the first run (dependency audit
+  lint; the product XSAVE boot job's controls, a seventh re-specified check). Narrow re-checks follow the next push.
+- User-visible once F0b lands: a fatal trap shows a band of `[ fatal ]` lines at the top of the screen, not the panic bar
+  (Zenbook runbook note is in the PR).
+- Cleanup owed: delete origin branch `claude/ot134-f0b-hold` after #277 lands.
