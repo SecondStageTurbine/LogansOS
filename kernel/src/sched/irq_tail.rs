@@ -186,11 +186,12 @@ fn bad_action(action: u64) -> ! {
 /// handler body. Recorded, not stopped there: a stop from every enable site
 /// would put each of their callers on the fatal path. The stub's check on
 /// the body's return stops the run and names it.
-#[cfg(feature = "neo-test")]
+#[cfg(feature = "neo-test-irq-tail")]
 static ENABLED_IN_BODY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// `enable_interrupts` found `irq_depth` non-zero (test kernels).
-#[cfg(feature = "neo-test")]
+/// `enable_interrupts` found `irq_depth` non-zero (the `irq_tail`
+/// scenarios' kernels).
+#[cfg(feature = "neo-test-irq-tail")]
 pub fn note_enable_in_body() {
     ENABLED_IN_BODY.store(true, Ordering::Release);
 }
@@ -200,7 +201,11 @@ pub fn note_enable_in_body() {
 #[cfg(feature = "neo-test")]
 #[unsafe(no_mangle)]
 extern "C" fn irq_body_returned_with_if() -> ! {
-    let what = if ENABLED_IN_BODY.swap(false, Ordering::AcqRel) {
+    #[cfg(feature = "neo-test-irq-tail")]
+    let named = ENABLED_IN_BODY.swap(false, Ordering::AcqRel);
+    #[cfg(not(feature = "neo-test-irq-tail"))]
+    let named = false;
+    let what = if named {
         "interrupts enabled inside a handler body"
     } else {
         "a handler body returned with interrupts enabled"

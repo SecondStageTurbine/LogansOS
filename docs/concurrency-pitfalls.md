@@ -5623,8 +5623,10 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
   `interrupts::enable` judged at each caller. Two edges are exempt by name with their invariant and witness:
   note 18.4's log edge (`block_sink::write_fmt`'s `SinkWriter` branch) and the panic drain (CP-133). Indirect
   transfers are listed (3 in each window, all `core::fmt::write`), not cleared: that is R1's gate. At run time,
-  in test kernels: `enable_interrupts` records a call at non-zero depth, and the stub stops a body that returns
-  with IF set (`Kind::InterruptFlagInBody`), naming the enable when it was recorded.
+  in every test kernel, the stub stops a body that returns with IF set (`Kind::InterruptFlagInBody`). In the
+  `irq_tail` scenarios' kernels `enable_interrupts` also records a call at non-zero depth, and the stop names
+  it. Not in every test kernel: the record reads the GS base on every enable, which moved
+  `syscall_exit_irq_window`'s instruction-counted window.
 - **Discriminator.** `irq_tail_if`: a guard whose saved flag is forced to 1, dropped inside the reschedule IPI's
   body, executes an enable; the run stops with "interrupts enabled inside a handler body". With the record off
   (`irq-tail-enable-unchecked`) the same stop says "a handler body returned with interrupts enabled". Control

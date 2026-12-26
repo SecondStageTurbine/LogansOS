@@ -607,8 +607,13 @@ pub fn enable_interrupts() {
     // the stub's check on the body's return stops the run, naming it;
     // `without_interrupts`'s own restore is the `x86_64` crate's and is
     // caught by that check alone.
+    //
+    // Only in the `irq_tail` scenarios' kernels: the record costs a GS-base
+    // read on every enable, which moves `syscall_exit_irq_window`'s
+    // instruction-counted window. Every test kernel keeps the stub's check,
+    // which catches the same enable when the body returns, without the name.
     #[cfg(all(
-        feature = "neo-test",
+        feature = "neo-test-irq-tail",
         not(feature = "irq-tail-off"),
         not(feature = "irq-tail-enable-unchecked")
     ))]
