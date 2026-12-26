@@ -857,6 +857,13 @@ fn fatal_kernel_trap(
     #[cfg(not(feature = "fatal-report-via-panic"))]
     {
         let _ = (vector, test_trap);
+        // Controls (test kernels only): what the reporter replaced, put
+        // back ahead of it. An ordinary print waits for the serial lock;
+        // an explicit flush waits for the sink's locks and writes the disk.
+        #[cfg(feature = "fatal-report-print-first")]
+        serial_println!("[ trap  ] {} (control: an ordinary print first)", trap.name);
+        #[cfg(feature = "fatal-report-flush-first")]
+        crate::log::block_sink::flush();
         crate::fatal::trap(
             if trap.number == 18 {
                 crate::fatal::Kind::MachineCheck

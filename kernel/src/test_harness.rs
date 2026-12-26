@@ -26321,6 +26321,20 @@ fn run_fb_panic_holding_serial() -> ! {
         before
     );
     // #52 review item 4: the same, through a kernel-mode #GP.
+    // OT-134 F0b: a fatal `#GP` no longer reaches the panic screen. What
+    // this scenario now holds: with the serial lock held and another CPU
+    // drawing, the reporter's lines come out and its band is drawn
+    // (`BandPixels`). The panic screen's own assertions stay in
+    // `fb_panic_holding_serial`, an ordinary panic.
+    #[cfg(all(
+        feature = "neo-test-fb-gp-holding-serial",
+        not(feature = "fatal-report-via-panic")
+    ))]
+    neo_fatal::test_tail::arm(
+        crate::fatal::Kind::Exception,
+        13,
+        neo_fatal::test_tail::OBSERVE_BAND_PIXELS,
+    );
     #[cfg(feature = "neo-test-fb-gp-holding-serial")]
     crate::drivers::console::serial::gp_holding_lock_for_test();
     #[cfg(not(feature = "neo-test-fb-gp-holding-serial"))]

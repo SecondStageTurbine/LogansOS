@@ -8370,11 +8370,13 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
-        // #52 review item 4: a kernel-mode #GP while this CPU holds the
-        // serial lock still reaches the panic screen (the fatal-trap path
-        // panics before it prints). Control:
-        // NEO_TEST_EXTRA_FEATURES=neo-test-fb-gp-holding-serial-control
-        // (print first: must FAIL by timeout).
+        // #52 review item 4, as OT-134 F0b leaves it: a kernel-mode #GP
+        // while this CPU holds the serial lock and another CPU draws is
+        // reported by the closed reporter: its lines come out and its band
+        // is drawn. Control: NEO_TEST_EXTRA_FEATURES=fatal-report-print-first
+        // (an ordinary print first: must FAIL by timeout). With the
+        // kill-switch it is the old scenario, whose own control is
+        // neo-test-fb-gp-holding-serial-control.
         name: "fb_gp_holding_serial",
         feature: "neo-test-fb-gp-holding-serial",
         user_feature: None,

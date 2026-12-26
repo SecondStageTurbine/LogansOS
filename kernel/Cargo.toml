@@ -910,6 +910,14 @@ fatal-report-flushes = ["fatal-report-via-panic"]
 # entry marks are compiled in their own files as before, and nothing of
 # `neo-fatal` is linked. Never in an image.
 fatal-report-via-panic = []
+# F0b's controls (22.7 groups 1 and 6), test kernels only: a fatal entry
+# does first what the reporter replaced. `-print-first`: an ordinary print,
+# which waits for the serial lock (the held-serial scenarios must FAIL by
+# timeout). `-flush-first`: an explicit flush of the log sink, which waits
+# for its locks and writes the disk (the no-flush scenario must FAIL
+# `device_flush_during_report`; the held-sink ones by timeout).
+fatal-report-print-first = []
+fatal-report-flush-first = []
 # `fatal_report_holding_serial`: ring 0 takes an invalid-opcode fault while
 # it holds the serial lock; the trap's lines must come out and the report
 # finish. Control: NEO_TEST_EXTRA_FEATURES=fatal-report-flushes (the trap's
