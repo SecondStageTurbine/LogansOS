@@ -3834,11 +3834,22 @@ impl Graph {
                 callers.entry(*callee).or_default().push(*addr);
             }
         }
+        // A path to the reporter does not run through another fatal entry
+        // or through a function that leaves its stack: the canary's stop
+        // is reached from every context switch, by a transfer to the timer
+        // stack, and is an entry of its own (its row starts there). Such a
+        // function can be where a path starts, never a step on one.
+        let barriers: BTreeSet<u64> = entries
+            .iter()
+            .map(|entry| entry.handler)
+            .chain(LEAVES_ITS_STACK.iter().copied())
+            .flat_map(|name| self.named(name))
+            .collect();
         let mut can_reach: BTreeSet<u64> = roots.iter().copied().collect();
         let mut queue: Vec<u64> = roots.clone();
         while let Some(addr) = queue.pop() {
             for caller in callers.get(&addr).into_iter().flatten() {
-                if can_reach.insert(*caller) {
+                if can_reach.insert(*caller) && !barriers.contains(caller) {
                     queue.push(*caller);
                 }
             }
@@ -3855,11 +3866,18 @@ impl Graph {
                     ));
                     continue;
                 }
+                // From this handler: every function that can reach a root,
+                // the barriers (other entries, stack transfers) left out.
+                let on_the_way: BTreeSet<u64> = can_reach
+                    .iter()
+                    .copied()
+                    .filter(|addr| *addr == handler || !barriers.contains(addr))
+                    .collect();
                 let mut walk = FatalWalk {
                     sizes,
                     roots: &roots,
                     reporter: &reporter,
-                    can_reach: &can_reach,
+                    can_reach: &on_the_way,
                     memo: BTreeMap::new(),
                     open: BTreeSet::new(),
                     failures: Vec::new(),
@@ -3901,6 +3919,8 @@ impl Graph {
                 .failures
                 .push("no fatal entry of the table is in this kernel".to_string());
         }
+        report.failures.sort();
+        report.failures.dedup();
         report.reentry = report
             .rows
             .iter()
@@ -4141,6 +4161,46 @@ mod tests {
         // `other`'s panic is not on the way to the reporter: no failure,
         // and its frame is in no sum.
         assert_eq!(report.rows.len(), 2);
+    }
+
+    /// The canary's stop is reached from every context switch by a stack
+    /// transfer. A handler that also reaches the scheduler (the ring-3
+    /// kill) must not have that counted as its way to the reporter.
+    #[test]
+    fn the_fatal_gate_does_not_walk_through_another_entry_or_a_stack_transfer() {
+        let text = FATAL.replace(
+            "    9000:\tcallq\t0xa000 <core::panicking::panic_fmt>\n",
+            "    9000:\tcallq\t0xa000 <core::panicking::panic_fmt>\n    9003:\tcallq\t0xb000 <kernel::sched::stack_canary::overflowed>\n    9004:\tcallq\t0x9000 <other>\n",
+        ) + "
+000000000000b000 <kernel::sched::stack_canary::overflowed>:
+    b000:\tcallq\t0xc000 <kernel::sched::stack_canary::report>
+    b005:\tud2
+
+000000000000c000 <kernel::sched::stack_canary::report>:
+    c000:\tcallq\t0x3000 <neo_fatal::entry::trap>
+    c005:\tud2
+";
+        let mut sizes = fatal_sizes();
+        sizes.insert(0xb000, 0x18);
+        sizes.insert(0xc000, 0x400);
+        let report = fatal_gate(&text, &sizes, FATAL_OWN_STACK_BYTES);
+        assert_eq!(report.failures, Vec::<String>::new());
+        // `other` recurses and reaches the canary's stop; neither is on
+        // `invalid_opcode`'s way to the reporter.
+        let ud = report
+            .rows
+            .iter()
+            .find(|r| r.handler.ends_with("::invalid_opcode"))
+            .unwrap();
+        assert_eq!(ud.path_bytes, 0x100 + 8 + 0x40 + 8);
+        // The canary's stop is a row of its own, from its own frame.
+        let canary = report
+            .rows
+            .iter()
+            .find(|r| r.handler.ends_with("stack_canary::report"))
+            .unwrap();
+        assert_eq!((canary.hardware, canary.path_bytes), (0, 0x400 + 8));
+        assert_eq!(report.rows.len(), 3);
     }
 
     #[test]
