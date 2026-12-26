@@ -3655,6 +3655,13 @@ pub const FATAL_ENTRIES: &[FatalEntry] = &[
         stack: FatalStack::Own,
         hardware: 0,
     },
+    // The NMI runs on its own IST stack. Its terminal path reports without
+    // claiming (note 22.3); the path to the root is the same call.
+    FatalEntry {
+        handler: "kernel::arch::x86_64::idt::nmi",
+        stack: FatalStack::Own,
+        hardware: TRAP,
+    },
     interrupted("kernel::arch::x86_64::idt::machine_check", TRAP),
     interrupted("kernel::arch::x86_64::idt::divide_error", TRAP),
     interrupted("kernel::arch::x86_64::idt::debug", TRAP),

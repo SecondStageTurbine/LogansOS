@@ -1654,7 +1654,7 @@ extern "x86-interrupt" fn nmi(sf: InterruptStackFrame) {
         None,
         None,
         crate::fatal::MARKS_TERMINAL,
-        false,
+        cfg!(feature = "fatal-nmi-claims"),
     );
     #[cfg(any(
         feature = "fatal-report-via-panic",

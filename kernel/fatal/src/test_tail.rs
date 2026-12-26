@@ -32,7 +32,7 @@ mod imp {
     #[inline(always)]
     pub(crate) fn verdict(_out: &mut Out, _record: &Record, _slot: usize) {}
     #[inline(always)]
-    pub(crate) fn local_verdict(_out: &mut Out, _record: &Record, _slot: usize) {}
+    pub(crate) fn local_verdict(_out: &mut Out, _record: &Record, _slot: usize, _env: &Env<'_>) {}
     #[allow(dead_code)]
     fn _unused(_: &AtomicU32) {}
 }
@@ -67,11 +67,16 @@ mod imp {
     pub const OBSERVE_CANARY: u32 = 1 << 7;
     pub const OBSERVE_ON_STACK: u32 = 1 << 8;
     pub const OBSERVE_EARLY_SET: u32 = 1 << 9;
+    /// The entry reported without claiming: after its report the claim
+    /// word is still free and its own slot is `READY`.
+    pub const OBSERVE_UNCLAIMED: u32 = 1 << 10;
 
     /// "Any vector" for an expectation.
     pub const ANY_VECTOR: u32 = 0x100;
 
     static ARMED: AtomicBool = AtomicBool::new(false);
+    /// Set only by a non-claiming entry's verdict (`local_verdict`).
+    static UNCLAIMED: AtomicBool = AtomicBool::new(false);
     static KIND: AtomicU8 = AtomicU8::new(0);
     static VECTOR: AtomicU32 = AtomicU32::new(ANY_VECTOR);
     static OBSERVERS: AtomicU32 = AtomicU32::new(0);
@@ -306,8 +311,13 @@ mod imp {
     /// owning the output. It gives the verdict only when the scenario armed
     /// an expectation for exactly this kind; otherwise the CPU halts and the
     /// machine, and the scenario, go on.
-    pub(crate) fn local_verdict(out: &mut Out, record: &Record, slot: usize) {
+    pub(crate) fn local_verdict(out: &mut Out, record: &Record, slot: usize, env: &Env<'_>) {
         if ARMED.load(Ordering::Acquire) && KIND.load(Ordering::Relaxed) == record.kind() {
+            UNCLAIMED.store(
+                env.claim.load(Ordering::Acquire) == crate::NO_OWNER
+                    && slots::state(slot) == slots::READY,
+                Ordering::Release,
+            );
             verdict(out, record, slot);
         }
     }
@@ -408,6 +418,9 @@ mod imp {
         if observers & OBSERVE_EARLY_SET != 0 && slot != slots::EARLY {
             return fail(out, b"not_the_early_set");
         }
+        if observers & OBSERVE_UNCLAIMED != 0 && !UNCLAIMED.load(Ordering::Acquire) {
+            return fail(out, b"claimed_the_output");
+        }
         out.put_str(b"NEO_TEST/1 event=PASS name=");
         put_scenario(out);
         out.put_str(b" fatal=reported observers=");
@@ -430,8 +443,9 @@ pub use imp::{
     ANY_VECTOR, EXIT_FAILURE, EXIT_REPORTER_FAULT, EXIT_SUCCESS, OBSERVE_BAND_PIXELS,
     OBSERVE_CANARY, OBSERVE_DEVICE_FLUSHES_UNCHANGED, OBSERVE_EARLY_SET, OBSERVE_INFERENCE_GUARD,
     OBSERVE_ON_STACK, OBSERVE_OWNER_ROUTE, OBSERVE_SCREEN_ABSENT, OBSERVE_STACK_WRITTEN,
-    OBSERVE_UART_DROPPED, arm, fault_after_first_line, fault_at_stage, losers, observe_canary,
-    observe_flushes, observe_forced, observe_guard, observe_on_stack, observe_stack, set_scenario,
+    OBSERVE_UART_DROPPED, OBSERVE_UNCLAIMED, arm, fault_after_first_line, fault_at_stage, losers,
+    observe_canary, observe_flushes, observe_forced, observe_guard, observe_on_stack,
+    observe_stack, set_scenario,
 };
 pub(crate) use imp::{
     after_first_line, at_stage, local_verdict, loser_published, reporter_fault, verdict,

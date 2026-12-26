@@ -17,6 +17,43 @@ mod watchdog_timeline_logic;
 
 #[cfg(test)]
 mod tests {
+    /// OT-134 F0b: the fatal reporter's identity rule is the panic claim's.
+    /// The reporter compares the claim word with its own identity, so the
+    /// two derivations must agree on every input.
+    #[test]
+    fn the_fatal_reporter_derives_the_same_cpu_identity_as_the_panic_claim() {
+        let words = [
+            0u32,
+            1,
+            2,
+            0xa,
+            0xb,
+            0xc,
+            0x1f,
+            0xffff,
+            0x1_0000,
+            0xab00_0000,
+            u32::MAX,
+        ];
+        for max_leaf in words {
+            for leaf_b_ebx in words {
+                for leaf_b_edx in words {
+                    for leaf1_ebx in words {
+                        assert_eq!(
+                            neo_fatal::cpu::id_from_cpuid(
+                                max_leaf, leaf_b_ebx, leaf_b_edx, leaf1_ebx
+                            ),
+                            super::progress_logic::panic_cpu_id(
+                                max_leaf, leaf_b_ebx, leaf_b_edx, leaf1_ebx
+                            ),
+                            "{max_leaf:#x} {leaf_b_ebx:#x} {leaf_b_edx:#x} {leaf1_ebx:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     use super::progress_logic::{Cursor, RESERVED_BOTTOM, Step, grid, scale_for, text_height};
 
     /// The Zenbook S14's 2880x1800 panel gets 2x glyphs (16x32): 180 x 56

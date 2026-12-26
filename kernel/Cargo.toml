@@ -926,6 +926,10 @@ panic-walks-off = []
 # `sink_gate_nmi_stage`'s control under F0b: no CPU copies a published
 # fatal record to the log (must FAIL reason=nmi_record_not_logged).
 fatal-slot-log-off = []
+# The NMI ruling's control: the terminal NMI claims the output like any
+# other fatal entry. `fatal_report_nmi` must FAIL reason=claimed_the_output;
+# `sink_gate_nmi_stage` must FAIL (the surviving CPU halts at its next print).
+fatal-nmi-claims = []
 # Controls that live in `neo-fatal` (each restores something F0b removed;
 # see that crate's Cargo.toml), by the names NEO_TEST_EXTRA_FEATURES takes.
 fatal-walks-off = ["neo-fatal/walks-off"]

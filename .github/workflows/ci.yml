@@ -1403,6 +1403,14 @@ jobs:
         if: success() || failure()
         run: cargo run -p xtask -- image-kernel-build
 
+      # OT-134 F0b: the fatal report's stack bound, as a gate. Builds the dev
+      # and the product kernel and fails unless every fatal entry's chain to
+      # the reporter's halt is closed (no pointer call, no cycle, no panic
+      # path, no unread code) and fits its stack with two re-entries.
+      - name: xtask stack-depth --bound-fatal (dev and product kernels, blocking)
+        if: success() || failure()
+        run: cargo run -p xtask -- stack-depth --bound-fatal
+
       # L7.2: subtraction as a gate. Two numbers image A must pay for — the
       # shipped kernel's `.text` and the assembled (model-less) ISO. The
       # ceilings live in tools/size-budget.toml; crossing one fails here with

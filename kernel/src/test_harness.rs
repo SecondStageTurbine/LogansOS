@@ -16620,7 +16620,11 @@ extern "C" fn fatal_report_thread() -> ! {
             } else {
                 0
             };
-            tail::arm(crate::fatal::Kind::Nmi, 2, flushes);
+            tail::arm(
+                crate::fatal::Kind::Nmi,
+                2,
+                tail::OBSERVE_UNCLAIMED | flushes,
+            );
         }
         // The NMI is taken on its own stack (IST 1): nothing of it is on
         // this one.
@@ -26495,9 +26499,29 @@ fn serial_b0_verdict() {
     #[cfg(feature = "neo-test-serial-b0-wedged")]
     {
         crate::arch::x86_64::apic::send_nmi_ipi(1);
-        let halted = || serial::gate_halts_for_test()[0] != 0;
-        if !serial_b0_wait(halted) {
-            fail_with("holder_nmi_never_halted_at_gate");
+        // The kill switch: the NMI's dump halts at the serial gate.
+        #[cfg(feature = "fatal-report-via-panic")]
+        {
+            let halted = || serial::gate_halts_for_test()[0] != 0;
+            if !serial_b0_wait(halted) {
+                fail_with("holder_nmi_never_halted_at_gate");
+            }
+        }
+        // OT-134 F0b: the reporter on CPU 1 finds the claim held by this
+        // CPU. It publishes its record and halts: it never prints, so it
+        // never reaches the serial gate (the runner checks the wire).
+        #[cfg(not(feature = "fatal-report-via-panic"))]
+        {
+            let published = || neo_fatal::slots::state(1) == neo_fatal::slots::READY;
+            if !serial_b0_wait(published) {
+                fail_with("holder_nmi_never_published");
+            }
+            if neo_fatal::slots::read(1).kind() != crate::fatal::Kind::Nmi as u8 {
+                fail_with("holder_record_is_not_the_nmi");
+            }
+            if serial::gate_halts_for_test()[0] != 0 {
+                fail_with("holder_nmi_reached_the_serial_gate");
+            }
         }
     }
     // Two panics: the loser lost the claim and halted, before this exits.

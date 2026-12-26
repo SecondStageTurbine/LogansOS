@@ -14,3 +14,8 @@ fb-progress-console = []
 xhci-silicon = []
 freeze-watchdog = []
 i2c-hid-touchpad = []
+
+# OT-134 F0b: the fatal reporter derives a CPU's identity by the same rule as
+# the panic's claim (`progress_logic::panic_cpu_id`); a test holds them equal.
+[dev-dependencies]
+neo-fatal = { path = "../../kernel/fatal" }

@@ -10816,8 +10816,15 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
 /// as the product image does (`product`). Only code generation is read
 /// from it; no image is made from it.
 fn build_stack_depth_kernel(code: &str) -> Result<PathBuf, String> {
+    build_stack_depth_kernel_with(code, &[])
+}
+
+/// As [`build_stack_depth_kernel`], with extra kernel features (a test
+/// scenario's, for `code` "test": OT-134 F0b's measured-against-bound
+/// check reads the bound of the very kernel a scenario measured).
+fn build_stack_depth_kernel_with(code: &str, extra: &[&str]) -> Result<PathBuf, String> {
     let target_dir = workspace_root().join("target/stack-depth").join(code);
-    let mut features: Vec<&str> = Vec::new();
+    let mut features: Vec<&str> = extra.to_vec();
     let mut flags = String::from("-Zemit-stack-sizes");
     let mut cmd = Command::new(env!("CARGO"));
     if code == "product" {
@@ -25241,6 +25248,69 @@ fn check_admission_traces(scenario: &str, serial: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `stack_written=<16 hex digits>` of a reporter's PASS line.
+fn fatal_stack_written(serial: &str) -> Option<u64> {
+    let line = serial.lines().find(|l| l.contains("event=PASS"))?;
+    let at = line.find(" stack_written=")? + " stack_written=".len();
+    u64::from_str_radix(line.get(at..at + 16)?, 16).ok()
+}
+
+/// OT-134 F0b (note 22.7 group 8). The scenario filled its stack and the
+/// reporter, after its report, measured how much of the fill it had written
+/// below the fault's stack pointer. That measurement must be at most the
+/// bound `--bound-fatal` states for the same entry (`#UD`) in a kernel
+/// built from the same features, and that kernel must pass the gate. A
+/// measurement above the bound means the bound is wrong.
+/// Control: NEO_TEST_EXTRA_FEATURES=fatal-measure-excess (the measurement
+/// reports 64 KiB more: the guest fails `measured_above_bound`, and so
+/// would this).
+fn check_fatal_measured_against_bound(
+    scenario: TestScenario,
+    observed: &ObservedTest,
+) -> Result<(), String> {
+    let serial = read_serial(observed)?;
+    let measured = fatal_stack_written(&serial).ok_or_else(|| {
+        format!(
+            "`{}`: no `stack_written=` on the PASS line; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        )
+    })?;
+    let elf = build_stack_depth_kernel_with("test", &[scenario.feature])?;
+    let report = stack_depth::bound_fatal_elf(&elf)?;
+    if !report.failures.is_empty() {
+        return Err(format!(
+            "`{}`: the test kernel fails the fatal gate: {}",
+            scenario.name,
+            report.failures.join("; ")
+        ));
+    }
+    let row = report
+        .rows
+        .iter()
+        .find(|row| row.handler == "kernel::arch::x86_64::idt::invalid_opcode")
+        .ok_or_else(|| format!("`{}`: the gate has no row for `#UD`", scenario.name))?;
+    eprintln!(
+        "[xtask] neo-test: `{}` fatal report measured {measured} bytes; the gate's bound for `#UD` in this kernel is {}",
+        scenario.name,
+        row.total()
+    );
+    fatal_measured_within(measured, row.total()).map_err(|e| format!("`{}`: {e}", scenario.name))
+}
+
+/// The comparison itself.
+fn fatal_measured_within(measured: u64, bound: u64) -> Result<(), String> {
+    if measured == 0 {
+        return Err("the report measured nothing (the fill was not found)".to_string());
+    }
+    if measured > bound {
+        return Err(format!(
+            "measured_above_bound: the report wrote {measured} bytes, the gate's bound is {bound}"
+        ));
+    }
+    Ok(())
+}
+
 /// OT-134 F0b: whether this run was built with the fatal reporter's
 /// kill-switch (`fatal-report-via-panic`, or F0a's `fatal-report-flushes`,
 /// which implies it): the fatal entries then print F0a's lines, and the
@@ -25376,9 +25446,59 @@ const SERIAL_B0_BANNER: &str = "!!  KERNEL PANIC  !!";
 /// - `panic_serial_other_cpu_halts`: at most one CPU-1 line after the banner
 ///   (the call that was in flight at the claim).
 fn check_serial_b0_transcript(scenario: &str, serial: &str) -> Result<(), String> {
+    check_serial_b0_transcript_for(scenario, serial, fatal_report_via_panic())
+}
+
+fn check_serial_b0_transcript_for(
+    scenario: &str,
+    serial: &str,
+    via_panic: bool,
+) -> Result<(), String> {
     let lines: Vec<&str> = serial.lines().collect();
-    // The NMI lands right after the claim, before the banner: the marker,
-    // then the NMI's trap line, and the run ends in the NMI path.
+    // OT-134 F0b: the NMI lands right after the claim, before the banner, on
+    // the CPU that holds the claim. The reporter prints the record with its
+    // own emitter, which takes no lock and so forces none: the record's
+    // first line exactly once after the scenario's own line, and neither a
+    // forced-write marker nor a banner (the panic never got to print).
+    if scenario == "panic_serial_nmi_window" && !via_panic {
+        let own = lines
+            .iter()
+            .position(|l| l.contains("serial_b0: panic_serial_nmi_window"));
+        let records: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains("[ fatal ] NMI cpu="))
+            .map(|(i, _)| i)
+            .collect();
+        let count = |needle: &str| lines.iter().filter(|l| l.contains(needle)).count();
+        return match (own, records.as_slice()) {
+            (Some(o), [n]) if o < *n => {
+                if count(SERIAL_B0_MARKER) != 0 {
+                    Err("a forced-write marker: the reporter takes no serial lock".to_string())
+                } else if count(SERIAL_B0_BANNER) != 0 {
+                    Err("a panic banner: the NMI ends the run before it".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+            other => Err(format!(
+                "want the scenario's line, then one NMI record; got (line, records) = {other:?}"
+            )),
+        };
+    }
+    // OT-134 F0b: the silent holder's NMI finds the claim held by the
+    // panicking CPU, so it publishes its record and halts: not a byte of it
+    // on the UART (the guest's verdict checks the slot).
+    if scenario == "panic_serial_wedged_other"
+        && !via_panic
+        && lines.iter().any(|l| l.contains("[ fatal ] NMI cpu="))
+    {
+        return Err(
+            "the holder's NMI printed: a CPU that lost the claim only publishes".to_string(),
+        );
+    }
+    // The kill switch's form: the marker, then the NMI's trap line, and the
+    // run ends in the NMI path.
     if scenario == "panic_serial_nmi_window" {
         let marker = lines.iter().position(|l| l.contains(SERIAL_B0_MARKER));
         let nmi = lines.iter().position(|l| l.contains("[ trap  ] NMI"));
@@ -25770,6 +25890,12 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 )
             },
         )?;
+    }
+    // OT-134 F0b (note 22.7 group 8): what the report wrote of the stack,
+    // as the guest measured it, against the gate's bound for the same entry
+    // in the same kernel.
+    if scenario.name == "fatal_report_holding_serial" && !fatal_report_via_panic() {
+        check_fatal_measured_against_bound(scenario, observed)?;
     }
     // Serial phase B0: what the panic put on the transcript.
     if serial_b0_scenario(scenario.name) {
@@ -28606,7 +28732,12 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
         }
     }
     if scenario.name == "irq_window_nmi_unknown_gs" {
-        for needle in ["[ trap  ] NMI ", "irq_window_nmi_unknown_gs=ok "] {
+        let record = if fatal_report_via_panic() {
+            "[ trap  ] NMI "
+        } else {
+            "[ fatal ] NMI cpu="
+        };
+        for needle in [record, "irq_window_nmi_unknown_gs=ok "] {
             require_serial_contains(
                 scenario,
                 observed,
@@ -35117,6 +35248,54 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
         assert!(check_fatal_report_transcript_for("something_else", "", true).is_err());
     }
 
+    /// OT-134 F0b: `neo-fatal` is checkable only as its profile override
+    /// builds it. The crate refuses debug assertions itself; this holds the
+    /// rest of the block, so the gate cannot pass on a differently built
+    /// crate without this test failing first.
+    #[test]
+    fn the_fatal_reporter_keeps_its_profile_override() {
+        let manifest = fs::read_to_string(workspace_root().join("Cargo.toml")).unwrap();
+        let at = manifest
+            .find("[profile.dev.package.neo-fatal]")
+            .expect("the workspace Cargo.toml has no [profile.dev.package.neo-fatal]");
+        let block: Vec<&str> = manifest[at..]
+            .lines()
+            .skip(1)
+            .take_while(|l| !l.starts_with('['))
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        for line in [
+            "opt-level = 3",
+            "debug-assertions = false",
+            "overflow-checks = false",
+            "codegen-units = 1",
+        ] {
+            assert!(block.contains(&line), "missing `{line}` in {block:?}");
+        }
+        let lib = fs::read_to_string(workspace_root().join("kernel/fatal/src/lib.rs")).unwrap();
+        assert!(
+            lib.contains("#[cfg(debug_assertions)]\ncompile_error!("),
+            "neo-fatal no longer refuses to build with debug assertions"
+        );
+    }
+
+    /// OT-134 F0b, 22.7 group 8: the measurement against the bound.
+    #[test]
+    fn a_fatal_measurement_above_the_bound_fails() {
+        assert_eq!(fatal_measured_within(1752, 2279), Ok(()));
+        assert_eq!(fatal_measured_within(2279, 2279), Ok(()));
+        assert!(
+            fatal_measured_within(2280, 2279)
+                .unwrap_err()
+                .starts_with("measured_above_bound")
+        );
+        assert!(fatal_measured_within(0, 2279).is_err());
+        let pass = "x\nNEO_TEST/1 event=PASS name=s fatal=reported observers=0000000000000002 stack_written=00000000000006d8 glyph_stores=0000000000000000\n";
+        assert_eq!(fatal_stack_written(pass), Some(0x6d8));
+        assert_eq!(fatal_stack_written("NEO_TEST/1 event=PASS name=s\n"), None);
+    }
+
     /// OT-134 F0b: the reporter's fixed record lines.
     #[test]
     fn a_fatal_record_must_be_whole_and_single_before_its_verdict() {
@@ -35208,18 +35387,46 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
         );
         let two = format!("{one}panicked: serial_b0: panic_serial_second_cpu panic from cpu0\n");
         assert!(check_serial_b0_transcript("panic_serial_second_cpu", &two).is_err());
-        // NMI window: the marker, then the NMI's trap line.
+        // NMI window, the kill switch's form: the marker, then the NMI's
+        // trap line.
         let nmi = format!(
             "serial_b0: x\n{SERIAL_B0_MARKER}\n[ trap  ] NMI InterruptStackFrame {{}}\nNEO_TEST/1 event=PASS\n"
         );
         assert_eq!(
-            check_serial_b0_transcript("panic_serial_nmi_window", &nmi),
+            check_serial_b0_transcript_for("panic_serial_nmi_window", &nmi, true),
             Ok(())
         );
         let nmi_first = format!("[ trap  ] NMI x\n{SERIAL_B0_MARKER}\n");
-        assert!(check_serial_b0_transcript("panic_serial_nmi_window", &nmi_first).is_err());
         assert!(
-            check_serial_b0_transcript("panic_serial_nmi_window", "[ trap  ] NMI x\n").is_err()
+            check_serial_b0_transcript_for("panic_serial_nmi_window", &nmi_first, true).is_err()
+        );
+        assert!(
+            check_serial_b0_transcript_for("panic_serial_nmi_window", "[ trap  ] NMI x\n", true)
+                .is_err()
+        );
+        // NMI window, the reporter's form: the scenario's line, then one
+        // record; no marker, no banner, and not the old form.
+        let own = "serial_b0: panic_serial_nmi_window - panicking\n";
+        let record = "[ fatal ] NMI cpu=0000000000000000 depth=0000000000000000\n";
+        let check = |s: &str| check_serial_b0_transcript_for("panic_serial_nmi_window", s, false);
+        assert_eq!(check(&format!("{own}{record}")), Ok(()));
+        assert!(check(&format!("{record}{own}")).is_err());
+        assert!(check(own).is_err());
+        assert!(check(&format!("{own}{record}{record}")).is_err());
+        assert!(check(&format!("{own}{SERIAL_B0_MARKER}\n{record}")).is_err());
+        assert!(check(&format!("{own}{record}{SERIAL_B0_BANNER}\n")).is_err());
+        assert!(check(&nmi).is_err());
+        // The wedged holder's NMI lost the claim: its record is not printed.
+        let wedged = format!(
+            "{SERIAL_B0_MARKER}\n{SERIAL_B0_BANNER}\npanicked: serial_b0: panic_serial_wedged_other panic from cpu0\n"
+        );
+        let printed = format!("{wedged}{record}");
+        assert!(
+            check_serial_b0_transcript_for("panic_serial_wedged_other", &printed, false).is_err()
+        );
+        assert_eq!(
+            check_serial_b0_transcript_for("panic_serial_wedged_other", &wedged, false),
+            check_serial_b0_transcript_for("panic_serial_wedged_other", &wedged, true)
         );
         // Other CPU: one in-flight line after the banner, not two.
         let halts =

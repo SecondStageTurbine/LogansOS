@@ -426,7 +426,7 @@ fn report_as(record: &Record, env: &Env<'_>, claims: bool) -> ! {
                 let mut out = Out::new();
                 print_record(&mut out, &record, depth);
                 slots::publish(slot, &record, nested_rip);
-                test_tail::local_verdict(&mut out, &record, slot);
+                test_tail::local_verdict(&mut out, &record, slot, env);
                 crate::halt()
             }
             owner if owner == id => Claim::Held,

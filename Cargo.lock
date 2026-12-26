@@ -761,6 +761,9 @@ dependencies = [
 [[package]]
 name = "fb-progress-logic-tests"
 version = "0.0.1"
+dependencies = [
+ "neo-fatal",
+]
 
 [[package]]
 name = "fdeflate"
