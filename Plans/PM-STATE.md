@@ -822,7 +822,7 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **#275** (checker) landing run dispatched after this push; main frozen. Then **#223** (green on `01016d689`). Then **#273** after Seat Q merges main (conflicts with #271).
 - **F0b design**: note section 22, `10dce2249..8b9055ca2`: relay 1068. No F0b code until it returns READY.
 
-Next relay number: **1074**. Next backlog row: **B-43**. Next backlog row: **B-40**.
+Next relay number: **1076**. Next backlog row: **B-43**. Next backlog row: **B-40**.
 
 ## 2026-12-25 21:45 UTC
 
@@ -938,3 +938,16 @@ Next relay number: **1074**. Next backlog row: **B-43**. Next backlog row: **B-4
 - User-visible once F0b lands: a fatal trap shows a band of `[ fatal ]` lines at the top of the screen, not the panic bar
   (Zenbook runbook note is in the PR).
 - Cleanup owed: delete origin branch `claude/ot134-f0b-hold` after #277 lands.
+
+## 2026-12-26 11:35 UTC
+
+- **PR #277 (F0b)** head `1bb047ed2`: all five review fixes in one push, CI running. **Relays 1074** (kernel re-check)
+  and **1075** (host re-check) queued on `00e034b76..1bb047ed2`.
+  - The stricter gate found a real panic edge in the product kernel's double fault handler (overflow-checked additions
+    ahead of the report); rewritten with wrapping arithmetic, host test holds old and new equal.
+  - No real row exceeds its stack under per-stack re-entry: worst 7,488 of 20,480 B.
+  - Kill switch claim, as now measured against main `88f0c0b39`: all 1,979 function bodies identical; data differs in
+    two named classes only (one TypeId constant whose value depends on the feature set, with the pool neighbours it
+    shifts; 109 panic-location line numbers in files the PR changes). Not byte identity. Flagged to the PL.
+  - PM accepted: test-kernel hooks in a handler are excluded from the entry-prefix panic rule by the
+    `kernel::test_harness::` prefix and listed; relay 1075 checks the prefix matches nothing in the product kernel.
