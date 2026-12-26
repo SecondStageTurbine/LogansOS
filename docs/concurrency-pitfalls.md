@@ -5327,6 +5327,10 @@ threads on cpu0) determined whether the waker ran before the waiters parked.
     held; pass: the tail finishes). Control `fatal-report-terminal-flushes`: the first fails
     `reason=nmi_tail_flushed`, the second times out at the indicator. Not exercised: the tail with the sink's lock
     held (the same early return in `flush` covers it; the first control shows that return is what stops the call).
+    One more waiting call sat in the same tail (relay 1071): with `serial-timing`, the test exit prints its timing
+    summary by an ordinary print, which waits for the serial lock the interrupted code may hold. The exit skips
+    that summary on a terminal CPU. `fatal_report_nmi_timing`: the NMI with the serial lock held and
+    `serial-timing` on must reach the exit port; under the same control it times out after its PASS line.
 - **Where the lines go.** They stay in the one staging buffer with every other line (it is not per thread) and go
   out at the next flush after the gate is released: a print that fills the buffer, `flush_pending` (the admission
   path, the reaper), `log::flush`, or the panic path's drain. A thread that exits loses nothing. A panic while no

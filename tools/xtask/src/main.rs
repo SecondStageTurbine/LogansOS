@@ -9685,6 +9685,16 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // Relay 1071: the terminal NMI with `serial-timing`, whose exit summary
+    // is a waiting print. The run must reach the exit port with the serial
+    // lock held. Control: fatal-report-terminal-flushes (timeout after PASS).
+    TestScenario {
+        name: "fatal_report_nmi_timing",
+        feature: "neo-test-fatal-report-nmi-timing",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // The fault with the framebuffer lock held: the verdict must not wait
     // for it. Control: the same kill-switch (timeout at the indicator).
     TestScenario {
@@ -24778,7 +24788,10 @@ fn check_fatal_report_transcript(scenario: &str, serial: &str) -> Result<(), Str
                 return Err(format!("{traps} trap lines before the verdict (want 2)"));
             }
         }
-        "fatal_report_nmi" | "fatal_report_nmi_sink" | "fatal_report_nmi_holding_fb" => {
+        "fatal_report_nmi"
+        | "fatal_report_nmi_sink"
+        | "fatal_report_nmi_holding_fb"
+        | "fatal_report_nmi_timing" => {
             if count("[ trap  ] NMI") != 1 {
                 return Err("the NMI's trap line is not before the verdict".to_string());
             }
@@ -34356,6 +34369,7 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
             "fatal_report_nmi",
             "fatal_report_nmi_sink",
             "fatal_report_nmi_holding_fb",
+            "fatal_report_nmi_timing",
         ] {
             assert_eq!(
                 check_fatal_report_transcript(name, &format!("{nmi}{}", pass(name))),

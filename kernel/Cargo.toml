@@ -927,6 +927,12 @@ neo-test-fatal-report-nmi-sink = ["neo-test", "neo-test-fatal-report-nmi"]
 # framebuffer lock held; its test tail must not wait for it. Control: the
 # same (the phase indicator waits for the lock: must FAIL by timeout).
 neo-test-fatal-report-nmi-holding-fb = ["neo-test", "neo-test-fatal-report-nmi", "neo-test-fatal-report-holding-fb"]
+# `fatal_report_nmi_timing` (relay 1071): `fatal_report_nmi` with
+# `serial-timing`, whose exit summary is an ordinary, waiting print. The
+# serial lock is held for good, so the run must still reach the exit port.
+# Control: the same (the summary waits for the lock: must FAIL by timeout,
+# after the PASS line).
+neo-test-fatal-report-nmi-timing = ["neo-test", "neo-test-fatal-report-nmi", "serial-timing"]
 test-xsave-ebx-576 = ["xsave-fpu"]
 test-xsave-ebx-trusted = ["xsave-fpu"]
 # The XSAVE area cap's kill-switch: with it, an area larger than

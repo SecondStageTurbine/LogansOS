@@ -309,9 +309,12 @@ const SCENARIO: &str = "fatal_report_holding_serial";
 #[cfg(all(
     feature = "neo-test-fatal-report-nmi",
     not(feature = "neo-test-fatal-report-nmi-sink"),
-    not(feature = "neo-test-fatal-report-nmi-holding-fb")
+    not(feature = "neo-test-fatal-report-nmi-holding-fb"),
+    not(feature = "neo-test-fatal-report-nmi-timing")
 ))]
 const SCENARIO: &str = "fatal_report_nmi";
+#[cfg(feature = "neo-test-fatal-report-nmi-timing")]
+const SCENARIO: &str = "fatal_report_nmi_timing";
 #[cfg(feature = "neo-test-fatal-report-nmi-sink")]
 const SCENARIO: &str = "fatal_report_nmi_sink";
 #[cfg(feature = "neo-test-fatal-report-nmi-holding-fb")]
@@ -50243,8 +50246,22 @@ pub(crate) fn login_cut_fired(step: u64, op: &[u8], lba: u64) -> ! {
 
 fn debug_exit(code: u32) -> ! {
     // Serial phase A: the run's print cost, before the exit.
+    // Relay 1071 item 1: not on a CPU in a terminal trap. The summary is
+    // an ordinary print, which waits for the serial lock, and a terminal
+    // NMI sets no fatal flag to route it: the code it interrupted may hold
+    // that lock for good, and the exit port below would never be written.
+    // (After a machine-fatal entry the flag routes every print, this one
+    // included, to the non-waiting path.) The line is given up there.
     #[cfg(feature = "serial-timing")]
-    crate::drivers::console::serial::timing::summary("exit");
+    {
+        #[cfg(not(feature = "fatal-report-flushes"))]
+        let terminal = crate::log::terminal_cpu_never_flushes();
+        #[cfg(feature = "fatal-report-flushes")]
+        let terminal = false;
+        if !terminal {
+            crate::drivers::console::serial::timing::summary("exit");
+        }
+    }
     if code == EXIT_SUCCESS {
         crate::scenario::phase(crate::scenario::ScenarioPhase::Pass);
     } else if code == EXIT_FAILURE {
