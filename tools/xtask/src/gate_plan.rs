@@ -91,6 +91,8 @@ const GATE_PATHS: &[&str] = &[
     // and this plan). A scenario-only addition is the one exception, and it
     // is quick (SCENARIO_ONLY_EXCEPTION).
     "kernel/src/test_harness.rs",
+    // Its submodules (OT-134 P0b's scenarios, `test_harness/irq_tail.rs`).
+    "kernel/src/test_harness/",
     "kernel/src/test_harness_latency_oracle.rs",
     "kernel/src/test_harness_pipe.rs",
     // The completion-injection lists, which the harness and xtask share.

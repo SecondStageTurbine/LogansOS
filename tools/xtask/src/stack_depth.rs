@@ -89,6 +89,17 @@ pub const THREAD_STACK: u64 = 32 * 1024 - stack_canary_logic::BYTES as u64;
 /// this check is measuring, and the function never returns to it.
 const LEAVES_ITS_STACK: &[&str] = &["kernel::sched::stack_canary::overflowed"];
 
+/// OT-134 P0b (note 21, B-42): the functions that end the running thread,
+/// by whole name. `sched::exit` switches away through the release-one
+/// wrapper and is never resumed: the stack it runs on is left, and the
+/// thread with it. Its depth is its frames and its callees', down to that
+/// switch (whose assembly is counted on this stack, which can only
+/// overstate). A function that never returns because its last instruction
+/// calls one of these, or a function that does (the return-address
+/// refusal's chain to the process kill), is an exit with that depth too;
+/// any other way of never returning is still refused.
+const ENDS_THE_THREAD: &[&str] = &["kernel::sched::scheduler::exit"];
+
 /// The signed installer's code, by what every symbol of it contains
 /// (`kernel/src/signed_install.rs`, OT-129 2b.3: not on `main` yet). The
 /// report's two sections about it say "not in this kernel" only when no
@@ -137,11 +148,12 @@ const ASSEMBLY: &[Assembly] = &[
     // The timer enters on its own stack, copies its five-word frame to just
     // below the interrupted stack pointer and moves there (`movq %r10,
     // %rsp`): 40 bytes. Then fifteen registers, the flags word and the
-    // frame anchor.
+    // frame anchor. OT-134 P0b: and the interrupt tail's 64-byte result
+    // slot (`sched::irq_tail::TAIL_SLOT_RESERVE`).
     Assembly {
         name: "timer_isr_entry",
         suffix: false,
-        pushes: 17 * 8,
+        pushes: 17 * 8 + 64,
         align: 63,
         extra: 40,
         xsave: true,
@@ -151,6 +163,17 @@ const ASSEMBLY: &[Assembly] = &[
     // interrupted stack pointer to 16 bytes (up to 8 here) and pushes its
     // five-word frame. The stub pushes the swapgs flag (two sites, one
     // taken), fifteen registers, the flags word and the frame anchor.
+    // OT-134 P0b: the reschedule IPI's stub is the macro's with the
+    // interrupt tail, whose result slot is 64 bytes more.
+    Assembly {
+        name: "reschedule_ipi_entry",
+        suffix: false,
+        pushes: 19 * 8 + 64,
+        align: 63,
+        extra: 48,
+        xsave: true,
+        loads: &[],
+    },
     Assembly {
         name: "_interrupt_entry",
         suffix: true,
@@ -514,6 +537,10 @@ struct Function {
     /// Where the `cli`s, the `hlt`s and the calls (of either kind) are.
     cli_at: Vec<u64>,
     hlt_at: Vec<u64>,
+    /// Where the `sti`s and the `popf`s are (OT-134 P0b's body-window
+    /// report, note 19.3).
+    sti_at: Vec<u64>,
+    popf_at: Vec<u64>,
     calls_at: Vec<u64>,
     /// The last instruction that is not padding (`int3`, `nop`, `ud2`),
     /// and, if that is a direct call, its target.
@@ -1447,6 +1474,10 @@ fn parse_unheld(text: &str) -> Graph {
             function.cli_at.push(here);
         } else if op == "hlt" {
             function.hlt_at.push(here);
+        } else if op == "sti" {
+            function.sti_at.push(here);
+        } else if op.starts_with("popf") {
+            function.popf_at.push(here);
         }
         if is_return {
             function.returns = true;
@@ -2252,6 +2283,40 @@ impl Graph {
             && function.last_is_call_to.is_some()
     }
 
+    /// An exit with a depth ([`ENDS_THE_THREAD`]): the function is on the
+    /// list, or it is proven never to return, is not a panic path, and
+    /// every function it calls, jumps or runs into that never returns is a
+    /// panic path or such an exit, at least one an exit. Bounded by the
+    /// same walk as any call.
+    fn ends_the_thread(&self, addr: u64, seen: &mut BTreeSet<u64>) -> bool {
+        let Some(function) = self.functions.get(&addr) else {
+            return false;
+        };
+        if ENDS_THE_THREAD.contains(&function.name.as_str()) {
+            return true;
+        }
+        if !function.never_returns || !seen.insert(addr) {
+            return false;
+        }
+        if self.is_panic_path(addr, &mut BTreeSet::new()) {
+            return false;
+        }
+        // Every callee it can end in (one proven never to return) is a
+        // panic path or an exit, and one is an exit.
+        let mut exits = 0;
+        for callee in &function.callees {
+            if !self.never.contains(callee) {
+                continue;
+            }
+            if self.ends_the_thread(*callee, seen) {
+                exits += 1;
+            } else if !self.is_panic_path(*callee, &mut BTreeSet::new()) {
+                return false;
+            }
+        }
+        exits > 0
+    }
+
     /// A function that never returns because it **halts**, with a depth:
     /// it makes direct calls only, and it either ends in a `cli; hlt` loop
     /// itself or its last instruction is a direct call to a function that
@@ -2455,20 +2520,22 @@ impl Graph {
                 }
             }
             state.insert(addr, State::Open);
-            let follow = if self.halts_for_good(addr) {
-                // A halt with a depth: its frames and its direct callees'.
-                function.callees.iter().copied().collect()
-            } else if function.ends_here() {
-                if !self.is_panic_path(addr, &mut BTreeSet::new()) {
-                    problems.insert(format!(
-                        "{} never returns and is not a known panic path",
-                        function.name
-                    ));
-                }
-                Vec::new()
-            } else {
-                function.callees.iter().copied().collect()
-            };
+            let follow =
+                if self.halts_for_good(addr) || self.ends_the_thread(addr, &mut BTreeSet::new()) {
+                    // A halt, or an exit, with a depth: its frames and its
+                    // direct callees'.
+                    function.callees.iter().copied().collect()
+                } else if function.ends_here() {
+                    if !self.is_panic_path(addr, &mut BTreeSet::new()) {
+                        problems.insert(format!(
+                            "{} never returns and is not a known panic path",
+                            function.name
+                        ));
+                    }
+                    Vec::new()
+                } else {
+                    function.callees.iter().copied().collect()
+                };
             work.push((addr, follow));
         };
         open(
@@ -2502,8 +2569,12 @@ impl Graph {
             let function = &self.functions[&addr];
             let own = frames.get(&addr).copied().unwrap_or(0);
             let mut best = (own, None);
-            // A panic path is not followed; a halt of the accepted shape is.
-            if !function.ends_here() || self.halts_for_good(addr) {
+            // A panic path is not followed; a halt of the accepted shape is,
+            // and so is an exit.
+            if !function.ends_here()
+                || self.halts_for_good(addr)
+                || self.ends_the_thread(addr, &mut BTreeSet::new())
+            {
                 for callee in &function.callees {
                     if let Some(State::Done(depth, _)) = state.get(callee) {
                         // The call's return address, then the callee.
@@ -2873,8 +2944,10 @@ const RECORDED_SINCE_270: &[&str] = &[
 /// Why a recorded arrival is recorded, for the report.
 pub fn recorded_reason(which: &str) -> &'static str {
     if RECORDED_SINCE_270.contains(&which) {
-        "recorded: reaches the non-canonical-return refusal (PR #270), a process kill that \
-         never returns; bounded when OT-134 P0b moves exits to the outermost tail"
+        "recorded: reaches the non-canonical-return refusal (PR #270), whose process kill is an \
+         exit at irq_depth 0 since OT-134 P0b (witnesses `irq_tail_refuse` and the switch \
+         wrappers' assertion); the exit's own chain (`sched::exit`) has no bound yet: R5's \
+         accounts"
     } else {
         "recorded, closed by OT-134"
     }
@@ -3694,6 +3767,13 @@ pub const FATAL_ENTRIES: &[FatalEntry] = &[
         )],
     },
     interrupted("kernel::arch::x86_64::idt::machine_check", TRAP, &[]),
+    // OT-134 P0b: the interrupt tail's halts, software stops on the stack
+    // they were reached on (a switch wrapper's depth assertion; a bad
+    // action tag), and the test kernels' two interrupt-flag stops.
+    interrupted("kernel::sched::irq_tail::switch_at_depth", 0, &[]),
+    interrupted("kernel::sched::irq_tail::bad_action", 0, &[]),
+    interrupted("irq_body_returned_with_if", 0, &[]),
+    interrupted("kernel::sched::irq_tail::enable_in_body", 0, &[]),
     interrupted("kernel::arch::x86_64::idt::divide_error", TRAP, RING3_LEG),
     interrupted("kernel::arch::x86_64::idt::debug", TRAP, RING3_LEG),
     interrupted("kernel::arch::x86_64::idt::overflow", TRAP, RING3_LEG),
@@ -4260,6 +4340,273 @@ pub fn bound_fatal_elf(elf: &Path) -> Result<FatalReport, String> {
     let (graph, bytes) = graph_of_elf(elf)?;
     let sizes = parse_stack_sizes(elf_section(&bytes, ".stack_sizes")?)?;
     Ok(graph.bound_fatal(&sizes, FATAL_ENTRIES, FATAL_OWN_STACK_BYTES))
+}
+
+// ------------------------------------------------------------------------
+// OT-134 P0b: the body-window report (note 18.4, 19.3; PM, 2026-12-26).
+
+/// The converted bodies: what a stub calls between raising `irq_depth` and
+/// its tail. The window is the body's call; the tail (the decision, a
+/// switch wrapper, an exit, `iretq`) is outside it and approved.
+pub const BODY_WINDOW_ENTRIES: &[&str] = &["timer_rust_handler", "reschedule_ipi_body"];
+
+/// What a body window may not reach (note 18.4, 19.3 item 1), by whole
+/// name; a generic or a closure of one counts as the name.
+pub const BODY_FORBIDDEN: &[&str] = &[
+    "kernel::sched::scheduler::switch_context",
+    "kernel::sched::scheduler::switch_context_with_release1",
+    "kernel::sched::scheduler::switch_context_with_release2",
+    "context_switch",
+    "context_switch_with_release1",
+    "context_switch_with_release2",
+    "kernel::sched::scheduler::yield_now",
+    "kernel::sched::scheduler::yield_now_recording",
+    "kernel::sched::scheduler::block_current_with_token_and_guard",
+    "kernel::sched::scheduler::try_block_current_with_token_and_guard",
+    "kernel::sched::scheduler::block_current_into_with_guard",
+    "kernel::sched::scheduler::exit",
+    "kernel::sched::scheduler::rotate",
+    "kernel::sched::scheduler::rotate_compute",
+    "kernel::arch::x86_64::with_interrupts_enabled",
+    "kernel::arch::x86_64::enable_interrupts",
+    "kernel::arch::x86_64::enable_interrupts_and_halt",
+];
+
+/// Edges a plain walk follows that a body window never takes, each with
+/// the invariant that says so and the scenario that shows it (note 18.4:
+/// context-sensitive branches, recorded by name; nothing else is exempt).
+pub const BODY_EXEMPT_EDGES: &[(&str, &str, &str)] = &[
+    // Note 18.4's one log edge: `block_sink::write_fmt`'s non-staging
+    // branch (the `SinkWriter`, which can flush). Staging is the
+    // `StageOnly` writer, which cannot.
+    (
+        "kernel::log::block_sink::write_fmt",
+        "<kernel::log::block_sink::SinkWriter as core::fmt::Write>::write_fmt",
+        "`on_stage_only_cpu()` is true whenever `irq_depth` is non-zero (B-37), so a body's line stages; witness `irq_sink_flush` (note 17.9 item 4)",
+    ),
+    (
+        "kernel::log::block_sink::write_fmt",
+        "<&mut kernel::log::block_sink::SinkWriter as core::fmt::Write::write_fmt::SpecWriteFmt>::spec_write_fmt",
+        "the same edge, the writer's `write_fmt` inlined: `on_stage_only_cpu()` is true whenever `irq_depth` is non-zero (B-37); witness `irq_sink_flush`",
+    ),
+    (
+        "kernel::log::block_sink::panic_flush",
+        "<kernel::log::block_sink::BlockDeviceLogSink>::flush_locked",
+        "the panic drain returns first when `in_interrupt()` (OT-134 P0b, CP-132): a panic in a body never drains; witness `irq_tail_panic`",
+    ),
+    // The same edge where `panic_flush` is inlined into the panic handler
+    // (the product kernel).
+    (
+        "__rustc::rust_begin_unwind",
+        "<kernel::log::block_sink::BlockDeviceLogSink>::flush_locked",
+        "`panic_flush` inlined: the panic drain returns first when `in_interrupt()` (OT-134 P0b, CP-132); witness `irq_tail_panic`",
+    ),
+];
+
+/// The recorded pairs (note 19.3 item 2; the PM's list of 2026-12-26): a
+/// function holding an `sti` or a `popf` whose flag restore is conditional
+/// on a save made in the same activation, by whole-name prefix, with why.
+/// Not a list of functions that may enable interrupts.
+pub const RECORDED_PAIRS: &[(&str, &str)] = &[
+    (
+        "core::ptr::drop_in_place::<kernel::sync::irqsafe_mutex::IrqSafeGuard<",
+        "IrqSafeMutex::lock records IF and disables; the guard's drop re-enables only if that was set",
+    ),
+    (
+        "<kernel::sync::irqsafe_mutex::IrqSafeGuard<",
+        "IrqSafeMutex::lock records IF and disables; the guard's drop re-enables only if that was set",
+    ),
+    (
+        "x86_64::instructions::interrupts::without_interrupts::<",
+        "without_interrupts: saves IF, disables, runs the closure, re-enables only if it was set",
+    ),
+    (
+        "kernel::drivers::console::serial::_print",
+        "without_interrupts inlined around the port write",
+    ),
+    (
+        "kernel::drivers::console::serial::print_stopped",
+        "without_interrupts inlined around the stopped-console print",
+    ),
+    (
+        "kernel::drivers::block::virtio_blk::gate_state",
+        "without_interrupts inlined around the gate read",
+    ),
+    (
+        "timer_rust_handler",
+        "inlined IrqSafeMutex guards of the tick's expiry scans (futex, wait_any, tick_sleep): taken and dropped in this activation",
+    ),
+    (
+        "reschedule_ipi_body",
+        "inlined IrqSafeMutex guard: taken and dropped in this activation",
+    ),
+];
+
+/// The one out-of-line enable of a dev kernel (`x86_64` crate): its pair is
+/// judged at each call, by the caller (PM, 2026-12-26).
+const OUT_OF_LINE_ENABLE: &str = "x86_64::instructions::interrupts::enable";
+
+/// How one flag site in a body window is classified (note 19.3 item 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlagSite {
+    Forbidden,
+    Recorded(&'static str),
+    Unrecorded,
+}
+
+/// One body's window.
+#[derive(Debug, Default)]
+pub struct BodyWindow {
+    pub entry: String,
+    pub reachable: usize,
+    /// A forbidden function reached, with the path to it.
+    pub forbidden: Vec<(String, Vec<String>)>,
+    /// Each function with an `sti` or `popf`, how many, and its class.
+    pub flag_sites: Vec<(String, usize, FlagSite)>,
+    /// The path to each unrecorded or forbidden flag site, by its name.
+    pub flag_paths: Vec<(String, Vec<String>)>,
+    /// Indirect transfers met: disclosure (R1 clears them, note 18.4).
+    pub indirect: Vec<String>,
+    /// Exempt edges that were met.
+    pub exempt_met: Vec<String>,
+}
+
+impl BodyWindow {
+    /// Clear: nothing forbidden, no unrecorded flag site.
+    pub fn clear(&self) -> bool {
+        self.forbidden.is_empty()
+            && !self
+                .flag_sites
+                .iter()
+                .any(|(_, _, class)| matches!(class, FlagSite::Forbidden | FlagSite::Unrecorded))
+    }
+}
+
+fn names_match(name: &str, wanted: &str) -> bool {
+    name == wanted
+        || name.strip_prefix(wanted).is_some_and(|rest| {
+            rest.starts_with('<') || rest.starts_with("::<") || rest.starts_with("::{closure")
+        })
+}
+
+fn recorded_pair(name: &str) -> Option<&'static str> {
+    RECORDED_PAIRS
+        .iter()
+        .find(|(prefix, _)| name == *prefix || name.starts_with(prefix))
+        .map(|(_, why)| *why)
+}
+
+impl Graph {
+    /// The body window of the function named `entry` (None if absent).
+    pub fn body_window(&self, entry: &str) -> Option<BodyWindow> {
+        let start = *self.named(entry).first()?;
+        let mut window = BodyWindow {
+            entry: entry.to_string(),
+            ..BodyWindow::default()
+        };
+        let mut parent: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut seen = BTreeSet::from([start]);
+        let mut queue = std::collections::VecDeque::from([start]);
+        let path = |to: u64, parent: &BTreeMap<u64, u64>| {
+            let mut chain = vec![self.name(to)];
+            let mut at = to;
+            while let Some(from) = parent.get(&at) {
+                chain.push(self.name(*from));
+                at = *from;
+            }
+            chain.reverse();
+            chain
+        };
+        while let Some(addr) = queue.pop_front() {
+            let Some(function) = self.functions.get(&addr) else {
+                continue;
+            };
+            if BODY_FORBIDDEN
+                .iter()
+                .any(|f| names_match(&function.name, f))
+            {
+                window
+                    .forbidden
+                    .push((function.name.clone(), path(addr, &parent)));
+                continue;
+            }
+            for site in &function.indirect {
+                window.indirect.push(format!("{}: {site}", function.name));
+            }
+            let sites = function.sti_at.len() + function.popf_at.len();
+            if sites > 0 {
+                let class = if function.name == OUT_OF_LINE_ENABLE {
+                    // Judged at each call: every caller in the window must
+                    // be a recorded pair.
+                    let callers: Vec<&Function> = seen
+                        .iter()
+                        .filter_map(|a| self.functions.get(a))
+                        .filter(|f| f.callees.contains(&addr))
+                        .collect();
+                    match callers.iter().find(|f| recorded_pair(&f.name).is_none()) {
+                        Some(_) => FlagSite::Unrecorded,
+                        None => FlagSite::Recorded(
+                            "judged at each call: every caller is a recorded pair",
+                        ),
+                    }
+                } else {
+                    recorded_pair(&function.name).map_or(FlagSite::Unrecorded, FlagSite::Recorded)
+                };
+                if class != FlagSite::Recorded("") && !matches!(class, FlagSite::Recorded(_)) {
+                    window
+                        .flag_paths
+                        .push((function.name.clone(), path(addr, &parent)));
+                }
+                window
+                    .flag_sites
+                    .push((function.name.clone(), sites, class));
+            }
+            for callee in &function.callees {
+                let callee_name = self.name(*callee);
+                if let Some((_, _, why)) = BODY_EXEMPT_EDGES.iter().find(|(from, to, _)| {
+                    names_match(&function.name, from) && names_match(&callee_name, to)
+                }) {
+                    window
+                        .exempt_met
+                        .push(format!("{} -> {}: {why}", function.name, callee_name));
+                    continue;
+                }
+                if seen.insert(*callee) {
+                    parent.insert(*callee, addr);
+                    queue.push_back(*callee);
+                }
+            }
+        }
+        // A caller of the out-of-line enable met after it was classified.
+        for (name, _, class) in window.flag_sites.iter_mut() {
+            if name == OUT_OF_LINE_ENABLE {
+                let addr = self.named(OUT_OF_LINE_ENABLE)[0];
+                let bad: Vec<String> = seen
+                    .iter()
+                    .filter_map(|a| self.functions.get(a))
+                    .filter(|f| f.callees.contains(&addr) && recorded_pair(&f.name).is_none())
+                    .map(|f| f.name.clone())
+                    .collect();
+                if !bad.is_empty() {
+                    *class = FlagSite::Unrecorded;
+                    *name = format!("{OUT_OF_LINE_ENABLE} (called by {})", bad.join(", "));
+                }
+            }
+        }
+        window.reachable = seen.len();
+        window.indirect.sort();
+        window.indirect.dedup();
+        Some(window)
+    }
+}
+
+/// The body-window report of a built kernel.
+pub fn body_window_elf(elf: &Path) -> Result<Vec<BodyWindow>, String> {
+    let (graph, _) = graph_of_elf(elf)?;
+    Ok(BODY_WINDOW_ENTRIES
+        .iter()
+        .filter_map(|entry| graph.body_window(entry))
+        .collect())
 }
 
 #[cfg(test)]
@@ -5454,6 +5801,180 @@ mod tests {
         );
     }
 
+    /// OT-134 P0b (B-42): the refusal's kill, by hand. `refuse` never
+    /// returns: one branch panics, the other calls `sched::exit`, which
+    /// ends the thread. An exit has a depth: its frames and its callees'.
+    const EXIT: &str = "\
+0000000000001000 <entry>:
+    1000:\tsubq\t$0x10, %rsp
+    1004:\tcallq\t0x2000 <refuse>
+    1009:\tretq
+
+0000000000002000 <refuse>:
+    2000:\tsubq\t$0x20, %rsp
+    2004:\tje\t0x2010 <refuse+0x10>
+    2006:\tcallq\t0x5000 <core::panicking::panic_fmt>
+    200b:\tud2
+    2010:\tcallq\t0x4000 <kernel::sched::scheduler::exit>
+    2015:\tud2
+
+0000000000004000 <kernel::sched::scheduler::exit>:
+    4000:\tsubq\t$0x40, %rsp
+    4004:\tcallq\t0x6000 <deep>
+    4009:\tcallq\t0x5000 <core::panicking::panic_fmt>
+    400e:\tud2
+
+0000000000005000 <core::panicking::panic_fmt>:
+    5000:\tud2
+
+0000000000006000 <deep>:
+    6000:\tretq
+";
+
+    fn exit_sizes() -> BTreeMap<u64, u64> {
+        sizes(&[
+            (0x1000, 0x10),
+            (0x2000, 0x20),
+            (0x4000, 0x40),
+            (0x5000, 0),
+            (0x6000, 0),
+        ])
+    }
+
+    #[test]
+    fn an_exit_has_a_depth() {
+        let bound = parse_disassembly(EXIT)
+            .bound(0x1000, &exit_sizes())
+            .expect("an exit is bounded");
+        // entry 16 + 8 + refuse 32 + 8 + exit 64 + 8 + deep 0.
+        assert_eq!(bound.depth, 136);
+    }
+
+    /// Control: the same chain ending in a function that is not on the
+    /// list is refused, as before.
+    #[test]
+    fn a_function_that_never_returns_is_not_an_exit_by_shape() {
+        let text = EXIT.replace("kernel::sched::scheduler::exit", "spin_forever");
+        let why = parse_disassembly(&text)
+            .bound(0x1000, &exit_sizes())
+            .unwrap_err()
+            .reasons;
+        assert!(
+            why.iter()
+                .any(|w| w.ends_with("never returns and is not a known panic path")),
+            "{why:?}"
+        );
+    }
+
+    /// Control: a second way to never return, beside the exit, is refused.
+    #[test]
+    fn an_exit_beside_another_divergence_is_refused() {
+        let text = EXIT.replace(
+            "    2006:\tcallq\t0x5000 <core::panicking::panic_fmt>",
+            "    2006:\tcallq\t0x7000 <spin_forever>",
+        ) + "
+0000000000007000 <spin_forever>:
+    7000:\tjmp\t0x7000 <spin_forever>
+";
+        let mut sizes = exit_sizes();
+        sizes.insert(0x7000, 0);
+        let why = parse_disassembly(&text)
+            .bound(0x1000, &sizes)
+            .unwrap_err()
+            .reasons;
+        assert!(
+            why.iter()
+                .any(|w| w.ends_with("never returns and is not a known panic path")),
+            "{why:?}"
+        );
+    }
+
+    /// OT-134 P0b (note 18.4, 19.3): a body window, by hand. The body
+    /// reaches a yield (forbidden), a function with an unrecorded `sti`, a
+    /// recorded pair, and the log's exempt edge, behind which a yield is
+    /// not reported.
+    const BODY: &str = "\
+0000000000001000 <timer_rust_handler>:
+    1000:\tcallq\t0x2000 <a>
+    1005:\tcallq\t0x3000 <b>
+    100a:\tcallq\t0x4000 <x86_64::instructions::interrupts::without_interrupts::<c>>
+    100f:\tcallq\t0x5000 <kernel::log::block_sink::write_fmt>
+    1014:\tretq
+
+0000000000002000 <a>:
+    2000:\tcallq\t0x6000 <kernel::sched::scheduler::yield_now>
+    2005:\tretq
+
+0000000000003000 <b>:
+    3000:\tsti
+    3001:\tretq
+
+0000000000004000 <x86_64::instructions::interrupts::without_interrupts::<c>>:
+    4000:\tpushfq
+    4001:\tpopfq
+    4002:\tsti
+    4003:\tretq
+
+0000000000005000 <kernel::log::block_sink::write_fmt>:
+    5000:\tcallq\t0x7000 <<kernel::log::block_sink::SinkWriter as core::fmt::Write>::write_fmt>
+    5005:\tretq
+
+0000000000006000 <kernel::sched::scheduler::yield_now>:
+    6000:\tretq
+
+0000000000007000 <<kernel::log::block_sink::SinkWriter as core::fmt::Write>::write_fmt>:
+    7000:\tcallq\t0x6000 <kernel::sched::scheduler::yield_now>
+    7005:\tretq
+";
+
+    #[test]
+    fn a_body_window_names_what_it_reaches() {
+        let window = parse_disassembly(BODY)
+            .body_window("timer_rust_handler")
+            .expect("the body is there");
+        assert!(!window.clear());
+        // The yield through `a` only: the one behind the exempt edge is not
+        // followed.
+        assert_eq!(window.forbidden.len(), 1, "{:?}", window.forbidden);
+        assert_eq!(
+            window.forbidden[0].1,
+            [
+                "timer_rust_handler",
+                "a",
+                "kernel::sched::scheduler::yield_now"
+            ]
+        );
+        assert_eq!(window.exempt_met.len(), 1);
+        let class = |name: &str| {
+            window
+                .flag_sites
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .map(|(_, count, class)| (*count, class.clone()))
+        };
+        assert_eq!(class("b"), Some((1, FlagSite::Unrecorded)));
+        assert!(matches!(
+            class("x86_64::instructions::interrupts::without_interrupts::<c>"),
+            Some((2, FlagSite::Recorded(_)))
+        ));
+    }
+
+    /// Control: with the forbidden call and the bare `sti` gone, it is
+    /// clear.
+    #[test]
+    fn a_body_window_without_them_is_clear() {
+        let text = BODY
+            .replace(
+                "    2000:\tcallq\t0x6000 <kernel::sched::scheduler::yield_now>\n",
+                "",
+            )
+            .replace("    3000:\tsti\n", "");
+        let window = parse_disassembly(&text)
+            .body_window("timer_rust_handler")
+            .expect("the body is there");
+        assert!(window.clear(), "{window:?}");
+    }
+
     #[test]
     fn a_diverging_function_must_be_a_known_panic_path() {
         let text = SMALL.replace("core::panicking::panic_fmt", "spin_forever");
@@ -5618,9 +6139,10 @@ mod tests {
         let report = check(&whole(), &whole_sizes(), &none());
         assert_eq!(report.failures, Vec::<String>::new(), "{:#?}", report.lines);
         let has = |needle: &str| report.lines.iter().any(|l| l.contains(needle));
-        // The timer: its account (136 pushed, the 40-byte frame, 63 of
-        // alignment, the 832-byte area), the call, the handler's 200.
-        let reserve = 136 + 40 + 63 + 832 + 8 + 200;
+        // The timer: its account (136 pushed and the tail's 64-byte slot,
+        // the 40-byte frame, 63 of alignment, the 832-byte area), the call,
+        // the handler's 200.
+        let reserve = 136 + 64 + 40 + 63 + 832 + 8 + 200;
         assert!(has(&format!("asynchronous reserve: {reserve} bytes")));
         // An entry: the switch's 24 and its own 8.
         assert!(has(&format!(
@@ -6187,7 +6709,7 @@ mod tests {
         assert_eq!(
             report.failures,
             [
-                "interrupt timer_isr_entry: timer_isr_entry pushes 4096 bytes; its account allows 136"
+                "interrupt timer_isr_entry: timer_isr_entry pushes 4096 bytes; its account allows 200"
             ]
         );
     }
@@ -6333,7 +6855,7 @@ mod tests {
         );
         let report = check(&text, &whole_sizes(), &none());
         assert_eq!(report.failures, Vec::<String>::new());
-        let reserve = 136 + 40 + 63 + 832 + 8 + 200;
+        let reserve = 136 + 64 + 40 + 63 + 832 + 8 + 200;
         assert!(
             report
                 .lines
@@ -6361,7 +6883,7 @@ mod tests {
         sizes.insert(0x12000, 16_000);
         sizes.insert(0x11000, 20_000);
         let report = check(&whole(), &sizes, &none());
-        let reserve = 136 + 40 + 63 + 832 + 8 + 200;
+        let reserve = 136 + 64 + 40 + 63 + 832 + 8 + 200;
         let total = 152 + 63 + 832 + 8 + 20_000 + 8 + 16_000 + reserve;
         assert_eq!(
             report.failures,
@@ -6509,7 +7031,7 @@ mod tests {
         assert!(
             failed_with(
                 &report,
-                "timer_isr_entry pushes 4096 bytes; its account allows 136"
+                "timer_isr_entry pushes 4096 bytes; its account allows 200"
             ),
             "{:#?}",
             report.failures

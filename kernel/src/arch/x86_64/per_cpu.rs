@@ -42,6 +42,16 @@ compile_error!(
     "sink-gate-gs-unchecked, sink-gate-panic-by-id and sink-gate-nmi-unstaged are test-only controls"
 );
 
+// OT-134 P0b: its two test-only controls.
+#[cfg(all(
+    any(
+        feature = "irq-tail-enable-unchecked",
+        feature = "panic-flush-in-interrupt"
+    ),
+    not(feature = "neo-test")
+))]
+compile_error!("irq-tail-enable-unchecked and panic-flush-in-interrupt are test-only controls");
+
 // B-37: the carry-off control leaves stale counts behind by design.
 #[cfg(all(feature = "irq-depth-carry-off", not(feature = "neo-test")))]
 compile_error!("irq-depth-carry-off is a test-only control");

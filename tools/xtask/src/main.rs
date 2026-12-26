@@ -10439,7 +10439,7 @@ fn print_help() {
     );
     println!("    image-kernel-build  build exactly the product image's kernel (CI)");
     println!(
-        "    stack-depth    report what interrupt entries and named chains use of a kernel stack, from a built kernel (OT-134); --chain <fn>, --why <part>, --strict"
+        "    stack-depth    report what interrupt entries and named chains use of a kernel stack, from a built kernel (OT-134); --chain <fn>, --why <part>, --strict, --bound-fatal, --body-window"
     );
     println!(
         "    size-budget   measure image A's kernel .text and ISO (less kernel debug sections) against {SIZE_BUDGET_REL} (CI); --stability: check a behaviour-free change barely moves them"
@@ -10841,6 +10841,7 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
     let mut why = None;
     let mut chains: Vec<String> = Vec::new();
     let mut bound_fatal = false;
+    let mut body_window = false;
     let mut without: Vec<String> = Vec::new();
     let mut codes: Vec<&str> = Vec::new();
     let mut iter = args.iter();
@@ -10849,6 +10850,7 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
             "--elf" => elf = Some(iter.next().ok_or("--elf needs a path")?.clone()),
             "--strict" => strict = true,
             "--bound-fatal" => bound_fatal = true,
+            "--body-window" => body_window = true,
             "--why" => why = Some(iter.next().ok_or("--why needs part of a name")?.clone()),
             "--without" => without.push(iter.next().ok_or("--without needs a whole name")?.clone()),
             "--chain" => chains.push(iter.next().ok_or("--chain needs a whole name")?.clone()),
@@ -10871,6 +10873,63 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
         for code in codes {
             kernels.push((code.to_string(), build_stack_depth_kernel(code)?));
         }
+    }
+    if body_window {
+        // OT-134 P0b (note 18.4, 19.3): a gate. A converted body's window
+        // reaches no forbidden function and no unrecorded flag site. Its
+        // indirect transfers are listed, not cleared (R1's gate).
+        let mut failed = false;
+        for (label, elf) in &kernels {
+            let windows = stack_depth::body_window_elf(elf)?;
+            if windows.is_empty() {
+                println!(
+                    "  FAIL stack-depth [{label}] --body-window: no converted body in this kernel"
+                );
+                failed = true;
+            }
+            for window in &windows {
+                println!(
+                    "stack-depth [{label}] --body-window {}: {} functions reached; {}",
+                    window.entry,
+                    window.reachable,
+                    if window.clear() { "clear" } else { "NOT clear" }
+                );
+                for (name, path) in &window.forbidden {
+                    println!("  FAIL forbidden {name}: {}", path.join(" -> "));
+                }
+                for (name, count, class) in &window.flag_sites {
+                    match class {
+                        stack_depth::FlagSite::Recorded(why) => {
+                            println!("  flag site x{count} {name}: a recorded pair ({why})")
+                        }
+                        stack_depth::FlagSite::Forbidden => {
+                            println!("  FAIL flag site x{count} {name}: forbidden")
+                        }
+                        stack_depth::FlagSite::Unrecorded => {
+                            println!("  FAIL flag site x{count} {name}: unrecorded")
+                        }
+                    }
+                }
+                for (name, path) in &window.flag_paths {
+                    println!("  path to {name}: {}", path.join(" -> "));
+                }
+                for edge in &window.exempt_met {
+                    println!("  exempt edge {edge}");
+                }
+                println!(
+                    "  indirect transfers (disclosure; not cleared, note 18.4): {}",
+                    window.indirect.len()
+                );
+                for site in &window.indirect {
+                    println!("    {site}");
+                }
+                failed |= !window.clear();
+            }
+        }
+        if failed {
+            return Err("stack-depth --body-window: a body window is not clear".to_string());
+        }
+        return Ok(());
     }
     if bound_fatal {
         // OT-134 F0b: a gate. Every fatal entry's chain to the reporter's

@@ -1411,6 +1411,16 @@ jobs:
         if: success() || failure()
         run: cargo run -p xtask -- stack-depth --bound-fatal
 
+      # OT-134 P0b: the converted bodies' window (note 18.4, 19.3), as a gate.
+      # The timer's and the reschedule IPI's bodies, on the dev and the
+      # product kernel, reach no context switch, no blocking function, no
+      # exit, no `rotate` and no unconditional enable; every `sti`/`popf`
+      # they reach is a recorded pair. Indirect transfers are listed, not
+      # cleared (R1's gate).
+      - name: xtask stack-depth --body-window (dev and product kernels, blocking)
+        if: success() || failure()
+        run: cargo run -p xtask -- stack-depth --body-window
+
       # L7.2: subtraction as a gate. Two numbers image A must pay for — the
       # shipped kernel's `.text` and the assembled (model-less) ISO. The
       # ceilings live in tools/size-budget.toml; crossing one fails here with
