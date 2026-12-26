@@ -822,7 +822,7 @@ Veilid refuses predominantly machine-written contributions; nothing of ours goes
 - **#275** (checker) landing run dispatched after this push; main frozen. Then **#223** (green on `01016d689`). Then **#273** after Seat Q merges main (conflicts with #271).
 - **F0b design**: note section 22, `10dce2249..8b9055ca2`: relay 1068. No F0b code until it returns READY.
 
-Next relay number: **1072**. Next backlog row: **B-43**. Next backlog row: **B-40**.
+Next relay number: **1074**. Next backlog row: **B-43**. Next backlog row: **B-40**.
 
 ## 2026-12-25 21:45 UTC
 
@@ -918,3 +918,9 @@ Next relay number: **1072**. Next backlog row: **B-43**. Next backlog row: **B-4
   re-specified scenarios; kill switch NOT byte-identical (function bodies identical by `scripts/compare-kernel-functions.py`,
   two functions exchanged, one constant moved; 423 bytes of `.text` differ) -- flagged to the PL; a default-build
   scenario added so `terminal_cpu_never_flushes` keeps a live control.
+
+## 2026-12-26 08:55 UTC
+
+- **PR #277 (OT-134 F0b) open**, head `00e034b76`, 36 files, about 5,000 lines, full-alone. Two reviews queued in
+  parallel: **relay 1072** (kernel and the new `kernel/fatal` crate) and **relay 1073** (the checker's bound mode,
+  xtask, CI step, compare script). It lands only when both clear and CI is green on the exact head.
