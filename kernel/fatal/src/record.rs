@@ -38,7 +38,7 @@ const EXTRA_LABELS: [[&[u8]; 4]; 16] = {
     let mut t = [none; 16];
     t[Kind::ThreadStackOverflow as usize] =
         [b" value_low=", b" value_high=", b" floor=", b" thread="];
-    t[Kind::InferenceStackOverflow as usize] = [b" guard=", b" high_water=", b"", b""];
+    t[Kind::InferenceStackOverflow as usize] = [b" guard=", b"", b"", b""];
     t[Kind::SwitchAtDepth as usize] = [b" depth=", b"", b"", b""];
     t[Kind::NestingCap as usize] = [b" depth=", b"", b"", b""];
     t

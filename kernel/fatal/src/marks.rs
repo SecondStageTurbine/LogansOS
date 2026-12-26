@@ -5,7 +5,7 @@
 //! `held::enter_unknown_gs` and `log::enter_terminal_trap` are thin wrappers
 //! over these, and every reader stays where it was.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 /// `sync::held`'s state word (relay 973 F6). Bit 0: every CPU's per-CPU area
 /// is wired. Above it, in steps of [`UNKNOWN_GS`]: the number of CPUs in a
@@ -39,4 +39,15 @@ pub fn enter_terminal_trap(id: u32) {
     if n < TERMINAL_SLOTS {
         TERMINAL_TRAP_CPUS[n & (TERMINAL_SLOTS - 1)].store(id.wrapping_add(1), Ordering::Release);
     }
+}
+
+/// OT-134 F0a's machine-wide flag: a fatal report has begun, and no CPU
+/// starts a flush of the log sink. Set by the machine-fatal entries (not by
+/// the terminal NMI, which halts one CPU only).
+pub static FATAL_REPORT: AtomicBool = AtomicBool::new(false);
+
+/// A machine-fatal entry, before it reports. One store; no lock, no GS.
+#[inline(never)]
+pub fn fatal_report_begins() {
+    FATAL_REPORT.store(true, Ordering::Release);
 }

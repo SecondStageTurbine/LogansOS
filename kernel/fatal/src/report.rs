@@ -166,6 +166,23 @@ fn print_record(out: &mut Out, record: &Record, depth: u32) {
         }
         out.put_str(b"\n");
     }
+    if head as u8 == record::Kind::ThreadStackOverflow as u8 {
+        // Derived from captured scalars; nothing is read from the stack that
+        // overflowed. `detail`: site in bits 0..8 (0: at a context switch,
+        // 1: in the timer interrupt), the damaged canary word's index in
+        // bits 8..16, the stack's size in bits 16..48.
+        let detail = w[record::W_DETAIL];
+        let floor = w[record::W_EXTRA + 2];
+        out.put_str(b"[ fatal ]");
+        out.field(b" site=", detail & 0xff);
+        out.field(b" word=", (detail >> 8) & 0xff);
+        out.field(
+            b" word_at=",
+            floor.wrapping_add(((detail >> 8) & 0xff).wrapping_mul(16)),
+        );
+        out.field(b" top=", floor.wrapping_add((detail >> 16) & 0xffff_ffff));
+        out.put_str(b"\n");
+    }
     if w[record::W_NAME_LEN] != 0 {
         out.put_str(b"[ fatal ] name=");
         out.put_record_string(w[record::W_NAME_PTR], w[record::W_NAME_LEN]);

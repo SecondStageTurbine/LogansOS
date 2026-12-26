@@ -23,6 +23,7 @@ compile_error!(
 );
 
 pub mod cpu;
+pub mod entry;
 pub mod marks;
 pub mod record;
 pub mod report;
@@ -31,6 +32,7 @@ pub mod slots;
 pub mod test_tail;
 pub mod uart;
 
+pub use entry::{Trap, stop, trap};
 pub use record::{Kind, Record};
 pub use report::{Env, panic_walks, report};
 

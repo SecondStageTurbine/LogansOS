@@ -56,6 +56,14 @@ static X2APIC_MODE: AtomicBool = AtomicBool::new(false);
 static LAPIC_IDS: [AtomicU32; per_cpu::MAX_CPUS] =
     [const { AtomicU32::new(INVALID_LAPIC_ID) }; per_cpu::MAX_CPUS];
 
+/// OT-134 F0b: the registration table, for the fatal reporter's CPU lookup
+/// (it compares each entry with the CPUID-derived identity; it never reads
+/// a local APIC register).
+#[cfg(not(feature = "fatal-report-via-panic"))]
+pub fn lapic_id_table() -> &'static [AtomicU32; per_cpu::MAX_CPUS] {
+    &LAPIC_IDS
+}
+
 pub fn register_lapic_id(cpu_id: u32, lapic_id: u32) {
     let idx = cpu_id as usize;
     debug_assert!(idx < per_cpu::MAX_CPUS, "apic: cpu_id exceeds MAX_CPUS");

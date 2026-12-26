@@ -607,7 +607,7 @@ usb-hid-mouse = ["usb-hid"]
 
 # Phase 1.5c BUILD-1 QEMU integration-test harness. `neo-test` enables
 # the common harness; exactly one scenario feature is selected by xtask.
-neo-test = []
+neo-test = ["neo-fatal/test-tail"]
 neo-test-instrumentation = []
 neo-test-ipc-smoke = ["neo-test"]
 # OT-61 browser C0.5: spawn the real-std-linked smoke ELF (built with
@@ -904,7 +904,7 @@ neo-test-kthread-stack-overflow-exhausted = ["neo-test-kthread-stack-overflow"]
 # OT-134 F0, the fatal report's kill-switch: with it a fatal trap's panic
 # still tries to write the log sink to its disk, and the test kernels' trap
 # lines wait for the serial lock, as before. Never in an image.
-fatal-report-flushes = []
+fatal-report-flushes = ["fatal-report-via-panic"]
 # OT-134 F0b, the closed fatal reporter's kill-switch: with it every fatal
 # entry takes F0a's path (the flag, then `panic!` or the test prints), the
 # entry marks are compiled in their own files as before, and nothing of

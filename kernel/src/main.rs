@@ -98,6 +98,8 @@ mod boot_model_logic;
 mod drivers;
 // OT-87 R2: Arthur's model from the installed NeoFS volume.
 mod errno;
+#[cfg(not(feature = "fatal-report-via-panic"))]
+mod fatal;
 #[allow(dead_code)] // VFS and filesystem mutation APIs are staged ahead of callers
 mod fs;
 mod init;
@@ -708,6 +710,11 @@ extern "C" fn _kernel_start() -> ! {
     // (Serial B0's `panic_serial_before_init` panics before it, below.)
     #[cfg(not(feature = "neo-test-serial-b0-before-init"))]
     drivers::console::serial::init();
+    // OT-134 F0b: before the first trap can be taken (`init_traps` below),
+    // the fatal reporter knows where the kernel was loaded (`serial::init`
+    // has told it whether it has a UART).
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    fatal::init();
     #[cfg(feature = "size-budget-probe")]
     core::hint::black_box(size_budget_probe(core::hint::black_box(1)));
     // L7.1: the kernel-entry stamp (a TSC read; nothing else is up yet).

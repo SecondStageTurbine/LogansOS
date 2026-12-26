@@ -4426,6 +4426,10 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     {
         serial_println!("[ ring0-fault ] raising #UD in ring 0 (must halt, not kill)");
         RING0_FAULT_ARMED.store(true, Ordering::Release);
+        // OT-134 F0b: the reporter gives the verdict: this `#UD`, and
+        // nothing else, passes.
+        #[cfg(not(feature = "fatal-report-via-panic"))]
+        neo_fatal::test_tail::arm(crate::fatal::Kind::Exception, 6, 0);
         // SAFETY: deliberately faults in ring 0; the #UD handler diverges.
         unsafe { asm!("ud2", options(nomem, nostack)) };
         serial_println!(

@@ -723,7 +723,16 @@ impl Write for StageOnly<'_> {
 /// in the middle of a request, so this report does no block I/O at all:
 /// [`panic_flush`] is skipped. The panic's lines are on the serial port and
 /// the screen; this one panic's durable copy is given up.
-#[cfg(not(feature = "fatal-report-flushes"))]
+///
+/// OT-134 F0b: the word lives in `neo_fatal::marks` with its setter, so a
+/// fatal entry's path holds no panic edge in any code generation; readers
+/// are here, as before. With `fatal-report-via-panic` it is here.
+#[cfg(not(feature = "fatal-report-via-panic"))]
+use neo_fatal::marks::FATAL_REPORT;
+#[cfg(all(
+    not(feature = "fatal-report-flushes"),
+    feature = "fatal-report-via-panic"
+))]
 static FATAL_REPORT: AtomicBool = AtomicBool::new(false);
 /// Panic flushes skipped because of [`FATAL_REPORT`].
 #[cfg(not(feature = "fatal-report-flushes"))]
@@ -740,6 +749,9 @@ static FLUSHES: AtomicU64 = AtomicU64::new(0);
 /// state (the caller may be on any stack, with any GS base).
 #[cfg(not(feature = "fatal-report-flushes"))]
 pub fn fatal_report_begins() {
+    #[cfg(not(feature = "fatal-report-via-panic"))]
+    neo_fatal::marks::fatal_report_begins();
+    #[cfg(feature = "fatal-report-via-panic")]
     FATAL_REPORT.store(true, Ordering::Release);
 }
 
