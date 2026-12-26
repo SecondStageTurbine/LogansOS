@@ -1139,6 +1139,22 @@ const SCENARIO: &str = "admission_traces_after_lock";
 const SCENARIO: &str = "irq_sink_flush";
 #[cfg(feature = "neo-test-irq-depth-carry")]
 const SCENARIO: &str = "irq_depth_carry";
+#[cfg(feature = "neo-test-irq-tail-nested")]
+const SCENARIO: &str = "irq_tail_nested";
+#[cfg(feature = "neo-test-irq-tail-switch-yield")]
+const SCENARIO: &str = "irq_tail_switch_yield";
+#[cfg(feature = "neo-test-irq-tail-switch-exit")]
+const SCENARIO: &str = "irq_tail_switch_exit";
+#[cfg(feature = "neo-test-irq-tail-switch-park")]
+const SCENARIO: &str = "irq_tail_switch_park";
+#[cfg(feature = "neo-test-irq-tail-if")]
+const SCENARIO: &str = "irq_tail_if";
+#[cfg(feature = "neo-test-irq-tail-panic")]
+const SCENARIO: &str = "irq_tail_panic";
+#[cfg(feature = "neo-test-irq-tail-refuse")]
+const SCENARIO: &str = "irq_tail_refuse";
+#[cfg(feature = "neo-test-irq-tail-exits")]
+const SCENARIO: &str = "irq_tail_exits";
 #[cfg(all(
     feature = "neo-test-sink-gate-flush",
     not(feature = "neo-test-sink-gate-flush-two")
@@ -2093,6 +2109,14 @@ const SCENARIO: &str = "gpu_glass_slice6";
     feature = "neo-test-admission-traces-seq",
     feature = "neo-test-irq-sink-flush",
     feature = "neo-test-irq-depth-carry",
+    feature = "neo-test-irq-tail-nested",
+    feature = "neo-test-irq-tail-switch-yield",
+    feature = "neo-test-irq-tail-switch-exit",
+    feature = "neo-test-irq-tail-switch-park",
+    feature = "neo-test-irq-tail-if",
+    feature = "neo-test-irq-tail-panic",
+    feature = "neo-test-irq-tail-refuse",
+    feature = "neo-test-irq-tail-exits",
     feature = "neo-test-sink-gate-gs",
     feature = "neo-test-sink-gate-nmi",
     feature = "neo-test-sink-gate-panic",
@@ -2547,6 +2571,14 @@ compile_error!("`neo-test-ot90-kill-switch-off` must be built without `power-con
         feature = "neo-test-admission-traces-seq",
         feature = "neo-test-irq-sink-flush",
         feature = "neo-test-irq-depth-carry",
+        feature = "neo-test-irq-tail-nested",
+        feature = "neo-test-irq-tail-switch-yield",
+        feature = "neo-test-irq-tail-switch-exit",
+        feature = "neo-test-irq-tail-switch-park",
+        feature = "neo-test-irq-tail-if",
+        feature = "neo-test-irq-tail-panic",
+        feature = "neo-test-irq-tail-refuse",
+        feature = "neo-test-irq-tail-exits",
         feature = "neo-test-sink-gate-gs",
         feature = "neo-test-sink-gate-nmi",
         feature = "neo-test-sink-gate-panic",
@@ -7022,6 +7054,22 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
     run_irq_sink_flush();
     #[cfg(feature = "neo-test-irq-depth-carry")]
     run_irq_depth_carry();
+    #[cfg(feature = "neo-test-irq-tail-nested")]
+    irq_tail::run_nested();
+    #[cfg(feature = "neo-test-irq-tail-switch-yield")]
+    irq_tail::run_switch();
+    #[cfg(feature = "neo-test-irq-tail-switch-exit")]
+    irq_tail::run_switch();
+    #[cfg(feature = "neo-test-irq-tail-switch-park")]
+    irq_tail::run_switch();
+    #[cfg(feature = "neo-test-irq-tail-if")]
+    irq_tail::run_if();
+    #[cfg(feature = "neo-test-irq-tail-panic")]
+    irq_tail::run_panic();
+    #[cfg(feature = "neo-test-irq-tail-refuse")]
+    irq_tail::run_refuse();
+    #[cfg(feature = "neo-test-irq-tail-exits")]
+    irq_tail::run_exits();
     #[cfg(feature = "neo-test-sink-gate-gs")]
     run_sink_gate_gs_unknown();
     #[cfg(feature = "neo-test-sink-gate-nmi")]
@@ -8481,6 +8529,8 @@ pub fn panic_failed(_info: &PanicInfo) -> ! {
     kthread_stack_overflow_panic(_info);
     #[cfg(feature = "neo-test-sink-gate-panic")]
     sink_gate_canary_panic_verdict(_info);
+    #[cfg(feature = "neo-test-irq-tail-panic")]
+    irq_tail::panic_verdict(_info);
     #[cfg(feature = "neo-test-user-access-nesting")]
     user_access_nesting_panic(_info);
     // CP-60 (Jarvis F1): a panic raised inside `with_frame_alloc` holds the
@@ -25853,6 +25903,10 @@ fn run_irq_sink_flush() -> ! {
     }
     irq_sink_flush_report("cpu0-scenario");
 }
+
+/// OT-134 P0b's scenarios.
+#[cfg(feature = "neo-test-irq-tail")]
+pub mod irq_tail;
 
 #[cfg(all(feature = "neo-test-irq-depth-carry", feature = "irq-depth-off"))]
 compile_error!("irq_depth_carry tests the count; drop irq-depth-off");

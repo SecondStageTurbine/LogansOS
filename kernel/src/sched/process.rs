@@ -6271,6 +6271,24 @@ fn retire_current_if_dying_slow() {
     }
 }
 
+/// OT-134 P0b (`irq_tail_exits`): begin `pid`'s retire from outside it, as
+/// a sibling's fault or exit group would: its exit code recorded, the
+/// process marked fault-killing and exiting, and the CPUs running it
+/// interrupted. Its threads then end at their next ring-3 boundary.
+#[cfg(feature = "neo-test-irq-tail-exits")]
+pub fn begin_retire_for_test(pid: ProcessId, exit_code: i32) {
+    without_interrupts(|| {
+        record_exit_code(pid, exit_code);
+        if let Some(proc_arc) = get(pid) {
+            if !proc_arc.fault_killing.swap(true, Ordering::AcqRel) {
+                RETIRING.fetch_add(1, Ordering::AcqRel);
+            }
+            proc_arc.exiting.store(true, Ordering::Release);
+        }
+        kick_cpus_running(pid);
+    });
+}
+
 /// OT-134 P0b: [`retire_current_if_dying`] as a question, for the interrupt
 /// tail, which decides the exit and takes it only after `irq_depth` is 0.
 #[cfg(all(feature = "browser-runtime", not(feature = "irq-tail-off")))]

@@ -458,6 +458,8 @@ macro_rules! timer_body {
     crate::arch::x86_64::lapic_timer::eoi();
     #[cfg(not(feature = "lapic-timer"))]
     pic::end_of_interrupt(0);
+    #[cfg(feature = "neo-test-irq-tail")]
+    crate::test_harness::irq_tail::in_body(0, interrupted_cs);
     // OT-61 C1.1: wake expired futex waiters BEFORE the preemption rotate —
     // on_tick can switch away, and the expiry scan must run on every tick.
     // Fast path is one relaxed atomic load when no timed waiter exists.

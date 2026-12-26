@@ -52,6 +52,8 @@ pub mod test_counts {
     pub static DEFERRED: AtomicU64 = AtomicU64::new(0);
     /// Outermost decisions that folded a non-zero pending word.
     pub static FOLDED: AtomicU64 = AtomicU64::new(0);
+    /// Of those, the ones that switched.
+    pub static FOLDED_SWITCHES: AtomicU64 = AtomicU64::new(0);
     /// Outermost decisions, by result.
     pub static SWITCHES: AtomicU64 = AtomicU64::new(0);
     pub static EXITS: AtomicU64 = AtomicU64::new(0);
@@ -92,15 +94,26 @@ unsafe extern "C" fn irq_tail_decide(request: u64, interrupted: u64, slot: *mut 
     let slot = unsafe { &mut *slot };
     // An exit first, and only for the interrupted thread (note 18.1): after
     // `rotate` it would act on the thread just made current.
-    match choose(
-        request,
-        pending,
-        interrupted,
-        super::scheduler::tail_exit_wanted,
-    ) {
-        Choice::Exit => slot.action = ACTION_EXIT,
+    // `irq_tail_exits` takes each leg by the entry it names.
+    #[cfg(feature = "neo-test-irq-tail-exits")]
+    let exit_wanted = || {
+        crate::test_harness::irq_tail::exit_allowed(interrupted)
+            && super::scheduler::tail_exit_wanted()
+    };
+    #[cfg(not(feature = "neo-test-irq-tail-exits"))]
+    let exit_wanted = super::scheduler::tail_exit_wanted;
+    match choose(request, pending, interrupted, exit_wanted) {
+        Choice::Exit => {
+            #[cfg(feature = "neo-test-irq-tail-exits")]
+            crate::test_harness::irq_tail::note_tail_exit(interrupted);
+            slot.action = ACTION_EXIT;
+        }
         Choice::Tick => super::scheduler::tail_tick(slot),
         Choice::Nothing => {}
+    }
+    #[cfg(feature = "neo-test")]
+    if pending != 0 && slot.action == ACTION_SWITCH {
+        test_counts::FOLDED_SWITCHES.fetch_add(1, Ordering::Relaxed);
     }
 }
 

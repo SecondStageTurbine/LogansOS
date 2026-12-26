@@ -270,7 +270,24 @@ irq-tail-off = []
 # OT-134 P0b test-only control (note 21, negative): an entry from ring 3
 # lowers the count only after its return-address check, so a refusal's kill
 # runs at depth 1 and the exit's wrapper assertion stops it by name.
-neo-test-irq-tail-lower-late = ["neo-test"]
+neo-test-irq-tail-lower-late = ["neo-test-irq-tail-refuse"]
+# OT-134 P0b scenarios (`kernel/src/test_harness/irq_tail.rs`); the first is
+# their shared hooks, not a scenario.
+neo-test-irq-tail = ["neo-test"]
+neo-test-irq-tail-nested = ["neo-test-irq-tail"]
+neo-test-irq-tail-switch-yield = ["neo-test-irq-tail"]
+neo-test-irq-tail-switch-exit = ["neo-test-irq-tail"]
+neo-test-irq-tail-switch-park = ["neo-test-irq-tail"]
+neo-test-irq-tail-if = ["neo-test-irq-tail"]
+neo-test-irq-tail-panic = ["neo-test-irq-tail", "virtio-blk-irq"]
+neo-test-irq-tail-refuse = ["neo-test-irq-tail"]
+neo-test-irq-tail-exits = ["neo-test-irq-tail", "browser-runtime"]
+# OT-134 P0b test-only control: `enable_interrupts` does not check for a
+# handler body (`irq_tail_if` then stops at the stub's check on return).
+irq-tail-enable-unchecked = []
+# OT-134 P0b test-only control: a panic inside a handler body drains the
+# block log sink there, as before P0b (`irq_tail_panic` must fail with it).
+panic-flush-in-interrupt = []
 # B-37: a thread switched to from inside the timer (a preemption) resumes with
 # its own count, 0. Needs NEO_SMP>=2.
 neo-test-irq-depth-carry = ["neo-test"]

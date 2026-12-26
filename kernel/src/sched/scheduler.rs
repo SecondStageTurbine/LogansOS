@@ -1250,7 +1250,8 @@ pub fn phase2_perf_proxy_counters() -> Phase2PerfProxyCounters {
 #[cfg(any(
     feature = "neo-test-kthread-stack-overflow",
     feature = "neo-test-fatal-report-holding-serial",
-    feature = "neo-test-sink-gate-panic"
+    feature = "neo-test-sink-gate-panic",
+    feature = "neo-test-irq-tail-exits"
 ))]
 pub fn current_stack_floor_for_test() -> u64 {
     without_interrupts(|| {
@@ -2723,6 +2724,8 @@ fn consume_preempt_defer() -> bool {
 /// lock was dropped BEFORE the switch, leaving a cross-CPU window in which reap
 /// could free a stack still in active use — the bug the OT-49 AAG confirmed.)
 pub fn exit() -> ! {
+    #[cfg(feature = "neo-test-irq-tail-exits")]
+    crate::test_harness::irq_tail::at_exit();
     without_interrupts(|| {
         // rotate_locked() falls back to this CPU's idle thread when the ready
         // queue is empty (OT-49), so a dying thread always has somewhere to

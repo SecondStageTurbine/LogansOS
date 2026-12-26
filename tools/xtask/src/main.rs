@@ -8286,6 +8286,83 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         limine_kaslr: None,
     },
     TestScenario {
+        // OT-134 P0b (note 17.9 item 1): a timer arrival nested in the reschedule
+        // IPI's body defers its request; the outer tail acts on it once.
+        // Control NEO_TEST_EXTRA_FEATURES=irq-tail-off (must FAIL).
+        name: "irq_tail_nested",
+        feature: "neo-test-irq-tail-nested",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-134 P0b (17.9 item 3): a yield in a handler body stops at
+        // switch_context's depth assertion. Control irq-tail-off (must FAIL).
+        name: "irq_tail_switch_yield",
+        feature: "neo-test-irq-tail-switch-yield",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-134 P0b (17.9 item 3): an exit in a handler body stops at
+        // the release1 wrapper's assertion. Control irq-tail-off (must FAIL).
+        name: "irq_tail_switch_exit",
+        feature: "neo-test-irq-tail-switch-exit",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-134 P0b (17.9 item 3): a park in a handler body stops at
+        // the release2 wrapper's assertion. Control irq-tail-off (must FAIL).
+        name: "irq_tail_switch_park",
+        feature: "neo-test-irq-tail-switch-park",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-134 P0b (19.3 items 5, 6): an enable inside a handler body
+        // stops by name; irq-tail-enable-unchecked: at the stub's return
+        // check instead (passes). Control irq-tail-off (must FAIL).
+        name: "irq_tail_if",
+        feature: "neo-test-irq-tail-if",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-134 P0b (PM ruling 1a): a panic inside a handler body does not
+        // drain the block log sink. Control panic-flush-in-interrupt (must FAIL).
+        name: "irq_tail_panic",
+        feature: "neo-test-irq-tail-panic",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-134 P0b (note 21): a refused ring-3 return address kills the
+        // process at irq_depth 0; a second process runs. Control: the
+        // feature neo-test-irq-tail-lower-late (must FAIL).
+        name: "irq_tail_refuse",
+        feature: "neo-test-irq-tail-refuse",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
+        // OT-134 P0b (17.9 item 9): timer and reschedule IPI, each times a
+        // dying and a force-killed process, end a ring-3 thread from the
+        // tail at irq_depth 0 on its own stack. Needs NEO_SMP>=2. Control
+        // irq-tail-off (must FAIL).
+        name: "irq_tail_exits",
+        feature: "neo-test-irq-tail-exits",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    TestScenario {
         // B-37: a thread switched to from inside the timer resumes with its
         // own interrupt count, 0. Needs NEO_SMP>=2.
         name: "irq_depth_carry",
@@ -11683,6 +11760,8 @@ fn fault_probe_for(scenario: &str) -> Option<&'static str> {
         "ring3_fault_db" => Some("fault-probe-db"),
         "ring3_fault_xm" => Some("fault-probe-xm"),
         "ring3_fault_mf" => Some("fault-probe-mf"),
+        // OT-134 P0b: a ring-3 spinner, ended from an interrupt's tail.
+        "irq_tail_refuse" | "irq_tail_exits" => Some("fault-probe-spin"),
         _ => None,
     }
 }
@@ -21802,6 +21881,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "sink_gate_gs_mask"
         || scenario.name == "sink_gate_nmi_stage"
         || scenario.name == "sink_gate_canary_panic"
+        || scenario.name == "irq_tail_panic"
         || scenario.name == "block_write_guard"
         || scenario.name == "block_write_guard_4k"
         || scenario.name == "install_claim_identity"
@@ -22068,6 +22148,7 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "sink_gate_gs_mask"
         || scenario_name == "sink_gate_nmi_stage"
         || scenario_name == "sink_gate_canary_panic"
+        || scenario_name == "irq_tail_panic"
     {
         let output_dir = workspace_root().join(TEST_OUTPUT_REL);
         let sink =

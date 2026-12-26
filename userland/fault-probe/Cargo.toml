@@ -55,6 +55,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "fault-probe-spin"
+path = "src/bin/spin.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "fault-probe-ok"
 path = "src/bin/ok.rs"
 test = false

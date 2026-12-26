@@ -295,7 +295,8 @@ impl BlockDeviceLogSink {
             feature = "neo-test-fatal-report-nmi-sink",
             feature = "neo-test-sink-gate-panic",
             feature = "neo-test-fatal-peer-in-sink",
-            feature = "neo-test-fatal-terminal-flush"
+            feature = "neo-test-fatal-terminal-flush",
+            feature = "neo-test-irq-tail-panic"
         ))]
         FLUSHES.fetch_add(1, Ordering::AcqRel);
 
@@ -747,7 +748,8 @@ static PANIC_FLUSHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
     feature = "neo-test-fatal-report-nmi-sink",
     feature = "neo-test-sink-gate-panic",
     feature = "neo-test-fatal-peer-in-sink",
-    feature = "neo-test-fatal-terminal-flush"
+    feature = "neo-test-fatal-terminal-flush",
+    feature = "neo-test-irq-tail-panic"
 ))]
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 
@@ -815,7 +817,8 @@ pub fn terminal_cpu_never_flushes() -> bool {
     feature = "neo-test-fatal-report-nmi-sink",
     feature = "neo-test-sink-gate-panic",
     feature = "neo-test-fatal-peer-in-sink",
-    feature = "neo-test-fatal-terminal-flush"
+    feature = "neo-test-fatal-terminal-flush",
+    feature = "neo-test-irq-tail-panic"
 ))]
 pub fn device_flushes_for_test() -> &'static AtomicU64 {
     &FLUSHES
@@ -833,6 +836,11 @@ pub fn fatal_report_counts_for_test() -> (u64, u64) {
     let skipped = 0;
     (skipped, FLUSHES.load(Ordering::Acquire))
 }
+
+/// OT-134 P0b: panic drains [`panic_flush`] refused because the panic came
+/// from inside a handler body (`irq_tail_panic`'s witness).
+#[cfg(feature = "neo-test-irq-tail-panic")]
+pub static PANIC_DRAINS_REFUSED_IN_IRQ: AtomicU64 = AtomicU64::new(0);
 
 /// Panic path: one attempt to write the staged lines out, taking each lock
 /// only by a bounded try. Skipped if the panic came from inside a flush
@@ -871,6 +879,17 @@ pub fn panic_flush() {
     // set the flag (the NMI) does not drain either.
     #[cfg(not(feature = "fatal-report-flushes"))]
     if terminal_cpu_never_flushes() {
+        return;
+    }
+    // OT-134 P0b (CP-132): not from inside a handler body. A panic there
+    // would start block I/O in the interrupt (the drain's device write, and
+    // the log's hashing), with whatever driver or allocator lock the
+    // interrupted code holds. The lines stay staged and the panic's serial
+    // and screen copies are the record; see `PANIC_DRAINS_REFUSED_IN_IRQ`.
+    #[cfg(not(any(feature = "irq-tail-off", feature = "panic-flush-in-interrupt")))]
+    if crate::arch::x86_64::per_cpu::in_interrupt() {
+        #[cfg(feature = "neo-test-irq-tail-panic")]
+        PANIC_DRAINS_REFUSED_IN_IRQ.fetch_add(1, Ordering::AcqRel);
         return;
     }
     if IN_FLUSH.load(Ordering::Acquire) {
@@ -925,7 +944,8 @@ pub fn panic_flush() {
     feature = "neo-test-sink-gate-gs",
     feature = "neo-test-sink-gate-nmi",
     feature = "neo-test-sink-gate-panic",
-    feature = "neo-test-fatal-peer-in-sink"
+    feature = "neo-test-fatal-peer-in-sink",
+    feature = "neo-test-irq-tail-panic"
 ))]
 pub fn debug_staging_free() -> Option<usize> {
     let guard = SINK.try_lock()?;

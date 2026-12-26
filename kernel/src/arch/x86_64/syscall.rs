@@ -1838,6 +1838,8 @@ extern "C" fn user_return_rip_refused_rust(rip: u64) -> ! {
     // (CP-41), as on the ring-3 fault path.
     super::load_kernel_fp_control();
     USER_RETURN_RIP_REFUSED.fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "neo-test-irq-tail-refuse")]
+    crate::test_harness::irq_tail::note_refused();
     // Interrupts are off: staged or dropped, never waited for (CP-71).
     let stage_only = crate::log::enter_stage_only();
     serial_println!(

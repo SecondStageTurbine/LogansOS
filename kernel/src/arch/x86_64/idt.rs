@@ -1433,6 +1433,8 @@ extern "C" fn reschedule_ipi_body(from_ring3: u64) {
     #[cfg(feature = "neo-test")]
     crate::sched::wake_trace::note_ipi_recv();
     apic::end_of_interrupt();
+    #[cfg(feature = "neo-test-irq-tail")]
+    crate::test_harness::irq_tail::in_body(1, from_ring3);
     // OT-61 C1.3b (CP-86): a process retire on another CPU sends this IPI to
     // the CPUs running a sibling. If it interrupted ring 3, that sibling holds
     // no kernel lock, so it can end here (after the EOI). From ring 0 it is
@@ -1466,6 +1468,8 @@ extern "C" fn reschedule_ipi_body(from_ring3: u64) -> u64 {
     #[cfg(feature = "neo-test")]
     crate::sched::wake_trace::note_ipi_recv();
     apic::end_of_interrupt();
+    #[cfg(feature = "neo-test-irq-tail")]
+    crate::test_harness::irq_tail::in_body(1, from_ring3);
     if from_ring3 != 0 {
         crate::sched::irq_tail::REQ_EXIT_CHECK
     } else {

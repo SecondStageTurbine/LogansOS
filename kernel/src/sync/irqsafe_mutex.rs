@@ -64,6 +64,19 @@ impl<T> IrqSafeMutex<T> {
         }
     }
 
+    /// OT-134 P0b (`irq_tail_if`, note 19.3 item 6): a guard whose saved
+    /// flag reads 1 whatever IF was, so its drop executes an actual enable.
+    #[cfg(feature = "neo-test-irq-tail-if")]
+    #[track_caller]
+    pub fn lock_with_saved_if_for_test(&self) -> IrqSafeGuard<'_, T> {
+        disable_interrupts();
+        let guard = self.inner.lock();
+        IrqSafeGuard {
+            guard: ManuallyDrop::new(guard),
+            prior_if_state: true,
+        }
+    }
+
     /// Non-blocking acquire. On failure the caller's prior IF state is
     /// **restored** before returning `None`, so a retry loop does not silently
     /// run with interrupts forced off — which would change the semantics of the
