@@ -10750,6 +10750,7 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
         }
     }
     let whole_pair = elf.is_none() && (codes.is_empty() || codes == ["dev", "product"]);
+    let elf_given = elf.clone();
     let mut kernels: Vec<(String, PathBuf)> = Vec::new();
     if let Some(elf) = elf {
         kernels.push((elf.clone(), PathBuf::from(elf)));
@@ -10773,6 +10774,17 @@ fn cmd_stack_depth(args: &[String]) -> Result<(), String> {
                 println!("{line}");
             }
             failed |= !report.failures.is_empty();
+            // The test-hook prefix is for test kernels only (PM's
+            // condition): in the gate's own kernels, the dev and the
+            // product kernel, it must match nothing.
+            if elf_given.is_none() {
+                for (handler, hook) in report.test_hooks() {
+                    println!(
+                        "  FAIL {handler}: calls the test hook {hook}, in a kernel that is not a test kernel"
+                    );
+                    failed = true;
+                }
+            }
             reports.push(report);
         }
         // An exclusion of the table that matched in no kernel is stale.

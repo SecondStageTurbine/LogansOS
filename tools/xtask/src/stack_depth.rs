@@ -4193,6 +4193,27 @@ impl Graph {
     }
 }
 
+impl FatalReport {
+    /// Test hooks this kernel's fatal entries call, as (handler, hook):
+    /// what the [`TEST_HOOKS`] prefix excluded. A shipped kernel must have
+    /// none: the gate fails on its own two kernels if this is not empty.
+    pub fn test_hooks(&self) -> Vec<(String, String)> {
+        let mut hooks: Vec<(String, String)> = self
+            .rows
+            .iter()
+            .flat_map(|row| {
+                row.excluded
+                    .iter()
+                    .filter(|(_, callee, _, _)| callee.starts_with(TEST_HOOKS))
+                    .map(|(_, callee, _, _)| (row.handler.clone(), callee.clone()))
+            })
+            .collect();
+        hooks.sort();
+        hooks.dedup();
+        hooks
+    }
+}
+
 /// Exclusions that matched in none of `reports`: stale entries of the
 /// table. The dev and the product kernel inline differently and hold
 /// different features, so an exclusion need only match in one of the
@@ -4704,6 +4725,16 @@ mod tests {
             .find(|r| r.handler.ends_with("::double_fault"))
             .unwrap();
         assert_eq!(df.excluded[0].1, "kernel::test_harness::some_trap");
+        // The gate fails on a shipped kernel that holds one (PM's
+        // condition): the report says which.
+        assert_eq!(
+            report.test_hooks(),
+            vec![(
+                "kernel::arch::x86_64::idt::double_fault".to_string(),
+                "kernel::test_harness::some_trap".to_string()
+            )]
+        );
+        assert!(gate(FATAL).test_hooks().is_empty());
     }
 
     /// An exclusion of the table that matches nothing is stale: it must
