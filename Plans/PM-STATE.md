@@ -973,3 +973,13 @@ Next relay number: **1076**. Next backlog row: **B-43**. Next backlog row: **B-4
 - OT-134 rungs done: P0a, F0a, F0b. **Next: P0b** (owns B-42), then R0, R1, R2, R4, R5. OT-135 after OT-134.
 - Scope (PL): interrupt stack only (Seats J, Q). Seat L idle, Seat O stopped. Next relay number: **1076**.
 - Owed docs: CP-125 Source line; stale comment above `on_stage_only_cpu` in `block_sink.rs` (next code PR there).
+
+## 2026-12-26 17:30 UTC: STOPPED (PL, usage at 91%)
+
+- **Everything is stopped. Wake no seat and start no CI run until the PL says so.**
+- Seat J told to push and hold on `claude/ot134-p0b` (P0b partly built, no CI run yet, no PR review queued).
+  Rulings already given: panic drain refuses in an interrupt (1a); B-42 static half moves to R5 (a).
+- Seats L, Q idle; Seat O stopped (audio complete).
+- Open PL question: resume the full interrupt stack (P0b, R0, R1, R2, R4, R5), or stop after P0b and do
+  guard pages only (OT-135).
+- Leftover branch `claude/ot134-f0b-hold` could not be deleted from here (proxy refused); harmless.
