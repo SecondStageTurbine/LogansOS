@@ -36855,8 +36855,8 @@ accel-sched: seq=3 infer principal=PID2 device=0x0 priority=0 ADMITTED\n";
             suite.len()
         );
         let by_name = |name: &str| *suite.iter().find(|s| s.name == name).expect(name);
-        // 805.7 s in the table.
-        assert_eq!(scenario_shard_weight(by_name("install_stop_finish")), 806);
+        // 808.9 s in the table.
+        assert_eq!(scenario_shard_weight(by_name("install_stop_finish")), 809);
         assert_eq!(measured_shard_wall_s("no_such_scenario"), None);
         let unmeasured = TestScenario {
             name: "no_such_scenario",
