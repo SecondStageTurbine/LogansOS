@@ -14,7 +14,7 @@
 //! Every draw of the strip goes through [`sync`], which runs with
 //! interrupts on and no driver lock held, and decides on or off under the
 //! framebuffer lock from [`is_on`]: [`show`] (before START takes the driver
-//! lock), the service thread after each pass, and a capture control call
+//! lock), the `hda-mic-strip` thread every tick, and a capture control call
 //! on its way out. [`hide`] only turns the state off (under the driver
 //! lock); the strip clears at the next [`sync`]. So the strip can stay up
 //! slightly after capture stopped, never come down before.

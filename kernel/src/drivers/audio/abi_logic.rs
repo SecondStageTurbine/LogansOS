@@ -640,6 +640,10 @@ pub struct CaptureQueue {
     completed: u64,
     overruns: u64,
     discontinuity: u64,
+    /// Frames handed to the reader.
+    read: u64,
+    /// Frames discarded by STOP, a failure or the stream's end.
+    discarded: u64,
 }
 
 /// What the service does after a capture period finishes.
@@ -661,11 +665,39 @@ impl CaptureQueue {
             completed: 0,
             overruns: 0,
             discontinuity: 0,
+            read: 0,
+            discarded: 0,
         }
     }
 
     pub fn state(&self) -> State {
         self.state
+    }
+
+    /// The frame ledger (PM ruling on the capture cell): every frame the
+    /// device completed was read, discarded by an explicit STOP or failure,
+    /// or is still staged; `(completed, read, discarded)`. A frame lost
+    /// any other way breaks `completed == read + discarded + staged`.
+    pub fn ledger(&self) -> (u64, u64, u64) {
+        (self.completed, self.read, self.discarded)
+    }
+
+    /// Discard what's staged (the stream ends with it unread).
+    pub fn discard_staged(&mut self) {
+        self.discarded = sat_add(self.discarded, self.staged as u64);
+        self.staged = 0;
+    }
+
+    /// Test-only fault (the ledger's control): lose `frames` staged frames
+    /// without accounting for them.
+    pub fn debug_lose(&mut self, frames: u32) {
+        self.staged -= frames.min(self.staged);
+    }
+
+    /// Test-only fault (the counter control): count an overrun that never
+    /// stopped the stream.
+    pub fn debug_count_overrun(&mut self) {
+        self.overruns = sat_add(self.overruns, 1);
     }
 
     pub fn hardware_running(&self) -> bool {
@@ -753,7 +785,9 @@ impl CaptureQueue {
     }
 
     pub fn commit_read(&mut self, frames: u32) {
-        self.staged -= frames.min(self.staged);
+        let n = frames.min(self.staged);
+        self.staged -= n;
+        self.read = sat_add(self.read, n as u64);
     }
 
     /// STOP: what's staged is discarded (the driver zeroes it).
@@ -764,13 +798,13 @@ impl CaptureQueue {
         if self.staged != 0 {
             self.discontinuity = sat_add(self.discontinuity, 1);
         }
-        self.staged = 0;
+        self.discard_staged();
         self.next = 0;
         self.state = State::Stopped;
     }
 
     pub fn fail(&mut self) {
-        self.staged = 0;
+        self.discard_staged();
         self.state = State::Failed;
     }
 

@@ -146,9 +146,11 @@ mod capture;
 #[cfg(all(feature = "audio-capture", feature = "neo-test"))]
 #[allow(unused_imports)]
 pub use capture::{
-    CANARY, StopSite, debug_canary, debug_canary_left, debug_engines_stuck, debug_fill,
-    debug_filled_periods, debug_hide_indicator, debug_scrub_counts, debug_staging_is_zero,
-    debug_stop_fails, debug_stop_fails_at, debug_stop_injected, mic_quiet,
+    CANARY, StopSite, debug_canary, debug_canary_left, debug_canary_period,
+    debug_capture_lose_laps, debug_double_run, debug_empty_overrun, debug_engines_stuck,
+    debug_fill, debug_filled_periods, debug_hide_indicator, debug_lose_period,
+    debug_phantom_overrun, debug_scrub_counts, debug_staging_is_zero, debug_stop_fails,
+    debug_stop_fails_at, debug_stop_injected, mic_quiet,
 };
 #[cfg(feature = "audio-capture")]
 #[allow(unused_imports)] // gate-consumed
@@ -1333,11 +1335,49 @@ pub fn start_service() {
         return;
     }
     crate::sched::spawn("hda-service", service_thread);
+    // The microphone strip follows the state on its own thread: drawing it
+    // waits for the framebuffer lock, which another writer can hold for
+    // 80-130 ms on QEMU, and the service thread must never wait on that
+    // (it starved capture into a lost lap; OT-126 capture cell).
+    #[cfg(feature = "audio-capture")]
+    crate::sched::spawn("hda-mic-strip", mic_strip_thread);
+}
+
+/// Mirror the indicator's state onto the screen, every tick, outside the
+/// driver lock. Exits with the service thread's rule.
+#[cfg(feature = "audio-capture")]
+extern "C" fn mic_strip_thread() -> ! {
+    loop {
+        nap(SERVICE_TICKS);
+        let _ = super::indicator::sync();
+        if matches!(state(), State::Quarantined | State::Stopped) {
+            crate::sched::exit();
+        }
+    }
+}
+
+/// neo-test only: how long the last service loop's parts took, in TSC
+/// cycles (nap, lock wait, pass, the rest of the loop), printed when a lap
+/// is lost, so a late pass names what made it late.
+#[cfg(feature = "neo-test")]
+pub(crate) static LOOP_TSC: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+#[cfg(feature = "neo-test")]
+fn tsc() -> u64 {
+    // SAFETY: RDTSC has no side effects.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+#[cfg(feature = "neo-test")]
+pub(crate) fn loop_timing() -> [u64; 4] {
+    core::array::from_fn(|i| LOOP_TSC[i].load(Ordering::Relaxed))
 }
 
 extern "C" fn service_thread() -> ! {
     loop {
+        #[cfg(feature = "neo-test")]
+        let t0 = tsc();
         nap(SERVICE_TICKS);
+        #[cfg(feature = "neo-test")]
+        let t1 = tsc();
         // The recovery cell's missed-service injection: one long nap, as a
         // starved service thread would take.
         #[cfg(any(
@@ -1360,15 +1400,23 @@ extern "C" fn service_thread() -> ! {
             continue;
         }
         let mut guard = CTRL.lock();
+        #[cfg(feature = "neo-test")]
+        let t2 = tsc();
         if let Some(ctrl) = guard.as_mut()
             && state() == State::Running
         {
             service_pass(ctrl);
         }
         drop(guard);
-        // The microphone strip follows the state, outside the driver lock.
-        #[cfg(feature = "audio-capture")]
-        let _ = super::indicator::sync();
+        #[cfg(feature = "neo-test")]
+        let t3 = tsc();
+        #[cfg(feature = "neo-test")]
+        {
+            let t4 = tsc();
+            for (i, d) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3].into_iter().enumerate() {
+                LOOP_TSC[i].store(d, Ordering::Relaxed);
+            }
+        }
         if matches!(state(), State::Quarantined | State::Stopped) {
             crate::sched::exit();
         }
@@ -1445,13 +1493,28 @@ struct Slot {
     queue: abi::Queue,
     staging: alloc::boxed::Box<abi::ByteRing<{ abi::STAGING_BYTES }>>,
     last_tick: u64,
+    /// The lap-lost branch fired on this stream (relay 856: the bring-up
+    /// retries a repeat only when this is behind its refused START).
+    lap_lost: bool,
 }
 
+/// STARTs refused on a stream whose lap-lost branch had fired.
+static LAP_LOST_REFUSED: AtomicU64 = AtomicU64::new(0);
 static STREAM_STARTS: AtomicU64 = AtomicU64::new(0);
 static STREAM_STOPS: AtomicU64 = AtomicU64::new(0);
 static TEARDOWNS: AtomicU64 = AtomicU64::new(0);
 static PERIODS_PLAYED: AtomicU64 = AtomicU64::new(0);
 static LAPS_LOST: AtomicU64 = AtomicU64::new(0);
+/// Playback streams stopped as XRUN (a drain's end, an underrun or a lost
+/// lap): every START after the first of a stream follows one.
+static PLAY_XRUNS: AtomicU64 = AtomicU64::new(0);
+/// Test-only fault, the bring-up retry's control: the next `n` playback
+/// streams each lose one lap, once some frames have played.
+#[cfg(feature = "neo-test")]
+static DEBUG_LOSE_LAPS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(feature = "neo-test")]
+static DEBUG_LAST_LOST_GEN: AtomicU64 = AtomicU64::new(0);
+
 static READBACK_MISMATCHES: AtomicU64 = AtomicU64::new(0);
 static EAPD_UNCONFIRMED: AtomicU64 = AtomicU64::new(0);
 
@@ -2089,9 +2152,29 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
     let now = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
     let elapsed = now.wrapping_sub(slot.last_tick);
     slot.last_tick = now;
-    if elapsed >= LAP_TICKS {
+    #[cfg(feature = "neo-test")]
+    let forced = slot.queue.query(abi::QUERY_COMPLETED_FRAMES).unwrap_or(0) > 0
+        && DEBUG_LAST_LOST_GEN.load(Ordering::Acquire) != slot.obj.generation()
+        && DEBUG_LOSE_LAPS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok();
+    #[cfg(feature = "neo-test")]
+    if forced {
+        DEBUG_LAST_LOST_GEN.store(slot.obj.generation(), Ordering::Release);
+    }
+    #[cfg(not(feature = "neo-test"))]
+    let forced = false;
+    if elapsed >= LAP_TICKS || forced {
+        // PM ruling on the capture cell: the case names itself.
+        serial_println!(
+            "audio-hda: playback lap lost (service {} ticks late{}); the ring's frames are dropped",
+            elapsed,
+            if forced { ", injected" } else { "" }
+        );
         slot.queue.lap_lost();
+        slot.lap_lost = true;
         LAPS_LOST.fetch_add(1, Ordering::Relaxed);
+        PLAY_XRUNS.fetch_add(1, Ordering::Relaxed);
         stop_or_quarantine(ctrl, play);
         return true;
     }
@@ -2112,6 +2195,7 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
             }
             Some(abi::Step::StopUnderrun) => {
                 PERIODS_PLAYED.fetch_add(1, Ordering::Relaxed);
+                PLAY_XRUNS.fetch_add(1, Ordering::Relaxed);
                 stop_or_quarantine(ctrl, play);
                 return true;
             }
@@ -2119,6 +2203,14 @@ fn playback_step(ctrl: &mut Controller, play: &mut Playback) -> bool {
         }
     }
     played
+}
+
+/// The bring-up retry's control: the next `n` running playback passes
+/// count as lost laps.
+#[cfg(feature = "neo-test")]
+#[allow(dead_code)]
+pub fn debug_lose_laps(n: u32) {
+    DEBUG_LOSE_LAPS.store(n, Ordering::Release);
 }
 
 /// Why a stream call failed, before it becomes an errno.
@@ -2183,6 +2275,7 @@ pub fn open(cfg: abi::Config) -> Result<Arc<AudioStream>, CallError> {
             queue: abi::Queue::new(cfg),
             staging: alloc::boxed::Box::new(abi::ByteRing::new()),
             last_tick: 0,
+            lap_lost: false,
         });
         serial_println!("audio-hda: stream gen={} opened", obj.generation());
         Ok(obj)
@@ -2255,14 +2348,21 @@ pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
     with_slot(obj, |ctrl, play| {
         let slot = play.slot.as_mut().ok_or(CallError::Gone)?;
         if action == abi::ACTION_START {
-            let plan = slot.queue.start().map_err(CallError::Abi)?;
+            let plan = match slot.queue.start() {
+                Ok(plan) => plan,
+                Err(e) => {
+                    if slot.lap_lost {
+                        LAP_LOST_REFUSED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Err(CallError::Abi(e));
+                }
+            };
             let Some(plan) = plan else {
                 return Ok(());
             };
             for r in plan {
                 ctrl.fill_period(slot, r);
             }
-            slot.last_tick = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
             // The descriptor was reset at open or by the last stop.
             if ctrl.program_stream(play, ctrl.bdl_addr).is_err() {
                 if let Some(slot) = play.slot.as_mut() {
@@ -2281,6 +2381,12 @@ pub fn control(obj: &AudioStream, action: u64) -> Result<(), CallError> {
                     ctrl.quarantine("stream-start-failed");
                 }
                 return Err(CallError::NoDevice);
+            }
+            // The lap clock starts at RUN (as capture's): programming and the
+            // route's verbs, which wait for their responses, come before it
+            // and can't let the ring lap.
+            if let Some(slot) = play.slot.as_mut() {
+                slot.last_tick = crate::arch::x86_64::timer::TICKS.load(Ordering::Relaxed);
             }
         } else {
             slot.queue.stop();
@@ -2324,6 +2430,9 @@ pub struct PlaybackReport {
     pub teardowns: u64,
     pub periods: u64,
     pub laps_lost: u64,
+    /// STARTs refused on a stream whose lap-lost branch had fired.
+    pub lap_lost_refused: u64,
+    pub xruns: u64,
     pub converter_running: bool,
 }
 
@@ -2336,6 +2445,8 @@ pub fn playback_report() -> PlaybackReport {
         teardowns: TEARDOWNS.load(Ordering::Relaxed),
         periods: PERIODS_PLAYED.load(Ordering::Relaxed),
         laps_lost: LAPS_LOST.load(Ordering::Relaxed),
+        lap_lost_refused: LAP_LOST_REFUSED.load(Ordering::Relaxed),
+        xruns: PLAY_XRUNS.load(Ordering::Relaxed),
         readback_mismatches: READBACK_MISMATCHES.load(Ordering::Relaxed),
         route_switches: ROUTE_SWITCHES.load(Ordering::Relaxed),
         ..Default::default()

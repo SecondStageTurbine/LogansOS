@@ -888,3 +888,33 @@ Next relay number: **1072**. Next backlog row: **B-43**. Next backlog row: **B-4
 - **PR #231 (audio)**: green on `d41dce296`, trial merge onto main clean; landing run dispatched after this push.
   Remaining after it: #266, #272; then Seat O stops.
 - Open docs item: CP-125's Source line cites an older Linux; fix in the next docs pass.
+
+## 2026-12-26 05:40 UTC
+
+- **PR #231 (audio) did NOT land.** Landing run 51896077539 failed in host tests only: `shard_weights_are_measured_seconds`,
+  "only 601 of 670 suite scenarios are measured: refresh the table". #231 alone and main alone each pass; together
+  (main gained F0a's scenarios) they cross the threshold. (An earlier push of this entry said it had landed; that was
+  wrong, written before reading the lander's output.) Seat O told to merge main and refresh the shard weight table.
+  Remaining audio: #231, #266, #272. Expect the same on the next PR that adds scenarios, F0b included.
+- **F0b build, two design corrections ruled by the PM** (Seat Q stopped and asked both times):
+  1. Kernel Rust at opt-level 0 keeps a panic arm on every atomic access and index, so the closed-chain gate could never
+     pass, the #271/#265 marks included. Ruling: the reporter is its own `no_std` crate with a per-package profile
+     override (one code generation in every kernel), and the marks' write side moves into it with the old functions as
+     thin wrappers. Spike passed: chains closed in dev and product, identical instructions with `codegen-units = 1`,
+     marks queryable, 18 existing scenarios still pass.
+  2. The design had the terminal NMI claim the panic word, which would stop the whole machine. Ruling: the NMI uses the
+     reporter in a non-claiming mode (emit, publish to its slot, halt); the durable copy is made by a surviving CPU from
+     the READY slot, logged once, or becomes its own small rung after F0b if not contained. This changes what relays
+     1065, 1069 and 1071 reviewed for the NMI and leads the F0b PR's review notes.
+- F0b WIP is on `claude/ot134-f0b-fatal-reporter` (`3c3632f13`); note section 22 updated by the seat.
+
+## 2026-12-26 08:35 UTC
+
+- **PR #231 (audio) LANDED** as `4f5809dbe` (second landing run 51914385536, check exit 0, deletions 0, scan clean). It
+  carries the shard timing refresh: 670 of 670 scenarios measured. Seat O told to merge main into #266. Remaining: #266, #272.
+- **F0b**: built on `claude/ot134-f0b-fatal-reporter`; local regression clean (60 scenarios, 22 controls, 12 kill-switch
+  runs; gate 18 entries, 0 failures). Seat Q told to merge main and open the PR. Points for the review, in the PR:
+  the separate crate and the marks moved into it; the non-claiming NMI with the peer-made durable copy; six
+  re-specified scenarios; kill switch NOT byte-identical (function bodies identical by `scripts/compare-kernel-functions.py`,
+  two functions exchanged, one constant moved; 423 bytes of `.text` differ) -- flagged to the PL; a default-build
+  scenario added so `terminal_cpu_never_flushes` keeps a live control.

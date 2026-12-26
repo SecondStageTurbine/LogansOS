@@ -50,6 +50,57 @@ fn capture_parses_only_when_the_build_has_capture() {
 }
 
 #[test]
+fn the_capture_ledger_balances_through_reads_overruns_stops_and_failure() {
+    // PM ruling on the capture cell: every completed frame was read,
+    // discarded by an explicit STOP or failure, or is still staged.
+    let balanced = |q: &CaptureQueue| {
+        let (c, r, d) = q.ledger();
+        c == r + d + q.staged() as u64
+    };
+    let mut q = CaptureQueue::new(CFG);
+    q.start().unwrap();
+    for _ in 0..4 {
+        q.period_done();
+    }
+    assert!(balanced(&q));
+    // Overrun with staging full: staged stays readable, nothing lost.
+    assert_eq!(q.period_done(), Some(CaptureStep::StopOverrun));
+    assert!(balanced(&q));
+    q.commit_read(480);
+    q.commit_read(100);
+    assert!(balanced(&q));
+    assert_eq!(q.ledger(), (1920, 580, 0));
+    // STOP discards what's left, and says so.
+    q.stop();
+    assert_eq!(q.ledger(), (1920, 580, 1340));
+    assert!(balanced(&q));
+    // Again, ending in a failure.
+    q.start().unwrap();
+    q.period_done();
+    q.fail();
+    assert_eq!(q.ledger(), (2400, 580, 1820));
+    assert!(balanced(&q));
+    // A stream that ends with frames staged: they are discarded.
+    let mut q = CaptureQueue::new(CFG);
+    q.start().unwrap();
+    q.period_done();
+    q.discard_staged();
+    assert_eq!(q.ledger(), (480, 0, 480));
+    // The control: a period lost unaccounted breaks the balance.
+    let mut q = CaptureQueue::new(CFG);
+    q.start().unwrap();
+    q.period_done();
+    q.period_done();
+    q.debug_lose(480);
+    assert!(!balanced(&q));
+    // The other control: an overrun counted without a stop.
+    let mut q = CaptureQueue::new(CFG);
+    q.debug_count_overrun();
+    assert_eq!(q.query(QUERY_OVERRUNS), Ok(1));
+    assert_eq!(q.state(), State::Stopped);
+}
+
+#[test]
 fn the_capture_queue_stages_finished_periods_and_stops_on_overrun() {
     let mut q = CaptureQueue::new(CFG);
     assert_eq!(q.read_span(480), Err(AbiError::Again));
@@ -409,11 +460,15 @@ fn the_framebuffer_lock_is_never_taken_under_the_driver_lock() {
     assert!(control.contains("with_interrupts_enabled(indicator::show)"));
     assert!(control.contains("with_interrupts_enabled(indicator::sync)"));
     assert!(!control.contains("CTRL.lock()"));
-    // The service thread syncs after dropping the guard.
+    // The strip has its own thread, which takes no driver lock; the service
+    // thread never draws it (a framebuffer wait there starved capture into
+    // a lost lap: the capture cell, 2026-12-13).
     let service = code(body(HDA_RS, "extern \"C\" fn service_thread()"));
-    let dropped = service.find("drop(guard);").expect("drop");
-    let synced = service.find("indicator::sync()").expect("sync");
-    assert!(dropped < synced);
+    assert!(!service.contains("indicator::sync"));
+    let strip = code(body(HDA_RS, "extern \"C\" fn mic_strip_thread()"));
+    assert!(strip.contains("super::indicator::sync()"));
+    assert!(!strip.contains("CTRL.lock()"));
+    assert!(code(HDA_RS).contains("crate::sched::spawn(\"hda-mic-strip\", mic_strip_thread);"));
 }
 
 #[test]
@@ -1034,4 +1089,43 @@ fn b31_the_lose_control_parts_them_and_the_fifth_period_is_clamped() {
     let (e, path) = cap_search(&ops).unwrap_err();
     assert_eq!(e, "the ledger and the ring disagree", "{path:?}");
     assert!(matches!(path.last(), Some(CapOp::LoseControl)), "{path:?}");
+}
+
+/// B-31, through the real lose control (`CaptureQueue::debug_lose`, armed
+/// once by `debug_lose_period` and applied in `stage_period` right after
+/// the push). One drop leaves the ledger a period short for good; with no
+/// reader, the ring fills at four periods while the ledger counts three,
+/// so `period_done` admits a fifth that `ByteRing::push` clamps to 0: the
+/// `debug_assert_eq!(pushed, period.len())` in `stage_period`.
+#[test]
+fn b31_one_lose_control_drop_lets_a_fifth_period_into_a_full_ring() {
+    let mut q = CaptureQueue::new(CFG);
+    let mut ring = ByteRing::<STAGING_BYTES>::new();
+    q.start().unwrap();
+    let mut armed = true;
+    let mut pushed = Vec::new();
+    for _ in 0..5 {
+        let Some(CaptureStep::Stage(_)) = q.period_done() else {
+            panic!("the ledger refused period {}", pushed.len() + 1);
+        };
+        let period = [0x5au8; 480 * 4];
+        pushed.push(ring.push(&period));
+        if std::mem::replace(&mut armed, false) {
+            q.debug_lose(period.len() as u32 / 4);
+        }
+    }
+    assert_eq!(pushed, [1920, 1920, 1920, 1920, 0]);
+    assert_eq!(ring.len(), STAGING_BYTES);
+    assert_eq!(
+        q.staged() as usize * 4,
+        STAGING_BYTES,
+        "the ledger caught up only by the clamped period"
+    );
+    // Without the drop the ledger refuses the fifth as an overrun.
+    let mut q = CaptureQueue::new(CFG);
+    q.start().unwrap();
+    for _ in 0..4 {
+        assert!(matches!(q.period_done(), Some(CaptureStep::Stage(_))));
+    }
+    assert_eq!(q.period_done(), Some(CaptureStep::StopOverrun));
 }

@@ -11910,6 +11910,11 @@ mod audio_capture_tests {
         sys_audio_query(s, abi::QUERY_STATE)
     }
 
+    /// The fixture's exit when every leg passed but the raw overrun leg
+    /// drained nothing (the kernel decides whether a lost lap explains it).
+    pub const EMPTY_DRAIN: i32 = 200;
+    static EMPTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
     /// Spin until the 16 kHz client's stream is in XRUN.
     fn wait_xrun(mic: &libneo::Capture16k, code: i32) -> Result<(), i32> {
         let mut spins = 0u64;
@@ -12090,8 +12095,15 @@ mod audio_capture_tests {
         }
         expect(53, state(s), abi::State::Xrun as i64)?;
         check(54, sys_audio_query(s, abi::QUERY_OVERRUNS) >= 1)?;
-        // What was staged stays readable, then nothing.
-        check(55, drain(s, 56)? > 0)?;
+        // What was staged stays readable, then nothing. Nothing at all is
+        // allowed only when the overrun was a lap lost before anything was
+        // staged: this leg then ends with EMPTY_DRAIN instead of 0, and the
+        // kernel passes that only if its driver counted such a lap (relay
+        // 845 ruling).
+        if drain(s, 56)? == 0 {
+            say("audio-capture-fixture: overrun left nothing staged\n");
+            EMPTY.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         expect(57, sys_audio_read(s, &mut buf), EAGAIN)?;
         expect(59, sys_audio_control(s, abi::ACTION_STOP), 0)?;
 
@@ -12270,7 +12282,11 @@ mod audio_capture_tests {
                 } else {
                     "audio-capture-fixture: refusals=ok read=48000 duplex=ok overrun=ok revoke=ok client16k=8000 client_overrun=reported client_overruns=each epipe_first=ok\n"
                 });
-                0
+                if EMPTY.load(core::sync::atomic::Ordering::Relaxed) {
+                    EMPTY_DRAIN
+                } else {
+                    0
+                }
             }
             Err(code) => code,
         }
@@ -12480,6 +12496,10 @@ mod audio_bringup {
     /// repeat counts as failed.
     const RESTARTS_MAX: u32 = 5;
 
+    /// A repeat that lost audio (a lost lap left frames that can never
+    /// play). It fails the step; there is no retry (PM, 2026-12-13).
+    const LOST_AUDIO: i32 = 23;
+
     /// One repeat: open, feed the whole program, START once the queue is
     /// full, wait for every frame, close. A stream that stops on its own
     /// (XRUN: the service fell behind, which a loaded machine can do) is
@@ -12565,9 +12585,16 @@ mod audio_bringup {
                         break;
                     }
                     restarts += 1;
-                    if restarts > RESTARTS_MAX || sys_audio_control(s, abi::ACTION_START) != 0 {
+                    if restarts > RESTARTS_MAX {
                         let _ = sys_close(FileHandle(s));
                         return Err(19);
+                    }
+                    if sys_audio_control(s, abi::ACTION_START) != 0 {
+                        // Refused with frames still missing: a lost lap
+                        // dropped the ring and too little is staged to start
+                        // (correct; PM ruling). This repeat lost audio.
+                        let _ = sys_close(FileHandle(s));
+                        return Err(LOST_AUDIO);
                     }
                 }
                 _ => {
@@ -12597,6 +12624,10 @@ mod audio_bringup {
         let cap = find_cap().ok_or(1)?;
         let mut played = Ok(());
         let mut restarts = 0;
+        // No retry (PM, 2026-12-13): the lost laps the cell used to see were
+        // the driver's own (the lap clock started before RUN; the strip was
+        // drawn on the service thread). A repeat that loses audio fails the
+        // step (23).
         for _ in 0..REPEATS {
             match play_once(cap) {
                 Ok(r) => restarts += r,
@@ -12716,11 +12747,12 @@ mod audio_bringup {
             let p_closed = p.is_none_or(|p| {
                 sys_audio_control(p, abi::ACTION_STOP) == 0 && sys_close(FileHandle(p)) == 0
             });
-            let r = r?;
+            // Cleanup is checked before the leg's own verdict is returned
+            // (relay 880 item 4): a cleanup failure can't hide behind it.
             if !stopped || !closed || !p_closed {
                 return Err(34);
             }
-            Ok(r)
+            r
         }
 
         fn leg_inner(s: u32, p: Option<u32>) -> Result<(Summary, u32), i32> {
@@ -12730,6 +12762,7 @@ mod audio_bringup {
             let mut got: u64 = 0;
             let mut fed: u64 = 0;
             let mut restarts: u32 = 0;
+            let mut cap_restarts: u32 = 0;
             let mut spins: u64 = 0;
             let mut p_started = false;
             if sys_audio_control(s, abi::ACTION_START) != 0 {
@@ -12780,7 +12813,17 @@ mod audio_bringup {
                     return Err(39);
                 } else if sys_audio_query(s, abi::QUERY_STATE) == abi::State::Xrun as i64 {
                     restarts += 1;
-                    if restarts > RESTARTS_MAX || sys_audio_control(s, abi::ACTION_START) != 0 {
+                    cap_restarts += 1;
+                    // Over the printed bound (relay 856 control), apart
+                    // from a refused START.
+                    if restarts > RESTARTS_MAX {
+                        return Err(43);
+                    }
+                    let r = sys_audio_control(s, abi::ACTION_START);
+                    if r != 0 {
+                        say(&alloc::format!(
+                            "audio-bringup: capture restart {restarts} refused ({r})\n"
+                        ));
                         return Err(40);
                     }
                 }
@@ -12796,6 +12839,20 @@ mod audio_bringup {
             }
             // The buffers held microphone samples.
             buf.fill(0);
+            // PM ruling on the capture cell: the recovery is checked, not
+            // the absence of overruns. Every overrun was followed by exactly
+            // one restart (relay 856: an overrun with no restart, even a
+            // final one after the last read, fails), each overrun is one
+            // discontinuity, and the stream did not end in XRUN.
+            let overruns = sys_audio_query(s, abi::QUERY_OVERRUNS);
+            let disc = sys_audio_query(s, abi::QUERY_DISCONTINUITY);
+            let xrun_now = sys_audio_query(s, abi::QUERY_STATE) == abi::State::Xrun as i64;
+            say(&alloc::format!(
+                "audio-bringup: capture leg restarts={cap_restarts} overruns={overruns} discontinuity={disc} xrun_at_end={xrun_now} bound={RESTARTS_MAX}\n"
+            ));
+            if overruns != cap_restarts as i64 || disc != overruns || xrun_now {
+                return Err(42);
+            }
             Ok((m.summary(), restarts))
         }
 
