@@ -2107,7 +2107,13 @@ pair. The report names the caller that is not.
 **The indirect sites after P0b:** 3 in each of the four windows (two bodies, two kernels), all in
 `core::fmt::write`. R1 clears them or records their targets.
 
-### 23.3 Where the build differs from the paper
+### 23.3 The rungs (supersedes 18.5's R5 row; the others stand)
+
+| Rung | What | Depends on | Gate |
+|---|---|---|---|
+| R5 | The checker's two accounts (17.10); high-water marks measured, against the acceptance rule in 17.8; **and the bound of an exit's own chain** (`sched::exit`, B-42's static half, PM 2026-12-26): its recursion ruled on, its indirect sites resolved, the log's hashing accounted, so the four entries recorded since #270 come off the recorded list | R2, R4 | the checker's tests; both code generations; the four bounded |
+
+### 23.4 Where the build differs from the paper
 
 - **19.3 item 5.** `enable_interrupts` does not stop the run itself. In test kernels it records a call at
   non-zero depth, and the stub's check on the body's return stops it, naming the enable. A stop from every
@@ -2125,4 +2131,5 @@ pair. The report names the caller that is not.
   that case.
 - **21 and B-42.** The kill runs at depth 0, and the checker now follows an exit as an exit with a depth.
   `sched::exit`'s own chain has no bound (recursion, indirect calls, the log's hashing), so the four entries
-  stay recorded with a corrected reason. The static bound is R5's.
+  stay recorded with a corrected reason, and a host test pins that list to exactly those four. The static
+  bound is R5's (23.3; PM, 2026-12-26). P0b proves where the kill runs, not how deep `sched::exit` goes.
