@@ -32,5 +32,17 @@ publish-base-first = []
 slot-flag-only = []
 # 22.7 group 4e: a loser writes the exit port.
 loser-exits = ["test-tail"]
+# 22.7 group 3: the owner does not walk the slots.
+walks-off = []
+# 22.7 group 4a: a nested entry stores nothing; and no depth check, so a
+# fault in the reporter starts the report again.
+slot-store-off = []
+no-depth-check = []
+# 22.7 group 5: the transmitter poll has no bound.
+uart-unbounded-poll = []
+# 22.7 group 8: the stack measurement reports 64 KiB more than it found.
+measure-excess = ["test-tail"]
+# 22.7 group 9c: a mode too small for one glyph is published anyway.
+publish-small-anyway = []
 
 [dependencies]

@@ -30,7 +30,7 @@ mod imp {
     #[inline(always)]
     pub(crate) fn loser_published() {}
     #[inline(always)]
-    pub(crate) fn verdict(_out: &mut Out, _record: &Record) {}
+    pub(crate) fn verdict(_out: &mut Out, _record: &Record, _slot: usize) {}
     #[allow(dead_code)]
     fn _unused(_: &AtomicU32) {}
 }
@@ -64,6 +64,7 @@ mod imp {
     pub const OBSERVE_UART_DROPPED: u32 = 1 << 6;
     pub const OBSERVE_CANARY: u32 = 1 << 7;
     pub const OBSERVE_ON_STACK: u32 = 1 << 8;
+    pub const OBSERVE_EARLY_SET: u32 = 1 << 9;
 
     /// "Any vector" for an expectation.
     pub const ANY_VECTOR: u32 = 0x100;
@@ -271,6 +272,10 @@ mod imp {
         while at < top && unsafe { (at as *const u8).read_volatile() } == fill {
             at += 1;
         }
+        // 22.7 group 8's control: an injected measurement excess.
+        if cfg!(feature = "measure-excess") {
+            return top - at + 0x1_0000;
+        }
         top - at
     }
 
@@ -299,7 +304,11 @@ mod imp {
     /// the armed observers (fixed, direct, bounded reads made after the
     /// report), print the verdict and end the run.
     #[inline(never)]
-    pub(crate) fn verdict(out: &mut Out, record: &Record) {
+    pub(crate) fn verdict(out: &mut Out, record: &Record, slot: usize) {
+        // 22.7 group 5: the report above ran with a transmitter that never
+        // read as ready; the verdict below must reach the runner.
+        let dropped = uart::dropped();
+        uart::set_never_ready_for_test(false);
         if !ARMED.load(Ordering::Acquire) {
             return fail(out, b"unexpected_trap");
         }
@@ -381,8 +390,11 @@ mod imp {
                 return fail(out, b"screen_not_absent");
             }
         }
-        if observers & OBSERVE_UART_DROPPED != 0 && uart::dropped() == 0 {
+        if observers & OBSERVE_UART_DROPPED != 0 && dropped == 0 {
             return fail(out, b"uart_never_dropped");
+        }
+        if observers & OBSERVE_EARLY_SET != 0 && slot != slots::EARLY {
+            return fail(out, b"not_the_early_set");
         }
         out.put_str(b"NEO_TEST/1 event=PASS name=");
         put_scenario(out);
@@ -393,7 +405,9 @@ mod imp {
         out.put_str(b" glyph_stores=");
         out.put_hex(stores as u64);
         out.put_str(b" uart_dropped=");
-        out.put_hex(uart::dropped() as u64);
+        out.put_hex(dropped as u64);
+        out.put_str(b" slot=");
+        out.put_hex(slot as u64);
         out.put_str(b"\n");
         exit(EXIT_SUCCESS);
     }
@@ -402,9 +416,9 @@ mod imp {
 #[cfg(feature = "test-tail")]
 pub use imp::{
     ANY_VECTOR, EXIT_FAILURE, EXIT_REPORTER_FAULT, EXIT_SUCCESS, OBSERVE_BAND_PIXELS,
-    OBSERVE_CANARY, OBSERVE_DEVICE_FLUSHES_UNCHANGED, OBSERVE_INFERENCE_GUARD, OBSERVE_ON_STACK,
-    OBSERVE_OWNER_ROUTE, OBSERVE_SCREEN_ABSENT, OBSERVE_STACK_WRITTEN, OBSERVE_UART_DROPPED, arm,
-    fault_after_first_line, fault_at_stage, losers, observe_canary, observe_flushes,
-    observe_forced, observe_guard, observe_on_stack, observe_stack, set_scenario,
+    OBSERVE_CANARY, OBSERVE_DEVICE_FLUSHES_UNCHANGED, OBSERVE_EARLY_SET, OBSERVE_INFERENCE_GUARD,
+    OBSERVE_ON_STACK, OBSERVE_OWNER_ROUTE, OBSERVE_SCREEN_ABSENT, OBSERVE_STACK_WRITTEN,
+    OBSERVE_UART_DROPPED, arm, fault_after_first_line, fault_at_stage, losers, observe_canary,
+    observe_flushes, observe_forced, observe_guard, observe_on_stack, observe_stack, set_scenario,
 };
 pub(crate) use imp::{after_first_line, at_stage, loser_published, reporter_fault, verdict};

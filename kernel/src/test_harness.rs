@@ -313,6 +313,35 @@ const SCENARIO: &str = "fatal_report_holding_serial";
     not(feature = "neo-test-fatal-report-nmi-timing")
 ))]
 const SCENARIO: &str = "fatal_report_nmi";
+#[cfg(all(
+    feature = "neo-test-fatal-second-cpu",
+    not(feature = "neo-test-fatal-slot-before"),
+    not(feature = "neo-test-fatal-slot-mid"),
+    not(feature = "neo-test-fatal-slot-after")
+))]
+const SCENARIO: &str = "fatal_second_cpu";
+#[cfg(feature = "neo-test-fatal-slot-before")]
+const SCENARIO: &str = "fatal_slot_before";
+#[cfg(feature = "neo-test-fatal-slot-mid")]
+const SCENARIO: &str = "fatal_slot_mid";
+#[cfg(feature = "neo-test-fatal-slot-after")]
+const SCENARIO: &str = "fatal_slot_after";
+#[cfg(feature = "neo-test-fatal-reporter-fault")]
+const SCENARIO: &str = "fatal_reporter_fault";
+#[cfg(feature = "neo-test-fatal-uart-never-ready")]
+const SCENARIO: &str = "fatal_uart_never_ready";
+#[cfg(feature = "neo-test-fatal-peer-in-sink")]
+const SCENARIO: &str = "fatal_peer_in_sink";
+#[cfg(feature = "neo-test-fatal-early")]
+const SCENARIO: &str = "fatal_early";
+#[cfg(feature = "neo-test-fatal-fb-mid-publication")]
+const SCENARIO: &str = "fatal_fb_mid_publication";
+#[cfg(feature = "neo-test-fatal-fb-small-mode")]
+const SCENARIO: &str = "fatal_fb_small_mode";
+#[cfg(feature = "neo-test-fatal-during-panic")]
+const SCENARIO: &str = "fatal_during_panic";
+#[cfg(feature = "neo-test-fatal-holding-console-fb")]
+const SCENARIO: &str = "fatal_holding_console_fb";
 #[cfg(feature = "neo-test-fatal-report-nmi-timing")]
 const SCENARIO: &str = "fatal_report_nmi_timing";
 #[cfg(feature = "neo-test-fatal-report-nmi-sink")]
@@ -7356,6 +7385,8 @@ pub fn run_selected_scenario(_ipc_smoke: fn() -> i32) -> ! {
 
     #[cfg(feature = "neo-test-fatal-report-holding-serial")]
     run_fatal_report();
+    #[cfg(feature = "neo-test-fatal-f0b")]
+    run_fatal_f0b();
     #[cfg(feature = "neo-test-user-top-page-refused")]
     run_user_top_page();
 
@@ -8180,6 +8211,8 @@ pub fn unexpected_trap(kind: &str) -> ! {
 }
 
 pub fn panic_failed(_info: &PanicInfo) -> ! {
+    #[cfg(feature = "neo-test-fatal-during-panic")]
+    fatal_f0b_panic_verdict();
     #[cfg(feature = "neo-test-fatal-report-no-flush")]
     fatal_report_no_flush_verdict();
     #[cfg(feature = "neo-test-fb-panic-holding-serial")]
@@ -16301,6 +16334,161 @@ static FATAL_REPORT_ARMED: core::sync::atomic::AtomicBool =
     feature = "neo-test-fatal-report-nmi-sink"
 ))]
 static FATAL_REPORT_FLUSHES_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+/// OT-134 F0b's own scenarios (note 22.7): the peer thread is on CPU 1.
+#[cfg(feature = "neo-test-fatal-f0b")]
+static FATAL_F0B_PEER_READY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// A peer on CPU 1 that takes its own fatal trap as soon as another CPU has
+/// claimed the output (groups 3, 4b to 4e, 10), or that sits inside a sink
+/// write holding the sink's lock (group 6).
+#[cfg(feature = "neo-test-fatal-f0b")]
+extern "C" fn fatal_f0b_peer() -> ! {
+    crate::arch::x86_64::disable_interrupts();
+    #[cfg(feature = "neo-test-fatal-peer-in-sink")]
+    {
+        crate::log::block_sink::hold_sink_lock_for_test();
+        FATAL_F0B_PEER_READY.store(true, Ordering::Release);
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(not(feature = "neo-test-fatal-peer-in-sink"))]
+    {
+        let claim = crate::fatal::env().claim;
+        FATAL_F0B_PEER_READY.store(true, Ordering::Release);
+        while claim.load(Ordering::Acquire) == neo_fatal::NO_OWNER {
+            core::hint::spin_loop();
+        }
+        // Groups 4b to 4d: this CPU's publication is interrupted at a
+        // stage by a second `#UD`.
+        #[cfg(feature = "neo-test-fatal-slot-before")]
+        neo_fatal::test_tail::fault_at_stage(neo_fatal::slots::Stage::BeforeReserve);
+        #[cfg(feature = "neo-test-fatal-slot-mid")]
+        neo_fatal::test_tail::fault_at_stage(neo_fatal::slots::Stage::MidCopy);
+        #[cfg(feature = "neo-test-fatal-slot-after")]
+        neo_fatal::test_tail::fault_at_stage(neo_fatal::slots::Stage::AfterReady);
+        // SAFETY: the fault is the scenario.
+        unsafe { core::arch::asm!("ud2", options(noreturn)) }
+    }
+}
+
+#[cfg(feature = "neo-test-fatal-f0b")]
+fn fatal_f0b_start_peer() {
+    if !crate::sched::scheduler::cpu_scheduler_ready(1) {
+        fail("reason=cpu1_scheduler_not_ready (needs NEO_SMP>=2)");
+    }
+    let peer = crate::sched::thread::Thread::new("fatal-f0b-peer", fatal_f0b_peer);
+    if crate::sched::scheduler::place_thread_on_cpu(peer, 1).is_err() {
+        fail("reason=fatal_f0b_peer_not_placed");
+    }
+    for _ in 0..4_000_000 {
+        if FATAL_F0B_PEER_READY.load(Ordering::Acquire) {
+            return;
+        }
+        crate::sched::yield_now();
+    }
+    fail("reason=fatal_f0b_peer_never_ready");
+}
+
+/// Groups 9a and 9b: a `#UD` on the boot CPU before its registration, with
+/// no framebuffer published (9a: right after trap install; 9b: between the
+/// publication's geometry and its base). The reporter must use the early
+/// set, report on the UART and make no screen store.
+#[cfg(any(
+    feature = "neo-test-fatal-early",
+    feature = "neo-test-fatal-fb-mid-publication"
+))]
+pub fn fatal_f0b_early() -> ! {
+    use neo_fatal::test_tail as tail;
+    serial_println!("NEO_TEST/1 event=BEGIN name={} phase=early", SCENARIO);
+    tail::arm(
+        crate::fatal::Kind::Exception,
+        6,
+        tail::OBSERVE_SCREEN_ABSENT | tail::OBSERVE_EARLY_SET,
+    );
+    // SAFETY: the fault is the scenario.
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
+}
+
+/// OT-134 F0b's scenarios that fault from the test thread (note 22.7).
+#[cfg(feature = "neo-test-fatal-f0b")]
+fn run_fatal_f0b() -> ! {
+    use neo_fatal::test_tail as tail;
+    #[cfg(feature = "neo-test-fatal-peer-in-sink")]
+    {
+        use crate::log::block_sink::{
+            BlockDeviceLogSink, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE,
+        };
+        let Some(device) = crate::drivers::block::get_device(0) else {
+            fail("reason=no_sink_disk");
+        };
+        let sink = BlockDeviceLogSink::new(device, DEFAULT_REGION_OFFSET, DEFAULT_REGION_SIZE)
+            .unwrap_or_else(|_| fail("reason=sink_geometry"));
+        if sink.install().is_err() {
+            fail("reason=sink_install");
+        }
+        for line in 0..4 {
+            serial_println!("fatal_f0b: staged line {}", line);
+        }
+    }
+    #[cfg(any(
+        feature = "neo-test-fatal-second-cpu",
+        feature = "neo-test-fatal-peer-in-sink",
+        feature = "neo-test-fatal-during-panic"
+    ))]
+    fatal_f0b_start_peer();
+    crate::arch::x86_64::disable_interrupts();
+    // Group 10: an ordinary panic owns the output; CPU 1's fatal trap is
+    // printed by the panic's walks (`fatal_f0b_panic_verdict`).
+    #[cfg(feature = "neo-test-fatal-during-panic")]
+    panic!("fatal_during_panic: an ordinary panic");
+    #[cfg(not(feature = "neo-test-fatal-during-panic"))]
+    {
+        let mut observers = 0;
+        if cfg!(feature = "neo-test-fatal-uart-never-ready") {
+            observers |= tail::OBSERVE_UART_DROPPED | tail::OBSERVE_BAND_PIXELS;
+        }
+        if cfg!(feature = "neo-test-fatal-holding-console-fb") {
+            observers |= tail::OBSERVE_BAND_PIXELS;
+        }
+        if cfg!(feature = "neo-test-fatal-fb-small-mode") {
+            observers |= tail::OBSERVE_SCREEN_ABSENT;
+        }
+        #[cfg(feature = "neo-test-fatal-peer-in-sink")]
+        {
+            tail::observe_flushes(crate::log::block_sink::device_flushes_for_test());
+            observers |= tail::OBSERVE_DEVICE_FLUSHES_UNCHANGED;
+        }
+        #[cfg(feature = "neo-test-fatal-holding-console-fb")]
+        {
+            crate::drivers::fb::progress::hold_console_lock_for_test();
+            crate::drivers::fb::hold_lock_for_test();
+        }
+        #[cfg(feature = "neo-test-fatal-reporter-fault")]
+        tail::fault_after_first_line();
+        tail::arm(crate::fatal::Kind::Exception, 6, observers);
+        // Group 5: from here the transmitter never reads as ready; the
+        // reporter's verdict step restores it for its own lines.
+        #[cfg(feature = "neo-test-fatal-uart-never-ready")]
+        neo_fatal::uart::set_never_ready_for_test(true);
+        // SAFETY: the fault is the scenario.
+        unsafe { core::arch::asm!("ud2", options(noreturn)) }
+    }
+}
+
+/// Group 10, from the panic handler after its walks: the expected panic.
+/// The runner requires CPU 1's "second fatal" lines before this verdict.
+#[cfg(feature = "neo-test-fatal-during-panic")]
+fn fatal_f0b_panic_verdict() {
+    serial_println!(
+        "NEO_TEST/1 event=PASS name={} expected_panic=ordinary second_fatal=walked",
+        SCENARIO
+    );
+    write_debug_exit_port(EXIT_SUCCESS);
+    crate::arch::halt_forever();
+}
 
 /// OT-134 F0. Ring 0 takes an invalid-opcode fault while it holds the
 /// serial lock, as code that faults in the middle of a print does.

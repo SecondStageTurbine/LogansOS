@@ -9760,6 +9760,118 @@ const TEST_SCENARIOS: &[TestScenario] = &[
         ignored: false,
         limine_kaslr: None,
     },
+    // OT-134 F0b, 22.7 group 3 and 4e: CPU 1 takes a fatal trap while CPU 0 reports; the
+    // owner prints it under "second fatal" and ends the run itself.
+    // Controls: fatal-walks-off, fatal-loser-exits (both must FAIL).
+    TestScenario {
+        name: "fatal_second_cpu",
+        feature: "neo-test-fatal-second-cpu",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 4a: the owner faults in its own report. The run ends with
+    // the reporter-fault exit code carrying the slot's state (READY).
+    // Controls: fatal-slot-store-off, fatal-no-depth-check (must FAIL).
+    TestScenario {
+        name: "fatal_reporter_fault",
+        feature: "neo-test-fatal-reporter-fault",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 4b: the loser is interrupted before it reserves its slot:
+    // the nested trap's record is the one published.
+    TestScenario {
+        name: "fatal_slot_before",
+        feature: "neo-test-fatal-slot-before",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 4c: interrupted in the middle of the copy: the slot is
+    // printed as incomplete, with the nested word. Control:
+    // fatal-slot-flag-only (must FAIL).
+    TestScenario {
+        name: "fatal_slot_mid",
+        feature: "neo-test-fatal-slot-mid",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 4d: interrupted after READY: the first record, and the
+    // nested word.
+    TestScenario {
+        name: "fatal_slot_after",
+        feature: "neo-test-fatal-slot-after",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 5: the transmitter never reads as ready during the report.
+    // Control: fatal-uart-unbounded-poll (must FAIL by timeout).
+    TestScenario {
+        name: "fatal_uart_never_ready",
+        feature: "neo-test-fatal-uart-never-ready",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 6: CPU 1 holds the sink's lock inside a write. Control:
+    // fatal-report-flush-first (must FAIL by timeout).
+    TestScenario {
+        name: "fatal_peer_in_sink",
+        feature: "neo-test-fatal-peer-in-sink",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 9a: a fatal before the framebuffer is published and before
+    // the boot CPU is registered: the early set, the UART, no screen store.
+    TestScenario {
+        name: "fatal_early",
+        feature: "neo-test-fatal-early",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 9b: a fatal between the publication's geometry and its
+    // base. Control: fatal-publish-base-first (must FAIL
+    // reason=geometry_read_before_ready).
+    TestScenario {
+        name: "fatal_fb_mid_publication",
+        feature: "neo-test-fatal-fb-mid-publication",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 9c: a mode too small for one glyph is not published.
+    // Control: fatal-publish-small-anyway (must FAIL).
+    TestScenario {
+        name: "fatal_fb_small_mode",
+        feature: "neo-test-fatal-fb-small-mode",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 10: a fatal on CPU 1 while an ordinary panic owns the
+    // output. Control: panic-walks-off (must FAIL).
+    TestScenario {
+        name: "fatal_during_panic",
+        feature: "neo-test-fatal-during-panic",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
+    // OT-134 F0b, 22.7 group 2: the console's and the framebuffer's locks both held.
+    // Control: fatal-report-takes-fb (must FAIL by timeout).
+    TestScenario {
+        name: "fatal_holding_console_fb",
+        feature: "neo-test-fatal-holding-console-fb",
+        user_feature: None,
+        ignored: false,
+        limine_kaslr: None,
+    },
     // Relay 1071: the terminal NMI with `serial-timing`, whose exit summary
     // is a waiting print. The run must reach the exit port with the serial
     // lock held. Control: fatal-report-terminal-flushes (timeout after PASS).
@@ -21532,6 +21644,7 @@ fn scenario_uses_storage_disk(scenario: TestScenario) -> bool {
         || scenario.name == "fatal_report_no_flush"
         || scenario.name == "fatal_report_holding_sink"
         || scenario.name == "fatal_report_nmi_sink"
+        || scenario.name == "fatal_peer_in_sink"
         || scenario.name == "irq_sink_flush"
         || scenario.name == "sink_gate_flush"
         || scenario.name == "sink_gate_flush_two"
@@ -21797,6 +21910,7 @@ fn prepare_storage_disks(scenario_name: &str) -> Result<Vec<PathBuf>, String> {
         || scenario_name == "fatal_report_no_flush"
         || scenario_name == "fatal_report_holding_sink"
         || scenario_name == "fatal_report_nmi_sink"
+        || scenario_name == "fatal_peer_in_sink"
         || scenario_name == "irq_sink_flush"
         || scenario_name == "sink_gate_flush"
         || scenario_name == "sink_gate_gs_unknown"
@@ -25549,7 +25663,50 @@ fn check_serial_probe_transcript(scenario: &str, serial: &str) -> Result<(), Str
     Ok(())
 }
 
+/// OT-134 F0b (note 22.3): a fault in the reporter itself, on the CPU that
+/// owns the output, ends a test run with this code. Bits 0 and 1 are the
+/// slot's final state (2: READY); bit 2 says the nested word was written.
+const TEST_EXIT_REPORTER_FAULT: u32 = 0x20;
+
+/// `fatal_reporter_fault` (22.7 group 4a): the run must end with the
+/// reporter-fault code and a READY slot, after exactly one first line of the
+/// report (a second would be a restarted report) and with no verdict frame.
+fn require_reporter_fault(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    let want = qemu_debug_exit_status(TEST_EXIT_REPORTER_FAULT | 2);
+    if observed.exit_status.code() != Some(want) {
+        return Err(format!(
+            "`{}` did not exit with the reporter-fault code and a READY slot (want status {want}); status={} serial={}",
+            scenario.name,
+            observed.exit_status,
+            observed.serial_log.display()
+        ));
+    }
+    let serial = read_serial(observed)?;
+    let first_lines = serial
+        .lines()
+        .filter(|l| l.contains("[ fatal ] INVALID_OPCODE (#UD) cpu="))
+        .count();
+    if first_lines != 1 {
+        return Err(format!(
+            "`{}`: {first_lines} first lines of the report (want 1: the reporter must not start again); serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    if serial.contains("event=PASS") || serial.contains("event=FAIL") {
+        return Err(format!(
+            "`{}`: a verdict frame after the reporter faulted; serial={}",
+            scenario.name,
+            observed.serial_log.display()
+        ));
+    }
+    Ok(())
+}
+
 fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Result<(), String> {
+    if scenario.name == "fatal_reporter_fault" {
+        return require_reporter_fault(scenario, observed);
+    }
     if observed.exit_status.code() != Some(qemu_debug_exit_status(TEST_EXIT_SUCCESS)) {
         return Err(format!(
             "`{}` did not exit via debug success; status={} serial={}",
@@ -28312,6 +28469,91 @@ fn require_observed_pass(scenario: TestScenario, observed: &ObservedTest) -> Res
                 "an XSAVE area over the cap must be refused by name, and every CPU must end with FXSAVE and OSXSAVE off (NEO_SMP=4)",
             )?;
         }
+    }
+    // OT-134 F0b (note 22.7). The guest's verdict is the reporter's own;
+    // these hold what the reporter must have put on the wire before it.
+    let second = "[ fatal ] second fatal, cpu 0000000000000001 depth=";
+    let ud = "[ fatal ] INVALID_OPCODE (#UD) cpu=";
+    let f0b_sequence: Option<(Vec<String>, &str)> = match scenario.name {
+        "fatal_second_cpu" => Some((
+            vec![
+                ud.to_string(),
+                format!("{second}0000000000000001:"),
+                ud.to_string(),
+                "event=PASS".to_string(),
+            ],
+            "the owner must print its own report, then the second CPU's record under `second fatal`, then end the run itself",
+        )),
+        "fatal_slot_before" => Some((
+            vec![
+                ud.to_string(),
+                format!("{second}0000000000000002:"),
+                ud.to_string(),
+                "event=PASS".to_string(),
+            ],
+            "a loser interrupted before it reserved its slot leaves the nested trap's record, whole, at depth 2",
+        )),
+        "fatal_slot_mid" => Some((
+            vec![
+                ud.to_string(),
+                format!("{second}0000000000000002: record incomplete"),
+                "[ fatal ] nested=".to_string(),
+                "event=PASS".to_string(),
+            ],
+            "a loser interrupted in the middle of its copy leaves a slot that is printed as incomplete and never read, with the nested word",
+        )),
+        "fatal_slot_after" => Some((
+            vec![
+                ud.to_string(),
+                format!("{second}0000000000000002:"),
+                ud.to_string(),
+                "[ fatal ] nested=".to_string(),
+                "event=PASS".to_string(),
+            ],
+            "a loser interrupted after READY leaves its first record intact, with the nested word",
+        )),
+        "fatal_during_panic" => Some((
+            vec![
+                "!!  KERNEL PANIC  !!".to_string(),
+                "fatal_during_panic: an ordinary panic".to_string(),
+                format!("{second}0000000000000001:"),
+                ud.to_string(),
+                "event=PASS".to_string(),
+            ],
+            "an ordinary panic that owns the output must print another CPU's fatal record after its own lines",
+        )),
+        "fatal_early" | "fatal_fb_mid_publication" => Some((
+            vec![
+                ud.to_string(),
+                "event=PASS".to_string(),
+                // The early set's slot index (64).
+                " slot=0000000000000040".to_string(),
+            ],
+            "a fatal before the boot CPU is registered must report from the early set",
+        )),
+        _ => None,
+    };
+    if let Some((needles, detail)) = f0b_sequence {
+        let needles: Vec<&str> = needles.iter().map(String::as_str).collect();
+        require_serial_sequence(scenario, observed, &needles, detail)?;
+    }
+    if scenario.name == "fatal_slot_before" || scenario.name == "fatal_slot_after" {
+        require_serial_absent(
+            scenario,
+            observed,
+            "record incomplete",
+            "this slot's record was published whole",
+        )?;
+    }
+    if scenario.name == "fatal_uart_never_ready" {
+        // Every byte of the report was dropped at the bounded poll; the
+        // verdict's own lines came after the transmitter was given back.
+        require_serial_absent(
+            scenario,
+            observed,
+            ud,
+            "the report ran with a transmitter that never read as ready: none of it can be on the wire",
+        )?;
     }
     if scenario.name == "inference_stack_overflow" {
         for needle in [

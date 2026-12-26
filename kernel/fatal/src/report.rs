@@ -251,7 +251,11 @@ fn walk(out: &mut Out, printed: &mut Printed, last: bool) {
 }
 
 #[inline(never)]
-fn walks(out: &mut Out) {
+fn walks(out: &mut Out, quiet: bool) {
+    // 22.7 group 3's control: no walk at all.
+    if cfg!(feature = "walks-off") {
+        return;
+    }
     let mut printed = Printed([0; 2]);
     walk(out, &mut printed, false);
     let mut spins = 0;
@@ -260,6 +264,10 @@ fn walks(out: &mut Out) {
         spins += 1;
     }
     walk(out, &mut printed, true);
+    // An ordinary panic's walks say nothing when there is nothing to say.
+    if quiet && slots::unrecorded() == 0 {
+        return;
+    }
     out.put_str(b"[ fatal ]");
     out.field(b" unrecorded=", slots::unrecorded() as u64);
     out.field(b" uart_dropped=", uart::dropped() as u64);
@@ -272,7 +280,7 @@ fn walks(out: &mut Out) {
 #[inline(never)]
 pub fn panic_walks() {
     let mut out = Out::new();
-    walks(&mut out);
+    walks(&mut out, true);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -294,6 +302,13 @@ pub fn report(record: &Record, env: &Env<'_>) -> ! {
         crate::halt();
     };
     let depth = slots::enter(slot);
+    // (`no-depth-check` is 22.7 group 4a's control: a fault in the reporter
+    // starts the report again.)
+    let depth = if cfg!(feature = "no-depth-check") {
+        0
+    } else {
+        depth
+    };
     if depth >= 2 {
         // The minimal tail: no store, no output.
         crate::halt();
@@ -316,8 +331,8 @@ pub fn report(record: &Record, env: &Env<'_>) -> ! {
         Claim::Won | Claim::Held => {
             let mut out = Out::new();
             print_record(&mut out, &record, depth);
-            walks(&mut out);
-            test_tail::verdict(&mut out, &record);
+            walks(&mut out, false);
+            test_tail::verdict(&mut out, &record, slot);
             crate::halt()
         }
         Claim::Lost => {

@@ -243,9 +243,16 @@ fn publish_for_fatal_report(state: &FbState) {
     let keep = crate::drivers::audio::indicator_logic::strip(state.width, state.height);
     #[cfg(not(feature = "audio-capture"))]
     let keep = None;
+    // 22.7 group 9c: a mode too small for one glyph (the test stands in
+    // for one: QEMU's mode is not small).
+    let width = if cfg!(feature = "neo-test-fatal-fb-small-mode") {
+        screen::GLYPH_WIDTH - 1
+    } else {
+        state.width
+    };
     if !screen::publish_geometry(
         state.base.as_ptr() as usize,
-        state.width,
+        width,
         state.height,
         state.pitch_bytes,
         state.bpp,
@@ -253,6 +260,10 @@ fn publish_for_fatal_report(state: &FbState) {
     ) {
         return;
     }
+    // 22.7 group 9b: a test kernel raises its fault here, between the
+    // geometry and the base.
+    #[cfg(feature = "neo-test-fatal-fb-mid-publication")]
+    crate::test_harness::fatal_f0b_early();
     screen::publish_base();
 }
 
@@ -426,7 +437,10 @@ fn console_barrier() {
 
 /// `fatal_report_holding_fb`: take the framebuffer lock and keep it, as
 /// code that faults in the middle of a draw would.
-#[cfg(feature = "neo-test-fatal-report-holding-fb")]
+#[cfg(any(
+    feature = "neo-test-fatal-report-holding-fb",
+    feature = "neo-test-fatal-holding-console-fb"
+))]
 pub fn hold_lock_for_test() {
     core::mem::forget(FB.lock());
 }

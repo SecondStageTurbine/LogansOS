@@ -126,6 +126,10 @@ pub enum Stage {
 /// what a nested entry leaves of itself when the slot is already taken.
 #[inline(never)]
 pub fn publish(slot: usize, record: &Record, nested_rip: u64) {
+    // 22.7 group 4a's control: nothing is stored.
+    if cfg!(feature = "slot-store-off") {
+        return;
+    }
     crate::test_tail::at_stage(Stage::BeforeReserve);
     let state = &STATE[slot & MASK];
     #[cfg(not(feature = "slot-flag-only"))]

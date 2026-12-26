@@ -864,6 +864,8 @@ fn fatal_kernel_trap(
         serial_println!("[ trap  ] {} (control: an ordinary print first)", trap.name);
         #[cfg(feature = "fatal-report-flush-first")]
         crate::log::block_sink::flush();
+        #[cfg(feature = "fatal-report-takes-fb")]
+        crate::drivers::fb::fill_rect(0, 0, 1, 1, crate::drivers::fb::Color::BLACK);
         crate::fatal::trap(
             if trap.number == 18 {
                 crate::fatal::Kind::MachineCheck

@@ -293,7 +293,8 @@ impl BlockDeviceLogSink {
         #[cfg(any(
             feature = "neo-test-fatal-report-no-flush",
             feature = "neo-test-fatal-report-nmi-sink",
-            feature = "neo-test-sink-gate-panic"
+            feature = "neo-test-sink-gate-panic",
+            feature = "neo-test-fatal-peer-in-sink"
         ))]
         FLUSHES.fetch_add(1, Ordering::AcqRel);
 
@@ -743,7 +744,8 @@ static PANIC_FLUSHES_SKIPPED: AtomicU64 = AtomicU64::new(0);
 #[cfg(any(
     feature = "neo-test-fatal-report-no-flush",
     feature = "neo-test-fatal-report-nmi-sink",
-    feature = "neo-test-sink-gate-panic"
+    feature = "neo-test-sink-gate-panic",
+    feature = "neo-test-fatal-peer-in-sink"
 ))]
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 
@@ -759,7 +761,10 @@ pub fn fatal_report_begins() {
 
 /// `fatal_report_holding_sink`: take the sink's lock and never give it
 /// back, as code that faults inside a print's sink section leaves it.
-#[cfg(feature = "neo-test-fatal-report-holding-sink")]
+#[cfg(any(
+    feature = "neo-test-fatal-report-holding-sink",
+    feature = "neo-test-fatal-peer-in-sink"
+))]
 pub fn hold_sink_lock_for_test() {
     core::mem::forget(SINK.lock());
 }
@@ -806,7 +811,8 @@ pub fn terminal_cpu_never_flushes() -> bool {
 #[cfg(any(
     feature = "neo-test-fatal-report-no-flush",
     feature = "neo-test-fatal-report-nmi-sink",
-    feature = "neo-test-sink-gate-panic"
+    feature = "neo-test-sink-gate-panic",
+    feature = "neo-test-fatal-peer-in-sink"
 ))]
 pub fn device_flushes_for_test() -> &'static AtomicU64 {
     &FLUSHES
@@ -915,7 +921,8 @@ pub fn panic_flush() {
     feature = "neo-test-sink-gate-flush",
     feature = "neo-test-sink-gate-gs",
     feature = "neo-test-sink-gate-nmi",
-    feature = "neo-test-sink-gate-panic"
+    feature = "neo-test-sink-gate-panic",
+    feature = "neo-test-fatal-peer-in-sink"
 ))]
 pub fn debug_staging_free() -> Option<usize> {
     let guard = SINK.try_lock()?;

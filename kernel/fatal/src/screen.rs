@@ -56,8 +56,8 @@ static GEOMETRY_READ_WHILE_PUBLISHING: AtomicBool = AtomicBool::new(false);
 pub const fn supported(base: usize, width: usize, height: usize, pitch: usize, bpp: usize) -> bool {
     base != 0
         && bpp == 32
-        && width >= GLYPH_WIDTH
-        && height >= GLYPH_HEIGHT
+        && (cfg!(feature = "publish-small-anyway")
+            || (width >= GLYPH_WIDTH && height >= GLYPH_HEIGHT))
         && width <= usize::MAX / 4
         && pitch >= width * 4
 }

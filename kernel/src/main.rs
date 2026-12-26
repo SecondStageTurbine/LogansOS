@@ -747,6 +747,10 @@ extern "C" fn _kernel_start() -> ! {
     // and halt instead of triple-faulting silently. Interrupts stay MASKED
     // until the explicit enable_interrupts() below.
     arch::init_traps();
+    // OT-134 F0b, 22.7 group 9a: a fatal trap right here, before the
+    // framebuffer is published and before the boot CPU is registered.
+    #[cfg(feature = "neo-test-fatal-early")]
+    test_harness::fatal_f0b_early();
 
     // Limine handshake. We requested revision 3 above. If the bootloader
     // serves it, `is_supported()` is true. If it served a different revision,

@@ -27,9 +27,9 @@ pub fn set_ready() {
     READY.store(true, Ordering::Release);
 }
 
-/// Test kernels: make every readiness poll fail.
-pub fn set_never_ready_for_test() {
-    NEVER_READY.store(true, Ordering::Release);
+/// Test kernels: make every readiness poll fail (`true`), or stop doing so.
+pub fn set_never_ready_for_test(never: bool) {
+    NEVER_READY.store(never, Ordering::Release);
 }
 
 /// Bytes dropped so far.
@@ -78,7 +78,12 @@ pub(crate) fn put_byte(byte: u8) {
             outb(COM1, byte);
             return;
         }
-        polls = polls.wrapping_add(1);
+        // 22.7 group 5's control: wait for the transmitter for ever.
+        polls = polls.wrapping_add(if cfg!(feature = "uart-unbounded-poll") {
+            0
+        } else {
+            1
+        });
     }
     DROPPED.fetch_add(1, Ordering::AcqRel);
 }
