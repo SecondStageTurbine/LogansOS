@@ -974,9 +974,29 @@ fn on_stage_only_cpu() -> bool {
 ///
 /// OT-134 F0b: the table, its count and the entry's store live in
 /// `neo_fatal::marks`, so that a fatal entry's path holds no panic edge in
-/// any code generation. The reader is here, as before.
-#[cfg(not(feature = "sink-gate-stage-off"))]
+/// any code generation. The reader is here, as before. With the kill-switch
+/// `fatal-report-via-panic` they are here, as they were.
+#[cfg(all(
+    not(feature = "sink-gate-stage-off"),
+    not(feature = "fatal-report-via-panic")
+))]
 use neo_fatal::marks::{TERMINAL_SLOTS, TERMINAL_TRAP_CPUS, TERMINAL_TRAPS};
+#[cfg(all(
+    not(feature = "sink-gate-stage-off"),
+    feature = "fatal-report-via-panic"
+))]
+static TERMINAL_TRAP_CPUS: [core::sync::atomic::AtomicU32; TERMINAL_SLOTS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; TERMINAL_SLOTS];
+#[cfg(all(
+    not(feature = "sink-gate-stage-off"),
+    feature = "fatal-report-via-panic"
+))]
+const TERMINAL_SLOTS: usize = 8;
+#[cfg(all(
+    not(feature = "sink-gate-stage-off"),
+    feature = "fatal-report-via-panic"
+))]
+static TERMINAL_TRAPS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 /// This CPU's APIC id, without GS (serial B0's derivation).
 #[cfg(not(feature = "sink-gate-stage-off"))]
@@ -1002,7 +1022,15 @@ fn apic_id_by_cpuid() -> u32 {
 /// GS.
 #[cfg(not(feature = "sink-gate-stage-off"))]
 pub fn enter_terminal_trap() {
+    #[cfg(not(feature = "fatal-report-via-panic"))]
     neo_fatal::marks::enter_terminal_trap(neo_fatal::cpu::apic_id());
+    #[cfg(feature = "fatal-report-via-panic")]
+    {
+        let n = TERMINAL_TRAPS.fetch_add(1, Ordering::AcqRel);
+        if n < TERMINAL_SLOTS {
+            TERMINAL_TRAP_CPUS[n].store(apic_id_by_cpuid().wrapping_add(1), Ordering::Release);
+        }
+    }
 }
 
 #[cfg(not(feature = "sink-gate-stage-off"))]

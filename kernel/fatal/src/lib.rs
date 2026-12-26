@@ -67,19 +67,3 @@ pub fn halt() -> ! {
         core::hint::spin_loop();
     }
 }
-
-/// WIP spike (removed when the reporter lands): the pieces above in the
-/// order a fatal entry will run them, kept in the image by its unmangled
-/// name so the stack-depth gate can be run on it before anything calls it.
-#[cfg(target_arch = "x86_64")]
-#[unsafe(no_mangle)]
-pub extern "C" fn neo_fatal_spike(claim_word: &AtomicU32, table: &[AtomicU32; cpu::MAX_CPUS]) -> ! {
-    marks::enter_unknown_gs();
-    let id = cpu::apic_id();
-    marks::enter_terminal_trap(id);
-    let slot = cpu::lookup(table, id);
-    if slot < cpu::MAX_CPUS && claim(claim_word, id) != Claim::Lost {
-        // The owner's report goes here.
-    }
-    halt()
-}

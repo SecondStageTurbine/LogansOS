@@ -905,6 +905,11 @@ neo-test-kthread-stack-overflow-exhausted = ["neo-test-kthread-stack-overflow"]
 # still tries to write the log sink to its disk, and the test kernels' trap
 # lines wait for the serial lock, as before. Never in an image.
 fatal-report-flushes = []
+# OT-134 F0b, the closed fatal reporter's kill-switch: with it every fatal
+# entry takes F0a's path (the flag, then `panic!` or the test prints), the
+# entry marks are compiled in their own files as before, and nothing of
+# `neo-fatal` is linked. Never in an image.
+fatal-report-via-panic = []
 # `fatal_report_holding_serial`: ring 0 takes an invalid-opcode fault while
 # it holds the serial lock; the trap's lines must come out and the report
 # finish. Control: NEO_TEST_EXTRA_FEATURES=fatal-report-flushes (the trap's

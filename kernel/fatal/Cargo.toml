@@ -18,5 +18,7 @@ license.workspace = true
 
 [lib]
 path = "src/lib.rs"
+# rustdoc builds doctests without the profile override; there are none.
+doctest = false
 
 [dependencies]
