@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MPL-2.0
+# The host reference runtime for tools/speech-oracle (pip freeze, 2026-12-13).
+cffi==2.1.1
+flatbuffers==26.12.11
+numpy==2.5.5
+onnxruntime==1.32.0
+packaging==26.4
+protobuf==7.37.0
+pycparser==3.12
+sherpa-onnx-core==2.0.4
+sherpa_onnx==2.0.4
+soundfile==0.14.0
+typing_extensions==4.16.0
+pyarrow==26.0.1
