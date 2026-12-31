@@ -990,7 +990,10 @@ Still STOPPED; nothing here starts work. Updates the Ladybird section of `Plans/
 Source: news coverage through search summaries. ladybird.org was not reachable from the PM session, so **read the primary
 pages (ladybird.org/download, its news posts, the repo) before relying on any of this**.
 
-- First public alpha 2026-11-23: Linux and Apple Silicon macOS; no native Windows build. Beta planned 2027, stable 2028.
+- First public alpha 2026-11-23: Linux and Apple Silicon macOS. Beta planned 2027, stable 2028.
+  **Corrected 2026-12-31:** an earlier version said there is no native Windows build. Their PR #20776 (merged 2026-12-28)
+  adds self-update to a Windows copy "installed with the installer", so Windows installer and ZIP copies exist in the code;
+  whether one is offered for public download is not confirmed.
 - Team's own words: "modest, but functional"; some sites fail or crash; "make no promises about security".
 - Listed as development work: moving style and layout to Rust. Licence BSD-2-Clause (our July audit).
 - Lessons: (1) supports staying on Servo rather than writing an engine; (2) copy their plain statement of what does not
@@ -998,3 +1001,9 @@ pages (ladybird.org/download, its news posts, the repo) before relying on any of
   capability model; (4) watch the Rust style/layout work for reusable parts, too early to plan on.
 - On resume: compare our Servo process layout with their `Documentation/ProcessArchitecture.md`; check how far the Rust
   move has got. Reading only, no build.
+- **Updater design worth comparing with our signed-install stack** (LadybirdBrowser/ladybird PR #20776, read from the PR
+  page, not the diff): size and SHA-256 checked against a release list; installer signature and version checked before it
+  runs; downloads only from one fixed host, sizes capped, no cookies sent, stalled downloads cancelled; the old copy stays
+  open until the installer is past the permission prompt; copies it cannot update safely only get a link.
+  Review-bot finding to test ours against: a release withdrawn after download could still be installed (thread marked
+  resolved; fix not confirmed).
