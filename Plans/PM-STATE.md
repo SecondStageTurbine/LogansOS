@@ -983,3 +983,18 @@ Next relay number: **1076**. Next backlog row: **B-43**. Next backlog row: **B-4
 - Open PL question: resume the full interrupt stack (P0b, R0, R1, R2, R4, R5), or stop after P0b and do
   guard pages only (OT-135).
 - Leftover branch `claude/ot134-f0b-hold` could not be deleted from here (proxy refused); harmless.
+
+## 2026-12-31: parked for resume, Ladybird notes (OT-61, browser)
+
+Still STOPPED; nothing here starts work. Updates the Ladybird section of `Plans/RESEARCH-2026-07-12-web-browser-FINDINGS.md`.
+Source: news coverage through search summaries. ladybird.org was not reachable from the PM session, so **read the primary
+pages (ladybird.org/download, its news posts, the repo) before relying on any of this**.
+
+- First public alpha 2026-11-23: Linux and Apple Silicon macOS; no native Windows build. Beta planned 2027, stable 2028.
+- Team's own words: "modest, but functional"; some sites fail or crash; "make no promises about security".
+- Listed as development work: moving style and layout to Rust. Licence BSD-2-Clause (our July audit).
+- Lessons: (1) supports staying on Servo rather than writing an engine; (2) copy their plain statement of what does not
+  work for our first browser release; (3) their process split (per-tab content, network, image decoders) fits our
+  capability model; (4) watch the Rust style/layout work for reusable parts, too early to plan on.
+- On resume: compare our Servo process layout with their `Documentation/ProcessArchitecture.md`; check how far the Rust
+  move has got. Reading only, no build.
